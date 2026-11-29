@@ -28,6 +28,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -50,6 +51,7 @@ class LanSyncForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobLock = Any()
     private var activeSyncJob: Job? = null
+    private var syncWakeLock: PowerManager.WakeLock? = null
     private var latestStartId: Int = 0
     private var cancelRequested: Boolean = false
 
@@ -120,6 +122,7 @@ class LanSyncForegroundService : Service() {
                                         }
                                     }
                                 }
+                            acquireSyncWakeLock()
                             try {
                                 val abortedEarly = synchronized(jobLock) { cancelRequested }
                                 if (!abortedEarly) {
@@ -128,6 +131,7 @@ class LanSyncForegroundService : Service() {
                             } catch (t: Throwable) {
                                 L.w(t, "LanSyncForegroundService execution error")
                             } finally {
+                                releaseSyncWakeLock()
                                 progressJob.cancel()
                                 val stopId =
                                     synchronized(jobLock) {
@@ -181,8 +185,32 @@ class LanSyncForegroundService : Service() {
             activeSyncJob?.cancel()
             activeSyncJob = null
         }
+        releaseSyncWakeLock()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireSyncWakeLock() {
+        synchronized(jobLock) {
+            runCatching {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                val wl =
+                    syncWakeLock
+                        ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                            setReferenceCounted(false)
+                            syncWakeLock = this
+                        }
+                wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            }.onFailure { L.w(it, "Failed to acquire LAN sync wake lock") }
+        }
+    }
+
+    private fun releaseSyncWakeLock() {
+        synchronized(jobLock) {
+            runCatching {
+                syncWakeLock?.let { if (it.isHeld) it.release() }
+            }.onFailure { L.w(it, "Failed to release LAN sync wake lock") }
+        }
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -270,6 +298,8 @@ class LanSyncForegroundService : Service() {
         const val EXTRA_BASE_URL = "extra_base_url"
         private const val CHANNEL_ID = "tonewise_lan_sync"
         private const val NOTIFICATION_ID = 45821
+        private const val WAKE_LOCK_TAG = "Tonewise:LanSyncWakeLock"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
 
         fun startSync(context: Context, baseUrl: String) {
             val intent =

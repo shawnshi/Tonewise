@@ -62,7 +62,7 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,035,478` bytes（~16.25 MiB） | `e4ea46a21e85ccf93b953a1bf4c564b36a810c4b63dbfe5b2f9b35963b81c04f` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,035,478` bytes（~16.25 MiB） | `5d19904310737bdcf78e5f1f7b6886af5f397410ed9d502feeacabd40c0c876b` |
 | **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,865,429` bytes（~49.46 MiB） | `095ecb5b185e5b6379faffd965898ca520e60702dce4f54d3f2e510eee6b960e` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 4 字节对齐与 `apksigner` 校验（覆盖 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`）；当前仓库发行包使用调试签名密钥封装以保持本地覆盖升级一致，正式构建可通过 `TONEWISE_RELEASE_*` 环境变量与 `-PrequireReleaseSigning` 启用独立发布签名。

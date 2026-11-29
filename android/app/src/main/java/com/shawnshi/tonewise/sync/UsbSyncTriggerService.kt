@@ -27,6 +27,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import java.util.UUID
 import androidx.core.app.NotificationCompat
@@ -52,6 +53,7 @@ class UsbSyncTriggerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobLock = Any()
     private var activeSyncJob: Job? = null
+    private var syncWakeLock: PowerManager.WakeLock? = null
     private var latestStartId: Int = 0
     private var cancelRequested: Boolean = false
     @Volatile private var lastTriggerElapsedMs: Long = 0L
@@ -204,10 +206,15 @@ class UsbSyncTriggerService : Service() {
                                         if (idleMs >= WATCHDOG_STALL_TIMEOUT_MS) {
                                             L.w("USB sync watchdog triggered after ${idleMs}ms without progress; cancelling stalled session")
                                             lanSyncRepository.cancelSync()
+                                            delay(5_000L)
+                                            if (launched.isActive) {
+                                                launched.cancel()
+                                            }
                                             break
                                         }
                                     }
                                 }
+                            acquireSyncWakeLock()
                             try {
                                 val abortedEarly = synchronized(jobLock) { cancelRequested }
                                 if (!abortedEarly) {
@@ -222,6 +229,7 @@ class UsbSyncTriggerService : Service() {
                             } catch (t: Throwable) {
                                 L.w(t, "UsbSyncTriggerService execution error")
                             } finally {
+                                releaseSyncWakeLock()
                                 watchdogJob.cancel()
                                 progressJob.cancel()
                                 lastUsbSyncElapsedMs = SystemClock.elapsedRealtime()
@@ -269,8 +277,33 @@ class UsbSyncTriggerService : Service() {
             activeSyncJob?.cancel()
             activeSyncJob = null
         }
+        releaseSyncWakeLock()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun acquireSyncWakeLock() {
+        synchronized(jobLock) {
+            runCatching {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                val wl =
+                    syncWakeLock
+                        ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                            setReferenceCounted(false)
+                            syncWakeLock = this
+                        }
+                // Bounded 30-minute safety timeout prevents permanent battery drain on unexpected crash.
+                wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            }.onFailure { L.w(it, "Failed to acquire USB sync wake lock") }
+        }
+    }
+
+    private fun releaseSyncWakeLock() {
+        synchronized(jobLock) {
+            runCatching {
+                syncWakeLock?.let { if (it.isHeld) it.release() }
+            }.onFailure { L.w(it, "Failed to release USB sync wake lock") }
+        }
     }
 
     private fun stopIfIdle(startId: Int) {
@@ -380,6 +413,8 @@ class UsbSyncTriggerService : Service() {
         private const val STALLED_TAKEOVER_MS = 45_000L
         private const val WATCHDOG_POLL_MS = 10_000L
         private const val WATCHDOG_STALL_TIMEOUT_MS = 90_000L
+        private const val WAKE_LOCK_TAG = "Tonewise:UsbSyncWakeLock"
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
         private const val RESCAN_COOLDOWN_MS = 10_000L
         private const val RESCAN_SESSION_WINDOW_MS = 60_000L
         private const val MIN_NONCE_LENGTH = 16
