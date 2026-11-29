@@ -3699,7 +3699,7 @@
                             SmallChange="5"
                             LargeChange="30"
                             VerticalAlignment="Center"
-                            Margin="4,0"
+                            Margin="-5,0"
                             IsThumbToolTipEnabled="True"
                             ThumbToolTipValueConverter="{StaticResource SecondsToClockConverter}"
                             ValueChanged="OnSeekSliderValueChanged"

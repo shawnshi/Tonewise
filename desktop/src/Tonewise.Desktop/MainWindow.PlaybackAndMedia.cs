@@ -1694,7 +1694,11 @@ public sealed partial class MainWindow : Window
         float step = w / (float)count;
         float barW = Math.Clamp(step * 0.58f, 1.5f, 4f);
         float centerY = h / 2f;
-        float progressX = (float)(ViewModel.PlaybackProgress * w);
+        double effectiveProgress =
+            _isSeekDragging && SeekSlider is not null && SeekSlider.Maximum > 0
+                ? Math.Clamp(SeekSlider.Value / SeekSlider.Maximum, 0.0, 1.0)
+                : Math.Clamp(ViewModel.PlaybackProgress, 0.0, 1.0);
+        float progressX = (float)(effectiveProgress * w);
         bool highContrast = _accessibilitySettings.HighContrast;
         var activePaint = _activeBarPaint;
         SKPaint? hcActivePaint = null;

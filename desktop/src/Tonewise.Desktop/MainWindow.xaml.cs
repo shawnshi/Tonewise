@@ -542,14 +542,11 @@ public sealed partial class MainWindow : Window
             {
                 SyncSmtcTimeline(force: false);
             }
-            if (ViewModel.IsPlaying && ViewModel.CurrentWaveform is not null)
+            double progress = ViewModel.PlaybackProgress;
+            if (Math.Abs(progress - _lastWaveformProgress) >= 0.001)
             {
-                double progress = ViewModel.PlaybackProgress;
-                if (Math.Abs(progress - _lastWaveformProgress) >= 0.001)
-                {
-                    _lastWaveformProgress = progress;
-                    WaveformCanvas.Invalidate();
-                }
+                _lastWaveformProgress = progress;
+                WaveformCanvas.Invalidate();
             }
         };
         AppWindow.Changed += OnMainAppWindowChanged;
@@ -1284,8 +1281,14 @@ public sealed partial class MainWindow : Window
     {
         if (_updatingSeekSlider) return;
         if (ViewModel.PlaybackDurationSeconds <= 0) return;
-        if (Math.Abs(e.NewValue - ViewModel.PlaybackPositionSeconds) < 0.75) return;
+        if (Math.Abs(e.NewValue - ViewModel.PlaybackPositionSeconds) < 0.75)
+        {
+            WaveformCanvas?.Invalidate();
+            return;
+        }
         ViewModel.SeekToSeconds(e.NewValue);
+        _lastWaveformProgress = ViewModel.PlaybackProgress;
+        WaveformCanvas?.Invalidate();
         SyncSmtcTimeline(force: true);
     }
 
