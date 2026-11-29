@@ -35,7 +35,10 @@
             <KeyboardAccelerator Key="Number5" Modifiers="Menu" Invoked="OnPrimaryNavShortcut" />
             <KeyboardAccelerator Key="I" Modifiers="Menu" Invoked="OnPrimaryNavShortcut" />
             <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="OnTogglePlayShortcut" />
+            <KeyboardAccelerator Key="P" Modifiers="Control,Shift" Invoked="OnAddToPlaylistShortcut" />
             <KeyboardAccelerator Key="K" Modifiers="Control,Shift" Invoked="OnCodingQuickSceneShortcut" />
+            <KeyboardAccelerator Key="M" Modifiers="Control" Invoked="OnToggleMultiSelectShortcut" />
+            <KeyboardAccelerator Key="Back" Modifiers="Control,Shift" Invoked="OnResetAllFiltersShortcut" />
             <KeyboardAccelerator Key="Left" Modifiers="Control" Invoked="OnPrevTrackShortcut" />
             <KeyboardAccelerator Key="Right" Modifiers="Control" Invoked="OnNextTrackShortcut" />
         </Grid.KeyboardAccelerators>
@@ -329,26 +332,6 @@
                                     <FontIcon Glyph="&#xE71C;" />
                                 </AppBarToggleButton.Icon>
                             </AppBarToggleButton>
-                            <AppBarToggleButton
-                                x:Name="MultiSelectToggleButton"
-                                Label="批量多选"
-                                IsChecked="{x:Bind ViewModel.IsMultiSelectMode, Mode=TwoWay}"
-                                Click="OnMultiSelectToggleClick"
-                                AutomationProperties.Name="开启列表复选框多选"
-                                ToolTipService.ToolTip="开启列表复选框以单击勾选多首曲目并批量编辑属性">
-                                <AppBarToggleButton.Icon>
-                                    <FontIcon Glyph="&#xE762;" />
-                                </AppBarToggleButton.Icon>
-                            </AppBarToggleButton>
-                            <AppBarButton
-                                Label="全选"
-                                Click="OnSelectAllTracksClick"
-                                AutomationProperties.Name="全选当前列表曲目"
-                                ToolTipService.ToolTip="全选当前列表曲目以批量编辑属性 (Ctrl+A)">
-                                <AppBarButton.Icon>
-                                    <FontIcon Glyph="&#xE8B3;" />
-                                </AppBarButton.Icon>
-                            </AppBarButton>
                             <AppBarButton
                                 x:Name="LexiconTagToolbarButton"
                                 Label="五维打标"
@@ -391,12 +374,12 @@
                                 </AppBarButton.Icon>
                             </AppBarButton>
                             <AppBarButton
-                                Label="清空筛选"
-                                Command="{x:Bind ViewModel.ResetAllFiltersCommand}"
-                                Visibility="{x:Bind ViewModel.IsFiveDimFilterStripVisible, Mode=OneWay}"
-                                AutomationProperties.Name="清空全部筛选条件">
+                                Label="添加到歌单"
+                                Click="OnToolbarAddToPlaylistClick"
+                                AutomationProperties.Name="将选中曲目或专辑添加到指定歌单"
+                                ToolTipService.ToolTip="将当前选中的曲目或专辑添加到指定歌单 (Ctrl+Shift+P)">
                                 <AppBarButton.Icon>
-                                    <FontIcon Glyph="&#xE894;" />
+                                    <FontIcon Glyph="&#xE710;" />
                                 </AppBarButton.Icon>
                             </AppBarButton>
                             <CommandBar.SecondaryCommands>
@@ -775,10 +758,12 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock
                                             Grid.Column="0"
-                                            Text="右键卡片可「固定到 quickplay」或「发送到手机」"
+                                            Text="点击进入专辑；Ctrl/Shift 或「批量多选」可多选专辑，右键可添加到歌单、发送到手机或删除"
                                             FontSize="12"
                                             Foreground="{ThemeResource ZuneInkSecondaryBrush}"
                                             VerticalAlignment="Center"
@@ -805,6 +790,17 @@
                                         <Button
                                             Grid.Column="2"
                                             Style="{StaticResource StudioChipButtonStyle}"
+                                            Click="OnAddSelectedEntityGroupToPlaylistClick"
+                                            Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
+                                            Padding="9,4">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                                <TextBlock Text="添加到歌单" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button
+                                            Grid.Column="3"
+                                            Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnPinSelectedEntityGroupToQuickplayClick"
                                             Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
                                             Padding="9,4">
@@ -814,7 +810,7 @@
                                             </StackPanel>
                                         </Button>
                                         <Button
-                                            Grid.Column="3"
+                                            Grid.Column="4"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnSendSelectedEntityGroupToPhoneClick"
                                             Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
@@ -822,6 +818,18 @@
                                             <StackPanel Orientation="Horizontal" Spacing="6">
                                                 <FontIcon Glyph="&#xE8EA;" FontSize="12" />
                                                 <TextBlock Text="发送当前分组到手机" FontSize="12" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button
+                                            Grid.Column="5"
+                                            Style="{StaticResource StudioChipButtonStyle}"
+                                            Click="OnDeleteSelectedAlbumClick"
+                                            Visibility="{x:Bind VisibleWhenBoth(ViewModel.IsAlbumsGridMode, ViewModel.HasSelectedEntityGroup), Mode=OneWay}"
+                                            AutomationProperties.Name="删除当前专辑及音轨"
+                                            Padding="9,4">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                                                <TextBlock Text="删除此专辑" FontSize="12" />
                                             </StackPanel>
                                         </Button>
                                     </Grid>
@@ -838,6 +846,9 @@
                                         ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                         <ListView.ContextFlyout>
                                             <MenuFlyout>
+                                                <MenuFlyoutItem Text="添加到歌单..." Click="OnContextAddEntityGroupToPlaylistClick">
+                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE710;" /></MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
                                                 <MenuFlyoutItem Text="固定到 quickplay" Click="OnContextPinEntityGroupToQuickplayClick">
                                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE718;" /></MenuFlyoutItem.Icon>
                                                 </MenuFlyoutItem>
@@ -1574,19 +1585,28 @@
                             <ListView
                                 x:Name="AlbumsCoverGridView"
                                 ItemsSource="{x:Bind ViewModel.CurrentEntityGroups, Mode=OneWay}"
-                                SelectedItem="{x:Bind ViewModel.SelectedEntityGroup, Mode=OneWay}"
-                                SelectionChanged="OnEntityGroupSelectionChanged"
+                                SelectionMode="Extended"
+                                IsItemClickEnabled="True"
+                                ItemClick="OnAlbumsCoverGridItemClick"
+                                SelectionChanged="OnAlbumsCoverGridSelectionChanged"
                                 RightTapped="OnEntityBrowserRightTapped"
                                 ContainerContentChanging="OnEntityCoverListContainerContentChanging"
                                 Visibility="{x:Bind ViewModel.IsAlbumsWallExpanded, Mode=OneWay}"
                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <ListView.ContextFlyout>
                                     <MenuFlyout>
+                                        <MenuFlyoutItem Text="添加到歌单..." Click="OnContextAddEntityGroupToPlaylistClick">
+                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE710;" /></MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
                                         <MenuFlyoutItem Text="固定到 quickplay" Click="OnContextPinEntityGroupToQuickplayClick">
                                             <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE718;" /></MenuFlyoutItem.Icon>
                                         </MenuFlyoutItem>
                                         <MenuFlyoutItem Text="发送到手机" Click="OnContextSendEntityGroupToPhoneClick">
                                             <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8EA;" /></MenuFlyoutItem.Icon>
+                                        </MenuFlyoutItem>
+                                        <MenuFlyoutSeparator />
+                                        <MenuFlyoutItem Text="删除所选专辑..." Click="OnContextDeleteEntityGroupClick">
+                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE74D;" /></MenuFlyoutItem.Icon>
                                         </MenuFlyoutItem>
                                     </MenuFlyout>
                                 </ListView.ContextFlyout>
@@ -1813,6 +1833,10 @@
                                                                     <AppBarButton Label="发送到手机" Tag="{x:Bind}" Click="OnContextSendTracksToPhoneClick" AutomationProperties.Name="将该作品曲目发送到手机">
                                                                         <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
                                                                     </AppBarButton>
+                                                                    <CommandBarFlyout.SecondaryCommands>
+                                                                        <AppBarButton Icon="Add" Label="添加到歌单..." Tag="{x:Bind}" Click="OnContextAddToPlaylistClick" />
+                                                                        <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Tag="{x:Bind}" Click="OnContextDeleteTracksClick" />
+                                                                    </CommandBarFlyout.SecondaryCommands>
                                                                 </CommandBarFlyout>
                                                             </Border.ContextFlyout>
                                                             <Grid ColumnSpacing="8">
@@ -1950,8 +1974,9 @@
                                                                                         <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
                                                                                     </AppBarButton>
                                                                                     <CommandBarFlyout.SecondaryCommands>
-                                                                                        <AppBarButton Icon="MusicInfo" Label="添加到当前歌单" Tag="{x:Bind}" Click="OnContextAddToPlaylistClick" />
+                                                                                        <AppBarButton Icon="MusicInfo" Label="添加到歌单..." Tag="{x:Bind}" Click="OnContextAddToPlaylistClick" />
                                                                                         <AppBarButton Icon="Folder" Label="打开文件所在目录" Tag="{x:Bind}" Click="OnContextRevealInExplorerClick" />
+                                                                                        <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Tag="{x:Bind}" Click="OnContextDeleteTracksClick" />
                                                                                     </CommandBarFlyout.SecondaryCommands>
                                                                                 </CommandBarFlyout>
                                                                             </Border.ContextFlyout>
@@ -2150,8 +2175,10 @@
                                                 <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
                                             </AppBarButton>
                                             <CommandBarFlyout.SecondaryCommands>
-                                                <AppBarButton Icon="MusicInfo" Label="添加到当前歌单" Click="OnContextAddToPlaylistClick" />
+                                                <AppBarButton Icon="MusicInfo" Label="添加到歌单..." Click="OnContextAddToPlaylistClick" />
+                                                <AppBarButton Icon="Remove" Label="从当前歌单移除" Click="OnContextRemoveFromCurrentPlaylistClick" Visibility="{x:Bind ViewModel.IsViewingPlaylist, Mode=OneWay}" />
                                                 <AppBarButton Icon="Folder" Label="打开文件所在目录" Click="OnContextRevealInExplorerClick" />
+                                                <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Click="OnContextDeleteTracksClick" />
                                             </CommandBarFlyout.SecondaryCommands>
                                         </CommandBarFlyout>
                                     </ListView.ContextFlyout>

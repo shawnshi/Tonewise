@@ -227,6 +227,53 @@ public static class Acoustic5DInferenceService
             scenes.Add("pop");
         }
 
+        // Fallback when acoustic signals exist but fall between primary quadrant thresholds
+        // (e.g., instrumental + medium energy + Fast BPM classical allegro movements).
+        if (scenes.Count == 0
+            && (!string.IsNullOrWhiteSpace(energy)
+                || !string.IsNullOrWhiteSpace(tempoBucket)
+                || moods.Count > 0
+                || string.Equals(vocals, "instrumental", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(vocals, "vocal", StringComparison.OrdinalIgnoreCase)))
+        {
+            bool isInstrumental = string.Equals(vocals, "instrumental", StringComparison.OrdinalIgnoreCase);
+            bool isVocal = string.Equals(vocals, "vocal", StringComparison.OrdinalIgnoreCase);
+            bool isHigh = string.Equals(energy, "high", StringComparison.OrdinalIgnoreCase);
+            bool isLow = string.Equals(energy, "low", StringComparison.OrdinalIgnoreCase);
+            bool isFast = tempoBucket is "Fast" or "Very Fast";
+
+            if (isHigh || hasEnergeticMood)
+            {
+                scenes.Add("energy");
+                if (isInstrumental) scenes.Add("focus");
+            }
+            else if (isInstrumental)
+            {
+                if (tempoBucket is "Very Fast")
+                {
+                    scenes.Add("energy");
+                    scenes.Add("focus");
+                }
+                else
+                {
+                    scenes.Add("focus");
+                    scenes.Add("coding");
+                }
+            }
+            else if (isLow || hasCalmFocusMood)
+            {
+                scenes.Add("relax");
+            }
+            else if (isVocal && string.Equals(energy, "medium", StringComparison.OrdinalIgnoreCase))
+            {
+                scenes.Add("pop");
+            }
+            else
+            {
+                scenes.Add(isFast ? "energy" : "relax");
+            }
+        }
+
         return scenes.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 

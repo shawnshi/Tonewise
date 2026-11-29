@@ -86,6 +86,15 @@ public sealed record PlaylistBatchRematchSummary(
     int PathRepairedCount
 );
 
+public sealed record PlaylistAppendResult(
+    string PlaylistName,
+    string FilePath,
+    int AddedCount,
+    int SkippedDuplicateCount,
+    int TotalCount,
+    IReadOnlyList<PlaylistEntry> PreviousEntries
+);
+
 public sealed record LocalLibraryTrackRef(
     string TrackUid,
     string RelPath,
@@ -2138,6 +2147,219 @@ public static class PlaylistStore
         }
 
         return outPath;
+    }
+
+    public static int CountExistingMatches(
+        IReadOnlyList<PlaylistEntry> existingEntries,
+        IReadOnlyList<PlaylistEntry> candidates)
+    {
+        if (existingEntries.Count == 0 || candidates.Count == 0)
+            return 0;
+
+        var tracker = new EntryDedupeTracker(existingEntries);
+        int matches = 0;
+        foreach (var c in candidates)
+        {
+            if (tracker.Contains(c))
+            {
+                matches++;
+            }
+        }
+        return matches;
+    }
+
+    /// <summary>
+    /// Fast overlap check against an .m3u8 file using parsed paths and EXTINF metadata directly,
+    /// avoiding full-library fuzzy re-matching on the UI path.
+    /// </summary>
+    public static int CountExistingMatchesFast(
+        string filePath,
+        IReadOnlyList<PlaylistEntry> candidates,
+        string? musicRoot = null)
+    {
+        if (candidates.Count == 0 || string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return 0;
+
+        string text = ReadPlaylistFileText(filePath);
+        string fallbackName = Path.GetFileNameWithoutExtension(filePath);
+        var parsed = PlaylistImporter.ParseTextPlaylist(text, fallbackName, maxTracks: 50_000);
+        if (parsed.Tracks.Count == 0)
+            return 0;
+
+        string? normalizedRoot = string.IsNullOrWhiteSpace(musicRoot)
+            ? null
+            : Path.GetFullPath(musicRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var fastEntries = new List<PlaylistEntry>(parsed.Tracks.Count);
+        foreach (var seed in parsed.Tracks)
+        {
+            string? relPath = null;
+            if (!string.IsNullOrWhiteSpace(seed.FilePath))
+            {
+                string raw = seed.FilePath.Trim();
+                if (!raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+                    && !raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (normalizedRoot is not null && Path.IsPathRooted(raw))
+                    {
+                        try
+                        {
+                            string full = Path.GetFullPath(raw);
+                            if (full.StartsWith(normalizedRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            {
+                                relPath = Path.GetRelativePath(normalizedRoot, full).Replace('\\', '/');
+                            }
+                        }
+                        catch
+                        {
+                            // Fallback to raw path normalization below
+                        }
+                    }
+
+                    relPath ??= raw.Replace('\\', '/').TrimStart('.', '/');
+                }
+            }
+
+            fastEntries.Add(new PlaylistEntry(
+                RelPath: relPath,
+                Title: seed.Title,
+                Artist: seed.Artist,
+                Album: seed.Album,
+                DurationMs: seed.DurationMs,
+                IsLocalMatched: !string.IsNullOrWhiteSpace(relPath),
+                MatchedTrackUid: null));
+        }
+
+        return CountExistingMatches(fastEntries, candidates);
+    }
+
+    public static IReadOnlyList<PlaylistEntry> DeduplicateEntries(IReadOnlyList<PlaylistEntry> entries)
+    {
+        if (entries.Count <= 1) return entries;
+        var tracker = new EntryDedupeTracker([]);
+        var deduped = new List<PlaylistEntry>(entries.Count);
+        foreach (var entry in entries)
+        {
+            if (tracker.TryAdd(entry))
+            {
+                deduped.Add(entry);
+            }
+        }
+        return deduped;
+    }
+
+    public static PlaylistAppendResult AppendEntriesToPlaylist(
+        string? musicRoot,
+        PlaylistSummary target,
+        IReadOnlyList<PlaylistEntry> entriesToAdd,
+        IReadOnlyList<LocalLibraryTrackRef> library,
+        bool skipDuplicates = true) =>
+        AppendEntriesToPlaylist(musicRoot, target, entriesToAdd, PlaylistTrackMatcher.BuildIndex(library), skipDuplicates);
+
+    public static PlaylistAppendResult AppendEntriesToPlaylist(
+        string? musicRoot,
+        PlaylistSummary target,
+        IReadOnlyList<PlaylistEntry> entriesToAdd,
+        PlaylistTrackMatcher.LibraryIndex libraryIndex,
+        bool skipDuplicates = true)
+    {
+        var doc = LoadPlaylist(target.FilePath, libraryIndex, musicRoot);
+        var previousEntries = doc.Entries.ToList();
+        var merged = new List<PlaylistEntry>(previousEntries.Count + entriesToAdd.Count);
+        merged.AddRange(previousEntries);
+
+        var tracker = new EntryDedupeTracker(previousEntries);
+        int addedCount = 0;
+        int skippedCount = 0;
+
+        foreach (var entry in entriesToAdd)
+        {
+            if (skipDuplicates)
+            {
+                if (!tracker.TryAdd(entry))
+                {
+                    skippedCount++;
+                    continue;
+                }
+            }
+            merged.Add(entry);
+            addedCount++;
+        }
+
+        string savedPath = target.FilePath;
+        if (addedCount > 0)
+        {
+            savedPath = SavePlaylist(musicRoot, doc.Name, merged, target.FilePath);
+        }
+
+        return new PlaylistAppendResult(
+            PlaylistName: doc.Name,
+            FilePath: savedPath,
+            AddedCount: addedCount,
+            SkippedDuplicateCount: skippedCount,
+            TotalCount: merged.Count,
+            PreviousEntries: previousEntries
+        );
+    }
+
+    private sealed class EntryDedupeTracker
+    {
+        private readonly HashSet<string> _uids = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _relPaths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _metaKeys = new(StringComparer.OrdinalIgnoreCase);
+
+        public EntryDedupeTracker(IEnumerable<PlaylistEntry> seed)
+        {
+            foreach (var item in seed)
+            {
+                AddKeys(item);
+            }
+        }
+
+        public bool Contains(PlaylistEntry entry)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.MatchedTrackUid) && _uids.Contains(entry.MatchedTrackUid.Trim()))
+                return true;
+
+            string normRel = NormalizeEntryRelPath(entry.RelPath);
+            if (!string.IsNullOrEmpty(normRel) && _relPaths.Contains(normRel))
+                return true;
+
+            if (string.IsNullOrWhiteSpace(entry.MatchedTrackUid) && string.IsNullOrEmpty(normRel))
+            {
+                return _metaKeys.Contains(BuildMetaKey(entry));
+            }
+            return false;
+        }
+
+        public bool TryAdd(PlaylistEntry entry)
+        {
+            if (Contains(entry))
+                return false;
+            AddKeys(entry);
+            return true;
+        }
+
+        private void AddKeys(PlaylistEntry entry)
+        {
+            if (!string.IsNullOrWhiteSpace(entry.MatchedTrackUid))
+                _uids.Add(entry.MatchedTrackUid.Trim());
+
+            string normRel = NormalizeEntryRelPath(entry.RelPath);
+            if (!string.IsNullOrEmpty(normRel))
+                _relPaths.Add(normRel);
+
+            if (string.IsNullOrWhiteSpace(entry.MatchedTrackUid) && string.IsNullOrEmpty(normRel))
+                _metaKeys.Add(BuildMetaKey(entry));
+        }
+
+        private static string NormalizeEntryRelPath(string? relPath) =>
+            string.IsNullOrWhiteSpace(relPath)
+                ? ""
+                : relPath.Normalize(NormalizationForm.FormC).Replace('\\', '/').Trim().TrimStart('/');
+
+        private static string BuildMetaKey(PlaylistEntry entry) =>
+            $"{(entry.Artist ?? "").Trim()}|{(entry.Title ?? "").Trim()}";
     }
 
     public static PlaylistRematchResult RematchPlaylist(

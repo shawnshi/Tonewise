@@ -249,6 +249,330 @@ public sealed partial class MainViewModel
         StatusMessage = $"已删除歌单「{deletedName}」。";
     }
 
+    private PlaylistTrackMatcher.LibraryIndex? _cachedPlaylistLibraryIndex;
+    private long _cachedPlaylistLibraryIndexVersion = -1;
+
+    public PlaylistTrackMatcher.LibraryIndex BuildPlaylistLibraryIndex()
+    {
+        if (_cachedPlaylistLibraryIndex is not null && _cachedPlaylistLibraryIndexVersion == _libraryDataVersion)
+        {
+            return _cachedPlaylistLibraryIndex;
+        }
+        var built = PlaylistTrackMatcher.BuildIndex(GetLibraryRefs());
+        _cachedPlaylistLibraryIndex = built;
+        _cachedPlaylistLibraryIndexVersion = _libraryDataVersion;
+        return built;
+    }
+
+    public async Task<PlaylistTrackMatcher.LibraryIndex> GetOrBuildPlaylistLibraryIndexAsync(CancellationToken ct = default)
+    {
+        if (_cachedPlaylistLibraryIndex is not null && _cachedPlaylistLibraryIndexVersion == _libraryDataVersion)
+        {
+            return _cachedPlaylistLibraryIndex;
+        }
+        long ver = _libraryDataVersion;
+        var refs = GetLibraryRefs();
+        var built = await Task.Run(() => PlaylistTrackMatcher.BuildIndex(refs), ct);
+        if (_libraryDataVersion == ver)
+        {
+            _cachedPlaylistLibraryIndex = built;
+            _cachedPlaylistLibraryIndexVersion = ver;
+        }
+        return built;
+    }
+
+    public async Task RefreshPlaylistsAsync(CancellationToken ct = default)
+    {
+        string? prevPath = SelectedPlaylist?.FilePath;
+        string? musicRoot = _store.MusicRoot;
+        var index = await GetOrBuildPlaylistLibraryIndexAsync(ct);
+        var list = await Task.Run(() => PlaylistStore.ListPlaylists(musicRoot, index), ct);
+
+        Playlists.Clear();
+        foreach (var p in list)
+        {
+            Playlists.Add(p);
+        }
+        PlaylistsCountBadge = $"共 {Playlists.Count} 个歌单";
+        if (!string.IsNullOrWhiteSpace(prevPath))
+        {
+            SelectedPlaylist = Playlists.FirstOrDefault(p =>
+                string.Equals(p.FilePath, prevPath, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public int CountTracksAlreadyInPlaylist(
+        PlaylistSummary target,
+        IReadOnlyList<TrackItem> tracks,
+        PlaylistTrackMatcher.LibraryIndex? cachedIndex = null)
+    {
+        if (target is null || tracks is null || tracks.Count == 0 || !File.Exists(target.FilePath))
+            return 0;
+
+        var index = cachedIndex ?? BuildPlaylistLibraryIndex();
+        var doc = PlaylistStore.LoadPlaylist(target.FilePath, index, _store.MusicRoot);
+        var candidates = tracks.Select(ToPlaylistEntry).ToList();
+        return PlaylistStore.CountExistingMatches(doc.Entries, candidates);
+    }
+
+    public async Task<Dictionary<string, int>> CountTracksOverlapAcrossPlaylistsAsync(
+        IReadOnlyList<PlaylistSummary> playlists,
+        IReadOnlyList<TrackItem> tracks,
+        CancellationToken ct = default)
+    {
+        var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        if (playlists.Count == 0 || tracks.Count == 0)
+            return result;
+
+        var candidates = tracks.Select(ToPlaylistEntry).ToList();
+        string? musicRoot = _store.MusicRoot;
+        var targets = playlists.Select(p => p.FilePath).ToList();
+
+        return await Task.Run(() =>
+        {
+            var map = new Dictionary<string, int>(targets.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (string path in targets)
+            {
+                ct.ThrowIfCancellationRequested();
+                map[path] = PlaylistStore.CountExistingMatchesFast(path, candidates, musicRoot);
+            }
+            return map;
+        }, ct);
+    }
+
+    private void UpsertSinglePlaylistSummary(PlaylistSummary updated, string? previousFilePath = null)
+    {
+        int existingIdx = -1;
+        for (int i = 0; i < Playlists.Count; i++)
+        {
+            if (string.Equals(Playlists[i].FilePath, updated.FilePath, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(previousFilePath)
+                    && string.Equals(Playlists[i].FilePath, previousFilePath, StringComparison.OrdinalIgnoreCase)))
+            {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        if (existingIdx >= 0)
+        {
+            Playlists[existingIdx] = updated;
+        }
+        else
+        {
+            int insertIdx = 0;
+            while (insertIdx < Playlists.Count
+                && StringComparer.CurrentCultureIgnoreCase.Compare(Playlists[insertIdx].Name, updated.Name) < 0)
+            {
+                insertIdx++;
+            }
+            Playlists.Insert(insertIdx, updated);
+        }
+        PlaylistsCountBadge = $"共 {Playlists.Count} 个歌单";
+
+        if (SelectedPlaylist is not null
+            && (string.Equals(SelectedPlaylist.FilePath, updated.FilePath, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrWhiteSpace(previousFilePath)
+                    && string.Equals(SelectedPlaylist.FilePath, previousFilePath, StringComparison.OrdinalIgnoreCase))))
+        {
+            SelectedPlaylist = updated;
+        }
+    }
+
+    public async Task<PlaylistAppendResult> AddTracksToPlaylistAsync(
+        IReadOnlyList<TrackItem> tracks,
+        PlaylistSummary target,
+        bool skipDuplicates = true,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        var entries = (tracks ?? []).Select(ToPlaylistEntry).ToList();
+        string? musicRoot = _store.MusicRoot;
+        var index = await GetOrBuildPlaylistLibraryIndexAsync(ct);
+
+        var result = await Task.Run(() =>
+            PlaylistStore.AppendEntriesToPlaylist(musicRoot, target, entries, index, skipDuplicates), ct);
+
+        int addedMatched = Math.Min(result.AddedCount, entries.Count(e => e.IsLocalMatched));
+        var updatedSummary = new PlaylistSummary(
+            Id: result.FilePath,
+            Name: result.PlaylistName,
+            FilePath: result.FilePath,
+            TotalCount: result.TotalCount,
+            LocalMatchedCount: Math.Min(result.TotalCount, target.LocalMatchedCount + addedMatched));
+
+        UpsertSinglePlaylistSummary(updatedSummary, target.FilePath);
+        if (IsViewingPlaylist
+            && SelectedPlaylist is not null
+            && string.Equals(Path.GetFullPath(SelectedPlaylist.FilePath), Path.GetFullPath(result.FilePath), StringComparison.OrdinalIgnoreCase))
+        {
+            LoadPlaylistTracksIntoView(SelectedPlaylist);
+        }
+
+        if (result.AddedCount > 0)
+        {
+            string skipNote = result.SkippedDuplicateCount > 0 ? $"（跳过 {result.SkippedDuplicateCount} 首重复）" : "";
+            StatusMessage = $"已将 {result.AddedCount} 首曲目添加到歌单「{result.PlaylistName}」{skipNote}。";
+        }
+        else
+        {
+            StatusMessage = $"所选曲目均已在歌单「{result.PlaylistName}」中，未重复添加。";
+        }
+
+        return result;
+    }
+
+    public async Task<PlaylistSummary> CreatePlaylistWithTracksAsync(
+        string name,
+        IReadOnlyList<TrackItem> tracks,
+        bool skipDuplicates = true,
+        bool navigateToPlaylist = false,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Playlist name is required.", nameof(name));
+
+        string cleanName = name.Trim();
+        var rawEntries = (tracks ?? []).Select(ToPlaylistEntry).ToList();
+        string? musicRoot = _store.MusicRoot;
+
+        var (savedPath, entries) = await Task.Run(() =>
+        {
+            var deduped = skipDuplicates ? PlaylistStore.DeduplicateEntries(rawEntries) : rawEntries;
+            string path = PlaylistStore.SavePlaylist(musicRoot, cleanName, deduped);
+            return (path, deduped);
+        }, ct);
+
+        var created = new PlaylistSummary(
+            Id: savedPath,
+            Name: cleanName,
+            FilePath: savedPath,
+            TotalCount: entries.Count,
+            LocalMatchedCount: entries.Count(e => e.IsLocalMatched));
+
+        UpsertSinglePlaylistSummary(created);
+        if (navigateToPlaylist)
+        {
+            SelectPlaylist(created);
+        }
+
+        StatusMessage = $"已创建歌单「{cleanName}」，共 {entries.Count} 首。";
+        return created;
+    }
+
+    public async Task RestorePlaylistEntriesInPlaceAsync(
+        PlaylistSummary target,
+        IReadOnlyList<PlaylistEntry> entries,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        string? musicRoot = _store.MusicRoot;
+        string savedPath = await Task.Run(
+            () => PlaylistStore.SavePlaylist(musicRoot, target.Name, entries, target.FilePath), ct);
+
+        var updatedSummary = new PlaylistSummary(
+            Id: savedPath,
+            Name: target.Name,
+            FilePath: savedPath,
+            TotalCount: entries.Count,
+            LocalMatchedCount: entries.Count(e => e.IsLocalMatched));
+
+        UpsertSinglePlaylistSummary(updatedSummary, target.FilePath);
+        if (IsViewingPlaylist
+            && SelectedPlaylist is not null
+            && string.Equals(Path.GetFullPath(SelectedPlaylist.FilePath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
+        {
+            LoadPlaylistTracksIntoView(SelectedPlaylist);
+        }
+    }
+
+    public PlaylistAppendResult AddTracksToPlaylist(
+        IReadOnlyList<TrackItem> tracks,
+        PlaylistSummary target,
+        bool skipDuplicates = true)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        var entries = (tracks ?? []).Select(ToPlaylistEntry).ToList();
+        var result = PlaylistStore.AppendEntriesToPlaylist(
+            _store.MusicRoot,
+            target,
+            entries,
+            BuildPlaylistLibraryIndex(),
+            skipDuplicates);
+
+        int addedMatched = Math.Min(result.AddedCount, entries.Count(e => e.IsLocalMatched));
+        UpsertSinglePlaylistSummary(new PlaylistSummary(
+            Id: result.FilePath,
+            Name: result.PlaylistName,
+            FilePath: result.FilePath,
+            TotalCount: result.TotalCount,
+            LocalMatchedCount: Math.Min(result.TotalCount, target.LocalMatchedCount + addedMatched)),
+            target.FilePath);
+        if (IsViewingPlaylist
+            && SelectedPlaylist is not null
+            && string.Equals(Path.GetFullPath(SelectedPlaylist.FilePath), Path.GetFullPath(result.FilePath), StringComparison.OrdinalIgnoreCase))
+        {
+            LoadPlaylistTracksIntoView(SelectedPlaylist);
+        }
+
+        if (result.AddedCount > 0)
+        {
+            string skipNote = result.SkippedDuplicateCount > 0 ? $"（跳过 {result.SkippedDuplicateCount} 首重复）" : "";
+            StatusMessage = $"已将 {result.AddedCount} 首曲目添加到歌单「{result.PlaylistName}」{skipNote}。";
+        }
+        else
+        {
+            StatusMessage = $"所选曲目均已在歌单「{result.PlaylistName}」中，未重复添加。";
+        }
+
+        return result;
+    }
+
+    public PlaylistSummary CreatePlaylistWithTracks(
+        string name,
+        IReadOnlyList<TrackItem> tracks,
+        bool skipDuplicates = true,
+        bool navigateToPlaylist = false)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Playlist name is required.", nameof(name));
+
+        string cleanName = name.Trim();
+        var rawEntries = (tracks ?? []).Select(ToPlaylistEntry).ToList();
+        var entries = skipDuplicates ? PlaylistStore.DeduplicateEntries(rawEntries) : rawEntries;
+
+        string savedPath = PlaylistStore.SavePlaylist(_store.MusicRoot, cleanName, entries);
+        var created = new PlaylistSummary(savedPath, cleanName, savedPath, entries.Count, entries.Count(e => e.IsLocalMatched));
+        UpsertSinglePlaylistSummary(created);
+
+        if (navigateToPlaylist)
+        {
+            SelectPlaylist(created);
+        }
+
+        StatusMessage = $"已创建歌单「{cleanName}」，共 {entries.Count} 首。";
+        return created;
+    }
+
+    public void RestorePlaylistEntriesInPlace(PlaylistSummary target, IReadOnlyList<PlaylistEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        string savedPath = PlaylistStore.SavePlaylist(_store.MusicRoot, target.Name, entries, target.FilePath);
+        UpsertSinglePlaylistSummary(new PlaylistSummary(
+            Id: savedPath,
+            Name: target.Name,
+            FilePath: savedPath,
+            TotalCount: entries.Count,
+            LocalMatchedCount: entries.Count(e => e.IsLocalMatched)),
+            target.FilePath);
+        if (IsViewingPlaylist
+            && SelectedPlaylist is not null
+            && string.Equals(Path.GetFullPath(SelectedPlaylist.FilePath), Path.GetFullPath(savedPath), StringComparison.OrdinalIgnoreCase))
+        {
+            LoadPlaylistTracksIntoView(SelectedPlaylist);
+        }
+    }
+
     public void AddTrackToCurrentOrNamedPlaylist(TrackItem track, string? playlistName = null)
     {
         var target = SelectedPlaylist ?? Playlists.FirstOrDefault(p =>

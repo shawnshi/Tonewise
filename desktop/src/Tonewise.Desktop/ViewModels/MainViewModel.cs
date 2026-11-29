@@ -991,6 +991,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isMultiSelectMode;
 
     [ObservableProperty]
+    private int _selectedAlbumCount;
+
+    [ObservableProperty]
     private string _trackSortColumn = "";
 
     [ObservableProperty]

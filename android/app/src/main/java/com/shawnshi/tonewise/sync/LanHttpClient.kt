@@ -488,7 +488,10 @@ object LanHttpClient {
         expectedEtag: String? = null,
     ): Long {
         enforceSafeBearerTransport(url, bearerToken)
-        val maxConsecutiveStalls = 36 // ~28.8s consecutive no-progress read timeout if not cancelled
+        // Each inner attempt already tolerates ~30.4s (38 * 800ms) of silent read timeouts before
+        // disconnecting. Limit outer reconnect retries to 1 (~60s total no-progress ceiling) so a
+        // half-open ADB reverse or LAN socket cannot multiply timeouts into a 19-minute stall.
+        val maxConsecutiveStalls = 1
         var remainingConsecutiveStalls = maxConsecutiveStalls
         var lastObservedSize = if (partFile.exists()) partFile.length() else 0L
         var activeEtag = expectedEtag?.trim()?.takeIf { it.isNotEmpty() }
@@ -527,6 +530,7 @@ object LanHttpClient {
                 }
                 if (remainingConsecutiveStalls <= 0) throw timeout
                 remainingConsecutiveStalls--
+                Thread.sleep(300L)
             }
         }
     }

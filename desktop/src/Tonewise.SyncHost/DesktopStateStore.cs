@@ -390,4 +390,80 @@ public static class DesktopStateStore
         cmd.Parameters.AddWithValue("$id", pinId);
         return cmd.ExecuteNonQuery() > 0;
     }
+
+    public static (int StagingDeleted, int PinsPruned) CleanupDeletedTracks(
+        string stateDbPath,
+        IReadOnlyCollection<string> deletedTrackUids,
+        IReadOnlyCollection<string>? emptyAlbumKeys = null)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || !File.Exists(stateDbPath))
+            return (0, 0);
+
+        var uids = (deletedTrackUids ?? [])
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        var albums = (emptyAlbumKeys ?? [])
+            .Where(a => !string.IsNullOrWhiteSpace(a))
+            .Select(a => a.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+
+        if (uids.Count == 0 && albums.Count == 0)
+            return (0, 0);
+
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        EnsureSchema(conn);
+        using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+
+        int stagingDeleted = 0;
+        int pinsPruned = 0;
+        const int batchSize = 500;
+
+        for (int offset = 0; offset < uids.Count; offset += batchSize)
+        {
+            int count = Math.Min(batchSize, uids.Count - offset);
+            var paramNames = Enumerable.Range(0, count).Select(i => $"$u{i}").ToArray();
+            string inClause = string.Join(", ", paramNames);
+
+            using (var delStaging = conn.CreateCommand())
+            {
+                delStaging.Transaction = tx;
+                delStaging.CommandText = $"DELETE FROM staging_diff_queue WHERE track_uid IN ({inClause});";
+                for (int i = 0; i < count; i++)
+                {
+                    delStaging.Parameters.AddWithValue(paramNames[i], uids[offset + i]);
+                }
+                stagingDeleted += delStaging.ExecuteNonQuery();
+            }
+
+            using (var delPin = conn.CreateCommand())
+            {
+                delPin.Transaction = tx;
+                delPin.CommandText = $"DELETE FROM quickplay_pins WHERE kind = 'track' AND target_key IN ({inClause});";
+                for (int i = 0; i < count; i++)
+                {
+                    delPin.Parameters.AddWithValue(paramNames[i], uids[offset + i]);
+                }
+                pinsPruned += delPin.ExecuteNonQuery();
+            }
+        }
+
+        for (int offset = 0; offset < albums.Count; offset += batchSize)
+        {
+            int count = Math.Min(batchSize, albums.Count - offset);
+            var paramNames = Enumerable.Range(0, count).Select(i => $"$a{i}").ToArray();
+            using var delAlbumPin = conn.CreateCommand();
+            delAlbumPin.Transaction = tx;
+            delAlbumPin.CommandText = $"DELETE FROM quickplay_pins WHERE kind = 'album' AND lower(target_key) IN ({string.Join(", ", paramNames)});";
+            for (int i = 0; i < count; i++)
+            {
+                delAlbumPin.Parameters.AddWithValue(paramNames[i], albums[offset + i]);
+            }
+            pinsPruned += delAlbumPin.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        return (stagingDeleted, pinsPruned);
+    }
 }

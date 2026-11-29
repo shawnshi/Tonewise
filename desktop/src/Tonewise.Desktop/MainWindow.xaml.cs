@@ -101,6 +101,57 @@ public sealed partial class MainWindow : Window
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private IntPtr _bigWindowIconHandle;
+    private IntPtr _smallWindowIconHandle;
+
+    private void ApplyWindowIcons(string icoPath)
+    {
+        try
+        {
+            AppWindow.IsShownInSwitchers = true;
+            if (!File.Exists(icoPath)) return;
+            AppWindow.SetIcon(icoPath);
+
+            // Also bind Win32 WM_SETICON (ICON_BIG/ICON_SMALL) so unpackaged WinUI 3 with
+            // ExtendsContentIntoTitleBar reliably displays the taskbar icon.
+            const uint IMAGE_ICON = 1;
+            const uint LR_LOADFROMFILE = 0x0010;
+            const uint WM_SETICON = 0x0080;
+            IntPtr hwnd = WindowNative.GetWindowHandle(this);
+            if (hwnd == IntPtr.Zero) return;
+
+            IntPtr big = LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
+            if (big != IntPtr.Zero)
+            {
+                if (_bigWindowIconHandle != IntPtr.Zero) DestroyIcon(_bigWindowIconHandle);
+                _bigWindowIconHandle = big;
+                SendMessageW(hwnd, WM_SETICON, (IntPtr)1, big);
+            }
+
+            IntPtr small = LoadImageW(IntPtr.Zero, icoPath, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+            if (small != IntPtr.Zero)
+            {
+                if (_smallWindowIconHandle != IntPtr.Zero) DestroyIcon(_smallWindowIconHandle);
+                _smallWindowIconHandle = small;
+                SendMessageW(hwnd, WM_SETICON, IntPtr.Zero, small);
+            }
+        }
+        catch
+        {
+            // Non-fatal icon setup fallback
+        }
+    }
     private bool _mirrorPruneConfirmArmed;
     private bool _suppressMirrorPruneConfirm;
     private Action? _pendingUndoAction;
@@ -254,10 +305,7 @@ public sealed partial class MainWindow : Window
         }
 
         string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "tonewise.ico");
-        if (File.Exists(icoPath))
-        {
-            AppWindow.SetIcon(icoPath);
-        }
+        ApplyWindowIcons(icoPath);
 
         UpdateSignalPurityDotBrush();
         SyncSubSelectorBarItems();
@@ -332,11 +380,16 @@ public sealed partial class MainWindow : Window
             else if (args.PropertyName == nameof(MainViewModel.IsMultiSelectMode))
             {
                 ViewModel.SyncClassicalMultiSelectMode();
+                var targetSelectionMode = ViewModel.IsMultiSelectMode
+                    ? ListViewSelectionMode.Multiple
+                    : ListViewSelectionMode.Extended;
                 if (TrackListView is not null)
                 {
-                    TrackListView.SelectionMode = ViewModel.IsMultiSelectMode
-                        ? ListViewSelectionMode.Multiple
-                        : ListViewSelectionMode.Extended;
+                    TrackListView.SelectionMode = targetSelectionMode;
+                }
+                if (AlbumsCoverGridView is not null)
+                {
+                    AlbumsCoverGridView.SelectionMode = targetSelectionMode;
                 }
             }
             else if (args.PropertyName == nameof(MainViewModel.SelectedPlaylist) && PlaylistsListView is not null)
@@ -515,6 +568,16 @@ public sealed partial class MainWindow : Window
 
         Closed += (_, _) =>
         {
+            if (_bigWindowIconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(_bigWindowIconHandle);
+                _bigWindowIconHandle = IntPtr.Zero;
+            }
+            if (_smallWindowIconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(_smallWindowIconHandle);
+                _smallWindowIconHandle = IntPtr.Zero;
+            }
             AppWindow.Changed -= OnMainAppWindowChanged;
             AppWindow.Closing -= OnMainAppWindowClosing;
             if (RootWorkbench is not null)

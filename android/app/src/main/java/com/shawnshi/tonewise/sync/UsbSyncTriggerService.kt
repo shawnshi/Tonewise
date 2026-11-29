@@ -40,7 +40,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber as L
 
 @AndroidEntryPoint
@@ -55,6 +57,7 @@ class UsbSyncTriggerService : Service() {
     @Volatile private var lastTriggerElapsedMs: Long = 0L
     @Volatile private var lastUsbSyncElapsedMs: Long = 0L
     @Volatile private var lastRescanElapsedMs: Long = 0L
+    @Volatile private var lastProgressElapsedMs: Long = 0L
     @Volatile private var activeSessionNonce: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -135,30 +138,50 @@ class UsbSyncTriggerService : Service() {
                 val loopbackBaseUrl = "http://127.0.0.1:$port"
                 val nowElapsed = SystemClock.elapsedRealtime()
 
+                var staleJobToCancel: Job? = null
                 synchronized(jobLock) {
                     latestStartId = startId
                     if (activeSyncJob?.isActive == true) {
-                        return START_NOT_STICKY
-                    }
-                    if (nowElapsed - lastTriggerElapsedMs in 0 until TRIGGER_COOLDOWN_MS) {
+                        val stalledMs = nowElapsed - lastProgressElapsedMs
+                        if (lastProgressElapsedMs > 0L && stalledMs >= STALLED_TAKEOVER_MS) {
+                            L.w("Active USB sync appears stalled (${stalledMs}ms without progress); taking over for new trigger")
+                            staleJobToCancel = activeSyncJob
+                            activeSyncJob = null
+                        } else {
+                            return START_NOT_STICKY
+                        }
+                    } else if (nowElapsed - lastTriggerElapsedMs in 0 until TRIGGER_COOLDOWN_MS) {
                         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                         stopSelfResult(startId)
                         return START_NOT_STICKY
                     }
                     lastTriggerElapsedMs = nowElapsed
+                    lastProgressElapsedMs = nowElapsed
                     cancelRequested = false
                     activeSessionNonce = nonce
 
                     lateinit var launched: Job
                     launched =
                         serviceScope.launch {
+                            staleJobToCancel?.let { stale ->
+                                lanSyncRepository.cancelSync()
+                                stale.cancel()
+                                withTimeoutOrNull(3_000L) { stale.join() }
+                            }
                             val notifManager = getSystemService(NotificationManager::class.java)
                             var lastNotifyMs = 0L
                             var lastPhase = ""
+                            var lastProgressFingerprint = ""
                             val progressJob =
                                 launch {
                                     lanSyncRepository.syncProgress.collect { progress ->
                                         val nowMs = SystemClock.elapsedRealtime()
+                                        val fp =
+                                            "${progress.phase}|${progress.completedTracks}/${progress.totalTracks}|${progress.downloadedBytes}|${progress.currentTrackTitle}"
+                                        if (fp != lastProgressFingerprint) {
+                                            lastProgressFingerprint = fp
+                                            lastProgressElapsedMs = nowMs
+                                        }
                                         if (progress.isRunning &&
                                             (progress.phase != lastPhase || nowMs - lastNotifyMs >= 400L)
                                         ) {
@@ -170,6 +193,18 @@ class UsbSyncTriggerService : Service() {
                                                     buildNotification(progress),
                                                 )
                                             }
+                                        }
+                                    }
+                                }
+                            val watchdogJob =
+                                launch {
+                                    while (true) {
+                                        delay(WATCHDOG_POLL_MS)
+                                        val idleMs = SystemClock.elapsedRealtime() - lastProgressElapsedMs
+                                        if (idleMs >= WATCHDOG_STALL_TIMEOUT_MS) {
+                                            L.w("USB sync watchdog triggered after ${idleMs}ms without progress; cancelling stalled session")
+                                            lanSyncRepository.cancelSync()
+                                            break
                                         }
                                     }
                                 }
@@ -187,6 +222,7 @@ class UsbSyncTriggerService : Service() {
                             } catch (t: Throwable) {
                                 L.w(t, "UsbSyncTriggerService execution error")
                             } finally {
+                                watchdogJob.cancel()
                                 progressJob.cancel()
                                 lastUsbSyncElapsedMs = SystemClock.elapsedRealtime()
                                 activeSessionNonce = null
@@ -341,6 +377,9 @@ class UsbSyncTriggerService : Service() {
         private val INTERNAL_CANCEL_TOKEN: String = UUID.randomUUID().toString()
         private const val DEFAULT_USB_PORT = 45820
         private const val TRIGGER_COOLDOWN_MS = 3_000L
+        private const val STALLED_TAKEOVER_MS = 45_000L
+        private const val WATCHDOG_POLL_MS = 10_000L
+        private const val WATCHDOG_STALL_TIMEOUT_MS = 90_000L
         private const val RESCAN_COOLDOWN_MS = 10_000L
         private const val RESCAN_SESSION_WINDOW_MS = 60_000L
         private const val MIN_NONCE_LENGTH = 16

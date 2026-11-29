@@ -232,6 +232,15 @@ public sealed class CurationEngineP2Tests
         Assert.Equal("unknown", midRes.DjVocals);
         Assert.True(midRes.VocalsConfidence < 0.70);
 
+        // Fallback coverage: instrumental + medium energy + Fast BPM (classical allegro blind spot)
+        var fastClassical = Acoustic5DInferenceService.DeriveDjScenesDeterministic("instrumental", "medium", "Fast", ["Calm"]);
+        Assert.Contains("focus", fastClassical);
+        Assert.Contains("coding", fastClassical);
+
+        // Fallback coverage: vocal + medium energy + calm mood -> relax; no signals -> empty
+        Assert.Equal(["relax"], Acoustic5DInferenceService.DeriveDjScenesDeterministic("vocal", "medium", "Moderate", ["Warm"]));
+        Assert.Empty(Acoustic5DInferenceService.DeriveDjScenesDeterministic(null, null, null, []));
+
         // 2. Release disambiguator: reject Various Artists compilation (2015), select original 1979 studio album
         MusicBrainzReleaseCandidate[] candidates =
         [

@@ -645,6 +645,80 @@ public sealed partial class SyncOutboxAndPairingStore
         }
     }
 
+    public (int ModifiedItems, int RemovedItems) RemoveDeletedTracksAndAlbumsFromOutbox(
+        IReadOnlyCollection<string> deletedTrackUids,
+        IReadOnlyCollection<string>? deletedAlbumKeys = null)
+    {
+        var uidSet = (deletedTrackUids ?? [])
+            .Where(u => !string.IsNullOrWhiteSpace(u))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var albumSet = (deletedAlbumKeys ?? [])
+            .Where(a => !string.IsNullOrWhiteSpace(a))
+            .Select(a => a.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        if (uidSet.Count == 0 && albumSet.Count == 0)
+            return (0, 0);
+
+        lock (_gate)
+        {
+            var items = LoadOutboxUnlocked();
+            if (items.Count == 0)
+                return (0, 0);
+
+            int modified = 0;
+            int removed = 0;
+            bool changed = false;
+
+            for (int i = items.Count - 1; i >= 0; i--)
+            {
+                var item = items[i];
+                if (albumSet.Count > 0
+                    && string.Equals(item.Kind, "album", StringComparison.OrdinalIgnoreCase)
+                    && albumSet.Contains((item.TargetKey ?? "").Trim()))
+                {
+                    items.RemoveAt(i);
+                    removed++;
+                    changed = true;
+                    continue;
+                }
+
+                if (uidSet.Count > 0 && item.TrackUids is { Count: > 0 })
+                {
+                    var remaining = item.TrackUids.Where(u => !uidSet.Contains(u)).ToList();
+                    if (remaining.Count == item.TrackUids.Count)
+                        continue;
+
+                    if (remaining.Count == 0 && string.Equals(item.Kind, "tracks", StringComparison.OrdinalIgnoreCase))
+                    {
+                        items.RemoveAt(i);
+                        removed++;
+                    }
+                    else
+                    {
+                        string nextTargetKey = string.Equals(item.Kind, "tracks", StringComparison.OrdinalIgnoreCase)
+                            ? (remaining.Count == 1 ? remaining[0] : $"batch:{remaining.Count}")
+                            : (item.TargetKey ?? "");
+                        items[i] = item with
+                        {
+                            TargetKey = nextTargetKey,
+                            TrackUids = remaining,
+                        };
+                        modified++;
+                    }
+                    changed = true;
+                }
+            }
+
+            if (changed)
+            {
+                SaveOutboxUnlocked(items);
+            }
+
+            return (modified, removed);
+        }
+    }
+
     public IReadOnlyList<string> PruneMissingPlaylistOutboxItems()
     {
         if (!Directory.Exists(_musicRoot)) return [];

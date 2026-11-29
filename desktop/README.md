@@ -1,6 +1,6 @@
 # desktop — Tonewise Windows 11 原生桌面端
 
-基于 .NET 9 / C# / WinUI 3 的 Windows 11 原生桌面端工程与同步宿主（`Tonewise.sln`）：
+基于 .NET 11 / C# / WinUI 3 的 Windows 11 原生桌面端工程与同步宿主（`Tonewise.sln`）：
 
 - **src/Tonewise.Desktop**：基于 WinUI 3 `ExtendsContentIntoTitleBar` 的 Zune / Metro 纯黑数字美学工作台（`quickplay · collection · now playing · studio` 一级枢纽与 10 维 `collection` 子视图、`CoverArtImageCache` + 单遍封面探测、`ZuneMosaicRenderer` 专辑拼贴画廊与可收起队列、`ZuneMotionHelper` 硬件合成动效、两阶段异步冷启动、属性检查器与独立纯黑 OLED 壁挂钟 `DeskClockWidgetWindow`）。
 - **src/Tonewise.Audio**：64-bit `BiquadFilter64` 参数均衡、EqualizerAPO 解析、FIR/SOFA 零延迟卷积、Modern Standby 锁屏/息屏播放保活（`WindowsPlaybackPowerGuard` / `WasapiMediaCategoryHelper` / `AudioEndpointReconciler`）与 Event-Driven WASAPI Exclusive / ASIO 输出组件。

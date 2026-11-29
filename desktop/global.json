@@ -1,6 +1,7 @@
 {
   "sdk": {
-    "version": "9.0.321",
-    "rollForward": "latestFeature"
+    "version": "11.0.100-rc.3.26522.148",
+    "rollForward": "latestMajor",
+    "allowPrerelease": true
   }
 }

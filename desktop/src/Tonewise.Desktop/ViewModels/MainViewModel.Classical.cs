@@ -20,7 +20,7 @@ public sealed partial class MainViewModel
     private string? _classicalSelectionAnchorTrackUid;
 
     public bool IsWorkbenchCommandBarVisible =>
-        IsTrackTableVisible || (IsNavClassicalWorks && IsClassicalComposerDetailOpen);
+        IsTrackTableVisible || IsAlbumsWallExpanded || (IsNavClassicalWorks && IsClassicalComposerDetailOpen);
 
     public string ClassicalJumpButtonText => ShowClassicalEnsembles ? "a–z" : "era · a–z";
     public string ClassicalJumpMatrixHeader => ShowClassicalEnsembles ? "ensembles · a–z" : "composers · era & a–z";
@@ -99,6 +99,15 @@ public sealed partial class MainViewModel
 
     partial void OnIsTrackTableVisibleChanged(bool value)
     {
+        OnPropertyChanged(nameof(IsWorkbenchCommandBarVisible));
+    }
+
+    partial void OnIsAlbumsWallExpandedChanged(bool value)
+    {
+        if (!value)
+        {
+            SelectedAlbumCount = 0;
+        }
         OnPropertyChanged(nameof(IsWorkbenchCommandBarVisible));
     }
 
@@ -610,6 +619,20 @@ public sealed partial class MainViewModel
     {
         _selectedClassicalTrackUids.Clear();
         _classicalSelectionAnchorTrackUid = null;
+        SyncClassicalSelectionVisuals();
+    }
+
+    internal void PruneClassicalSelection(IReadOnlyCollection<string> removedUids)
+    {
+        if (removedUids.Count == 0 || _selectedClassicalTrackUids.Count == 0) return;
+        foreach (string uid in removedUids)
+        {
+            _selectedClassicalTrackUids.Remove(uid);
+        }
+        if (_classicalSelectionAnchorTrackUid is not null && removedUids.Contains(_classicalSelectionAnchorTrackUid))
+        {
+            _classicalSelectionAnchorTrackUid = null;
+        }
         SyncClassicalSelectionVisuals();
     }
 

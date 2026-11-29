@@ -113,14 +113,43 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnAlbumsCoverGridSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (AlbumsCoverGridView is null) return;
+        ViewModel.SelectedAlbumCount = AlbumsCoverGridView.SelectedItems.Count;
+    }
+
+    private void OnAlbumsCoverGridItemClick(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is not EntityGroupItem album) return;
+        bool ctrl = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+        bool shift = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+        if (ViewModel.IsMultiSelectMode || ctrl || shift)
+        {
+            return;
+        }
+        ViewModel.SelectEntityGroup(album);
+    }
+
     private void OnEntityBrowserRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         if ((e.OriginalSource as FrameworkElement)?.DataContext is EntityGroupItem rightClicked)
         {
             _rightClickedEntityGroup = rightClicked;
-            if (sender is ListView listView && !ReferenceEquals(listView.SelectedItem, rightClicked))
+            if (sender is ListView listView)
             {
-                listView.SelectedItem = rightClicked;
+                if (ReferenceEquals(listView, AlbumsCoverGridView))
+                {
+                    if (!listView.SelectedItems.Contains(rightClicked))
+                    {
+                        listView.SelectedItems.Clear();
+                        listView.SelectedItems.Add(rightClicked);
+                    }
+                }
+                else if (!ReferenceEquals(listView.SelectedItem, rightClicked))
+                {
+                    listView.SelectedItem = rightClicked;
+                }
             }
         }
     }
@@ -134,6 +163,26 @@ public sealed partial class MainWindow : Window
     {
         await RunSafeUiActionAsync(async () =>
         {
+            if (ViewModel.IsAlbumsWallExpanded && AlbumsCoverGridView is not null)
+            {
+                var selectedAlbums = ResolveTargetAlbumsForAction(sender);
+                _rightClickedEntityGroup = null;
+                if (selectedAlbums.Count > 1)
+                {
+                    var combined = selectedAlbums
+                        .SelectMany(a => a.Tracks)
+                        .DistinctBy(t => t.TrackUid, StringComparer.Ordinal)
+                        .ToList();
+                    await ViewModel.SendTracksToPhoneAsync(combined);
+                    return;
+                }
+                if (selectedAlbums.Count == 1)
+                {
+                    await ViewModel.SendEntityGroupToPhoneAsync(selectedAlbums[0]);
+                    return;
+                }
+            }
+
             var group = _rightClickedEntityGroup ?? ViewModel.SelectedEntityGroup;
             _rightClickedEntityGroup = null;
             await ViewModel.SendEntityGroupToPhoneAsync(group);
@@ -179,7 +228,7 @@ public sealed partial class MainWindow : Window
 
         if (ctrl && !alt && !shift && e.Key == VirtualKey.A)
         {
-            if (IsTrackListActiveAndPopulated() || IsClassicalComposerDetailSelectionActive())
+            if (IsAlbumsWallActiveAndPopulated() || IsTrackListActiveAndPopulated() || IsClassicalComposerDetailSelectionActive())
             {
                 SelectAllTracksPreservingFocus();
                 e.Handled = true;
@@ -238,6 +287,18 @@ public sealed partial class MainWindow : Window
                 e.Handled = true;
                 return;
             }
+            if (ViewModel.IsAlbumsWallExpanded && AlbumsCoverGridView is not null
+                && (AlbumsCoverGridView.SelectedItems.Count > 0 || ViewModel.IsMultiSelectMode))
+            {
+                AlbumsCoverGridView.SelectedItems.Clear();
+                ViewModel.SelectedAlbumCount = 0;
+                if (ViewModel.IsMultiSelectMode)
+                {
+                    ViewModel.IsMultiSelectMode = false;
+                }
+                e.Handled = true;
+                return;
+            }
             if (TrackListView is not null && (TrackListView.SelectedItems.Count > 0 || ViewModel.IsMultiSelectMode))
             {
                 TrackListView.SelectedItems.Clear();
@@ -250,9 +311,10 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (!ctrl && !alt && !shift && e.Key == VirtualKey.Delete)
+        if (!ctrl && !alt && e.Key == VirtualKey.Delete)
         {
-            if (IsTrackListFocused()
+            if (!shift
+                && IsTrackListFocused()
                 && ViewModel.IsViewingPlaylist
                 && ViewModel.SelectedPlaylist is not null
                 && TrackListView is not null
@@ -260,6 +322,42 @@ public sealed partial class MainWindow : Window
             {
                 RemoveSelectedTracksFromCurrentPlaylist();
                 e.Handled = true;
+                return;
+            }
+
+            if (ViewModel.IsAlbumsWallExpanded
+                && IsAlbumsWallFocused()
+                && AlbumsCoverGridView is not null
+                && AlbumsCoverGridView.SelectedItems.Count > 0)
+            {
+                var albums = AlbumsCoverGridView.SelectedItems.OfType<EntityGroupItem>().ToList();
+                _ = RunSafeUiActionAsync(
+                    () => ShowDeleteAlbumsConfirmAndExecuteAsync(albums, preselectPermanent: shift),
+                    "删除选中专辑");
+                e.Handled = true;
+                return;
+            }
+
+            if (IsTrackListFocused() && TrackListView is not null && TrackListView.SelectedItems.Count > 0)
+            {
+                var tracks = TrackListView.SelectedItems.OfType<TrackItem>().ToList();
+                _ = RunSafeUiActionAsync(
+                    () => ShowDeleteTracksConfirmAndExecuteAsync(tracks, preselectPermanent: shift),
+                    "删除选中曲目");
+                e.Handled = true;
+                return;
+            }
+
+            if (IsClassicalComposerDetailSelectionActive())
+            {
+                var classicalSelected = ViewModel.GetSelectedClassicalTracks();
+                if (classicalSelected.Count > 0)
+                {
+                    _ = RunSafeUiActionAsync(
+                        () => ShowDeleteTracksConfirmAndExecuteAsync(classicalSelected, preselectPermanent: shift),
+                        "删除选中曲目");
+                    e.Handled = true;
+                }
             }
             return;
         }
@@ -339,17 +437,27 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
-    private bool IsTrackListFocused()
+    private bool IsTrackListFocused() => IsDescendantFocused(TrackListView);
+
+    private bool IsAlbumsWallFocused() => IsDescendantFocused(AlbumsCoverGridView);
+
+    private bool IsDescendantFocused(DependencyObject? target)
     {
-        if (RootWorkbench?.XamlRoot is null || TrackListView is null) return false;
+        if (RootWorkbench?.XamlRoot is null || target is null) return false;
         object? focused = FocusManager.GetFocusedElement(RootWorkbench.XamlRoot);
-        if (ReferenceEquals(focused, TrackListView)) return true;
+        if (ReferenceEquals(focused, target)) return true;
         for (var cur = focused as DependencyObject; cur is not null; cur = VisualTreeHelper.GetParent(cur))
         {
-            if (ReferenceEquals(cur, TrackListView)) return true;
+            if (ReferenceEquals(cur, target)) return true;
         }
         return false;
     }
+
+    private bool IsAlbumsWallActiveAndPopulated() =>
+        ViewModel.IsAlbumsWallExpanded
+        && AlbumsCoverGridView is not null
+        && AlbumsCoverGridView.Visibility == Visibility.Visible
+        && ViewModel.CurrentEntityGroups.Count > 0;
 
     private bool IsClassicalComposerDetailSelectionActive() =>
         ViewModel.IsNavClassicalWorks
@@ -364,6 +472,13 @@ public sealed partial class MainWindow : Window
 
     private void SelectAllTracksPreservingFocus()
     {
+        if (IsAlbumsWallActiveAndPopulated() && AlbumsCoverGridView is not null)
+        {
+            AlbumsCoverGridView.SelectRange(new Microsoft.UI.Xaml.Data.ItemIndexRange(0, (uint)ViewModel.CurrentEntityGroups.Count));
+            AlbumsCoverGridView.Focus(FocusState.Programmatic);
+            ViewModel.SelectedAlbumCount = AlbumsCoverGridView.SelectedItems.Count;
+            return;
+        }
         if (IsClassicalComposerDetailSelectionActive())
         {
             SetInspectorOpen(true);
@@ -890,17 +1005,26 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnMultiSelectToggleClick(object sender, RoutedEventArgs e)
+    private void OnToggleMultiSelectShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        ViewModel.SyncClassicalMultiSelectMode();
-        if (TrackListView is null) return;
-        TrackListView.SelectionMode = MultiSelectToggleButton.IsChecked == true
-            ? ListViewSelectionMode.Multiple
-            : ListViewSelectionMode.Extended;
+        if (IsInteractiveInputFocused())
+            return;
+        args.Handled = true;
+        ViewModel.IsMultiSelectMode = !ViewModel.IsMultiSelectMode;
+        ViewModel.Notify(ViewModel.IsMultiSelectMode ? "已开启批量多选模式 (Ctrl+M 退出)" : "已关闭批量多选模式", "info");
     }
 
-    private void OnSelectAllTracksClick(object sender, RoutedEventArgs e) =>
-        SelectAllTracksPreservingFocus();
+    private void OnResetAllFiltersShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        if (IsInteractiveInputFocused())
+            return;
+        args.Handled = true;
+        if (ViewModel.ResetAllFiltersCommand.CanExecute(null))
+        {
+            ViewModel.ResetAllFiltersCommand.Execute(null);
+            ViewModel.Notify("已清空全部筛选条件。", "info");
+        }
+    }
 
     private void OnTrackSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -1058,12 +1182,10 @@ public sealed partial class MainWindow : Window
         ShowLexiconTagMatrixFlyout(ResolveTargetTracksForAction(sender));
     }
 
-    private void OnContextAddToPlaylistClick(object sender, RoutedEventArgs e)
+    private async void OnContextAddToPlaylistClick(object sender, RoutedEventArgs e)
     {
-        if (ResolveContextTrack(sender) is TrackItem track)
-        {
-            ViewModel.AddTrackToCurrentOrNamedPlaylist(track);
-        }
+        var targets = ResolveTargetTracksForAction(sender);
+        await RunSafeUiActionAsync(() => ShowAddToPlaylistDialogAsync(targets), "添加到歌单");
     }
 
     private void OnContextRevealInExplorerClick(object sender, RoutedEventArgs e)
@@ -1103,6 +1225,21 @@ public sealed partial class MainWindow : Window
 
     private async void OnToolbarSendToPhoneClick(object sender, RoutedEventArgs e)
     {
+        if (ViewModel.IsAlbumsWallExpanded)
+        {
+            var albums = ResolveTargetAlbumsForAction(sender);
+            if (albums.Count == 1)
+            {
+                await RunSafeUiActionAsync(() => ViewModel.SendEntityGroupToPhoneAsync(albums[0]), "发送专辑到手机");
+                return;
+            }
+            if (albums.Count > 1)
+            {
+                var tracks = albums.SelectMany(a => a.Tracks).DistinctBy(t => t.TrackUid, StringComparer.Ordinal).ToList();
+                await RunSafeUiActionAsync(() => ViewModel.SendTracksToPhoneAsync(tracks), "发送专辑到手机");
+                return;
+            }
+        }
         await RunSafeUiActionAsync(() => ViewModel.SendTracksToPhoneAsync(ResolveTargetTracksForAction(sender)), "发送曲目到手机");
     }
 

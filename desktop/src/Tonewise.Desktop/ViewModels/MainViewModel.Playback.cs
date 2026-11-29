@@ -122,6 +122,67 @@ public sealed partial class MainViewModel
         PersistPlaybackSessionSnapshot(force: true);
     }
 
+    internal void ReleasePlaybackHandlesForDeletedTracks(IReadOnlyCollection<string> targetUids)
+    {
+        if (targetUids.Count == 0) return;
+        var uidSet = targetUids is HashSet<string> hs
+            ? hs
+            : new HashSet<string>(targetUids, StringComparer.Ordinal);
+
+        CancelPendingPlaybackRecovery();
+        Interlocked.Increment(ref _gaplessPreloadGen);
+        _engine.ClearPreloadedNext();
+
+        bool stoppedCurrent = CurrentTrack is not null && uidSet.Contains(CurrentTrack.TrackUid);
+        if (stoppedCurrent)
+        {
+            _engine.Stop();
+            IsPlaying = false;
+            _pausedSinceUtc = null;
+            _pendingRestorePositionSec = 0.0;
+            CurrentTrack = null;
+            CurrentWaveform = null;
+            WaveformUpdated?.Invoke();
+            PlaybackPositionSeconds = 0.0;
+            PlaybackDurationSeconds = 0.0;
+            PlaybackProgress = 0.0;
+            TimeDisplay = "";
+            TrackChanged?.Invoke(null);
+        }
+
+        if (PlaybackQueue.Count > 0)
+        {
+            var remainingQueue = PlaybackQueue.Where(t => !uidSet.Contains(t.TrackUid)).ToList();
+            if (remainingQueue.Count != PlaybackQueue.Count)
+            {
+                PlaybackQueue.ReplaceAll(remainingQueue);
+            }
+        }
+        if (_unshuffledQueueSnapshot.Count > 0)
+        {
+            _unshuffledQueueSnapshot = _unshuffledQueueSnapshot.Where(t => !uidSet.Contains(t.TrackUid)).ToList();
+        }
+        if (_playbackHistory.Count > 0)
+        {
+            _playbackHistory.RemoveAll(t => uidSet.Contains(t.TrackUid));
+        }
+
+        if (PlaybackQueue.Count == 0)
+        {
+            PlaybackQueueTitle = "播放队列为空";
+        }
+        UpdatePlaybackQueueSummary();
+        if (stoppedCurrent)
+        {
+            RefreshProgress();
+        }
+        else if (CurrentTrack is not null)
+        {
+            PreloadNextGaplessTrack();
+        }
+        PersistPlaybackSessionSnapshot(force: true);
+    }
+
     public void OnPlaybackQueueReordered()
     {
         if (!IsShuffleEnabled)

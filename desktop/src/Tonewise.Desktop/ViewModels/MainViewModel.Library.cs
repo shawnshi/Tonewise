@@ -2601,12 +2601,12 @@ public sealed partial class MainViewModel
 
     private IEnumerable<TrackItem> ApplyColumnSort(IEnumerable<TrackItem> items)
     {
-        if (string.IsNullOrWhiteSpace(TrackSortColumn)) return items;
         var list = items.ToList();
         if (list.Count <= 1) return list;
 
         int Sign(bool asc) => asc ? 1 : -1;
-        int dir = Sign(TrackSortAscending);
+        bool isDefaultSort = string.IsNullOrWhiteSpace(TrackSortColumn);
+        int dir = isDefaultSort ? 1 : Sign(TrackSortAscending);
 
         int CompareStringsEmptyLast(string? a, string? b)
         {
@@ -2656,32 +2656,61 @@ public sealed partial class MainViewModel
             }
         }
 
-        blocks.Sort((bx, by) =>
+        if (isDefaultSort)
         {
-            var x = bx[0];
-            var y = by[0];
-            int cmp = TrackSortColumn.ToLowerInvariant() switch
+            // Default order (Plan A): Artist-first -> Work/Album -> Movement/Track order within each work block.
+            static string ResolvePrimaryArtistKey(TrackItem t)
             {
-                "title" => CompareStringsEmptyLast(x.Title, y.Title),
-                "artist" => CompareStringsEmptyLast(x.ArtistsDisplay, y.ArtistsDisplay),
-                "composer" => CompareStringsEmptyLast(
-                    string.IsNullOrWhiteSpace(x.ComposersDisplay) ? x.WorkAndConductorSubline : x.ComposersDisplay,
-                    string.IsNullOrWhiteSpace(y.ComposersDisplay) ? y.WorkAndConductorSubline : y.ComposersDisplay),
-                "year" => CompareZeroLast(x.Year ?? 0, y.Year ?? 0),
-                "scene" => CompareStringsEmptyLast(
-                    string.IsNullOrWhiteSpace(x.SceneBadge) ? x.MoodBadge : x.SceneBadge,
-                    string.IsNullOrWhiteSpace(y.SceneBadge) ? y.MoodBadge : y.SceneBadge),
-                "energy" => CompareEnergyTempo(x, y),
-                "playcount" => CompareZeroLast(
-                    x.EffectivePlayCount > 0 ? x.EffectivePlayCount * 10 + x.Rating : (x.Rating >= 5 ? 5 : 0),
-                    y.EffectivePlayCount > 0 ? y.EffectivePlayCount * 10 + y.Rating : (y.Rating >= 5 ? 5 : 0)),
-                "duration" => CompareZeroLast(
-                    bx.Sum(t => t.DurationMs),
-                    by.Sum(t => t.DurationMs)),
-                _ => 0,
-            };
-            return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(x.Title, y.Title);
-        });
+                if (!string.IsNullOrWhiteSpace(t.ArtistsDisplay)) return t.ArtistsDisplay;
+                if (!string.IsNullOrWhiteSpace(t.AlbumArtist)) return t.AlbumArtist;
+                if (!string.IsNullOrWhiteSpace(t.ConductorsDisplay)) return t.ConductorsDisplay;
+                return t.Album;
+            }
+
+            static string ResolveWorkOrAlbumKey(TrackItem t) =>
+                !string.IsNullOrWhiteSpace(t.WorkName) ? t.WorkName : t.Album;
+
+            blocks.Sort((bx, by) =>
+            {
+                var x = bx[0];
+                var y = by[0];
+                int cmp = CompareStringsEmptyLast(ResolvePrimaryArtistKey(x), ResolvePrimaryArtistKey(y));
+                if (cmp != 0) return cmp;
+                cmp = CompareStringsEmptyLast(ResolveWorkOrAlbumKey(x), ResolveWorkOrAlbumKey(y));
+                if (cmp != 0) return cmp;
+                cmp = CompareClassicalMovements(x, y);
+                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(x.Title, y.Title);
+            });
+        }
+        else
+        {
+            blocks.Sort((bx, by) =>
+            {
+                var x = bx[0];
+                var y = by[0];
+                int cmp = TrackSortColumn.ToLowerInvariant() switch
+                {
+                    "title" => CompareStringsEmptyLast(x.Title, y.Title),
+                    "artist" => CompareStringsEmptyLast(x.ArtistsDisplay, y.ArtistsDisplay),
+                    "composer" => CompareStringsEmptyLast(
+                        string.IsNullOrWhiteSpace(x.ComposersDisplay) ? x.WorkAndConductorSubline : x.ComposersDisplay,
+                        string.IsNullOrWhiteSpace(y.ComposersDisplay) ? y.WorkAndConductorSubline : y.ComposersDisplay),
+                    "year" => CompareZeroLast(x.Year ?? 0, y.Year ?? 0),
+                    "scene" => CompareStringsEmptyLast(
+                        string.IsNullOrWhiteSpace(x.SceneBadge) ? x.MoodBadge : x.SceneBadge,
+                        string.IsNullOrWhiteSpace(y.SceneBadge) ? y.MoodBadge : y.SceneBadge),
+                    "energy" => CompareEnergyTempo(x, y),
+                    "playcount" => CompareZeroLast(
+                        x.EffectivePlayCount > 0 ? x.EffectivePlayCount * 10 + x.Rating : (x.Rating >= 5 ? 5 : 0),
+                        y.EffectivePlayCount > 0 ? y.EffectivePlayCount * 10 + y.Rating : (y.Rating >= 5 ? 5 : 0)),
+                    "duration" => CompareZeroLast(
+                        bx.Sum(t => t.DurationMs),
+                        by.Sum(t => t.DurationMs)),
+                    _ => 0,
+                };
+                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(x.Title, y.Title);
+            });
+        }
 
         var flattened = new List<TrackItem>(list.Count);
         foreach (var block in blocks)
