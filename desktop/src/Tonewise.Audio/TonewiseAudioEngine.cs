@@ -66,6 +66,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     private string? _firLabel;
     private double _firDryWetMix = 1.0;
     private bool _tpdfDitherEnabled = true;
+    private int _activeDitherBitDepth = 24;
     private volatile bool _isDsdSource;
     private bool _isAsioActive;
     private volatile bool _pausePending;
@@ -545,17 +546,24 @@ public sealed class TonewiseAudioEngine : IDisposable
                         try { resolvedDeviceName = device.FriendlyName; } catch { }
                         try { resolvedDeviceId = device.ID; } catch { }
                     }
+                    int activeExclusiveLatencyMs = 120;
                     if (allowExclusive && device is not null && _preferExclusive)
                     {
+                        var (exclEventLatencyMs, exclPollLatencyMs) = ResolveExclusiveLatencyMs(dsp.WaveFormat.SampleRate);
+                        var (exclusiveProvider, ditherBitDepth) = ZeroAllocPcmSampleToWaveProvider.CreateExclusiveProvider(device, dsp);
+                        _activeDitherBitDepth = ditherBitDepth;
+                        dsp.ConfigureDither(_tpdfDitherEnabled, ditherBitDepth);
+
                         WasapiOut? wasapi = null;
                         try
                         {
-                            wasapi = new WasapiOut(device, AudioClientShareMode.Exclusive, true, 120);
+                            wasapi = new WasapiOut(device, AudioClientShareMode.Exclusive, true, exclEventLatencyMs);
                             _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(wasapi);
-                            wasapi.Init(dsp);
+                            wasapi.Init(exclusiveProvider);
                             player = wasapi;
                             wasapi = null;
                             exclusiveOk = true;
+                            activeExclusiveLatencyMs = exclEventLatencyMs;
                         }
                         catch
                         {
@@ -569,12 +577,13 @@ public sealed class TonewiseAudioEngine : IDisposable
                             WasapiOut? exclusiveFallback = null;
                             try
                             {
-                                exclusiveFallback = new WasapiOut(device, AudioClientShareMode.Exclusive, false, 150);
+                                exclusiveFallback = new WasapiOut(device, AudioClientShareMode.Exclusive, false, exclPollLatencyMs);
                                 _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(exclusiveFallback);
-                                exclusiveFallback.Init(dsp);
+                                exclusiveFallback.Init(exclusiveProvider);
                                 player = exclusiveFallback;
                                 exclusiveFallback = null;
                                 exclusiveOk = true;
+                                activeExclusiveLatencyMs = exclPollLatencyMs;
                             }
                             catch
                             {
@@ -582,6 +591,12 @@ public sealed class TonewiseAudioEngine : IDisposable
                                 player?.Dispose();
                                 player = null;
                             }
+                        }
+
+                        if (player is null && ditherBitDepth != 24)
+                        {
+                            _activeDitherBitDepth = 24;
+                            dsp.ConfigureDither(_tpdfDitherEnabled, _activeDitherBitDepth);
                         }
                     }
 
@@ -604,6 +619,11 @@ public sealed class TonewiseAudioEngine : IDisposable
                             throw;
                         }
                     }
+                    _outputLatencyMs = asioOk ? 40 : (exclusiveOk ? activeExclusiveLatencyMs : 150);
+                }
+                else
+                {
+                    _outputLatencyMs = 40;
                 }
 
                 resolvedApoStatus = asioOk
@@ -613,7 +633,6 @@ public sealed class TonewiseAudioEngine : IDisposable
                         exclusiveOk ? AudioOutputMode.WasapiExclusive : AudioOutputMode.WasapiShared);
 
                 _isAsioActive = asioOk;
-                _outputLatencyMs = asioOk ? 40 : (exclusiveOk ? 120 : 150);
                 dsp.IsBypassed = ShouldBypassDspLocked(exclusiveOk);
 
                 var capturedSource = sourceSamples;
@@ -999,7 +1018,7 @@ public sealed class TonewiseAudioEngine : IDisposable
         dsp.ConfigureIso226(_iso226Enabled, _iso226RefSplDb, _volumeAttenuationDb);
         dsp.ConfigureMasterVolume(_volumeAttenuationDb, _isMuted);
         dsp.SetSleepFadeLinear(_sleepFadeLinear);
-        dsp.ConfigureDither(_tpdfDitherEnabled, 24);
+        dsp.ConfigureDither(_tpdfDitherEnabled, _activeDitherBitDepth);
         bool extActive = _extendedDsp.Enabled;
         bool firLoaded = _hasFirWavFile || (_firLeftIr is not null && _firRightIr is not null);
         bool hasEq = _activeProfile is not null && _activeProfile.Filters.Any(HasNonIdentityFilter);
@@ -1412,6 +1431,18 @@ public sealed class TonewiseAudioEngine : IDisposable
             return TimeSpan.Zero;
         }
     }
+
+    /// <summary>
+    /// High sample rates (192 kHz+) push 120 ms exclusive buffers past common HDAudio DMA/BDL limits
+    /// (~138 KB at 192 kHz 24-bit stereo) and make 150 ms polling sleeps (75 ms) exceed hardware rings.
+    /// </summary>
+    internal static (int EventSyncMs, int PollingMs) ResolveExclusiveLatencyMs(int sampleRateHz) =>
+        sampleRateHz switch
+        {
+            >= 176_400 => (50, 60),
+            >= 88_200 => (80, 100),
+            _ => (120, 150),
+        };
 
     private static string ToExtendedPathIfLong(string path)
     {
