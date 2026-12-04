@@ -208,7 +208,11 @@ public sealed class SyncHostServer : IAsyncDisposable
             string encPath = Path.Combine(_tonewiseDir, "encyclopedia.db");
             if (File.Exists(dbPath))
             {
-                CheckpointWalIfPresent(dbPath);
+                string walPath = dbPath + "-wal";
+                if (File.Exists(walPath) && new FileInfo(walPath).Length > 1024L * 1024L)
+                {
+                    CheckpointWalIfPresent(dbPath);
+                }
             }
             return Results.Json(new
             {
@@ -294,8 +298,7 @@ public sealed class SyncHostServer : IAsyncDisposable
 
             try
             {
-                var liveFp = TonewiseCoreClient.ComputeFingerprint(audioFull);
-                if (liveFp.FooterSize > 0)
+                if (HasTrailingMetadataFooter(audioFull))
                 {
                     return Results.Json(
                         new { error = "trailing_metadata_requires_full_sync" },
@@ -304,7 +307,7 @@ public sealed class SyncHostServer : IAsyncDisposable
             }
             catch
             {
-                // Continue best-effort prefix read if native fingerprint probe fails on synthetic files
+                // Continue best-effort prefix read if tail probe fails
             }
 
             int bytesToRead = (int)headerSize;
@@ -1108,19 +1111,15 @@ public sealed class SyncHostServer : IAsyncDisposable
             {
                 Store.TouchDeviceSync(effectiveDeviceId, nowMs);
 
-                if (body.PlayEvents is { Count: > 0 })
+                bool hasPlayEvents = body.PlayEvents is { Count: > 0 };
+                if (hasPlayEvents)
                 {
                     string deltaLogPath = Path.Combine(_tonewiseDir, $"lan_reports.{safeDevice}.jsonl");
-                    File.AppendAllLines(deltaLogPath, body.PlayEvents.Select(e => e.GetRawText()), new UTF8Encoding(false));
+                    File.AppendAllLines(deltaLogPath, body.PlayEvents!.Select(e => e.GetRawText()), new UTF8Encoding(false));
                     if (File.Exists(dbPath))
                     {
-                        histResult = LastFmLedgerService.MergeIncomingHistoryEventsDetailed(dbPath, body.PlayEvents, effectiveDeviceId);
+                        histResult = LastFmLedgerService.MergeIncomingHistoryEventsDetailed(dbPath, body.PlayEvents!, effectiveDeviceId);
                     }
-                }
-                else if (File.Exists(dbPath))
-                {
-                    var (counts, loved) = LastFmLedgerService.ReadEffectiveCountsAndLoved(dbPath);
-                    histResult = new IncomingHistoryMergeResult(0, counts, loved);
                 }
 
                 if (body.Mutations is { Count: > 0 })
@@ -1130,17 +1129,21 @@ public sealed class SyncHostServer : IAsyncDisposable
                     if (File.Exists(dbPath))
                     {
                         mutResult = ApplyLwwMutationsToManifest(dbPath, body.Mutations, _tonewiseDir);
-                        if (mutResult.AppliedCount > 0)
-                        {
-                            var (counts, loved) = LastFmLedgerService.ReadEffectiveCountsAndLoved(dbPath);
-                            histResult = new IncomingHistoryMergeResult(histResult.MergedTracks, counts, loved);
-                        }
                     }
                 }
 
                 if (File.Exists(dbPath))
                 {
-                    unlovedUids = LastFmLedgerService.ReadUnlovedTrackUids(dbPath);
+                    if (!hasPlayEvents || mutResult.AppliedCount > 0)
+                    {
+                        var (counts, loved, unloved) = LastFmLedgerService.ReadReportStateSnapshot(dbPath);
+                        histResult = new IncomingHistoryMergeResult(histResult.MergedTracks, counts, loved);
+                        unlovedUids = unloved;
+                    }
+                    else
+                    {
+                        unlovedUids = LastFmLedgerService.ReadUnlovedTrackUids(dbPath);
+                    }
                 }
 
                 if (body.CompletedOutboxIds is { Count: > 0 })
@@ -1573,6 +1576,38 @@ public sealed class SyncHostServer : IAsyncDisposable
                 // Ignore temp cleanup failure
             }
         }
+    }
+
+    private static bool HasTrailingMetadataFooter(string filePath)
+    {
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        long len = fs.Length;
+        if (len < 32) return false;
+        int tailLen = (int)Math.Min(160L, len);
+        fs.Seek(len - tailLen, SeekOrigin.Begin);
+        Span<byte> tail = stackalloc byte[tailLen];
+        int read = 0;
+        while (read < tailLen)
+        {
+            int n = fs.Read(tail[read..]);
+            if (n <= 0) break;
+            read += n;
+        }
+        ReadOnlySpan<byte> valid = tail[..read];
+        if (valid.Length >= 128 && valid[^128] == (byte)'T' && valid[^127] == (byte)'A' && valid[^126] == (byte)'G')
+        {
+            return true;
+        }
+        ReadOnlySpan<byte> apeMagic = "APETAGEX"u8;
+        if (valid.Length >= 32 && valid[^32..].Slice(0, 8).SequenceEqual(apeMagic))
+        {
+            return true;
+        }
+        if (valid.Length >= 160 && valid[^160..].Slice(0, 8).SequenceEqual(apeMagic))
+        {
+            return true;
+        }
+        return false;
     }
 
     private static void CheckpointWalIfPresent(string dbPath)

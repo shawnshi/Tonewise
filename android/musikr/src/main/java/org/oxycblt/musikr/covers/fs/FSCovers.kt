@@ -24,6 +24,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import androidx.core.net.toUri
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.oxycblt.musikr.covers.Cover
@@ -50,24 +51,27 @@ private const val PREFIX = "mcf:"
  * @param context The [Context] to use to access the filesystem and check for ID validity.
  */
 class FSCovers(private val context: Context) : Covers<FDCover> {
+    private val existsCache = ConcurrentHashMap<String, Boolean>()
+
     override suspend fun obtain(id: String): CoverResult<FDCover> {
         if (!id.startsWith(PREFIX)) {
             return CoverResult.Miss()
         }
 
         val uri = id.substring(PREFIX.length).toUri()
-
-        // Check if the cover file still actually exists. Perhaps the file was deleted at some
-        // point or superceded by a new one.
         val exists =
-            withContext(Dispatchers.IO) {
-                try {
-                    context.contentResolver.openFileDescriptor(uri, "r")?.also { it.close() } !=
-                        null
-                } catch (e: Exception) {
-                    false
+            existsCache[id]
+                ?: withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.also { it.close() } !=
+                            null
+                    } catch (e: Exception) {
+                        false
+                    }
+                }.also { found ->
+                    if (existsCache.size >= 2048) existsCache.clear()
+                    existsCache[id] = found
                 }
-            }
 
         return if (exists) {
             CoverResult.Hit(FolderCoverImpl(context, uri))
@@ -91,6 +95,7 @@ class FSCovers(private val context: Context) : Covers<FDCover> {
  */
 class MutableFSCovers(private val context: Context) : MutableCovers<FDCover> {
     private val inner = FSCovers(context)
+    private val parentWinnerCache = ConcurrentHashMap<Uri, CoverResult<FDCover>>()
 
     override suspend fun obtain(id: String): CoverResult<FDCover> = inner.obtain(id)
 
@@ -98,14 +103,22 @@ class MutableFSCovers(private val context: Context) : MutableCovers<FDCover> {
         // Since DeviceFiles is a streaming API, we have to wait for the current recursive
         // query to finally finish to be able to have a complete list of siblings to search for.
         val parent = (file.parent ?: return CoverResult.Miss()).await()
-        val bestCover = parent.children.map { it to coverArtScore(it) }.maxBy { it.second }
-        if (bestCover.second > 0) {
-            return CoverResult.Hit(FolderCoverImpl(context, bestCover.first.uri))
+        val parentUri = parent.uri
+        if (parentUri != null) {
+            parentWinnerCache[parentUri]?.let { return it }
         }
-        // No useful cover art was found.
-        // Well, technically we might have found a cover image, but it might be some unrelated
-        // jpeg from poor file organization.
-        return CoverResult.Miss()
+        val bestCover = parent.children.map { it to coverArtScore(it) }.maxByOrNull { it.second }
+        val result: CoverResult<FDCover> =
+            if (bestCover != null && bestCover.second > 0) {
+                CoverResult.Hit(FolderCoverImpl(context, bestCover.first.uri))
+            } else {
+                CoverResult.Miss()
+            }
+        if (parentUri != null) {
+            if (parentWinnerCache.size >= 2048) parentWinnerCache.clear()
+            parentWinnerCache[parentUri] = result
+        }
+        return result
     }
 
     override suspend fun cleanup(excluding: Collection<Cover>) {

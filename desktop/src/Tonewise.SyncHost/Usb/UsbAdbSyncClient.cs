@@ -492,83 +492,173 @@ public sealed class UsbAdbSyncClient
         ConcurrentDictionary<string, byte> uncommittedCleanupPaths,
         CancellationToken ct)
     {
+        if (covers.Count == 0) return (0, 0);
+
         int pushed = 0;
         int skipped = 0;
-        var stagedMoves = new List<(string TempPath, string FinalPath)>();
-        byte[] writeBuf = ArrayPool<byte>.Shared.Rent(WriteCoalesceBufferSize);
-        PersistentSyncSession? session = null;
+        var stagedMovesBag = new ConcurrentBag<(string TempPath, string FinalPath)>();
+        var existingCovers = new HashSet<string>(StringComparer.Ordinal);
+        bool shellScanSupported = false;
 
         try
         {
-            session = await OpenSyncSessionAsync(serial, ct).ConfigureAwait(false);
-            foreach (ValidatedCoverWork cover in covers)
-            {
-                ct.ThrowIfCancellationRequested();
-                bool ok = false;
-                for (int attempt = 0; attempt < 2 && !ok; attempt++)
-                {
-                    try
-                    {
-                        session ??= await OpenSyncSessionAsync(serial, ct).ConfigureAwait(false);
-                        RemoteStatResult stat = await StatRemoteAsync(session.Stream, cover.RemoteFinalPath, ct)
-                            .ConfigureAwait(false);
-                        if (stat.Exists && stat.Size > 0)
-                        {
-                            skipped++;
-                            ok = true;
-                            break;
-                        }
+            var uniquePaths = covers.Select(c => c.RemoteFinalPath).Distinct(StringComparer.Ordinal).ToList();
+            bool allBatchesOk = true;
+            var batchPaths = new List<string>(64);
 
-                        uncommittedCleanupPaths.TryAdd(cover.RemoteTempPath, 0);
-                        await SendFileAsync(
-                            session.Stream,
-                            cover.LocalPath,
-                            cover.RemoteTempPath,
-                            cover.MtimeUnixSec,
-                            writeBuf,
-                            deltaBytes: null,
-                            ct).ConfigureAwait(false);
-                        stagedMoves.Add((cover.RemoteTempPath, cover.RemoteFinalPath));
-                        ok = true;
-                    }
-                    catch (OperationCanceledException)
+            async Task RunScanBatchAsync()
+            {
+                if (batchPaths.Count == 0) return;
+                var sb = new StringBuilder("for f in");
+                foreach (string p in batchPaths)
+                {
+                    sb.Append(' ').Append(UsbAdbBridge.PosixSingleQuote(p));
+                }
+                sb.Append("; do [ -s \"$f\" ] && printf 'EX|%s\\n' \"$f\"; done; printf '__TW_COVER_SCAN_OK__\\n'");
+                string outStr = await RunShellCommandAsync(serial, sb.ToString(), ct).ConfigureAwait(false);
+                if (!outStr.Contains("__TW_COVER_SCAN_OK__", StringComparison.Ordinal))
+                {
+                    allBatchesOk = false;
+                    return;
+                }
+                using var sr = new StringReader(outStr);
+                string? line;
+                while ((line = sr.ReadLine()) is not null)
+                {
+                    if (line.StartsWith("EX|", StringComparison.Ordinal))
                     {
-                        throw;
-                    }
-                    catch
-                    {
-                        if (session is not null)
-                        {
-                            await session.DisposeAsync().ConfigureAwait(false);
-                            session = null;
-                        }
+                        existingCovers.Add(line[3..].Trim());
                     }
                 }
             }
 
-            if (stagedMoves.Count > 0)
+            foreach (string path in uniquePaths)
             {
-                bool[] moved = await BatchMoveRemoteFilesAsync(serial, stagedMoves, ct).ConfigureAwait(false);
-                for (int i = 0; i < stagedMoves.Count; i++)
+                string quoted = UsbAdbBridge.PosixSingleQuote(path);
+                if (batchPaths.Count > 0 && batchPaths.Sum(x => x.Length + 4) + quoted.Length > MaxShellBatchCommandChars)
                 {
-                    if (moved[i])
-                    {
-                        uncommittedCleanupPaths.TryRemove(stagedMoves[i].TempPath, out _);
-                        pushed++;
-                    }
+                    await RunScanBatchAsync().ConfigureAwait(false);
+                    if (!allBatchesOk) break;
+                    batchPaths.Clear();
                 }
+                batchPaths.Add(path);
             }
+            if (allBatchesOk && batchPaths.Count > 0)
+            {
+                await RunScanBatchAsync().ConfigureAwait(false);
+            }
+            shellScanSupported = allBatchesOk;
         }
-        finally
+        catch (OperationCanceledException)
         {
-            ArrayPool<byte>.Shared.Return(writeBuf);
-            if (session is not null)
+            throw;
+        }
+        catch
+        {
+            shellScanSupported = false;
+        }
+
+        var pending = Channel.CreateUnbounded<ValidatedCoverWork>();
+        foreach (ValidatedCoverWork cover in covers)
+        {
+            if (shellScanSupported && existingCovers.Contains(cover.RemoteFinalPath))
             {
-                await session.DisposeAsync().ConfigureAwait(false);
+                Interlocked.Increment(ref skipped);
+                continue;
+            }
+            pending.Writer.TryWrite(cover);
+        }
+        pending.Writer.Complete();
+
+        int coverWorkers = Math.Clamp(Math.Min(_workerCount, covers.Count - skipped), 1, 4);
+        if (skipped < covers.Count)
+        {
+            var tasks = Enumerable.Range(0, coverWorkers).Select(_ => RunCoverWorkerAsync()).ToArray();
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
+        var stagedMoves = stagedMovesBag.ToList();
+        if (stagedMoves.Count > 0)
+        {
+            bool[] moved = await BatchMoveRemoteFilesAsync(serial, stagedMoves, ct).ConfigureAwait(false);
+            for (int i = 0; i < stagedMoves.Count; i++)
+            {
+                if (moved[i])
+                {
+                    uncommittedCleanupPaths.TryRemove(stagedMoves[i].TempPath, out _);
+                    pushed++;
+                }
             }
         }
 
         return (pushed, skipped);
+
+        async Task RunCoverWorkerAsync()
+        {
+            byte[] writeBuf = ArrayPool<byte>.Shared.Rent(WriteCoalesceBufferSize);
+            PersistentSyncSession? session = null;
+            try
+            {
+                while (await pending.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+                {
+                    while (pending.Reader.TryRead(out ValidatedCoverWork? cover))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        bool ok = false;
+                        for (int attempt = 0; attempt < 2 && !ok; attempt++)
+                        {
+                            try
+                            {
+                                session ??= await OpenSyncSessionAsync(serial, ct).ConfigureAwait(false);
+                                if (!shellScanSupported)
+                                {
+                                    RemoteStatResult stat = await StatRemoteAsync(session.Stream, cover.RemoteFinalPath, ct)
+                                        .ConfigureAwait(false);
+                                    if (stat.Exists && stat.Size > 0)
+                                    {
+                                        Interlocked.Increment(ref skipped);
+                                        ok = true;
+                                        break;
+                                    }
+                                }
+
+                                uncommittedCleanupPaths.TryAdd(cover.RemoteTempPath, 0);
+                                await SendFileAsync(
+                                    session.Stream,
+                                    cover.LocalPath,
+                                    cover.RemoteTempPath,
+                                    cover.MtimeUnixSec,
+                                    writeBuf,
+                                    deltaBytes: null,
+                                    ct).ConfigureAwait(false);
+                                stagedMovesBag.Add((cover.RemoteTempPath, cover.RemoteFinalPath));
+                                ok = true;
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
+                            }
+                            catch
+                            {
+                                if (session is not null)
+                                {
+                                    await session.DisposeAsync().ConfigureAwait(false);
+                                    session = null;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(writeBuf);
+                if (session is not null)
+                {
+                    await session.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+        }
     }
 
     private async Task EnsureRemoteDirectoriesAsync(string serial, HashSet<string> dirs, CancellationToken ct)

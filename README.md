@@ -17,28 +17,28 @@
 
 ### 1. 64-bit 声学引擎与双层串联 Auto-EQ
 
-* **双端同源浮点 DSP（`tonewise-dsp-core`）**：内置可热更新的 64-bit Biquad 参数均衡器（`15 ms` 系数平滑过渡，保留 IIR 滤波器状态）、`3 ms` 前瞻滑动峰值环 `C¹` 软限幅（`onQueueEndOfStream` 尾帧排空），以及 EqualizerAPO `Filter <n>:` 编号行跨端解析。
-* **双层串联 Auto-EQ（`auto_eq.rs`）**：将“Layer A 设备校准”与“Layer B 流派 / 人声内容自适应”自动叠加并执行防削波合成；古典纯器乐默认保持 Flat `0 dB` 并支持可选自动联动 Bauer Crossfeed。
-* **Windows 11 母带直通（`Tonewise.Audio`）**：支持 Event-Driven WASAPI Exclusive 与 ASIO 输出、`.dsf` / `.dff` 原生 DSD→`352.8 kHz / 64-bit DXD`（127-tap FIR 抽取）、ISO 226 动态等响度、分区零延迟 FFT FIR / `.sofa` 双耳卷积，以及 Modern Standby 锁屏 / 息屏保活与设备热插拔自愈重连；默认启用双层音量安全护栏（`Bit-Perfect 0 dB` 锁定开关与按输出端点记忆音量 / `> -12 dB` 安全钳位及一键恢复条），并在桌面调音台提供 Skia 实时 DSP 频响曲线画布。
-* **Android 无损直通与实时调音**：通过 `media-float-dsp-processors.patch` 打通 Media3 32-bit 浮点处理链并集成 FFmpeg FLAC / ALAC 软解，支持 USB DAC `BIT_PERFECT` 硬件直通、Mixer 位深一致性校验、等响度 A/B 盲听对比与真实信号链路面板；DSP 控制台集成实时频响曲线、10 段垂直推子与 `BIT_PERFECT` 硬件直通硬锁提示。
+* **双端同源浮点 DSP（`tonewise-dsp-core`）**：内置可热更新的 64-bit Biquad 参数均衡器（`15 ms` 系数平滑过渡，保留 IIR 滤波器状态，Android 端压缩平直 0 dB / 禁用频段至紧凑活动数组）、循环单调双端队列均摊 O(1) 的 `3 ms` 前瞻滑动峰值 `C¹` 软限幅（`onQueueEndOfStream` 尾帧排空），以及 EqualizerAPO `Filter <n>:` 编号行跨端解析。
+* **双层串联 Auto-EQ（`auto_eq.rs`）**：将“Layer A 设备校准”与“Layer B 流派 / 人声内容自适应”自动叠加并执行防削波合成（支持禁用短路与 64 槽 LRU 档位缓存）；古典纯器乐默认保持 Flat `0 dB` 并支持可选自动联动 Bauer Crossfeed。
+* **Windows 11 母带直通（`Tonewise.Audio`）**：支持 Event-Driven WASAPI Exclusive（192 kHz 零分配 PCM 适配器消除爆音）与 ASIO 输出、`.dsf` / `.dff` 原生 DSD→`352.8 kHz / 64-bit DXD`（127-tap FIR 抽取）、ISO 226 动态等响度、缓存级分区零延迟 FFT FIR / `.sofa` 双耳卷积，以及 Modern Standby 锁屏 / 息屏保活与设备热插拔自愈重连；默认启用双层音量安全护栏（`Bit-Perfect 0 dB` 锁定开关与按输出端点记忆音量 / `> -12 dB` 安全钳位及一键恢复条），并在桌面调音台提供 Skia 实时 DSP 频响曲线画布。
+* **Android 无损直通与实时调音**：通过 `media-float-dsp-processors.patch` 打通 Media3 32-bit 浮点处理链并集成 FFmpeg FLAC / ALAC 软解，支持音频线程参数引用快路径、USB DAC `BIT_PERFECT` 硬件直通、Mixer 位深一致性校验、等响度 A/B 盲听对比与真实信号链路面板；DSP 控制台集成实时频响曲线、10 段垂直推子与 `BIT_PERFECT` 硬件直通硬锁提示。
 
 ### 2. 古典与专辑一等公民索引
 
-* **多维度古典元数据建模**：深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合西文 / 中文姓氏规整；双端统一采用 `normalizedComposer::rawWork` 作品聚合主键策略（避免乐章级 `MUSICBRAINZ_WORKID` 导致同作品在移动端拆裂），并在 Rust / C# / Kotlin 三栈实现一致的脏 `WORK` 乐章后缀剥离（`protocol/fixtures/classical_golden.json` 黄金用例校验）；支持“作曲家 → 作品 → 录音版本”三级联动检索，并在播放与洗牌时自动按作品整部展开、按指挥维度隔离合辑同作品录音。
-* **版本对比与数码画册**：支持同一作品多个演绎版本之间一键比对与按比例进度切曲；内置基于原生 `PdfRenderer` 的专辑 `booklet.pdf` 阅读器（Android 支持 `1×–4×` 缩放平移与 Warm Paper 底色，桌面端解耦正在播放与编辑态 Booklet）。
+* **多维度古典元数据建模与 Schema v3 加速**：`manifest.db` 升级至 Schema v3（内置 `tracks_fts` SQLite FTS5 全文检索触发器、`dj_scene_mask` / `mood_cluster_mask` 位掩码与复合索引），Rust FFI 提供批处理场景求值、轨道探测与零 JSON 二进制波形查表；Android `:musikr` 启用 `JNI_OnLoad` 全局缓存与 32 KB `pread()` 文件描述符直读扫描。深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合西文 / 中文姓氏规整；双端统一采用 `normalizedComposer::rawWork` 作品聚合主键策略（避免乐章级 `MUSICBRAINZ_WORKID` 导致同作品在移动端拆裂），并在 Rust / C# / Kotlin 三栈实现一致的脏 `WORK` 乐章后缀剥离（`protocol/fixtures/classical_golden.json` 黄金用例校验）；支持“作曲家 → 作品 → 录音版本”三级联动检索，并在播放与洗牌时自动按作品整部展开、按指挥维度隔离合辑同作品录音。
+* **版本对比与数码画册**：支持同一作品多个演绎版本之间一键比对与按比例进度切曲；内置基于原生 `PdfRenderer` 的专辑 `booklet.pdf` 阅读器（Android 支持 `1×–4×` 缩放平移、Warm Paper 底色与页面位图自动回收，桌面端解耦正在播放与编辑态 Booklet）。
 * **安全原子标签策展**：桌面端审校台基于 Rust `lofty` 实现原地事务写回（保留纯音频 `audio_frame_blake3` 不变、规避 ID3v1 30 字节截断异常，并支持自动将 FLAC 非标准前置 `ID3v2` 标签回填至 `VorbisComments` 后原子剥离修复），共享多语种艺人 / 作曲家 / 流派规整词典与 ICU 汉字拼音映射表；跨端统一支持多值标签解析、增量自愈重扫与重复音频指纹跳过缓存。
 
 ### 3. 双端 Zune / Metro 界面体系（`v1.0.13`）
 
-* **Windows 11 桌面端**：基于 WinUI 3（`.NET 11`）无边框壳层构建纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台（支持启动首帧持久化主题预载、DWM 标题栏与 Win32 任务栏图标双重绑定、暗色高对比强调色 `#FF5C9E`），顶部设 **`quickplay · collection · now playing · studio`** 四大枢纽与 9 维馆藏子视图（`playlists · scenes · genres · albums · tracks · artists · classical · conductors · folder`，默认曲目列表按`艺人 → 作品/专辑 → 乐章/曲目序`聚合排序，并在精简顶栏下提供 `Ctrl+M` 多选、`Ctrl+A` 全选、`Ctrl+Shift+P` 异步添加到歌单、`Delete / Shift+Delete` 回收站/永久删除与 `Ctrl+Shift+Backspace` 清空筛选等全键盘工作流），集成后台预物化毫秒级 `quickplay` 切换、三行自适应古典 / 流行播放舞台、两段式 `Composer → Work → Recording → Movement` 树、`up next | booklet | recordings` 默认收起的可展开队列面板、黑胶唱盘 / 半抽出封套双态播放舞台（支持`经典纯黑 / 封面同色 / 透明彩胶`三质感切换与可交互唱针 / 唱片控制）、五维场景兜底推理矩阵、SMTC 古典元数据时间线与 Windows 11 壳层应用身份自注册（`AUMID` + 开始菜单快捷方式），以及 `F11` 纯黑 OLED 黑胶壁挂钟。
+* **Windows 11 桌面端**：基于 WinUI 3（`.NET 11`）无边框壳层构建纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台（支持启动首帧持久化主题预载、DWM 标题栏与 Win32 任务栏图标双重绑定、暗色高对比强调色 `#FF5C9E`），顶部设 **`quickplay · collection · now playing · studio`** 四大枢纽与 9 维馆藏子视图（`playlists · scenes · genres · albums · tracks · artists · classical · conductors · folder`，默认曲目列表按`艺人 → 作品/专辑 → 乐章/曲目序`聚合排序，支持专辑多维排序、零结果一键清空筛选、`Ctrl+M` 多选、`Ctrl+A` 全选、`Ctrl+Shift+P` 异步添加到歌单、`Delete / Shift+Delete` 回收站/永久删除与 `Ctrl+Shift+Backspace` 清空筛选等全键盘工作流），集成歌单/百科缓存索引与后台预物化 `quickplay` 切换、三行自适应古典 / 流行播放舞台、两段式 `Composer → Work → Recording → Movement` 树、`up next | booklet | recordings` 默认收起的可展开队列面板、黑胶唱盘 / 半抽出封套双态播放舞台（`SKCodec` 降采样、支持`经典纯黑 / 封面同色 / 透明彩胶`三质感切换与可交互唱针 / 唱片控制）、五维场景兜底推理矩阵、SMTC 古典元数据时间线与 Windows 11 壳层应用身份自注册（`AUMID` + 开始菜单快捷方式），以及 `F11` 纯黑 OLED 黑胶壁挂钟。
 * **Android 移动端**：
-  * **双端 L1/L2 归一与冷启瞬显**：顶部 **`quickplay · collection · autodj`** 三大枢纽；`quickplay` 启用 `sync_kv` 快照首帧直出与启动预热，内置 5 槽位预设场景接力条（`Relay Slots`，点击未填充槽位按预设场景生成并起播，长按手动覆盖）；`autodj` 集成内联五维 Focus 漏斗与实时预览队列；`collection` 收敛为 **`albums · tracks · artists · genres · classical · conductors · playlists`** 七维常驻二级视图（`classical` 保留两段式结构并支持整部 / 单乐章顺序连播锁定），搜索页支持古典 `Composers` / `Conductors` 与 `workName` 检索维度。
-  * **Option B 播放控制台与同步抽屉**：支持三质感黑胶唱盘（`经典纯黑 / 封面同色 / 透明彩胶`，支持界面设置与播放顶栏快捷切换）与封套一键切换及三行自适应固定高度信息区；默认收起播放队列抽屉，底部采用单排工具胶囊栏（`Booklet · DSP · Queue (N)` + `BIT_PERFECT` / `SHUFFLE LOCK` / 多版本徽标，移除底部重复 `Queue` 句柄）与垂直 `>48dp` 的 `0.25×` 精细进度拖拽气泡；精简 `Sync & Last.fm` 抽屉（移除上方队列槽位，修复 Last.fm `POST` 表单授权 / 格式校验并支持自动继承已配对 PC 端的 Last.fm 会话），并提供大批量镜像清理应用内确认交互。
+  * **双端 L1/L2 归一与冷启瞬显**：顶部 **`quickplay · collection · autodj`** 三大枢纽；`quickplay` 启用 `sync_kv` 快照首帧直出与 O(N) 堆顶 Top-K 预热，内置 5 槽位预设场景接力条（`Relay Slots`，点击未填充槽位按预设场景生成并起播，长按手动覆盖）；`autodj` 集成内联五维 Focus 漏斗与实时预览队列；`collection` 收敛为 **`albums · tracks · artists · genres · classical · conductors · playlists`** 七维常驻二级视图（`classical` 保留两段式结构、后台生成大队列作品洗牌并保存选中作曲家状态），搜索页采用预归一化 NFKD 索引、120 ms 输入防抖与空结果“清空搜索”引导，支持古典 `Composers` / `Conductors` 与 `workName` 检索维度。
+  * **Option B 播放控制台与同步抽屉**：支持三质感黑胶唱盘（静态纹理与马赛克画廊离屏烘焙复用 `Bitmap`，去除每帧 `clipPath` 重绘）与封套一键切换及三行自适应固定高度信息区；异常切曲或解码失败通过底部 `Snackbar` 明确提示；默认收起播放队列抽屉，底部采用单排工具胶囊栏（`Booklet · DSP · Queue (N)` + `BIT_PERFECT` / `SHUFFLE LOCK` / 多版本徽标）与垂直 `>48dp` 的 `0.25×` 精细进度拖拽气泡；精简 `Sync & Last.fm` 抽屉（修复 Last.fm `POST` 表单授权 / 格式校验并支持自动继承已配对 PC 端的 Last.fm 会话），并提供大批量镜像清理应用内确认交互。
 
 ### 4. 无云双端同步（LAN Sync v2 & USB ADB）
 
-* **双通道近场发现与直推**：通过 `_tonewise._tcp` mDNS + 6 位配对码建立安全连接，支持局域网 `Range` 断点传输与插线 USB ADB 自动直推隧道（内置有界重连超时收敛、90s 停滞看门狗与 45s 僵尸会话自动接管，防止半开隧道连接假死）。
-* **职责明确的双向账本**：PC→手机执行单向防污染歌单与音频镜像，内置五道清理熔断保护与双端对齐护栏（SAF 目录并发锁与 `(1)` 自动重命名副本拦截、跨平台 Unicode `NFC/NFD` 路径归一、大批量清理双端确认与 USB 本机直连信任路径、ADB 批量分块清理与仅含封面残留空目录回收、桌面端同步范围 / ADB 回退显式开关，以及失效歌单订阅自动清理与`清理失效订阅`快捷操作）；手机⇄PC 双向同步播放次数 / Last.fm 账本、LWW 五维标签与评分、Auto-EQ 规则及 5 槽位场景接力，并内置跨语种拼音 / 繁简 / 日文新字体 / 别名歌单精准匹配引擎。
+* **双通道近场发现与直推**：通过 `_tonewise._tcp` mDNS + 6 位配对码建立安全连接，支持局域网 `Range` 断点传输（`/api/v2/report` 单趟状态快照、头尾 160B 页脚快检与按需 WAL checkpoint）与插线 USB ADB 自动直推隧道（单次 `stat` 批量封面查漏与多并发上传，内置有界重连超时收敛、`PARTIAL_WAKE_LOCK` 保活、90s 停滞看门狗与 45s 僵尸会话自动接管）。
+* **职责明确的双向账本**：PC→手机执行单向防污染歌单与音频镜像，内置五道清理熔断保护与双端对齐护栏（SAF 目录与 URI LRU 缓存及 `(1)` 自动重命名副本拦截、跨平台 Unicode `NFC/NFD` 相对路径 O(N) 索引、并发 BLAKE3 指纹预检与本地已有封面免重复下载、大批量清理双端确认与 USB 本机直连信任路径、ADB 批量分块清理与仅含封面残留空目录回收、桌面端同步范围 / ADB 回退显式开关，以及失效歌单订阅自动清理与`清理失效订阅`快捷操作）；手机⇄PC 双向同步播放次数 / Last.fm 账本、LWW 五维标签与评分、Auto-EQ 规则及 5 槽位场景接力，并内置跨语种拼音 / 繁简 / 日文新字体 / 别名歌单精准匹配引擎。
 
 ---
 
@@ -62,8 +62,8 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,035,478` bytes（~16.25 MiB） | `5d19904310737bdcf78e5f1f7b6886af5f397410ed9d502feeacabd40c0c876b` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,866,351` bytes（~49.46 MiB） | `514c81a5c29783c755a7b7d658ba1583331d9cc0c2cebc9f16b1d9b40c6a14c4` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `16,974,007` bytes（~16.19 MiB） | `cb06e017622d17af682c78c358663c862a5e45e0a42bb1c9b0a1cb35dd50cbcd` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `49,368,609` bytes（~47.08 MiB） | `5177ad2834be6e7fbe78f52f8728fcb4404442a9b9dfcd8bb67d4a53705a9090` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 4 字节对齐与 `apksigner` 校验（覆盖 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`）；当前仓库发行包使用调试签名密钥封装以保持本地覆盖升级一致，正式构建可通过 `TONEWISE_RELEASE_*` 环境变量与 `-PrequireReleaseSigning` 启用独立发布签名。
 * **Windows x64 运行说明**：解压 `tonewise-windows-x64-release.zip` 后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已自包含打包；USB 自动同步支持自动探测 `adb.exe`）。

@@ -1,18 +1,22 @@
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jint, jstring};
-use serde::Deserialize;
+use jni::sys::{jbyteArray, jint, jstring};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 use tonewise_dsp_core::{
     AutoEqPolicy, DspProfile, ResolvedAutoEq, TrackAutoEqInput, compose_dsp_profiles,
     default_auto_eq_catalog, resolve_auto_eq,
 };
-use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene};
+use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene, evaluate_scenes_batch};
 use tonewise_sync::{
-    LwwTrackState, SessionSlot, TagMutationEvent, WaveformArchive, apply_header_delta_patch,
-    apply_lww_mutations, compute_audio_frame_fingerprint, decode_hex_prefix16,
+    LwwTrackState, SessionSlot, TagMutationEvent, WAVEFORM_POINTS,
+    WaveformArchiveIndex, apply_header_delta_patch_with_backup, apply_lww_mutations,
+    apply_lww_mutations_batch, compute_audio_frame_fingerprint, decode_hex_prefix16,
     merge_m3u8_three_way, merge_session_slots,
 };
 
@@ -29,6 +33,18 @@ struct M3u8MergeRequest {
 struct LwwApplyRequest {
     state: LwwTrackState,
     mutations: Vec<TagMutationEvent>,
+}
+
+#[derive(Deserialize)]
+struct LwwBatchApplyRequest {
+    states: Vec<LwwTrackState>,
+    mutations: Vec<TagMutationEvent>,
+}
+
+#[derive(Serialize)]
+struct SceneBatchResult {
+    id: String,
+    track_uids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,8 +102,13 @@ fn compose_dsp_json_impl(request_json: &str) -> String {
 }
 
 fn default_auto_eq_catalog_json_impl() -> String {
-    let catalog = default_auto_eq_catalog();
-    serde_json::to_string(&catalog).unwrap_or_else(|e| json_error(&e.to_string()))
+    static DEFAULT_CATALOG_JSON: OnceLock<String> = OnceLock::new();
+    DEFAULT_CATALOG_JSON
+        .get_or_init(|| {
+            let catalog = default_auto_eq_catalog();
+            serde_json::to_string(&catalog).unwrap_or_else(|e| json_error(&e.to_string()))
+        })
+        .clone()
 }
 
 fn split_artists_json_impl(raw: &str) -> String {
@@ -106,6 +127,22 @@ fn evaluate_scene_json_impl(scene_json: &str, tracks_json: &str) -> String {
     };
     let matched = evaluate_scene(&scene, &tracks);
     serde_json::to_string(&matched).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
+fn evaluate_scenes_batch_json_impl(scenes_json: &str, tracks_json: &str) -> String {
+    let scenes: Vec<SceneCard> = match serde_json::from_str(scenes_json) {
+        Ok(s) => s,
+        Err(e) => return json_error(&format!("invalid scenes json: {e}")),
+    };
+    let tracks: Vec<RuleTrack> = match serde_json::from_str(tracks_json) {
+        Ok(t) => t,
+        Err(e) => return json_error(&format!("invalid tracks json: {e}")),
+    };
+    let results: Vec<SceneBatchResult> = evaluate_scenes_batch(&scenes, &tracks)
+        .into_iter()
+        .map(|(id, track_uids)| SceneBatchResult { id, track_uids })
+        .collect();
+    serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
 fn merge_m3u8_json_impl(request_json: &str) -> String {
@@ -154,49 +191,106 @@ fn fingerprint_fd_impl(_fd: i32) -> String {
     json_error("raw fd fingerprinting is only supported on Unix/Android targets")
 }
 
-fn lookup_waveform_path_impl(archive_path: &str, blake3_hex: &str) -> String {
+type CachedWfIndexEntry = (Option<SystemTime>, u64, Arc<WaveformArchiveIndex>);
+static WAVEFORM_INDEX_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedWfIndexEntry>>> =
+    OnceLock::new();
+
+fn get_or_load_waveform_index(
+    archive_path: &Path,
+    file: &mut File,
+) -> Result<Option<Arc<WaveformArchiveIndex>>, String> {
+    let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+
+    let cache = WAVEFORM_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some((c_mtime, c_len, idx)) = guard.get(archive_path)
+        && *c_len == len
+        && *c_mtime == mtime
+    {
+        return Ok(Some(Arc::clone(idx)));
+    }
+
+    let loaded = WaveformArchiveIndex::from_reader(file)
+        .map_err(|e| format!("index read failed: {e}"))?;
+    let Some(idx) = loaded else {
+        return Ok(None);
+    };
+    let arc = Arc::new(idx);
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 8 {
+            guard.clear();
+        }
+        guard.insert(archive_path.to_path_buf(), (mtime, len, Arc::clone(&arc)));
+    }
+    Ok(Some(arc))
+}
+
+fn lookup_waveform_bytes_path_impl(
+    archive_path: &str,
+    blake3_hex: &str,
+) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
     let Some(prefix16) = decode_hex_prefix16(blake3_hex) else {
-        return json_error("invalid blake3 hex");
+        return Err("invalid blake3 hex".to_string());
     };
-    let mut file = match File::open(archive_path) {
-        Ok(f) => f,
-        Err(e) => return json_error(&format!("open failed: {e}")),
-    };
-    match WaveformArchive::lookup_reader(&mut file, &prefix16) {
+    let mut file = File::open(archive_path).map_err(|e| format!("open failed: {e}"))?;
+    let path_ref = Path::new(archive_path);
+    if let Some(index) = get_or_load_waveform_index(path_ref, &mut file)? {
+        index
+            .lookup_reader(&mut file, &prefix16)
+            .map_err(|e| format!("lookup failed: {e}"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn lookup_waveform_path_impl(archive_path: &str, blake3_hex: &str) -> String {
+    match lookup_waveform_bytes_path_impl(archive_path, blake3_hex) {
         Ok(Some(points)) => serde_json::to_string(&points.to_vec())
             .unwrap_or_else(|e| json_error(&e.to_string())),
         Ok(None) => "null".to_string(),
-        Err(e) => json_error(&format!("lookup failed: {e}")),
+        Err(e) => json_error(&e),
     }
 }
 
 #[cfg(unix)]
-fn lookup_waveform_fd_impl(fd: i32, blake3_hex: &str) -> String {
+fn lookup_waveform_bytes_fd_impl(
+    fd: i32,
+    blake3_hex: &str,
+) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
     use std::mem::ManuallyDrop;
     use std::os::fd::FromRawFd;
 
     let Some(prefix16) = decode_hex_prefix16(blake3_hex) else {
-        return json_error("invalid blake3 hex");
+        return Err("invalid blake3 hex".to_string());
     };
     if fd < 0 {
-        return json_error("invalid file descriptor");
+        return Err("invalid file descriptor".to_string());
     }
     let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut cloned = match borrowed.try_clone() {
-        Ok(f) => f,
-        Err(e) => return json_error(&format!("dup fd failed: {e}")),
-    };
-    match WaveformArchive::lookup_reader(&mut cloned, &prefix16) {
-        Ok(Some(points)) => serde_json::to_string(&points.to_vec())
-            .unwrap_or_else(|e| json_error(&e.to_string())),
-        Ok(None) => "null".to_string(),
-        Err(e) => json_error(&format!("lookup failed: {e}")),
-    }
+    let mut cloned = borrowed
+        .try_clone()
+        .map_err(|e| format!("dup fd failed: {e}"))?;
+    tonewise_sync::WaveformArchive::lookup_reader(&mut cloned, &prefix16)
+        .map_err(|e| format!("lookup failed: {e}"))
 }
 
 #[cfg(not(unix))]
-fn lookup_waveform_fd_impl(_fd: i32, _blake3_hex: &str) -> String {
-    json_error("raw fd waveform lookup is only supported on Unix/Android targets")
+fn lookup_waveform_bytes_fd_impl(
+    _fd: i32,
+    _blake3_hex: &str,
+) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
+    Err("raw fd waveform lookup is only supported on Unix/Android targets".to_string())
+}
+
+fn lookup_waveform_fd_impl(fd: i32, blake3_hex: &str) -> String {
+    match lookup_waveform_bytes_fd_impl(fd, blake3_hex) {
+        Ok(Some(points)) => serde_json::to_string(&points.to_vec())
+            .unwrap_or_else(|e| json_error(&e.to_string())),
+        Ok(None) => "null".to_string(),
+        Err(e) => json_error(&e),
+    }
 }
 
 fn apply_lww_mutations_json_impl(request_json: &str) -> String {
@@ -206,6 +300,27 @@ fn apply_lww_mutations_json_impl(request_json: &str) -> String {
     };
     let applied = apply_lww_mutations(&mut req.state, &req.mutations);
     serde_json::json!({ "applied": applied, "state": req.state }).to_string()
+}
+
+fn apply_lww_mutations_batch_json_impl(request_json: &str) -> String {
+    let req: LwwBatchApplyRequest = match serde_json::from_str(request_json) {
+        Ok(r) => r,
+        Err(e) => return json_error(&format!("invalid lww batch request json: {e}")),
+    };
+    let order: Vec<String> = req.states.iter().map(|s| s.track_uid.clone()).collect();
+    let mut map: HashMap<String, LwwTrackState> =
+        HashMap::with_capacity(req.states.len());
+    for st in req.states {
+        map.insert(st.track_uid.clone(), st);
+    }
+    let applied = apply_lww_mutations_batch(&mut map, &req.mutations);
+    let mut out_states = Vec::with_capacity(order.len());
+    for uid in order {
+        if let Some(st) = map.remove(&uid) {
+            out_states.push(st);
+        }
+    }
+    serde_json::json!({ "applied": applied, "states": out_states }).to_string()
 }
 
 fn merge_sessions_json_impl(request_json: &str) -> String {
@@ -227,21 +342,10 @@ fn sync_file_best_effort(file: &File) -> std::io::Result<()> {
 }
 
 fn apply_header_patch_file_impl(file: &mut File, expected_old_hex: &str, new_header: &[u8]) -> String {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom, Write};
 
-    let backup_hdr = match compute_audio_frame_fingerprint(file) {
-        Ok(fp) if fp.header_size <= 64 * 1024 * 1024 => {
-            let mut buf = vec![0u8; fp.header_size as usize];
-            if file.seek(SeekFrom::Start(0)).is_ok() && file.read_exact(&mut buf).is_ok() {
-                Some(buf)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    match apply_header_delta_patch(file, expected_old_hex, new_header) {
+    let mut backup_hdr: Option<Vec<u8>> = None;
+    match apply_header_delta_patch_with_backup(file, expected_old_hex, new_header, Some(&mut backup_hdr)) {
         Ok(outcome) => {
             if matches!(outcome, tonewise_sync::HeaderPatchOutcome::Applied { .. })
                 && let Err(e) = sync_file_best_effort(file)
@@ -737,34 +841,6 @@ fn canonical_codec_name(file_type: Option<lofty::file::FileType>, ext_lower: &st
 }
 
 #[cfg(not(target_os = "android"))]
-fn detect_flac_padding_bytes(path: &std::path::Path) -> Option<u64> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = File::open(path).ok()?;
-    let marker_offset = find_flac_marker_after_id3v2(&mut f)?;
-    f.seek(SeekFrom::Start(marker_offset + 4)).ok()?;
-    let mut total_padding = 0u64;
-    loop {
-        let mut hdr = [0u8; 4];
-        if f.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        let is_last = (hdr[0] & 0x80) != 0;
-        let block_type = hdr[0] & 0x7F;
-        let len = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
-        if block_type == 1 {
-            total_padding += len;
-        }
-        if f.seek(SeekFrom::Current(len as i64)).is_err() {
-            break;
-        }
-        if is_last {
-            break;
-        }
-    }
-    Some(total_padding)
-}
-
-#[cfg(not(target_os = "android"))]
 fn parse_probe_gain_db(s: &str) -> Option<f32> {
     s.trim()
         .trim_end_matches("dB")
@@ -799,7 +875,7 @@ fn dedup_strings_ci(items: &mut Vec<String>) {
 }
 
 #[cfg(not(target_os = "android"))]
-fn probe_track_path_impl(path_str: &str) -> String {
+fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, String> {
     use lofty::config::{ParseOptions, ParsingMode};
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
@@ -812,18 +888,14 @@ fn probe_track_path_impl(path_str: &str) -> String {
     };
 
     let path = std::path::Path::new(path_str);
-    let fp = match File::open(path)
+    let fp = File::open(path)
         .map_err(|e| format!("open failed: {e}"))
-        .and_then(|f| {
-            let mut reader = std::io::BufReader::new(f);
-            compute_audio_frame_fingerprint(&mut reader)
+        .and_then(|mut f| {
+            compute_audio_frame_fingerprint(&mut f)
                 .map_err(|e| format!("fingerprint failed: {e}"))
-        }) {
-        Ok(fp) => fp,
-        Err(e) => return json_error(&e),
-    };
+        })?;
     if fp.file_size == 0 {
-        return json_error("empty audio file");
+        return Err("empty audio file".to_string());
     }
 
     let ext_lower = path
@@ -836,6 +908,7 @@ fn probe_track_path_impl(path_str: &str) -> String {
     let read_opts = |read_props: bool| {
         ParseOptions::new()
             .read_properties(read_props)
+            .read_cover_art(false)
             .parsing_mode(ParsingMode::Relaxed)
     };
     let tagged = match Probe::open(path).and_then(|p| p.options(read_opts(true)).read()) {
@@ -1111,8 +1184,8 @@ fn probe_track_path_impl(path_str: &str) -> String {
     dedup_strings_ci(&mut dj_scene);
     dedup_strings_ci(&mut moods);
 
-    let padding_bytes = detect_flac_padding_bytes(path).unwrap_or(0);
-    let result = ProbeTrackResult {
+    let padding_bytes = fp.padding_bytes;
+    Ok(ProbeTrackResult {
         audio_frame_blake3_hex: fp.audio_frame_blake3_hex,
         header_blake3_hex: fp.header_blake3_hex,
         header_size: fp.header_size,
@@ -1149,14 +1222,60 @@ fn probe_track_path_impl(path_str: &str) -> String {
         tempo_bpm,
         tempo_bucket,
         moods,
-    };
+    })
+}
 
-    serde_json::to_string(&result).unwrap_or_else(|e| json_error(&e.to_string()))
+#[cfg(not(target_os = "android"))]
+fn probe_track_path_impl(path_str: &str) -> String {
+    match probe_track_result_for_path(path_str) {
+        Ok(result) => serde_json::to_string(&result).unwrap_or_else(|e| json_error(&e.to_string())),
+        Err(e) => json_error(&e),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn probe_tracks_batch_json_impl(paths_json: &str) -> String {
+    use rayon::prelude::*;
+
+    #[derive(Serialize)]
+    struct BatchProbeItem {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probe: Option<ProbeTrackResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    let paths: Vec<String> = match serde_json::from_str(paths_json) {
+        Ok(p) => p,
+        Err(e) => return json_error(&format!("invalid probe batch paths json: {e}")),
+    };
+    let results: Vec<BatchProbeItem> = paths
+        .into_par_iter()
+        .map(|path| match probe_track_result_for_path(&path) {
+            Ok(probe) => BatchProbeItem {
+                path,
+                probe: Some(probe),
+                error: None,
+            },
+            Err(err) => BatchProbeItem {
+                path,
+                probe: None,
+                error: Some(err),
+            },
+        })
+        .collect();
+    serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
 #[cfg(target_os = "android")]
 fn probe_track_path_impl(_path_str: &str) -> String {
     json_error("probe_track_path is not enabled in Android slim build")
+}
+
+#[cfg(target_os = "android")]
+fn probe_tracks_batch_json_impl(_paths_json: &str) -> String {
+    json_error("probe_tracks_batch is not enabled in Android slim build")
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1603,6 +1722,79 @@ pub extern "C" fn tonewise_default_auto_eq_catalog_json() -> *mut c_char {
     ffi_catch(default_auto_eq_catalog_json_impl)
 }
 
+/// # Safety
+/// `scenes_json` and `tracks_json` must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_evaluate_scenes_batch_json(
+    scenes_json: *const c_char,
+    tracks_json: *const c_char,
+) -> *mut c_char {
+    let (Some(scenes), Some(tracks)) =
+        (unsafe { read_c_str(scenes_json) }, unsafe { read_c_str(tracks_json) })
+    else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| evaluate_scenes_batch_json_impl(scenes, tracks))
+}
+
+/// # Safety
+/// `paths_json` must be a valid NUL-terminated UTF-8 JSON array of path strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_probe_tracks_batch_json(paths_json: *const c_char) -> *mut c_char {
+    let Some(paths) = (unsafe { read_c_str(paths_json) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| probe_tracks_batch_json_impl(paths))
+}
+
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_apply_lww_mutations_batch_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(req) = (unsafe { read_c_str(request_json) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| apply_lww_mutations_batch_json_impl(req))
+}
+
+/// Binary 150-byte waveform lookup avoiding JSON encode/decode overhead.
+/// Returns `1` if found (writes 150 bytes into `out_150`), `0` if not found, `-1` on error.
+///
+/// # Safety
+/// `archive_path_utf8` and `blake3_hex_utf8` must be valid NUL-terminated UTF-8 strings.
+/// `out_150` must be non-null and point to at least 150 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_lookup_waveform_bin(
+    archive_path_utf8: *const c_char,
+    blake3_hex_utf8: *const c_char,
+    out_150: *mut u8,
+) -> i32 {
+    if out_150.is_null() {
+        return -1;
+    }
+    let (Some(archive_path), Some(hex)) = (
+        unsafe { read_c_str(archive_path_utf8) },
+        unsafe { read_c_str(blake3_hex_utf8) },
+    ) else {
+        return -1;
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lookup_waveform_bytes_path_impl(archive_path, hex)
+    }));
+    match res {
+        Ok(Ok(Some(points))) => {
+            unsafe {
+                std::ptr::copy_nonoverlapping(points.as_ptr(), out_150, WAVEFORM_POINTS);
+            }
+            1
+        }
+        Ok(Ok(None)) => 0,
+        Ok(Err(_)) | Err(_) => -1,
+    }
+}
+
 // -----------------------------------------------------------------------------
 // JNI exports for Android (:musikr -> org.oxycblt.musikr.core.TonewiseCoreJNI)
 // -----------------------------------------------------------------------------
@@ -1901,6 +2093,101 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDefaul
 ) -> jstring {
     let out = jni_catch(default_auto_eq_catalog_json_impl);
     rust_to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeEvaluateScenesBatchJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    scenes_json: JString<'local>,
+    tracks_json: JString<'local>,
+) -> jstring {
+    let out = match jstring_to_rust(&mut env, &scenes_json) {
+        Ok(s) => match jstring_to_rust(&mut env, &tracks_json) {
+            Ok(t) => jni_catch(|| evaluate_scenes_batch_json_impl(&s, &t)),
+            Err(e) => json_error(&e),
+        },
+        Err(e) => json_error(&e),
+    };
+    rust_to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeApplyLwwMutationsBatchJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    let out = match jstring_to_rust(&mut env, &request_json) {
+        Ok(r) => jni_catch(|| apply_lww_mutations_batch_json_impl(&r)),
+        Err(e) => json_error(&e),
+    };
+    rust_to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeLookupWaveformBytes<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    archive_path: JString<'local>,
+    blake3_hex: JString<'local>,
+) -> jbyteArray {
+    let Ok(p) = jstring_to_rust(&mut env, &archive_path) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(h) = jstring_to_rust(&mut env, &blake3_hex) else {
+        return std::ptr::null_mut();
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lookup_waveform_bytes_path_impl(&p, &h)
+    }));
+    if let Ok(Ok(Some(points))) = res {
+        let signed: &[i8] = unsafe {
+            std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
+        };
+        if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32) {
+            if env.set_byte_array_region(&arr, 0, signed).is_ok() {
+                return arr.into_raw();
+            }
+        }
+        clear_pending_jni_exception(&mut env);
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeLookupWaveformFdBytes<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    fd: jint,
+    blake3_hex: JString<'local>,
+) -> jbyteArray {
+    let Ok(h) = jstring_to_rust(&mut env, &blake3_hex) else {
+        return std::ptr::null_mut();
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lookup_waveform_bytes_fd_impl(fd, &h)
+    }));
+    if let Ok(Ok(Some(points))) = res {
+        let signed: &[i8] = unsafe {
+            std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
+        };
+        if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32) {
+            if env.set_byte_array_region(&arr, 0, signed).is_ok() {
+                return arr.into_raw();
+            }
+        }
+        clear_pending_jni_exception(&mut env);
+    }
+    std::ptr::null_mut()
 }
 
 pub fn workspace_banner() -> String {
@@ -2767,6 +3054,86 @@ mod tests {
         assert_eq!(probe_val["title"], "Legacy ID3 Title");
         assert_eq!(probe_val["composers"], serde_json::json!(["Sergei Prokofiev"]));
         assert_eq!(probe_val["album"], "Prokofiev Classics");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_batch_and_binary_exports_roundtrip() {
+        // 1. Batch scene evaluation
+        let scenes = serde_json::json!([
+            {
+                "id": "s1",
+                "title": "Focus",
+                "updated_at_ms": 1,
+                "sort_arc": "flat",
+                "rule": { "predicate": { "field": "dj_scene", "op": "in", "values": ["focus"] } }
+            },
+            {
+                "id": "s2",
+                "title": "High",
+                "updated_at_ms": 2,
+                "sort_arc": "flat",
+                "rule": { "predicate": { "field": "dj_energy", "op": "eq", "values": ["high"] } }
+            }
+        ])
+        .to_string();
+        let tracks = serde_json::json!([
+            { "track_uid": "u1", "title": "A", "dj_scene": ["focus"], "dj_energy": "low" },
+            { "track_uid": "u2", "title": "B", "dj_scene": ["energy"], "dj_energy": "high" }
+        ])
+        .to_string();
+        let sc_c = CString::new(scenes).unwrap();
+        let tr_c = CString::new(tracks).unwrap();
+        let batch_ptr = unsafe { tonewise_evaluate_scenes_batch_json(sc_c.as_ptr(), tr_c.as_ptr()) };
+        let batch_str = unsafe { CStr::from_ptr(batch_ptr) }.to_str().unwrap().to_string();
+        unsafe { tonewise_free_string(batch_ptr) };
+        let batch_val: serde_json::Value = serde_json::from_str(&batch_str).unwrap();
+        assert_eq!(batch_val[0]["track_uids"], serde_json::json!(["u1"]));
+        assert_eq!(batch_val[1]["track_uids"], serde_json::json!(["u2"]));
+
+        // 2. Batch LWW mutations
+        let lww_req = serde_json::json!({
+            "states": [
+                { "track_uid": "u1", "rating": 1, "rating_ts": 10, "rating_device": "pc" },
+                { "track_uid": "u2", "rating": 5, "rating_ts": 100, "rating_device": "pc" }
+            ],
+            "mutations": [
+                { "track_uid": "u1", "field": "rating", "value": 4, "lww_ts_ms": 50, "device_id": "phone" },
+                { "track_uid": "u2", "field": "rating", "value": 2, "lww_ts_ms": 50, "device_id": "phone" }
+            ]
+        })
+        .to_string();
+        let lww_c = CString::new(lww_req).unwrap();
+        let lww_ptr = unsafe { tonewise_apply_lww_mutations_batch_json(lww_c.as_ptr()) };
+        let lww_str = unsafe { CStr::from_ptr(lww_ptr) }.to_str().unwrap().to_string();
+        unsafe { tonewise_free_string(lww_ptr) };
+        let lww_val: serde_json::Value = serde_json::from_str(&lww_str).unwrap();
+        assert_eq!(lww_val["applied"], 1);
+        assert_eq!(lww_val["states"][0]["rating"], 4);
+        assert_eq!(lww_val["states"][1]["rating"], 5);
+
+        // 3. Binary waveform lookup
+        let dir = std::env::temp_dir().join(format!("tw_ffi_wfbin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wf_path = dir.join("waveforms.bin");
+        let mut h1 = [0u8; 32];
+        h1[0] = 0x5A;
+        let mut p1 = [0u8; 150];
+        p1[0] = 77;
+        p1[149] = 222;
+        std::fs::write(&wf_path, tonewise_sync::WaveformArchive::encode(&[(h1, p1)])).unwrap();
+
+        let wf_c = CString::new(wf_path.to_string_lossy().as_ref()).unwrap();
+        let hex_ok = CString::new("5a".to_string() + &"00".repeat(31)).unwrap();
+        let hex_miss = CString::new("ff".repeat(32)).unwrap();
+        let mut out_buf = [0u8; 150];
+        let hit = unsafe { tonewise_lookup_waveform_bin(wf_c.as_ptr(), hex_ok.as_ptr(), out_buf.as_mut_ptr()) };
+        assert_eq!(hit, 1);
+        assert_eq!(out_buf, p1);
+        let miss = unsafe { tonewise_lookup_waveform_bin(wf_c.as_ptr(), hex_miss.as_ptr(), out_buf.as_mut_ptr()) };
+        assert_eq!(miss, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

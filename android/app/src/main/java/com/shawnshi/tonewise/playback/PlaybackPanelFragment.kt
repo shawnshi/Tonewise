@@ -565,6 +565,12 @@ class PlaybackPanelFragment :
             getString(if (vinylMode) R.string.desc_toggle_cover_mode else R.string.desc_toggle_vinyl_mode)
         b.playbackStageToggle.iconTint =
             ColorStateList.valueOf(if (vinylMode) activeInk else inactiveColor)
+        b.playbackStageToggle.contentDescription =
+            if (vinylMode) {
+                "黑胶唱盘 · ${getString(vinylStyleLabelRes(uiSettings.playbackVinylStyle))}"
+            } else {
+                "专辑封面视图"
+            }
         b.playbackStageToggle.alpha = if (vinylMode) 1.0f else 0.85f
     }
 
@@ -573,6 +579,9 @@ class PlaybackPanelFragment :
         val style = uiSettings.playbackVinylStyle
         b.playbackVinylView.setVinylStyle(style)
         b.playbackVinylView.setCoverSeedColor(latestCoverSeedArgb)
+        if (uiSettings.playbackVinylMode) {
+            b.playbackStageToggle.contentDescription = "黑胶唱盘 · ${getString(vinylStyleLabelRes(style))}"
+        }
         if (style == VinylStyle.COVER_PEARL && latestCoverSeedArgb == null) {
             playbackModel.song.value?.let(::updateDynamicCoverAccent)
         }
@@ -652,7 +661,7 @@ class PlaybackPanelFragment :
         val dark = requireContext().isNight
         accentSampleJob =
             viewLifecycleOwner.lifecycleScope.launch {
-                val pixels =
+                val sampleResult =
                     withContext(Dispatchers.IO) {
                         val req =
                             ImageRequest.Builder(appContext)
@@ -665,14 +674,16 @@ class PlaybackPanelFragment :
                         val w = bmp.width
                         val h = bmp.height
                         if (w <= 0 || h <= 0) return@withContext null
-                        IntArray(w * h).also { arr ->
-                            bmp.getPixels(arr, 0, w, 0, 0, w, h)
-                        }
+                        val arr = IntArray(w * h)
+                        bmp.getPixels(arr, 0, w, 0, 0, w, h)
+                        val seedArgb = ZuneColorMath.selectVibrantSeed(arr)
+                        arr to seedArgb
                     }
                 if (!isAdded) return@launch
-                if (pixels != null) {
-                    latestCoverSeedArgb = ZuneColorMath.selectVibrantSeed(pixels)
-                    binding?.playbackVinylView?.setCoverSeedColor(latestCoverSeedArgb)
+                if (sampleResult != null) {
+                    val (pixels, seedArgb) = sampleResult
+                    latestCoverSeedArgb = seedArgb
+                    binding?.playbackVinylView?.setCoverSeedColor(seedArgb)
                     applyBackdropStyle()
                     if (uiSettings.enableDynamicCoverAccent) {
                         dynamicAccentController.updateFromPixels(pixels, dark)

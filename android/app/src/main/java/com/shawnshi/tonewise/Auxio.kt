@@ -68,24 +68,34 @@ class Auxio : Application() {
         playbackSettings.migrate()
         uiSettings.migrate()
         homeSettings.migrate()
-        // Adding static shortcuts in a dynamic manner is better than declaring them
-        // manually, as it will properly handle the difference between debug and release
-        // Auxio instances.
-        // TODO: Switch to static shortcuts
-        ShortcutManagerCompat.addDynamicShortcuts(
-            this,
-            listOf(
-                ShortcutInfoCompat.Builder(this, SHORTCUT_SHUFFLE_ID)
-                    .setShortLabel(getString(R.string.lbl_shuffle_shortcut_short))
-                    .setLongLabel(getString(R.string.lbl_shuffle_shortcut_long))
-                    .setIcon(IconCompat.createWithResource(this, R.drawable.ic_shortcut_shuffle_24))
-                    .setIntent(
-                        Intent(this, MainActivity::class.java)
-                            .setAction(INTENT_KEY_SHORTCUT_SHUFFLE)
+        // Adding static shortcuts off the main startup path avoids synchronous binder IPC on boot.
+        val appContext = this
+        Thread(
+            {
+                runCatching {
+                    ShortcutManagerCompat.addDynamicShortcuts(
+                        appContext,
+                        listOf(
+                            ShortcutInfoCompat.Builder(appContext, SHORTCUT_SHUFFLE_ID)
+                                .setShortLabel(appContext.getString(R.string.lbl_shuffle_shortcut_short))
+                                .setLongLabel(appContext.getString(R.string.lbl_shuffle_shortcut_long))
+                                .setIcon(
+                                    IconCompat.createWithResource(
+                                        appContext,
+                                        R.drawable.ic_shortcut_shuffle_24,
+                                    )
+                                )
+                                .setIntent(
+                                    Intent(appContext, MainActivity::class.java)
+                                        .setAction(INTENT_KEY_SHORTCUT_SHUFFLE)
+                                )
+                                .build()
+                        ),
                     )
-                    .build()
-            ),
-        )
+                }
+            },
+            "tonewise-shortcuts-init",
+        ).start()
     }
 
     companion object {

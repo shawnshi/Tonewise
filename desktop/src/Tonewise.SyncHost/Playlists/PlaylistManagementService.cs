@@ -22,7 +22,10 @@ public sealed record ImportedTrackSeed(
     string Artist,
     string? Album = null,
     string? FilePath = null,
-    int DurationMs = 0
+    int DurationMs = 0,
+    string? SeedArtist = null,
+    string? SeedTitle = null,
+    string? SeedAlbum = null
 );
 
 public sealed record ParsedExternalPlaylist(
@@ -38,7 +41,10 @@ public sealed record PlaylistEntry(
     string? Album,
     int DurationMs,
     bool IsLocalMatched,
-    string? MatchedTrackUid = null
+    string? MatchedTrackUid = null,
+    string? SeedArtist = null,
+    string? SeedTitle = null,
+    string? SeedAlbum = null
 )
 {
     public string DisplayLabel =>
@@ -458,9 +464,8 @@ public static partial class PlaylistImporter
                         ?? GetOptionalStringProperty(item, "name"));
                     if (string.IsNullOrWhiteSpace(trackTitle)) continue;
 
-                    string artist = NormalizeSpotifyText(GetOptionalStringProperty(item, "subtitle"));
-                    if (string.IsNullOrWhiteSpace(artist)
-                        && item.TryGetProperty("artists", out JsonElement artistsProp)
+                    string artist = "";
+                    if (item.TryGetProperty("artists", out JsonElement artistsProp)
                         && artistsProp.ValueKind == JsonValueKind.Array)
                     {
                         var artistNames = new List<string>();
@@ -472,7 +477,14 @@ public static partial class PlaylistImporter
                                 artistNames.Add(an);
                             }
                         }
-                        artist = string.Join(", ", artistNames);
+                        if (artistNames.Count > 0)
+                        {
+                            artist = string.Join(", ", artistNames);
+                        }
+                    }
+                    if (string.IsNullOrWhiteSpace(artist))
+                    {
+                        artist = NormalizeSpotifyText(GetOptionalStringProperty(item, "subtitle"));
                     }
 
                     int durationMs = 0;
@@ -538,13 +550,22 @@ public static partial class PlaylistImporter
         int maxTracks = 5000)
     {
         string title = string.IsNullOrWhiteSpace(fallbackTitle) ? "Imported Playlist" : fallbackTitle.Trim();
+        string normalized = content.TrimStart('\uFEFF');
+
+        if (TryParseCsvPlaylist(normalized, title, maxTracks, out var csvPlaylist))
+        {
+            return csvPlaylist;
+        }
+
         var seeds = new List<ImportedTrackSeed>();
 
         string? pendingArtist = null;
         string? pendingTitle = null;
         int pendingDurationMs = 0;
+        string? pendingSeedArtist = null;
+        string? pendingSeedTitle = null;
+        string? pendingSeedAlbum = null;
 
-        string normalized = content.TrimStart('\uFEFF');
         using var reader = new StringReader(normalized);
         string? rawLine;
         while ((rawLine = reader.ReadLine()) is not null)
@@ -596,6 +617,16 @@ public static partial class PlaylistImporter
                 continue;
             }
 
+            if (line.StartsWith("#EXTTW-SEED:", StringComparison.OrdinalIgnoreCase))
+            {
+                string payload = line["#EXTTW-SEED:".Length..];
+                string[] parts = payload.Split('\t');
+                pendingSeedArtist = parts.Length > 0 && !string.IsNullOrWhiteSpace(parts[0]) ? parts[0].Trim() : null;
+                pendingSeedTitle = parts.Length > 1 && !string.IsNullOrWhiteSpace(parts[1]) ? parts[1].Trim() : null;
+                pendingSeedAlbum = parts.Length > 2 && !string.IsNullOrWhiteSpace(parts[2]) ? parts[2].Trim() : null;
+                continue;
+            }
+
             if (line.StartsWith("#EXTTW-UNMATCHED:", StringComparison.OrdinalIgnoreCase))
             {
                 string payload = line["#EXTTW-UNMATCHED:".Length..];
@@ -610,6 +641,9 @@ public static partial class PlaylistImporter
                 pendingArtist = null;
                 pendingTitle = null;
                 pendingDurationMs = 0;
+                pendingSeedArtist = null;
+                pendingSeedTitle = null;
+                pendingSeedAlbum = null;
                 continue;
             }
 
@@ -624,11 +658,17 @@ public static partial class PlaylistImporter
                     Artist: pendingArtist ?? "",
                     Album: null,
                     FilePath: line,
-                    DurationMs: pendingDurationMs
+                    DurationMs: pendingDurationMs,
+                    SeedArtist: pendingSeedArtist,
+                    SeedTitle: pendingSeedTitle,
+                    SeedAlbum: pendingSeedAlbum
                 ));
                 pendingArtist = null;
                 pendingTitle = null;
                 pendingDurationMs = 0;
+                pendingSeedArtist = null;
+                pendingSeedTitle = null;
+                pendingSeedAlbum = null;
                 continue;
             }
 
@@ -650,6 +690,9 @@ public static partial class PlaylistImporter
                     pendingArtist = null;
                     pendingTitle = null;
                     pendingDurationMs = 0;
+                    pendingSeedArtist = null;
+                    pendingSeedTitle = null;
+                    pendingSeedAlbum = null;
                     continue;
                 }
             }
@@ -669,9 +712,210 @@ public static partial class PlaylistImporter
             pendingArtist = null;
             pendingTitle = null;
             pendingDurationMs = 0;
+            pendingSeedArtist = null;
+            pendingSeedTitle = null;
+            pendingSeedAlbum = null;
         }
 
         return new ParsedExternalPlaylist(title, PlaylistSourceKind.TextFile, seeds);
+    }
+
+    private static bool TryParseCsvPlaylist(
+        string content,
+        string title,
+        int maxTracks,
+        out ParsedExternalPlaylist playlist)
+    {
+        playlist = default!;
+        if (string.IsNullOrWhiteSpace(content)) return false;
+
+        int firstLineEnd = content.IndexOfAny(['\r', '\n']);
+        string firstLine = (firstLineEnd >= 0 ? content[..firstLineEnd] : content).Trim();
+        if (string.IsNullOrEmpty(firstLine) || firstLine.StartsWith('#') || !firstLine.Contains(','))
+        {
+            return false;
+        }
+
+        var rows = ParseRfc4180CsvRows(content, maxTracks > 0 ? maxTracks + 1 : 0);
+        if (rows.Count < 2) return false;
+
+        var header = rows[0];
+        int titleCol = -1;
+        int artistCol = -1;
+        int albumCol = -1;
+        int durationCol = -1;
+        bool durationHeaderIsMs = false;
+
+        for (int i = 0; i < header.Count; i++)
+        {
+            string col = header[i].Trim().TrimStart('\uFEFF').ToLowerInvariant();
+            if (titleCol < 0 && col is "track name" or "track title" or "title" or "song" or "song name" or "name")
+            {
+                titleCol = i;
+            }
+            else if (artistCol < 0 && col is "artist name(s)" or "artist name" or "artists" or "artist" or "performer")
+            {
+                artistCol = i;
+            }
+            else if (albumCol < 0 && col is "album name" or "album")
+            {
+                albumCol = i;
+            }
+            else if (durationCol < 0 && col is "track duration (ms)" or "duration (ms)" or "duration_ms" or "durationms" or "duration")
+            {
+                durationCol = i;
+                durationHeaderIsMs = col.Contains("ms", StringComparison.Ordinal);
+            }
+        }
+
+        if (titleCol < 0 || artistCol < 0) return false;
+
+        var seeds = new List<ImportedTrackSeed>(rows.Count - 1);
+        for (int r = 1; r < rows.Count; r++)
+        {
+            if (maxTracks > 0 && seeds.Count >= maxTracks) break;
+            var row = rows[r];
+            if (titleCol >= row.Count) continue;
+
+            string trackTitle = row[titleCol].Trim();
+            if (string.IsNullOrWhiteSpace(trackTitle)) continue;
+
+            string rawArtist = artistCol < row.Count ? row[artistCol].Trim() : "";
+            string artist = NormalizeCsvArtistList(rawArtist);
+            string? album = albumCol >= 0 && albumCol < row.Count && !string.IsNullOrWhiteSpace(row[albumCol])
+                ? row[albumCol].Trim()
+                : null;
+            int durationMs = durationCol >= 0 && durationCol < row.Count
+                ? ParseCsvDurationMs(row[durationCol], durationHeaderIsMs)
+                : 0;
+
+            seeds.Add(new ImportedTrackSeed(trackTitle, artist, album, DurationMs: durationMs));
+        }
+
+        if (seeds.Count == 0) return false;
+
+        playlist = new ParsedExternalPlaylist(title, PlaylistSourceKind.TextFile, seeds);
+        return true;
+    }
+
+    private static string NormalizeCsvArtistList(string rawArtist)
+    {
+        if (string.IsNullOrWhiteSpace(rawArtist)) return "";
+        if (!rawArtist.Contains(';')) return rawArtist.Trim();
+
+        string[] parts = rawArtist.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length > 0 ? string.Join(", ", parts) : rawArtist.Trim();
+    }
+
+    private static int ParseCsvDurationMs(string rawDuration, bool headerIsMs)
+    {
+        if (string.IsNullOrWhiteSpace(rawDuration)) return 0;
+        string s = rawDuration.Trim();
+
+        if (long.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long num)
+            && num > 0)
+        {
+            long ms = (headerIsMs || num >= 10_000) ? num : num * 1000L;
+            return (int)Math.Min(ms, int.MaxValue);
+        }
+
+        if (s.Contains(':'))
+        {
+            string[] segs = s.Split(':');
+            if (segs.Length == 2
+                && int.TryParse(segs[0], out int mins)
+                && double.TryParse(segs[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double secs)
+                && mins >= 0 && secs >= 0)
+            {
+                long ms = (long)Math.Round((mins * 60.0 + secs) * 1000.0);
+                return ms > 0 ? (int)Math.Min(ms, int.MaxValue) : 0;
+            }
+            if (segs.Length == 3
+                && int.TryParse(segs[0], out int hrs)
+                && int.TryParse(segs[1], out int m2)
+                && double.TryParse(segs[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double s2)
+                && hrs >= 0 && m2 >= 0 && s2 >= 0)
+            {
+                long ms = (long)Math.Round((hrs * 3600.0 + m2 * 60.0 + s2) * 1000.0);
+                return ms > 0 ? (int)Math.Min(ms, int.MaxValue) : 0;
+            }
+        }
+
+        return 0;
+    }
+
+    private static List<List<string>> ParseRfc4180CsvRows(string text, int maxRows)
+    {
+        var rows = new List<List<string>>();
+        var currentRow = new List<string>();
+        var field = new StringBuilder();
+        bool inQuotes = false;
+
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (inQuotes)
+            {
+                if (c == '"')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '"')
+                    {
+                        field.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = false;
+                    }
+                }
+                else
+                {
+                    field.Append(c);
+                }
+            }
+            else
+            {
+                if (c == '"' && field.Length == 0)
+                {
+                    inQuotes = true;
+                }
+                else if (c == ',')
+                {
+                    currentRow.Add(field.ToString());
+                    field.Clear();
+                }
+                else if (c is '\r' or '\n')
+                {
+                    if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                    {
+                        i++;
+                    }
+                    currentRow.Add(field.ToString());
+                    field.Clear();
+                    if (currentRow.Any(static f => !string.IsNullOrWhiteSpace(f)))
+                    {
+                        rows.Add(currentRow);
+                        if (maxRows > 0 && rows.Count >= maxRows) return rows;
+                    }
+                    currentRow = [];
+                }
+                else
+                {
+                    field.Append(c);
+                }
+            }
+        }
+
+        if (field.Length > 0 || currentRow.Count > 0)
+        {
+            currentRow.Add(field.ToString());
+            if (currentRow.Any(static f => !string.IsNullOrWhiteSpace(f)))
+            {
+                rows.Add(currentRow);
+            }
+        }
+
+        return rows;
     }
 
     private static void WalkAppleJsonElement(JsonElement el, List<ImportedTrackSeed> seeds, int maxTracks)
@@ -698,7 +942,7 @@ public static partial class PlaylistImporter
 
                 if (string.IsNullOrWhiteSpace(artist) && isTrackLockup)
                 {
-                    artist = ExtractFirstLinkTitle(el, "subtitleLinks");
+                    artist = ExtractAllLinkTitles(el, "subtitleLinks");
                 }
 
                 if (!string.IsNullOrWhiteSpace(artist))
@@ -731,6 +975,27 @@ public static partial class PlaylistImporter
                 if (maxTracks > 0 && seeds.Count >= maxTracks) return;
             }
         }
+    }
+
+    private static string? ExtractAllLinkTitles(JsonElement obj, string propName)
+    {
+        if (!obj.TryGetProperty(propName, out var arr) || arr.ValueKind != JsonValueKind.Array)
+            return null;
+        var titles = new List<string>();
+        foreach (var item in arr.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object
+                && item.TryGetProperty("title", out var tp)
+                && tp.ValueKind == JsonValueKind.String)
+            {
+                string? val = tp.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(val) && !titles.Contains(val, StringComparer.OrdinalIgnoreCase))
+                {
+                    titles.Add(val);
+                }
+            }
+        }
+        return titles.Count > 0 ? string.Join(", ", titles) : null;
     }
 
     private static string? ExtractFirstLinkTitle(JsonElement obj, string propName)
@@ -978,6 +1243,7 @@ public static partial class PlaylistTrackMatcher
         internal Dictionary<string, List<(IndexedTrack Track, int TitleTier)>> ByCompactTitle { get; }
         internal Dictionary<string, List<IndexedTrack>> ByArtistToken { get; }
         internal Dictionary<string, List<IndexedTrack>> ByArtistWord { get; }
+        internal Dictionary<string, List<IndexedTrack>> ByClassicalKey { get; }
         internal IReadOnlyList<FuzzyArtistKeyEntry> LongLatinArtistTokenEntries { get; }
         internal IReadOnlyList<FuzzyArtistKeyEntry> LongLatinArtistWordEntries { get; }
         internal ConcurrentDictionary<string, IReadOnlyList<IndexedTrack>> FuzzyTokenQueryCache { get; } = new(StringComparer.Ordinal);
@@ -992,6 +1258,7 @@ public static partial class PlaylistTrackMatcher
             Dictionary<string, List<(IndexedTrack Track, int TitleTier)>> byCompactTitle,
             Dictionary<string, List<IndexedTrack>> byArtistToken,
             Dictionary<string, List<IndexedTrack>> byArtistWord,
+            Dictionary<string, List<IndexedTrack>> byClassicalKey,
             IReadOnlyList<FuzzyArtistKeyEntry> longLatinArtistTokenEntries,
             IReadOnlyList<FuzzyArtistKeyEntry> longLatinArtistWordEntries)
         {
@@ -1003,6 +1270,7 @@ public static partial class PlaylistTrackMatcher
             ByCompactTitle = byCompactTitle;
             ByArtistToken = byArtistToken;
             ByArtistWord = byArtistWord;
+            ByClassicalKey = byClassicalKey;
             LongLatinArtistTokenEntries = longLatinArtistTokenEntries;
             LongLatinArtistWordEntries = longLatinArtistWordEntries;
         }
@@ -1018,6 +1286,7 @@ public static partial class PlaylistTrackMatcher
         var byCompactTitle = new Dictionary<string, List<(IndexedTrack Track, int TitleTier)>>(StringComparer.Ordinal);
         var byArtistToken = new Dictionary<string, List<IndexedTrack>>(StringComparer.Ordinal);
         var byArtistWord = new Dictionary<string, List<IndexedTrack>>(StringComparer.Ordinal);
+        var byClassicalKey = new Dictionary<string, List<IndexedTrack>>(StringComparer.Ordinal);
 
         static void AddToTieredTitleIndex(
             Dictionary<string, List<(IndexedTrack Track, int TitleTier)>> indexMap,
@@ -1116,6 +1385,14 @@ public static partial class PlaylistTrackMatcher
             {
                 AddToArtistIndex(byArtistWord, word, indexed);
             }
+
+            if (indexed.ClassicalSig is not null)
+            {
+                foreach (string cKey in indexed.ClassicalSig.IndexKeys)
+                {
+                    AddToArtistIndex(byClassicalKey, cKey, indexed);
+                }
+            }
         }
 
         static List<FuzzyArtistKeyEntry> BuildLongLatinEntries(Dictionary<string, List<IndexedTrack>> map)
@@ -1140,6 +1417,7 @@ public static partial class PlaylistTrackMatcher
             byCompactTitle,
             byArtistToken,
             byArtistWord,
+            byClassicalKey,
             BuildLongLatinEntries(byArtistToken),
             BuildLongLatinEntries(byArtistWord));
     }
@@ -1330,6 +1608,17 @@ public static partial class PlaylistTrackMatcher
         foreach (var seed in seeds)
         {
             LocalLibraryTrackRef? matched = ResolveSingleSeedByPath(seed.FilePath, index, normRoot);
+            bool matchedByPath = matched is not null;
+
+            if (matched is null && !string.IsNullOrWhiteSpace(seed.SeedTitle))
+            {
+                var origSeed = new ImportedTrackSeed(
+                    Title: seed.SeedTitle!,
+                    Artist: seed.SeedArtist ?? seed.Artist,
+                    Album: seed.SeedAlbum ?? seed.Album,
+                    DurationMs: seed.DurationMs);
+                matched = ResolveSingleSeedByMetadata(origSeed, index);
+            }
 
             if (matched is null && !string.IsNullOrWhiteSpace(seed.Title))
             {
@@ -1338,6 +1627,32 @@ public static partial class PlaylistTrackMatcher
 
             if (matched is not null)
             {
+                string? seedArtist = null;
+                string? seedTitle = null;
+                string? seedAlbum = null;
+
+                if (matchedByPath)
+                {
+                    seedArtist = seed.SeedArtist;
+                    seedTitle = seed.SeedTitle;
+                    seedAlbum = seed.SeedAlbum;
+                }
+                else
+                {
+                    string origArtist = !string.IsNullOrWhiteSpace(seed.SeedTitle) ? (seed.SeedArtist ?? "") : seed.Artist;
+                    string origTitle = !string.IsNullOrWhiteSpace(seed.SeedTitle) ? seed.SeedTitle! : seed.Title;
+                    string? origAlbum = !string.IsNullOrWhiteSpace(seed.SeedTitle) ? seed.SeedAlbum : seed.Album;
+
+                    if (!string.IsNullOrWhiteSpace(origTitle)
+                        && (!string.Equals(origTitle, matched.Title, StringComparison.Ordinal)
+                            || !string.Equals(origArtist, matched.ArtistsDisplay, StringComparison.Ordinal)))
+                    {
+                        seedArtist = origArtist;
+                        seedTitle = origTitle;
+                        seedAlbum = origAlbum;
+                    }
+                }
+
                 entries.Add(new PlaylistEntry(
                     RelPath: matched.RelPath,
                     Title: matched.Title,
@@ -1345,16 +1660,19 @@ public static partial class PlaylistTrackMatcher
                     Album: matched.Album,
                     DurationMs: matched.DurationMs,
                     IsLocalMatched: true,
-                    MatchedTrackUid: matched.TrackUid
+                    MatchedTrackUid: matched.TrackUid,
+                    SeedArtist: seedArtist,
+                    SeedTitle: seedTitle,
+                    SeedAlbum: seedAlbum
                 ));
             }
             else
             {
                 entries.Add(new PlaylistEntry(
                     RelPath: null,
-                    Title: seed.Title,
-                    Artist: seed.Artist,
-                    Album: seed.Album,
+                    Title: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? seed.SeedTitle! : seed.Title,
+                    Artist: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? (seed.SeedArtist ?? "") : seed.Artist,
+                    Album: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? (seed.SeedAlbum ?? seed.Album) : seed.Album,
                     DurationMs: 0,
                     IsLocalMatched: false,
                     MatchedTrackUid: null
@@ -1439,7 +1757,8 @@ public static partial class PlaylistTrackMatcher
         StructuralMarkers seedMarkers = ExtractStructuralMarkers(seedTitleFull);
 
         HashSet<string> seedArtistTokens = ExtractArtistTokens(seed.Artist);
-        bool artistMissingOrPlaceholder = IsPlaceholderOnlyArtist(seedArtistTokens);
+        IReadOnlyList<string> truncatedPrefixes = ExtractTruncatedArtistPrefixes(seed.Artist);
+        bool artistMissingOrPlaceholder = IsPlaceholderOnlyArtist(seedArtistTokens) && truncatedPrefixes.Count == 0;
         string seedArtistFlat = artistMissingOrPlaceholder ? "" : NormalizeTokenText(seed.Artist);
         string seedAlbumNorm = NormalizeAlbum(seed.Album);
         int seedDurationMs = seed.DurationMs;
@@ -1460,76 +1779,106 @@ public static partial class PlaylistTrackMatcher
                     .Where(c => !c.IsSoftFallback)
                     .Select(c => (c.Track, c.TitleScore))
                     .ToList();
-                return strictUncredited.Count > 0
-                    ? SelectUncreditedStage2ACandidate(
+                if (strictUncredited.Count > 0)
+                {
+                    var uncreditedHit = SelectUncreditedStage2ACandidate(
                         strictUncredited,
                         seedIsLive,
                         seedAlbumNorm,
-                        seedDurationMs)
-                    : null;
-            }
-
-            IndexedTrack? bestTrack = null;
-            CandidateRank bestRank = default;
-            bool hasBest = false;
-
-            foreach (var (cand, titleScore, isSoftFallback) in stage2ACandidates)
-            {
-                if (exactOnly && isSoftFallback) continue;
-                int artistScore = ScoreArtistMatch(seedArtistTokens, seedArtistFlat, cand);
-                if (exactOnly ? artistScore < 3 : artistScore <= 0) continue;
-
-                var rank = ComputeCandidateRank(
-                    titleScore,
-                    artistScore,
-                    seedIsLive,
-                    seedAlbumNorm,
-                    seedDurationMs,
-                    cand);
-
-                if (!hasBest || rank.CompareTo(bestRank) > 0)
-                {
-                    hasBest = true;
-                    bestRank = rank;
-                    bestTrack = cand;
+                        seedDurationMs);
+                    if (uncreditedHit is not null) return uncreditedHit;
                 }
             }
-
-            if (bestTrack is not null)
+            else
             {
-                return bestTrack.Track;
-            }
+                IndexedTrack? bestTrack = null;
+                CandidateRank bestRank = default;
+                bool hasBest = false;
 
-            if (!exactOnly && stage2ACandidates.Count == 1 && !stage2ACandidates[0].IsSoftFallback)
-            {
-                var solo = stage2ACandidates[0].Track.Track;
-                if (string.IsNullOrWhiteSpace(solo.ArtistsDisplay)
-                    && string.IsNullOrWhiteSpace(solo.ComposersDisplay)
-                    && string.IsNullOrWhiteSpace(solo.ConductorsDisplay))
+                foreach (var (cand, titleScore, isSoftFallback) in stage2ACandidates)
                 {
-                    return solo;
+                    if (exactOnly && isSoftFallback) continue;
+                    int artistScore = ScoreArtistMatch(seedArtistTokens, seedArtistFlat, cand, truncatedPrefixes);
+                    if (exactOnly ? artistScore < 3 : artistScore <= 0) continue;
+
+                    var rank = ComputeCandidateRank(
+                        titleScore,
+                        artistScore,
+                        seedIsLive,
+                        seedAlbumNorm,
+                        seedDurationMs,
+                        cand);
+
+                    if (!hasBest || rank.CompareTo(bestRank) > 0)
+                    {
+                        hasBest = true;
+                        bestRank = rank;
+                        bestTrack = cand;
+                    }
+                }
+
+                if (bestTrack is not null)
+                {
+                    return bestTrack.Track;
+                }
+
+                if (!exactOnly && stage2ACandidates.Count == 1 && !stage2ACandidates[0].IsSoftFallback)
+                {
+                    var solo = stage2ACandidates[0].Track.Track;
+                    if (string.IsNullOrWhiteSpace(solo.ArtistsDisplay)
+                        && string.IsNullOrWhiteSpace(solo.ComposersDisplay)
+                        && string.IsNullOrWhiteSpace(solo.ConductorsDisplay))
+                    {
+                        return solo;
+                    }
                 }
             }
         }
 
         // Stage 2B: Artist-anchored controlled fuzzy title recall
-        if (exactOnly || artistMissingOrPlaceholder || string.IsNullOrEmpty(seedTitleFull))
+        if (!exactOnly && !artistMissingOrPlaceholder && !string.IsNullOrEmpty(seedTitleFull))
         {
-            return null;
+            IReadOnlyList<string> effectiveVariants = seedVariants.Count > 0 ? seedVariants : [seedTitleFull];
+            var fuzzyHit = ResolveFuzzyArtistAnchored(
+                effectiveVariants,
+                seedMarkers,
+                seedHardQualifiers,
+                seedSoftQualifiers,
+                seedIsLive,
+                seedArtistTokens,
+                seedArtistFlat,
+                truncatedPrefixes,
+                seedAlbumNorm,
+                seedDurationMs,
+                index);
+            if (fuzzyHit is not null)
+            {
+                return fuzzyHit;
+            }
         }
 
-        IReadOnlyList<string> effectiveVariants = seedVariants.Count > 0 ? seedVariants : [seedTitleFull];
-        return ResolveFuzzyArtistAnchored(
-            effectiveVariants,
-            seedMarkers,
-            seedHardQualifiers,
-            seedSoftQualifiers,
-            seedIsLive,
-            seedArtistTokens,
-            seedArtistFlat,
-            seedAlbumNorm,
-            seedDurationMs,
-            index);
+        // Stage 2C: Controlled classical work + movement cross-performer fallback
+        if (!exactOnly && index.ByClassicalKey.Count > 0 && !string.IsNullOrEmpty(seedTitleFull))
+        {
+            var seedSig = ExtractClassicalSignature(seed.Title, rawArtist: seed.Artist);
+            if (!seedSig.IsRecomposedOrAfter && seedSig.IndexKeys.Count > 0)
+            {
+                return ResolveClassicalWorkFallback(
+                    seed,
+                    seedSig,
+                    seedHardQualifiers,
+                    seedSoftQualifiers,
+                    seedIsLive,
+                    seedArtistTokens,
+                    seedArtistFlat,
+                    truncatedPrefixes,
+                    seedAlbumNorm,
+                    seedDurationMs,
+                    index.ByClassicalKey);
+            }
+        }
+
+        return null;
     }
 
     private static List<(IndexedTrack Track, int TitleScore, bool IsSoftFallback)> CollectStage2ACandidates(
@@ -1672,6 +2021,7 @@ public static partial class PlaylistTrackMatcher
         bool seedIsLive,
         HashSet<string> seedArtistTokens,
         string seedArtistFlat,
+        IReadOnlyList<string> truncatedPrefixes,
         string seedAlbumNorm,
         int seedDurationMs,
         LibraryIndex index)
@@ -1710,6 +2060,22 @@ public static partial class PlaylistTrackMatcher
             }
         }
 
+        if (truncatedPrefixes.Count > 0 && exactPool.Count < maxFuzzyPool)
+        {
+            foreach (var kv in index.ByArtistToken)
+            {
+                if (exactPool.Count >= maxFuzzyPool) break;
+                foreach (string tp in truncatedPrefixes)
+                {
+                    if (MatchesTruncatedPrefix(tp, kv.Key))
+                    {
+                        AddListToPool(exactPool, kv.Value);
+                        break;
+                    }
+                }
+            }
+        }
+
         IndexedTrack? EvaluatePool(List<IndexedTrack> pool)
         {
             IndexedTrack? winner = null;
@@ -1720,7 +2086,7 @@ public static partial class PlaylistTrackMatcher
                 if (cand.HardQualifiers != seedHardQualifiers) continue;
                 if (!AreSoftQualifiersCompatible(seedSoftQualifiers, cand, out bool isSoftFallback)) continue;
 
-                int artistScore = ScoreArtistMatch(seedArtistTokens, seedArtistFlat, cand);
+                int artistScore = ScoreArtistMatch(seedArtistTokens, seedArtistFlat, cand, truncatedPrefixes);
                 if (artistScore <= 0) continue;
 
                 double fuzzySim = ComputeFuzzyTitleSimilarity(seedVariants, seedMarkers, cand);
@@ -2513,6 +2879,13 @@ public static class PlaylistStore
                     sb.Append(SanitizeInline(entry.Artist)).Append(" - ");
                 }
                 sb.Append(SanitizeInline(entry.Title)).Append('\n');
+                if (!string.IsNullOrWhiteSpace(entry.SeedTitle))
+                {
+                    sb.Append("#EXTTW-SEED:")
+                      .Append(SanitizeTab(entry.SeedArtist ?? "")).Append('\t')
+                      .Append(SanitizeTab(entry.SeedTitle)).Append('\t')
+                      .Append(SanitizeTab(entry.SeedAlbum ?? "")).Append('\n');
+                }
                 sb.Append(entry.RelPath.Replace('\\', '/').TrimStart('/')).Append('\n');
             }
             else

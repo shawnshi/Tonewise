@@ -767,10 +767,15 @@ pub fn resolve_auto_eq(
     }
 }
 
-fn biquad_magnitude_at_hz(filter: &BiquadFilter, freq_hz: f64, sample_rate_hz: f64) -> f64 {
-    if !matches!(filter.kind, FilterKind::LowPass | FilterKind::HighPass) && filter.gain_db.abs() <= 1e-4 {
-        return 1.0;
-    }
+struct NormalizedBiquad {
+    nb0: f64,
+    nb1: f64,
+    nb2: f64,
+    na1: f64,
+    na2: f64,
+}
+
+fn precompute_normalized_biquad(filter: &BiquadFilter, sample_rate_hz: f64) -> NormalizedBiquad {
     let fs = sample_rate_hz.max(8000.0);
     let fc = (filter.freq_hz as f64).clamp(10.0, fs * 0.49);
     let w0 = 2.0 * PI * fc / fs;
@@ -829,25 +834,12 @@ fn biquad_magnitude_at_hz(filter: &BiquadFilter, freq_hz: f64, sample_rate_hz: f
         ),
     };
 
-    let w = 2.0 * PI * freq_hz / fs;
-    let cw = w.cos();
-    let sw = w.sin();
-    let c2w = (2.0 * w).cos();
-    let s2w = (2.0 * w).sin();
-    let nb0 = b0 / a0;
-    let nb1 = b1 / a0;
-    let nb2 = b2 / a0;
-    let na1 = a1 / a0;
-    let na2 = a2 / a0;
-    let num_re = nb0 + nb1 * cw + nb2 * c2w;
-    let num_im = -(nb1 * sw + nb2 * s2w);
-    let den_re = 1.0 + na1 * cw + na2 * c2w;
-    let den_im = -(na1 * sw + na2 * s2w);
-    let den = den_re.hypot(den_im);
-    if den > 1e-12 {
-        num_re.hypot(num_im) / den
-    } else {
-        1.0
+    NormalizedBiquad {
+        nb0: b0 / a0,
+        nb1: b1 / a0,
+        nb2: b2 / a0,
+        na1: a1 / a0,
+        na2: a2 / a0,
     }
 }
 
@@ -868,28 +860,40 @@ pub fn compose_dsp_profiles(device_profile: &DspProfile, content_profile: &DspPr
         filters.push(f.clone());
     }
 
-    let active_filters: Vec<&BiquadFilter> = filters
+    let active_biquads: Vec<NormalizedBiquad> = filters
         .iter()
         .filter(|f| {
             f.gain_db.abs() > 1e-4 || matches!(f.kind, FilterKind::LowPass | FilterKind::HighPass)
         })
+        .map(|f| precompute_normalized_biquad(f, 48000.0))
         .collect();
 
-    let peak_boost_db = if active_filters.is_empty() {
+    let peak_boost_db = if active_biquads.is_empty() {
         0.0f32
     } else {
         let f_min = 25.0_f64.ln();
         let f_max = 18000.0_f64.ln();
         let steps = 48usize;
+        let inv_steps_minus_1 = 1.0 / ((steps - 1) as f64);
         let mut max_db = 0.0_f64;
         for i in 0..steps {
-            let freq = (f_min + (f_max - f_min) * (i as f64) / ((steps - 1) as f64)).exp();
-            let mut mag = 1.0_f64;
-            for f in &active_filters {
-                mag *= biquad_magnitude_at_hz(f, freq, 48000.0);
+            let freq = (f_min + (f_max - f_min) * (i as f64) * inv_steps_minus_1).exp();
+            let w = 2.0 * PI * freq / 48000.0;
+            let (sw, cw) = w.sin_cos();
+            let (s2w, c2w) = (2.0 * w).sin_cos();
+            let mut mag_sq = 1.0_f64;
+            for b in &active_biquads {
+                let num_re = b.nb0 + b.nb1 * cw + b.nb2 * c2w;
+                let num_im = -(b.nb1 * sw + b.nb2 * s2w);
+                let den_re = 1.0 + b.na1 * cw + b.na2 * c2w;
+                let den_im = -(b.na1 * sw + b.na2 * s2w);
+                let den_sq = den_re * den_re + den_im * den_im;
+                if den_sq > 1e-24 {
+                    mag_sq *= (num_re * num_re + num_im * num_im) / den_sq;
+                }
             }
-            if mag > 1.0 {
-                let db = 20.0 * mag.log10();
+            if mag_sq > 1.0 {
+                let db = 10.0 * mag_sq.log10();
                 if db > max_db {
                     max_db = db;
                 }

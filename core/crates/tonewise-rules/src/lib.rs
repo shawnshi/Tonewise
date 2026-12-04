@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tonewise_metadata::{DjEnergy, DjVocals, TempoBucket};
@@ -21,6 +22,7 @@ pub struct MoodClusterDef {
 
 pub struct MoodDictionary {
     synonym_to_cluster: HashMap<String, String>,
+    synonym_to_bit: HashMap<String, u8>,
     clusters: Vec<MoodClusterDef>,
 }
 
@@ -32,14 +34,25 @@ impl MoodDictionary {
             let parsed: MoodClustersFile = serde_json::from_str(MOOD_CLUSTERS_JSON)
                 .expect("invalid protocol/dictionaries/mood_clusters.json");
             let mut map = HashMap::new();
-            for cluster in &parsed.clusters {
-                map.insert(cluster.id.to_lowercase(), cluster.id.clone());
+            let mut bit_map = HashMap::new();
+            for (idx, cluster) in parsed.clusters.iter().enumerate() {
+                let bit = if idx < 8 { 1u8 << idx } else { 0 };
+                let cid_lower = cluster.id.to_lowercase();
+                map.insert(cid_lower.clone(), cluster.id.clone());
+                if bit != 0 {
+                    bit_map.insert(cid_lower, bit);
+                }
                 for syn in &cluster.synonyms {
-                    map.insert(syn.trim().to_lowercase(), cluster.id.clone());
+                    let s_lower = syn.trim().to_lowercase();
+                    map.insert(s_lower.clone(), cluster.id.clone());
+                    if bit != 0 {
+                        bit_map.insert(s_lower, bit);
+                    }
                 }
             }
             MoodDictionary {
                 synonym_to_cluster: map,
+                synonym_to_bit: bit_map,
                 clusters: parsed.clusters,
             }
         })
@@ -50,10 +63,59 @@ impl MoodDictionary {
     }
 
     pub fn resolve_cluster(&self, mood: &str) -> Option<&str> {
+        let trimmed = mood.trim();
+        if trimmed.is_ascii() {
+            let mut buf = [0u8; 64];
+            if trimmed.len() <= buf.len() {
+                for (dst, &b) in buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                if let Ok(s) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                    return self.synonym_to_cluster.get(s).map(String::as_str);
+                }
+            }
+        }
         self.synonym_to_cluster
-            .get(&mood.trim().to_lowercase())
+            .get(&trimmed.to_lowercase())
             .map(String::as_str)
     }
+
+    #[inline]
+    pub fn resolve_cluster_bit(&self, mood: &str) -> u8 {
+        let trimmed = mood.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        if trimmed.is_ascii() && trimmed.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &b) in buf[..trimmed.len()].iter_mut().zip(trimmed.as_bytes()) {
+                *dst = b.to_ascii_lowercase();
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[..trimmed.len()]) {
+                return self.synonym_to_bit.get(s).copied().unwrap_or(0);
+            }
+        }
+        self.synonym_to_bit
+            .get(&trimmed.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn resolve_cluster_bitmask(&self, moods: &[String]) -> u8 {
+        let mut mask = 0u8;
+        for m in moods {
+            mask |= self.resolve_cluster_bit(m);
+        }
+        mask
+    }
+}
+
+pub fn dj_scene_bitmask(scenes: &[String]) -> u8 {
+    let mut mask = 0u8;
+    for s in scenes {
+        mask |= scene_bit(s);
+    }
+    mask
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,13 +194,17 @@ pub struct RuleTrack {
     pub work_name: Option<String>,
 }
 
-fn normalized_work_key(track: &RuleTrack) -> Option<String> {
-    track
-        .work_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_lowercase())
+#[inline]
+fn normalized_work_key(track: &RuleTrack) -> Option<Cow<'_, str>> {
+    let raw = track.work_key.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.bytes().all(|b| !b.is_ascii_uppercase() && b.is_ascii()) {
+        Some(Cow::Borrowed(raw))
+    } else {
+        Some(Cow::Owned(raw.to_lowercase()))
+    }
 }
 
 fn block_avg_energy_milli(block: &[(usize, &RuleTrack)]) -> u64 {
@@ -156,41 +222,545 @@ fn positive_order_key(val: Option<i32>) -> (u8, i32) {
     }
 }
 
-pub fn evaluate_scene(scene: &SceneCard, tracks: &[RuleTrack]) -> Vec<String> {
-    let dict = MoodDictionary::global();
+#[derive(Clone, Copy)]
+enum NumericOp {
+    In,
+    NotIn,
+    Gte,
+    Gt,
+    Lte,
+    Lt,
+    Eq,
+    Neq,
+}
+
+enum NumericField {
+    Rating,
+    UnplayedDays,
+}
+
+#[inline]
+fn scene_bit(s: &str) -> u8 {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("focus") {
+        1 << 0
+    } else if t.eq_ignore_ascii_case("coding") {
+        1 << 1
+    } else if t.eq_ignore_ascii_case("relax") {
+        1 << 2
+    } else if t.eq_ignore_ascii_case("energy") {
+        1 << 3
+    } else if t.eq_ignore_ascii_case("pop") {
+        1 << 4
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn vocals_bit(v: DjVocals) -> u8 {
+    match v {
+        DjVocals::Vocal => 1 << 0,
+        DjVocals::Instrumental => 1 << 1,
+        DjVocals::Unknown => 1 << 2,
+    }
+}
+
+#[inline]
+fn vocals_str_bit(s: &str) -> u8 {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("vocal") {
+        1 << 0
+    } else if t.eq_ignore_ascii_case("instrumental") {
+        1 << 1
+    } else if t.eq_ignore_ascii_case("unknown") {
+        1 << 2
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn energy_bit(e: DjEnergy) -> u8 {
+    match e {
+        DjEnergy::Low => 1 << 0,
+        DjEnergy::Medium => 1 << 1,
+        DjEnergy::High => 1 << 2,
+        DjEnergy::Unknown => 1 << 3,
+    }
+}
+
+#[inline]
+fn energy_str_bit(s: &str) -> u8 {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("low") {
+        1 << 0
+    } else if t.eq_ignore_ascii_case("medium") {
+        1 << 1
+    } else if t.eq_ignore_ascii_case("high") {
+        1 << 2
+    } else if t.eq_ignore_ascii_case("unknown") {
+        1 << 3
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn tempo_bit(b: TempoBucket) -> u8 {
+    match b {
+        TempoBucket::VerySlow => 1 << 0,
+        TempoBucket::Slow => 1 << 1,
+        TempoBucket::Moderate => 1 << 2,
+        TempoBucket::Fast => 1 << 3,
+        TempoBucket::VeryFast => 1 << 4,
+    }
+}
+
+#[inline]
+fn tempo_str_bit(s: &str) -> u8 {
+    let t = s.trim();
+    if t.eq_ignore_ascii_case("very slow") {
+        1 << 0
+    } else if t.eq_ignore_ascii_case("slow") {
+        1 << 1
+    } else if t.eq_ignore_ascii_case("moderate") {
+        1 << 2
+    } else if t.eq_ignore_ascii_case("fast") {
+        1 << 3
+    } else if t.eq_ignore_ascii_case("very fast") {
+        1 << 4
+    } else {
+        0
+    }
+}
+
+enum CompiledPredicate {
+    Always(bool),
+    Numeric {
+        field: NumericField,
+        op: NumericOp,
+        values: Box<[u64]>,
+    },
+    DjScene {
+        negated: bool,
+        mask: u8,
+        extra_lower: Box<[String]>,
+    },
+    DjVocals {
+        negated: bool,
+        mask: u8,
+    },
+    DjEnergy {
+        negated: bool,
+        mask: u8,
+    },
+    TempoBucket {
+        negated: bool,
+        mask: u8,
+        null_passthrough: bool,
+    },
+    MoodCluster {
+        negated: bool,
+        mask: u8,
+    },
+    Genre {
+        negated: bool,
+        values_lower: Box<[String]>,
+    },
+    Composers {
+        negated: bool,
+        values_lower: Box<[String]>,
+    },
+    Conductors {
+        negated: bool,
+        values_lower: Box<[String]>,
+    },
+    WorkName {
+        negated: bool,
+        values_lower: Box<[String]>,
+    },
+}
+
+enum CompiledExpr {
+    All(Box<[CompiledExpr]>),
+    Any(Box<[CompiledExpr]>),
+    Not(Box<CompiledExpr>),
+    Leaf(CompiledPredicate),
+}
+
+fn compile_expr(expr: &RuleExpr, tempo_null_passthrough: bool, dict: &MoodDictionary) -> CompiledExpr {
+    match expr {
+        RuleExpr::All { all } => {
+            CompiledExpr::All(all.iter().map(|e| compile_expr(e, tempo_null_passthrough, dict)).collect())
+        }
+        RuleExpr::Any { any } => {
+            CompiledExpr::Any(any.iter().map(|e| compile_expr(e, tempo_null_passthrough, dict)).collect())
+        }
+        RuleExpr::Not { not } => {
+            CompiledExpr::Not(Box::new(compile_expr(not, tempo_null_passthrough, dict)))
+        }
+        RuleExpr::Leaf { predicate } => {
+            CompiledExpr::Leaf(compile_predicate(predicate, tempo_null_passthrough, dict))
+        }
+    }
+}
+
+fn compile_predicate(
+    pred: &Predicate,
+    tempo_null_passthrough: bool,
+    dict: &MoodDictionary,
+) -> CompiledPredicate {
+    let op_trimmed = pred.op.trim();
+    match pred.field.as_str() {
+        "min_rating" | "rating" | "unplayed_days_gte" | "unplayed_days" => {
+            let field = if matches!(pred.field.as_str(), "min_rating" | "rating") {
+                NumericField::Rating
+            } else {
+                NumericField::UnplayedDays
+            };
+            let op_lower = op_trimmed.to_ascii_lowercase();
+            let op = match op_lower.as_str() {
+                "in" => NumericOp::In,
+                "not_in" => NumericOp::NotIn,
+                "gte" | ">=" => NumericOp::Gte,
+                "gt" | ">" => NumericOp::Gt,
+                "lte" | "<=" => NumericOp::Lte,
+                "lt" | "<" => NumericOp::Lt,
+                "eq" | "=" | "==" => NumericOp::Eq,
+                "neq" | "!=" => NumericOp::Neq,
+                _ => return CompiledPredicate::Always(false),
+            };
+            let vals: Box<[u64]> = match op {
+                NumericOp::In | NumericOp::NotIn => {
+                    let parsed: Vec<u64> = pred.values.iter().filter_map(parse_json_u64).collect();
+                    if parsed.is_empty() {
+                        return CompiledPredicate::Always(false);
+                    }
+                    parsed.into_boxed_slice()
+                }
+                _ => {
+                    let Some(threshold) = pred.values.first().and_then(parse_json_u64) else {
+                        return CompiledPredicate::Always(false);
+                    };
+                    Box::new([threshold])
+                }
+            };
+            return CompiledPredicate::Numeric {
+                field,
+                op,
+                values: vals,
+            };
+        }
+        _ => {}
+    }
+
+    let op_lower = op_trimmed.to_ascii_lowercase();
+    let negated = match op_lower.as_str() {
+        "in" | "eq" => false,
+        "not_in" | "neq" => true,
+        _ => return CompiledPredicate::Always(false),
+    };
+
+    let str_values: Vec<String> = pred
+        .values
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
+        .collect();
+
+    match pred.field.as_str() {
+        "dj_scene" => {
+            let mut mask = 0u8;
+            let mut extra = Vec::new();
+            for s in str_values {
+                let b = scene_bit(&s);
+                if b != 0 {
+                    mask |= b;
+                } else {
+                    extra.push(s);
+                }
+            }
+            CompiledPredicate::DjScene {
+                negated,
+                mask,
+                extra_lower: extra.into_boxed_slice(),
+            }
+        }
+        "dj_vocals" => {
+            let mut mask = 0u8;
+            for s in &str_values {
+                mask |= vocals_str_bit(s);
+            }
+            CompiledPredicate::DjVocals { negated, mask }
+        }
+        "dj_energy" => {
+            let mut mask = 0u8;
+            for s in &str_values {
+                mask |= energy_str_bit(s);
+            }
+            CompiledPredicate::DjEnergy { negated, mask }
+        }
+        "tempo_bucket" => {
+            let mut mask = 0u8;
+            for s in &str_values {
+                mask |= tempo_str_bit(s);
+            }
+            CompiledPredicate::TempoBucket {
+                negated,
+                mask,
+                null_passthrough: tempo_null_passthrough,
+            }
+        }
+        "mood_cluster" => {
+            let mut mask = 0u8;
+            for s in &str_values {
+                mask |= dict.resolve_cluster_bit(s);
+            }
+            CompiledPredicate::MoodCluster { negated, mask }
+        }
+        "genre" => CompiledPredicate::Genre {
+            negated,
+            values_lower: dedup_box(str_values),
+        },
+        "composer" | "composers" => CompiledPredicate::Composers {
+            negated,
+            values_lower: dedup_box_nonempty(str_values),
+        },
+        "conductor" | "conductors" => CompiledPredicate::Conductors {
+            negated,
+            values_lower: dedup_box_nonempty(str_values),
+        },
+        "work_name" => CompiledPredicate::WorkName {
+            negated,
+            values_lower: dedup_box_nonempty(str_values),
+        },
+        _ => CompiledPredicate::Always(false),
+    }
+}
+
+fn dedup_box(vals: Vec<String>) -> Box<[String]> {
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out.into_boxed_slice()
+}
+
+fn dedup_box_nonempty(vals: Vec<String>) -> Box<[String]> {
+    let mut out = Vec::with_capacity(vals.len());
+    for v in vals {
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out.into_boxed_slice()
+}
+
+#[inline]
+fn str_eq_lower(raw_trimmed: &str, needle_lower: &str) -> bool {
+    if raw_trimmed.is_ascii() && needle_lower.is_ascii() {
+        raw_trimmed.eq_ignore_ascii_case(needle_lower)
+    } else {
+        raw_trimmed.to_lowercase() == needle_lower
+    }
+}
+
+#[inline]
+fn str_contains_lower_haystack(raw_trimmed: &str, needles_lower: &[String]) -> bool {
+    if raw_trimmed.is_empty() || needles_lower.is_empty() {
+        return false;
+    }
+    if raw_trimmed.is_ascii() && needles_lower.iter().all(|n| n.is_ascii()) {
+        for q in needles_lower {
+            if raw_trimmed.len() >= q.len()
+                && raw_trimmed
+                    .as_bytes()
+                    .windows(q.len())
+                    .any(|w| w.eq_ignore_ascii_case(q.as_bytes()))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    let whole = raw_trimmed.to_lowercase();
+    needles_lower
+        .iter()
+        .any(|q| whole == *q || whole.contains(q.as_str()))
+}
+
+#[inline]
+fn eval_compiled_expr(expr: &CompiledExpr, track: &RuleTrack, dict: &MoodDictionary) -> bool {
+    match expr {
+        CompiledExpr::All(sub) => sub.iter().all(|e| eval_compiled_expr(e, track, dict)),
+        CompiledExpr::Any(sub) => sub.iter().any(|e| eval_compiled_expr(e, track, dict)),
+        CompiledExpr::Not(sub) => !eval_compiled_expr(sub, track, dict),
+        CompiledExpr::Leaf(pred) => eval_compiled_predicate(pred, track, dict),
+    }
+}
+
+#[inline]
+fn eval_compiled_predicate(
+    pred: &CompiledPredicate,
+    track: &RuleTrack,
+    dict: &MoodDictionary,
+) -> bool {
+    match pred {
+        CompiledPredicate::Always(v) => *v,
+        CompiledPredicate::Numeric { field, op, values } => {
+            let actual = match field {
+                NumericField::Rating => track.rating as u64,
+                NumericField::UnplayedDays => track.unplayed_days as u64,
+            };
+            match op {
+                NumericOp::In => values.iter().any(|&v| v == actual),
+                NumericOp::NotIn => values.iter().all(|&v| v != actual),
+                NumericOp::Gte => actual >= values[0],
+                NumericOp::Gt => actual > values[0],
+                NumericOp::Lte => actual <= values[0],
+                NumericOp::Lt => actual < values[0],
+                NumericOp::Eq => actual == values[0],
+                NumericOp::Neq => actual != values[0],
+            }
+        }
+        CompiledPredicate::DjScene {
+            negated,
+            mask,
+            extra_lower,
+        } => {
+            let hit = track.dj_scene.iter().any(|s| {
+                let b = scene_bit(s);
+                if b != 0 {
+                    (*mask & b) != 0
+                } else if !extra_lower.is_empty() {
+                    let t = s.trim();
+                    extra_lower.iter().any(|q| str_eq_lower(t, q))
+                } else {
+                    false
+                }
+            });
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::DjVocals { negated, mask } => {
+            let actual = vocals_bit(track.dj_vocals.unwrap_or(DjVocals::Unknown));
+            let hit = (*mask & actual) != 0;
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::DjEnergy { negated, mask } => {
+            let actual = energy_bit(track.dj_energy.unwrap_or(DjEnergy::Unknown));
+            let hit = (*mask & actual) != 0;
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::TempoBucket {
+            negated,
+            mask,
+            null_passthrough,
+        } => match track.tempo_bucket {
+            None => *null_passthrough,
+            Some(bucket) => {
+                let hit = (*mask & tempo_bit(bucket)) != 0;
+                if *negated { !hit } else { hit }
+            }
+        },
+        CompiledPredicate::MoodCluster { negated, mask } => {
+            let hit = *mask != 0
+                && track
+                    .moods
+                    .iter()
+                    .any(|m| (dict.resolve_cluster_bit(m) & *mask) != 0);
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::Genre {
+            negated,
+            values_lower,
+        } => {
+            let hit = track
+                .genre
+                .as_ref()
+                .map(|g| {
+                    let whole_trimmed = g.trim();
+                    values_lower.iter().any(|q| str_eq_lower(whole_trimmed, q))
+                        || g.split([';', ',', '/']).any(|part| {
+                            let pt = part.trim();
+                            !pt.is_empty() && values_lower.iter().any(|q| str_eq_lower(pt, q))
+                        })
+                })
+                .unwrap_or(false);
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::Composers {
+            negated,
+            values_lower,
+        } => {
+            let hit = track
+                .composers
+                .iter()
+                .any(|c| str_contains_lower_haystack(c.trim(), values_lower));
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::Conductors {
+            negated,
+            values_lower,
+        } => {
+            let hit = track
+                .conductors
+                .iter()
+                .any(|c| str_contains_lower_haystack(c.trim(), values_lower));
+            if *negated { !hit } else { hit }
+        }
+        CompiledPredicate::WorkName {
+            negated,
+            values_lower,
+        } => {
+            let hit = track
+                .work_name
+                .as_ref()
+                .map(|w| str_contains_lower_haystack(w.trim(), values_lower))
+                .unwrap_or(false);
+            if *negated { !hit } else { hit }
+        }
+    }
+}
+
+fn evaluate_scene_with_work_keys(
+    scene: &SceneCard,
+    tracks: &[RuleTrack],
+    work_keys: &[Option<Cow<'_, str>>],
+    dict: &MoodDictionary,
+) -> Vec<String> {
+    let compiled = compile_expr(&scene.rule, scene.tempo_null_passthrough, dict);
     let mut direct_hits = vec![false; tracks.len()];
-    let mut matched_work_keys: HashSet<String> = HashSet::new();
+    let mut matched_work_keys: HashSet<&str> = HashSet::new();
 
     for (idx, track) in tracks.iter().enumerate() {
-        if eval_expr(&scene.rule, track, scene.tempo_null_passthrough, dict) {
+        if eval_compiled_expr(&compiled, track, dict) {
             direct_hits[idx] = true;
-            if scene.expand_whole_works {
-                if let Some(wk) = normalized_work_key(track) {
-                    matched_work_keys.insert(wk);
-                }
+            if scene.expand_whole_works
+                && let Some(wk) = work_keys[idx].as_deref()
+            {
+                matched_work_keys.insert(wk);
             }
         }
     }
 
-    let mut matched: Vec<(usize, &RuleTrack)> = Vec::new();
+    let mut blocks: Vec<(usize, Vec<(usize, &RuleTrack)>)> = Vec::new();
+    let mut work_indices: HashMap<&str, usize> = HashMap::new();
+
     for (idx, track) in tracks.iter().enumerate() {
         let include = direct_hits[idx]
             || (scene.expand_whole_works
                 && !matched_work_keys.is_empty()
-                && normalized_work_key(track)
-                    .map(|wk| matched_work_keys.contains(&wk))
+                && work_keys[idx]
+                    .as_deref()
+                    .map(|wk| matched_work_keys.contains(wk))
                     .unwrap_or(false));
-        if include {
-            matched.push((idx, track));
+        if !include {
+            continue;
         }
-    }
-
-    let mut blocks: Vec<(usize, Vec<(usize, &RuleTrack)>)> = Vec::new();
-    let mut work_indices: HashMap<String, usize> = HashMap::new();
-
-    for (idx, track) in matched {
-        if let Some(work_key) = normalized_work_key(track) {
-            if let Some(&slot) = work_indices.get(&work_key) {
+        if let Some(work_key) = work_keys[idx].as_deref() {
+            if let Some(&slot) = work_indices.get(work_key) {
                 blocks[slot].1.push((idx, track));
             } else {
                 let slot = blocks.len();
@@ -218,24 +788,48 @@ pub fn evaluate_scene(scene: &SceneCard, tracks: &[RuleTrack]) -> Vec<String> {
     match scene.sort_arc {
         SortArc::Flat | SortArc::WorkShuffle => {}
         SortArc::EnergyAsc => {
-            blocks.sort_by_key(|(first_idx, items)| (block_avg_energy_milli(items), *first_idx));
+            blocks.sort_by_cached_key(|(first_idx, items)| (block_avg_energy_milli(items), *first_idx));
         }
         SortArc::EnergyDescSleep => {
-            blocks.sort_by_key(|(first_idx, items)| {
+            blocks.sort_by_cached_key(|(first_idx, items)| {
                 (std::cmp::Reverse(block_avg_energy_milli(items)), *first_idx)
             });
         }
         SortArc::Rediscovery90d => {
-            blocks.sort_by_key(|(first_idx, items)| {
+            blocks.sort_by_cached_key(|(first_idx, items)| {
                 let max_unplayed = items.iter().map(|(_, t)| t.unplayed_days).max().unwrap_or(0);
                 (std::cmp::Reverse(max_unplayed), *first_idx)
             });
         }
     }
 
-    blocks
-        .into_iter()
-        .flat_map(|(_, items)| items.into_iter().map(|(_, t)| t.track_uid.clone()))
+    let total_out: usize = blocks.iter().map(|(_, items)| items.len()).sum();
+    let mut out = Vec::with_capacity(total_out);
+    for (_, items) in blocks {
+        for (_, t) in items {
+            out.push(t.track_uid.clone());
+        }
+    }
+    out
+}
+
+pub fn evaluate_scene(scene: &SceneCard, tracks: &[RuleTrack]) -> Vec<String> {
+    let dict = MoodDictionary::global();
+    let work_keys: Vec<Option<Cow<'_, str>>> = tracks.iter().map(normalized_work_key).collect();
+    evaluate_scene_with_work_keys(scene, tracks, &work_keys, dict)
+}
+
+pub fn evaluate_scenes_batch(scenes: &[SceneCard], tracks: &[RuleTrack]) -> Vec<(String, Vec<String>)> {
+    let dict = MoodDictionary::global();
+    let work_keys: Vec<Option<Cow<'_, str>>> = tracks.iter().map(normalized_work_key).collect();
+    scenes
+        .iter()
+        .map(|s| {
+            (
+                s.id.clone(),
+                evaluate_scene_with_work_keys(s, tracks, &work_keys, dict),
+            )
+        })
         .collect()
 }
 
@@ -245,26 +839,6 @@ fn energy_rank(energy: Option<DjEnergy>) -> u8 {
         Some(DjEnergy::Medium) => 2,
         Some(DjEnergy::High) => 3,
         Some(DjEnergy::Unknown) | None => 0,
-    }
-}
-
-fn eval_expr(
-    expr: &RuleExpr,
-    track: &RuleTrack,
-    tempo_null_passthrough: bool,
-    dict: &MoodDictionary,
-) -> bool {
-    match expr {
-        RuleExpr::All { all } => all
-            .iter()
-            .all(|sub| eval_expr(sub, track, tempo_null_passthrough, dict)),
-        RuleExpr::Any { any } => any
-            .iter()
-            .any(|sub| eval_expr(sub, track, tempo_null_passthrough, dict)),
-        RuleExpr::Not { not } => !eval_expr(not, track, tempo_null_passthrough, dict),
-        RuleExpr::Leaf { predicate } => {
-            eval_predicate(predicate, track, tempo_null_passthrough, dict)
-        }
     }
 }
 
@@ -279,145 +853,6 @@ fn parse_json_u64(v: &serde_json::Value) -> Option<u64> {
         return (f.is_finite() && f >= 0.0).then_some(f.round() as u64);
     }
     v.as_str().and_then(|s| s.trim().parse::<u64>().ok())
-}
-
-fn eval_numeric_predicate(actual: u64, op: &str, values: &[serde_json::Value]) -> bool {
-    match op {
-        "in" => {
-            let parsed: Vec<u64> = values.iter().filter_map(parse_json_u64).collect();
-            !parsed.is_empty() && parsed.into_iter().any(|v| v == actual)
-        }
-        "not_in" => {
-            let parsed: Vec<u64> = values.iter().filter_map(parse_json_u64).collect();
-            !parsed.is_empty() && parsed.into_iter().all(|v| v != actual)
-        }
-        _ => {
-            let Some(threshold) = values.first().and_then(parse_json_u64) else {
-                return false;
-            };
-            match op {
-                "gte" | ">=" => actual >= threshold,
-                "gt" | ">" => actual > threshold,
-                "lte" | "<=" => actual <= threshold,
-                "lt" | "<" => actual < threshold,
-                "eq" | "=" | "==" => actual == threshold,
-                "neq" | "!=" => actual != threshold,
-                _ => false,
-            }
-        }
-    }
-}
-
-fn eval_predicate(
-    pred: &Predicate,
-    track: &RuleTrack,
-    tempo_null_passthrough: bool,
-    dict: &MoodDictionary,
-) -> bool {
-    let op = pred.op.trim().to_lowercase();
-
-    match pred.field.as_str() {
-        "min_rating" | "rating" => {
-            return eval_numeric_predicate(track.rating as u64, &op, &pred.values);
-        }
-        "unplayed_days_gte" | "unplayed_days" => {
-            return eval_numeric_predicate(track.unplayed_days as u64, &op, &pred.values);
-        }
-        "tempo_bucket" if track.tempo_bucket.is_none() => {
-            return match op.as_str() {
-                "in" | "eq" | "not_in" | "neq" => tempo_null_passthrough,
-                _ => false,
-            };
-        }
-        _ => {}
-    }
-
-    let is_negated = match op.as_str() {
-        "in" | "eq" => false,
-        "not_in" | "neq" => true,
-        _ => return false,
-    };
-
-    let str_values: HashSet<String> = pred
-        .values
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.trim().to_lowercase()))
-        .collect();
-
-    let hit = match pred.field.as_str() {
-        "dj_scene" => track
-            .dj_scene
-            .iter()
-            .any(|s| str_values.contains(&s.trim().to_lowercase())),
-        "dj_vocals" => {
-            let actual = track.dj_vocals.unwrap_or(DjVocals::Unknown).as_str();
-            str_values.contains(actual)
-        }
-        "dj_energy" => {
-            let actual = track.dj_energy.unwrap_or(DjEnergy::Unknown).as_str();
-            str_values.contains(actual)
-        }
-        "tempo_bucket" => match track.tempo_bucket {
-            None => tempo_null_passthrough,
-            Some(bucket) => {
-                let s = match bucket {
-                    TempoBucket::VerySlow => "very slow",
-                    TempoBucket::Slow => "slow",
-                    TempoBucket::Moderate => "moderate",
-                    TempoBucket::Fast => "fast",
-                    TempoBucket::VeryFast => "very fast",
-                };
-                str_values.contains(s)
-            }
-        },
-        "mood_cluster" => {
-            let resolved_values: HashSet<String> = str_values
-                .iter()
-                .map(|v| dict.resolve_cluster(v).unwrap_or(v.as_str()).to_lowercase())
-                .collect();
-            track.moods.iter().any(|m| {
-                dict.resolve_cluster(m)
-                    .map(|c| resolved_values.contains(&c.to_lowercase()))
-                    .unwrap_or(false)
-            })
-        }
-        "genre" => track
-            .genre
-            .as_ref()
-            .map(|g| {
-                let whole = g.trim().to_lowercase();
-                str_values.contains(&whole)
-                    || g.split([';', ',', '/'])
-                        .map(|part| part.trim().to_lowercase())
-                        .any(|part| !part.is_empty() && str_values.contains(&part))
-            })
-            .unwrap_or(false),
-        "composer" | "composers" => track.composers.iter().any(|c| {
-            let whole = c.trim().to_lowercase();
-            !whole.is_empty()
-                && (str_values.contains(&whole)
-                    || str_values.iter().any(|q| !q.is_empty() && whole.contains(q.as_str())))
-        }),
-        "conductor" | "conductors" => track.conductors.iter().any(|c| {
-            let whole = c.trim().to_lowercase();
-            !whole.is_empty()
-                && (str_values.contains(&whole)
-                    || str_values.iter().any(|q| !q.is_empty() && whole.contains(q.as_str())))
-        }),
-        "work_name" => track
-            .work_name
-            .as_ref()
-            .map(|w| {
-                let whole = w.trim().to_lowercase();
-                !whole.is_empty()
-                    && (str_values.contains(&whole)
-                        || str_values.iter().any(|q| !q.is_empty() && whole.contains(q.as_str())))
-            })
-            .unwrap_or(false),
-        _ => return false,
-    };
-
-    if is_negated { !hit } else { hit }
 }
 
 #[cfg(test)]
@@ -871,11 +1306,17 @@ mod tests {
         // Opt-out via expand_whole_works=false returns only directly matched tracks.
         let partial_only = SceneCard {
             expand_whole_works: false,
-            ..low_flat
+            ..low_flat.clone()
         };
         assert_eq!(
             evaluate_scene(&partial_only, &tracks),
             vec!["opera_cd1_m2", "no_mvt_t2"]
         );
+
+        // Batch evaluation matches per-scene evaluation exactly
+        let batch = evaluate_scenes_batch(&[low_flat.clone(), partial_only.clone()], &tracks);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].1, evaluate_scene(&low_flat, &tracks));
+        assert_eq!(batch[1].1, evaluate_scene(&partial_only, &tracks));
     }
 }

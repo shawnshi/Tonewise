@@ -79,8 +79,8 @@ private class EvaluateStepImpl(
         }
         val graph = builder.build()
 
-        // Render graph to Graphviz in debug mode
-        if (BuildConfig.DEBUG) {
+        // Render graph to Graphviz only when explicitly enabled for graph topology diagnostics.
+        if (ENABLE_GRAPHVIZ_DUMP && BuildConfig.DEBUG) {
             val fileName = "music_graph_debug.dot"
             graph.renderToGraphviz(context, fileName)
         }
@@ -89,5 +89,9 @@ private class EvaluateStepImpl(
             libraryFactory.create(graph, storedPlaylists, playlistInterpreter),
             discoveredPlaylists,
         )
+    }
+
+    private companion object {
+        const val ENABLE_GRAPHVIZ_DUMP = false
     }
 }

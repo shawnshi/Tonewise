@@ -154,7 +154,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             color = Color.parseColor("#262A34")
         }
     private val armPath = Path()
-    private val labelClipPath = Path()
+    private var platterCacheBitmap: Bitmap? = null
+    private val platterBlitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
     private var cachedWidth = -1f
     private var cachedHeight = -1f
@@ -286,6 +287,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         tonearmAnimator = null
         loadJob?.cancel()
         loadJob = null
+        platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+        platterCacheBitmap = null
         super.onDetachedFromWindow()
     }
 
@@ -386,52 +389,26 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             cachedCoverSeedArgb = coverSeedArgb
             cachedDarkMode = isDarkMode
             rebuildMaterialShaders(cx, cy, discRadius, pivotX, pivotY, tipX, tipY, isDarkMode)
+            rebuildPlatterBitmap(w.toInt(), h.toInt(), cx, cy, discRadius, labelRadius, density)
+        }
+
+        val bakedPlatter = platterCacheBitmap
+        if (bakedPlatter != null && !bakedPlatter.isRecycled) {
+            canvas.drawBitmap(bakedPlatter, 0f, 0f, platterBlitPaint)
         }
 
         when (vinylStyle) {
-            VinylStyle.CLASSIC_BLACK -> {
-                canvas.drawCircle(cx, cy, discRadius, discPaint)
-                groovePaint.strokeWidth = 1f * density
-                for (frac in CLASSIC_GROOVE_FRACS) {
-                    canvas.drawCircle(cx, cy, discRadius * frac, groovePaint)
-                }
-                canvas.withRotation(32f, cx, cy) {
-                    drawCircle(cx, cy, discRadius, sheenPaint)
-                }
-                rimPaint.strokeWidth = 1.2f * density
-                canvas.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
-            }
+            VinylStyle.CLASSIC_BLACK -> Unit
             VinylStyle.COVER_PEARL -> {
-                canvas.drawCircle(cx, cy, discRadius * 1.045f, shadowPaint)
-                canvas.drawCircle(cx, cy, discRadius, discPaint)
                 canvas.withRotation(discAngleDeg, cx, cy) {
                     drawCircle(cx, cy, discRadius, nacreSwirlPaint)
-                }
-                groovePaint.strokeWidth = 1.0f * density
-                grooveLightPaint.strokeWidth = 0.85f * density
-                for (frac in PEARL_GROOVE_FRACS) {
-                    val r = discRadius * frac
-                    canvas.drawCircle(cx, cy, r, groovePaint)
-                    canvas.drawCircle(
-                        cx,
-                        cy,
-                        (r - 0.9f * density).coerceAtLeast(labelRadius + 2f),
-                        grooveLightPaint,
-                    )
                 }
                 val fresnelDeg = 32f + sin(Math.toRadians(discAngleDeg.toDouble())).toFloat() * 3f
                 canvas.withRotation(fresnelDeg, cx, cy) {
                     drawCircle(cx, cy, discRadius, sheenPaint)
                 }
-                rimPaint.strokeWidth = 1.3f * density
-                canvas.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
             }
             VinylStyle.GROOVE_DIFFRACTION -> {
-                canvas.drawCircle(cx, cy, discRadius, discPaint)
-                groovePaint.strokeWidth = 0.9f * density
-                for (frac in DIFFRACTION_GROOVE_FRACS) {
-                    canvas.drawCircle(cx, cy, discRadius * frac, groovePaint)
-                }
                 val wobble1 = sin(Math.toRadians((discAngleDeg * 2f).toDouble())).toFloat() * 12f
                 val wobble2 = cos(Math.toRadians((discAngleDeg * 2f).toDouble())).toFloat() * 16f
                 canvas.withRotation(32f + wobble1, cx, cy) {
@@ -443,12 +420,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 canvas.withRotation(32f, cx, cy) {
                     drawCircle(cx, cy, discRadius, sheenPaint)
                 }
-                rimPaint.strokeWidth = 1.2f * density
-                canvas.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
             }
         }
 
-        // Rotating center label artwork
+        // Rotating center label artwork (BitmapShader CLAMP already clips cleanly to circle radius)
         canvas.withRotation(discAngleDeg, cx, cy) {
             val shader = centerShader
             val bmp = coverBitmap
@@ -462,12 +437,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 )
                 shader.setLocalMatrix(shaderMatrix)
                 centerLabelPaint.shader = shader
-                labelClipPath.reset()
-                labelClipPath.addCircle(cx, cy, labelRadius, Path.Direction.CW)
-                withSave {
-                    clipPath(labelClipPath)
-                    drawCircle(cx, cy, labelRadius, centerLabelPaint)
-                }
+                drawCircle(cx, cy, labelRadius, centerLabelPaint)
             } else {
                 drawCircle(cx, cy, labelRadius, fallbackLabelPaint)
             }
@@ -519,6 +489,66 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             drawCircle(pivotX, pivotY, 13f * density, pivotRimPaint)
             drawCircle(pivotX, pivotY, 5.5f * density, armAccentPaint)
         }
+    }
+
+    private fun rebuildPlatterBitmap(
+        widthPx: Int,
+        heightPx: Int,
+        cx: Float,
+        cy: Float,
+        discRadius: Float,
+        labelRadius: Float,
+        density: Float,
+    ) {
+        platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+        if (widthPx <= 0 || heightPx <= 0) {
+            platterCacheBitmap = null
+            return
+        }
+        val offscreen = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val c = Canvas(offscreen)
+        when (vinylStyle) {
+            VinylStyle.CLASSIC_BLACK -> {
+                c.drawCircle(cx, cy, discRadius, discPaint)
+                groovePaint.strokeWidth = 1f * density
+                for (frac in CLASSIC_GROOVE_FRACS) {
+                    c.drawCircle(cx, cy, discRadius * frac, groovePaint)
+                }
+                c.withRotation(32f, cx, cy) {
+                    drawCircle(cx, cy, discRadius, sheenPaint)
+                }
+                rimPaint.strokeWidth = 1.2f * density
+                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
+            }
+            VinylStyle.COVER_PEARL -> {
+                c.drawCircle(cx, cy, discRadius * 1.045f, shadowPaint)
+                c.drawCircle(cx, cy, discRadius, discPaint)
+                groovePaint.strokeWidth = 1.0f * density
+                grooveLightPaint.strokeWidth = 0.85f * density
+                for (frac in PEARL_GROOVE_FRACS) {
+                    val r = discRadius * frac
+                    c.drawCircle(cx, cy, r, groovePaint)
+                    c.drawCircle(
+                        cx,
+                        cy,
+                        (r - 0.9f * density).coerceAtLeast(labelRadius + 2f),
+                        grooveLightPaint,
+                    )
+                }
+                rimPaint.strokeWidth = 1.3f * density
+                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
+            }
+            VinylStyle.GROOVE_DIFFRACTION -> {
+                c.drawCircle(cx, cy, discRadius, discPaint)
+                groovePaint.strokeWidth = 0.9f * density
+                for (frac in DIFFRACTION_GROOVE_FRACS) {
+                    c.drawCircle(cx, cy, discRadius * frac, groovePaint)
+                }
+                rimPaint.strokeWidth = 1.2f * density
+                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
+            }
+        }
+        platterCacheBitmap = offscreen
     }
 
     private fun rebuildMaterialShaders(

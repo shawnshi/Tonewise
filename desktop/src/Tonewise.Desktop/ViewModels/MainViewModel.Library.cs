@@ -71,6 +71,19 @@ public sealed partial class MainViewModel
                     rawPins = DesktopStateStore.ListQuickplayPins(stateDbPath).ToList();
                 }
 
+                QuickplayLookupIndex<TrackItem>? stageQuickplayIndex = rawPins.Count > 0
+                    ? new QuickplayLookupIndex<TrackItem>(
+                        loaded,
+                        t => t.TrackUid,
+                        t => t.Album,
+                        t => t.WorkName,
+                        t => t.Genre,
+                        t => t.ArtistsDisplay,
+                        t => t.ComposersDisplay,
+                        t => t.ConductorsDisplay,
+                        t => t.AlbumDirectory,
+                        t => t.RelPath)
+                    : null;
                 var prebuiltPins = new List<QuickplayTileItem>(rawPins.Count);
                 bool hasPlaylistPins = false;
                 foreach (var pin in rawPins)
@@ -80,13 +93,7 @@ public sealed partial class MainViewModel
                         hasPlaylistPins = true;
                         continue;
                     }
-                    var matched = OrderTracksForPin(
-                        loaded
-                            .Where(t => QuickplayPinMatcher.MatchesTrack(
-                                pin, t.TrackUid, t.Album, t.WorkName, t.Genre,
-                                t.ArtistsDisplay, t.ComposersDisplay, t.ConductorsDisplay,
-                                t.AlbumDirectory, t.RelPath)),
-                        pin);
+                    var matched = OrderTracksForPin(stageQuickplayIndex!.MatchTracks(pin), pin);
                     string? cover = !string.IsNullOrWhiteSpace(pin.CoverPath) && File.Exists(pin.CoverPath)
                         ? pin.CoverPath
                         : matched.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.CoverArtPath))?.CoverArtPath;
@@ -192,7 +199,8 @@ public sealed partial class MainViewModel
                     t.DurationMs, t.SampleRateHz, t.ComposersDisplay, t.ConductorsDisplay,
                     t.WorkName, t.MovementName, t.AlbumArtist, t.Genre)).ToList();
 
-                var playlists = PlaylistStore.ListPlaylists(musicRoot, refs).ToList();
+                var plIndex = PlaylistTrackMatcher.BuildIndex(refs);
+                var playlists = PlaylistStore.ListPlaylists(musicRoot, plIndex).ToList();
 
                 int approvedCount = 0;
                 int pendingCount = 0;
@@ -213,7 +221,7 @@ public sealed partial class MainViewModel
                     autoEqPath = _engine.TryAutoLoadDeviceDspProfile(musicRoot, endpointName);
                 }
 
-                return (playlists, approvedCount, pendingCount, pendingList, autoEqPath);
+                return (playlists, plIndex, approvedCount, pendingCount, pendingList, autoEqPath);
             }, ct);
 
             if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
@@ -236,6 +244,8 @@ public sealed partial class MainViewModel
                 }
             }
             BumpLibraryDataVersion();
+            _cachedPlaylistLibraryIndex = secondary.plIndex;
+            _cachedPlaylistLibraryIndexVersion = _libraryDataVersion;
             if (hasPlaylistPins || PrimaryNavId == "quickplay")
             {
                 ScheduleQuickplayBackgroundMaterialize(immediate: true);
@@ -680,9 +690,8 @@ public sealed partial class MainViewModel
             }
         }
 
-        foreach (var t in _allTracks)
+        void CollectFromTrack(TrackItem t)
         {
-            if (SearchSuggestions.Count >= 10) break;
             if (!string.IsNullOrWhiteSpace(t.WorkName) && t.WorkName.Contains(input, StringComparison.OrdinalIgnoreCase))
                 TryAddSuggestion($"Work: {t.WorkName}");
             if (!string.IsNullOrWhiteSpace(t.ComposersDisplay) && t.ComposersDisplay.Contains(input, StringComparison.OrdinalIgnoreCase))
@@ -693,6 +702,30 @@ public sealed partial class MainViewModel
                 TryAddSuggestion($"Album: {t.Album}");
             if (t.Title.Contains(input, StringComparison.OrdinalIgnoreCase))
                 TryAddSuggestion($"Track: {t.Title}");
+        }
+
+        if (input.Length >= 2 && !string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+        {
+            var ftsUids = LibraryStore.SearchTrackUidsFts5(_store.ManifestDbPath, input, limit: 200);
+            if (ftsUids is { Count: > 0 })
+            {
+                var byUid = GetTrackByUidMap();
+                foreach (string uid in ftsUids)
+                {
+                    if (SearchSuggestions.Count >= 10) return;
+                    if (byUid.TryGetValue(uid, out var matched))
+                    {
+                        CollectFromTrack(matched);
+                    }
+                }
+                if (SearchSuggestions.Count >= 10) return;
+            }
+        }
+
+        foreach (var t in _allTracks)
+        {
+            if (SearchSuggestions.Count >= 10) break;
+            CollectFromTrack(t);
         }
     }
 
@@ -760,6 +793,15 @@ public sealed partial class MainViewModel
                 break;
 
             default:
+                if (!string.IsNullOrWhiteSpace(parsed.Value)
+                    && PrimaryNavId is "quickplay" or "now_playing" or "settings")
+                {
+                    PrimaryNavId = "collection";
+                    SecondarySubTab = "tracks";
+                    RecordCurrentNavSubTab();
+                    UpdateNavigationState();
+                    NavigationSettled?.Invoke(PrimaryNavId, SecondarySubTab);
+                }
                 SearchQuery = parsed.Value;
                 break;
         }
@@ -793,6 +835,55 @@ public sealed partial class MainViewModel
     private readonly object _quickplayIndexLock = new();
     private readonly ConcurrentDictionary<string, (DateTime WriteUtc, IReadOnlyList<string> Uids)> _playlistPinUidsCache =
         new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, TrackItem>? _cachedTracksByUid;
+    private long _cachedTracksByUidVersion = -1;
+    private Dictionary<string, List<TrackItem>>? _cachedWorkNameIndex;
+    private long _cachedWorkNameIndexVersion = -1;
+    private readonly Dictionary<string, List<EntityGroupItem>> _entityGroupsCache = new(StringComparer.Ordinal);
+    private long _entityGroupsCacheVersion = -1;
+    private (string Key, long DataVersion, IReadOnlyList<string> OrderedUids)? _cachedFiveDimEval;
+    private readonly object _inspectDebounceLock = new();
+    private System.Threading.Timer? _inspectDebounceTimer;
+    private CancellationTokenSource? _waveformLoadCts;
+
+    private IReadOnlyDictionary<string, TrackItem> GetTrackByUidMap()
+    {
+        if (_cachedTracksByUid is not null && _cachedTracksByUidVersion == _libraryDataVersion)
+        {
+            return _cachedTracksByUid;
+        }
+        var map = new Dictionary<string, TrackItem>(_allTracks.Count, StringComparer.Ordinal);
+        foreach (var t in _allTracks)
+        {
+            map[t.TrackUid] = t;
+        }
+        _cachedTracksByUid = map;
+        _cachedTracksByUidVersion = _libraryDataVersion;
+        return map;
+    }
+
+    private IReadOnlyDictionary<string, List<TrackItem>> GetWorkNameIndex()
+    {
+        if (_cachedWorkNameIndex is not null && _cachedWorkNameIndexVersion == _libraryDataVersion)
+        {
+            return _cachedWorkNameIndex;
+        }
+        var map = new Dictionary<string, List<TrackItem>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in _allTracks)
+        {
+            if (string.IsNullOrWhiteSpace(t.WorkName)) continue;
+            string key = t.WorkName.Trim();
+            if (!map.TryGetValue(key, out var list))
+            {
+                list = [];
+                map[key] = list;
+            }
+            list.Add(t);
+        }
+        _cachedWorkNameIndex = map;
+        _cachedWorkNameIndexVersion = _libraryDataVersion;
+        return map;
+    }
 
     public long LastQuickplaySwitchMicroseconds { get; private set; }
 
@@ -826,11 +917,14 @@ public sealed partial class MainViewModel
         SearchQuery.Trim(),
         ShowAllPerformers,
         ShowClassicalEnsembles,
+        AlbumSortMode,
         ScenesMode,
         SelectedPlaylist?.FilePath ?? "",
         LibraryNavMode,
+        string.Join(",", _selectedGenres),
         FilterScene,
         FilterVocals,
+        ExcludeVocal,
         FilterEnergy,
         FilterTempoBucket,
         FilterMoodCluster,
@@ -1421,6 +1515,7 @@ public sealed partial class MainViewModel
         if (_allTracks.Count == 0)
         {
             CurrentEntityGroups.ReplaceAll([]);
+            HasZeroEntityGroups = false;
             SelectEntityGroup(null);
             RebuildClassicalHierarchyIndex();
             return;
@@ -1431,6 +1526,31 @@ public sealed partial class MainViewModel
         }
 
         string q = SearchQuery.Trim();
+        if (_entityGroupsCacheVersion != _libraryDataVersion)
+        {
+            _entityGroupsCache.Clear();
+            _entityGroupsCacheVersion = _libraryDataVersion;
+        }
+        bool isAlbumsTab = (PrimaryNavId, SecondarySubTab) == ("collection", "albums");
+        string entityCacheKey = string.Join("|",
+            PrimaryNavId,
+            SecondarySubTab,
+            ShowAllPerformers,
+            ShowClassicalEnsembles,
+            isAlbumsTab ? AlbumSortMode : "",
+            q);
+        string? prevKey = SelectedEntityGroup?.Key;
+        if (_entityGroupsCache.TryGetValue(entityCacheKey, out var cachedGroups))
+        {
+            CurrentEntityGroups.ReplaceAll(cachedGroups);
+            HasZeroEntityGroups = cachedGroups.Count == 0;
+            var restoredCached = prevKey is not null
+                ? CurrentEntityGroups.FirstOrDefault(g => string.Equals(g.Key, prevKey, StringComparison.OrdinalIgnoreCase))
+                : null;
+            bool landingOnAlbumsCached = IsAlbumsGridMode && restoredCached is null;
+            SelectEntityGroup(landingOnAlbumsCached ? null : (restoredCached ?? CurrentEntityGroups.FirstOrDefault()));
+            return;
+        }
         var map = new Dictionary<string, (string Key, string Title, string Subtitle, List<TrackItem> Tracks)>(StringComparer.OrdinalIgnoreCase);
 
         void AddToBucket(string key, string subtitle, TrackItem track, string? titleOverride = null)
@@ -1545,20 +1665,45 @@ public sealed partial class MainViewModel
             }
         }
 
-        string? prevKey = SelectedEntityGroup?.Key;
         bool sortAlphabetical = SecondarySubTab == "artists";
-        IEnumerable<(string Key, string Title, string Subtitle, List<TrackItem> Tracks)> ordered = sortAlphabetical
-            ? map.Values
+        IEnumerable<(string Key, string Title, string Subtitle, List<TrackItem> Tracks)> ordered;
+        if (sortAlphabetical)
+        {
+            ordered = map.Values
                 .OrderBy(v => v.Title.StartsWith('(') ? 1 : 0)
-                .ThenBy(v => v.Title, StringComparer.CurrentCultureIgnoreCase)
-                .Take(1500)
-            : map.Values
+                .ThenBy(v => v.Title, StringComparer.CurrentCultureIgnoreCase);
+        }
+        else if (isAlbumsTab)
+        {
+            ordered = (AlbumSortMode ?? "count").ToLowerInvariant() switch
+            {
+                "title" => map.Values
+                    .OrderBy(v => v.Title.StartsWith('(') ? 1 : 0)
+                    .ThenBy(v => v.Title, StringComparer.CurrentCultureIgnoreCase),
+                "artist" => map.Values
+                    .OrderBy(v => v.Subtitle, StringComparer.CurrentCultureIgnoreCase)
+                    .ThenBy(v => v.Title, StringComparer.CurrentCultureIgnoreCase),
+                "year" => map.Values
+                    .OrderByDescending(v => v.Tracks.Max(t => t.Year ?? 0))
+                    .ThenBy(v => v.Title, StringComparer.OrdinalIgnoreCase),
+                "recent" => map.Values
+                    .OrderByDescending(v => v.Tracks.Max(t => t.LastPlayedTsMs))
+                    .ThenByDescending(v => v.Tracks.Max(t => t.Year ?? 0))
+                    .ThenByDescending(v => v.Tracks.Count),
+                _ => map.Values
+                    .OrderByDescending(v => v.Tracks.Count)
+                    .ThenBy(v => v.Title, StringComparer.OrdinalIgnoreCase),
+            };
+        }
+        else
+        {
+            ordered = map.Values
                 .OrderByDescending(v => v.Tracks.Count)
-                .ThenBy(v => v.Title, StringComparer.OrdinalIgnoreCase)
-                .Take(400);
+                .ThenBy(v => v.Title, StringComparer.OrdinalIgnoreCase);
+        }
 
         bool isClassicalWorks = (PrimaryNavId, SecondarySubTab) == ("collection", "classical") && !ShowClassicalEnsembles;
-        var groups = new List<EntityGroupItem>();
+        var groups = new List<EntityGroupItem>(map.Count);
         foreach (var entry in ordered)
         {
             SortEntityGroupTracks(SecondarySubTab, ShowClassicalEnsembles, entry.Tracks, sortAlphabetical);
@@ -1568,7 +1713,9 @@ public sealed partial class MainViewModel
             string? cover = entry.Tracks.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.CoverArtPath))?.CoverArtPath;
             groups.Add(new EntityGroupItem(entry.Key, entry.Title, entry.Subtitle, badge, entry.Tracks, cover));
         }
+        _entityGroupsCache[entityCacheKey] = groups;
         CurrentEntityGroups.ReplaceAll(groups);
+        HasZeroEntityGroups = groups.Count == 0;
 
         var restored = prevKey is not null
             ? CurrentEntityGroups.FirstOrDefault(g => string.Equals(g.Key, prevKey, StringComparison.OrdinalIgnoreCase))
@@ -1830,38 +1977,47 @@ public sealed partial class MainViewModel
         }
         else
         {
-            long nowDaysBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var tracksPayload = _allTracks.Select(t => new
-            {
-                track_uid = t.TrackUid,
-                title = t.Title,
-                dj_scene = t.DjScene,
-                dj_vocals = t.DjVocals,
-                dj_energy = t.DjEnergy,
-                tempo_bucket = t.TempoBucket,
-                moods = t.Moods,
-                genre = t.Genre,
-                rating = t.Rating,
-                unplayed_days = t.LastPlayedTsMs > 0
-                    ? (uint)Math.Max(0, (nowDaysBase - t.LastPlayedTsMs) / 86_400_000L)
-                    : 120u,
-                work_key = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                    t.WorkName,
-                    t.Album,
-                    WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
-                movement_order = t.MovementNumber is > 0 ? t.MovementNumber : (int?)null,
-                disc_number = t.DiscNumber > 0 ? t.DiscNumber : (int?)null,
-                track_number = t.TrackNumber > 0 ? t.TrackNumber : (int?)null,
-                composers = SplitComposers(t.ComposersDisplay),
-                conductors = SplitPerformers(t.ConductorsDisplay),
-                work_name = string.IsNullOrWhiteSpace(t.WorkName) ? null : t.WorkName.Trim(),
-            });
-
             string sceneJson = FiveDimQueryBuilder.BuildSceneCardJson(query);
-            string tracksJson = JsonSerializer.Serialize(tracksPayload);
+            IReadOnlyList<string> orderedUids;
+            if (_cachedFiveDimEval is { } cached && cached.DataVersion == _libraryDataVersion && string.Equals(cached.Key, sceneJson, StringComparison.Ordinal))
+            {
+                orderedUids = cached.OrderedUids;
+            }
+            else
+            {
+                long nowDaysBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var tracksPayload = _allTracks.Select(t => new
+                {
+                    track_uid = t.TrackUid,
+                    title = t.Title,
+                    dj_scene = t.DjScene,
+                    dj_vocals = t.DjVocals,
+                    dj_energy = t.DjEnergy,
+                    tempo_bucket = t.TempoBucket,
+                    moods = t.Moods,
+                    genre = t.Genre,
+                    rating = t.Rating,
+                    unplayed_days = t.LastPlayedTsMs > 0
+                        ? (uint)Math.Max(0, (nowDaysBase - t.LastPlayedTsMs) / 86_400_000L)
+                        : 120u,
+                    work_key = WorkAwareShuffleEngine.BuildWorkBlockKey(
+                        t.WorkName,
+                        t.Album,
+                        WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
+                    movement_order = t.MovementNumber is > 0 ? t.MovementNumber : (int?)null,
+                    disc_number = t.DiscNumber > 0 ? t.DiscNumber : (int?)null,
+                    track_number = t.TrackNumber > 0 ? t.TrackNumber : (int?)null,
+                    composers = SplitComposers(t.ComposersDisplay),
+                    conductors = SplitPerformers(t.ConductorsDisplay),
+                    work_name = string.IsNullOrWhiteSpace(t.WorkName) ? null : t.WorkName.Trim(),
+                });
 
-            var orderedUids = TonewiseCoreClient.EvaluateScene(sceneJson, tracksJson);
-            var byUid = _allTracks.ToDictionary(t => t.TrackUid, StringComparer.Ordinal);
+                string tracksJson = JsonSerializer.Serialize(tracksPayload);
+                orderedUids = TonewiseCoreClient.EvaluateScene(sceneJson, tracksJson);
+                _cachedFiveDimEval = (sceneJson, _libraryDataVersion, orderedUids);
+            }
+
+            var byUid = GetTrackByUidMap();
             var ordered = new List<TrackItem>(orderedUids.Count);
             foreach (string uid in orderedUids)
             {
@@ -1933,6 +2089,7 @@ public sealed partial class MainViewModel
             working = ApplyColumnSort(working);
         }
         FilteredTracks.ReplaceAll(working);
+        HasZeroFilteredTracks = _allTracks.Count > 0 && FilteredTracks.Count == 0;
 
         string navLabel = LibraryNavMode switch
         {
@@ -2228,11 +2385,8 @@ public sealed partial class MainViewModel
             DateTime writeUtc = File.GetLastWriteTimeUtc(pl.FilePath);
             if (!_playlistPinUidsCache.TryGetValue(pl.FilePath, out var cached) || cached.WriteUtc != writeUtc)
             {
-                var refs = tracksSnapshot.Select(t => new LocalLibraryTrackRef(
-                    t.TrackUid, t.RelPath, t.FullPath, t.Title, t.ArtistsDisplay, t.Album,
-                    t.DurationMs, t.SampleRateHz, t.ComposersDisplay, t.ConductorsDisplay,
-                    t.WorkName, t.MovementName, t.AlbumArtist, t.Genre)).ToList();
-                var doc = PlaylistStore.LoadPlaylist(pl.FilePath, refs, musicRoot ?? "");
+                var plIndex = BuildPlaylistLibraryIndex();
+                var doc = LoadPlaylistDocumentCached(pl.FilePath, plIndex, musicRoot ?? "", _libraryDataVersion);
                 var uids = doc.Entries
                     .Where(e => e.IsLocalMatched && e.MatchedTrackUid is not null)
                     .Select(e => e.MatchedTrackUid!)
@@ -2604,48 +2758,39 @@ public sealed partial class MainViewModel
         var list = items.ToList();
         if (list.Count <= 1) return list;
 
-        int Sign(bool asc) => asc ? 1 : -1;
         bool isDefaultSort = string.IsNullOrWhiteSpace(TrackSortColumn);
-        int dir = isDefaultSort ? 1 : Sign(TrackSortAscending);
+        int dir = isDefaultSort ? 1 : (TrackSortAscending ? 1 : -1);
 
-        int CompareStringsEmptyLast(string? a, string? b)
+        int CompareTrimmedStringsEmptyLast(string a, string b)
         {
-            bool emptyA = string.IsNullOrWhiteSpace(a);
-            bool emptyB = string.IsNullOrWhiteSpace(b);
+            bool emptyA = a.Length == 0;
+            bool emptyB = b.Length == 0;
             if (emptyA && emptyB) return 0;
-            if (emptyA) return 1; // keep empty at bottom regardless of sort direction
+            if (emptyA) return 1;
             if (emptyB) return -1;
-            return dir * StringComparer.CurrentCultureIgnoreCase.Compare(a!.Trim(), b!.Trim());
+            return dir * StringComparer.CurrentCultureIgnoreCase.Compare(a, b);
         }
 
-        int CompareZeroLast(int a, int b)
+        static int CompareNonNegativeEmptyLast(long a, long b, int sortDir)
         {
             bool zeroA = a <= 0;
             bool zeroB = b <= 0;
             if (zeroA && zeroB) return 0;
             if (zeroA) return 1;
             if (zeroB) return -1;
-            return dir * a.CompareTo(b);
+            return sortDir * a.CompareTo(b);
         }
 
-        int CompareEnergyTempo(TrackItem x, TrackItem y)
-        {
-            static double Score(TrackItem t) =>
-                t.TempoBpm is > 0
-                    ? t.TempoBpm.Value
-                    : (t.DjEnergy ?? "").ToLowerInvariant() switch
-                    {
-                        "high" => 130.0,
-                        "medium" => 95.0,
-                        "low" => 65.0,
-                        _ => -1.0,
-                    };
-            double sx = Score(x), sy = Score(y);
-            if (sx < 0 && sy < 0) return 0;
-            if (sx < 0) return 1;
-            if (sy < 0) return -1;
-            return dir * sx.CompareTo(sy);
-        }
+        static double ScoreEnergyTempo(TrackItem t) =>
+            t.TempoBpm is > 0
+                ? t.TempoBpm.Value
+                : (t.DjEnergy ?? "").ToLowerInvariant() switch
+                {
+                    "high" => 130.0,
+                    "medium" => 95.0,
+                    "low" => 65.0,
+                    _ => -1.0,
+                };
 
         var blocks = GroupTracksIntoWorkBlocks(list);
         foreach (var block in blocks)
@@ -2658,58 +2803,100 @@ public sealed partial class MainViewModel
 
         if (isDefaultSort)
         {
-            // Default order (Plan A): Artist-first -> Work/Album -> Movement/Track order within each work block.
             static string ResolvePrimaryArtistKey(TrackItem t)
             {
-                if (!string.IsNullOrWhiteSpace(t.ArtistsDisplay)) return t.ArtistsDisplay;
-                if (!string.IsNullOrWhiteSpace(t.AlbumArtist)) return t.AlbumArtist;
-                if (!string.IsNullOrWhiteSpace(t.ConductorsDisplay)) return t.ConductorsDisplay;
-                return t.Album;
+                if (!string.IsNullOrWhiteSpace(t.ArtistsDisplay)) return t.ArtistsDisplay.Trim();
+                if (!string.IsNullOrWhiteSpace(t.AlbumArtist)) return t.AlbumArtist.Trim();
+                if (!string.IsNullOrWhiteSpace(t.ConductorsDisplay)) return t.ConductorsDisplay.Trim();
+                return (t.Album ?? "").Trim();
             }
 
             static string ResolveWorkOrAlbumKey(TrackItem t) =>
-                !string.IsNullOrWhiteSpace(t.WorkName) ? t.WorkName : t.Album;
+                !string.IsNullOrWhiteSpace(t.WorkName) ? t.WorkName.Trim() : (t.Album ?? "").Trim();
 
-            blocks.Sort((bx, by) =>
+            var keyed = new (List<TrackItem> Block, string PrimaryArtist, string WorkOrAlbum, TrackItem Head)[blocks.Count];
+            for (int i = 0; i < blocks.Count; i++)
             {
-                var x = bx[0];
-                var y = by[0];
-                int cmp = CompareStringsEmptyLast(ResolvePrimaryArtistKey(x), ResolvePrimaryArtistKey(y));
+                var blk = blocks[i];
+                var head = blk[0];
+                keyed[i] = (blk, ResolvePrimaryArtistKey(head), ResolveWorkOrAlbumKey(head), head);
+            }
+            Array.Sort(keyed, (kx, ky) =>
+            {
+                int cmp = CompareTrimmedStringsEmptyLast(kx.PrimaryArtist, ky.PrimaryArtist);
                 if (cmp != 0) return cmp;
-                cmp = CompareStringsEmptyLast(ResolveWorkOrAlbumKey(x), ResolveWorkOrAlbumKey(y));
+                cmp = CompareTrimmedStringsEmptyLast(kx.WorkOrAlbum, ky.WorkOrAlbum);
                 if (cmp != 0) return cmp;
-                cmp = CompareClassicalMovements(x, y);
-                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(x.Title, y.Title);
+                cmp = CompareClassicalMovements(kx.Head, ky.Head);
+                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(kx.Head.Title, ky.Head.Title);
             });
+            for (int i = 0; i < keyed.Length; i++)
+            {
+                blocks[i] = keyed[i].Block;
+            }
         }
         else
         {
-            blocks.Sort((bx, by) =>
+            string col = TrackSortColumn.Trim().ToLowerInvariant();
+            var keyed = new (List<TrackItem> Block, string StrKey, long NumKey, double DblKey, string TieTitle)[blocks.Count];
+            for (int i = 0; i < blocks.Count; i++)
             {
-                var x = bx[0];
-                var y = by[0];
-                int cmp = TrackSortColumn.ToLowerInvariant() switch
+                var blk = blocks[i];
+                var x = blk[0];
+                string strKey = "";
+                long numKey = 0;
+                double dblKey = -1.0;
+                switch (col)
                 {
-                    "title" => CompareStringsEmptyLast(x.Title, y.Title),
-                    "artist" => CompareStringsEmptyLast(x.ArtistsDisplay, y.ArtistsDisplay),
-                    "composer" => CompareStringsEmptyLast(
-                        string.IsNullOrWhiteSpace(x.ComposersDisplay) ? x.WorkAndConductorSubline : x.ComposersDisplay,
-                        string.IsNullOrWhiteSpace(y.ComposersDisplay) ? y.WorkAndConductorSubline : y.ComposersDisplay),
-                    "year" => CompareZeroLast(x.Year ?? 0, y.Year ?? 0),
-                    "scene" => CompareStringsEmptyLast(
-                        string.IsNullOrWhiteSpace(x.SceneBadge) ? x.MoodBadge : x.SceneBadge,
-                        string.IsNullOrWhiteSpace(y.SceneBadge) ? y.MoodBadge : y.SceneBadge),
-                    "energy" => CompareEnergyTempo(x, y),
-                    "playcount" => CompareZeroLast(
-                        x.EffectivePlayCount > 0 ? x.EffectivePlayCount * 10 + x.Rating : (x.Rating >= 5 ? 5 : 0),
-                        y.EffectivePlayCount > 0 ? y.EffectivePlayCount * 10 + y.Rating : (y.Rating >= 5 ? 5 : 0)),
-                    "duration" => CompareZeroLast(
-                        bx.Sum(t => t.DurationMs),
-                        by.Sum(t => t.DurationMs)),
+                    case "title":
+                        strKey = (x.Title ?? "").Trim();
+                        break;
+                    case "artist":
+                        strKey = (x.ArtistsDisplay ?? "").Trim();
+                        break;
+                    case "composer":
+                        strKey = (string.IsNullOrWhiteSpace(x.ComposersDisplay) ? x.WorkAndConductorSubline : x.ComposersDisplay).Trim();
+                        break;
+                    case "year":
+                        numKey = x.Year ?? 0;
+                        break;
+                    case "scene":
+                        strKey = (string.IsNullOrWhiteSpace(x.SceneBadge) ? x.MoodBadge : x.SceneBadge).Trim();
+                        break;
+                    case "energy":
+                        dblKey = ScoreEnergyTempo(x);
+                        break;
+                    case "playcount":
+                        numKey = x.EffectivePlayCount > 0 ? x.EffectivePlayCount * 10L + x.Rating : (x.Rating >= 5 ? 5L : 0L);
+                        break;
+                    case "duration":
+                    {
+                        long totalMs = 0;
+                        for (int k = 0; k < blk.Count; k++) totalMs += blk[k].DurationMs;
+                        numKey = totalMs;
+                        break;
+                    }
+                }
+                keyed[i] = (blk, strKey, numKey, dblKey, x.Title ?? "");
+            }
+
+            Array.Sort(keyed, (kx, ky) =>
+            {
+                int cmp = col switch
+                {
+                    "title" or "artist" or "composer" or "scene" => CompareTrimmedStringsEmptyLast(kx.StrKey, ky.StrKey),
+                    "year" or "playcount" or "duration" => CompareNonNegativeEmptyLast(kx.NumKey, ky.NumKey, dir),
+                    "energy" => (kx.DblKey < 0 && ky.DblKey < 0)
+                        ? 0
+                        : (kx.DblKey < 0 ? 1 : (ky.DblKey < 0 ? -1 : dir * kx.DblKey.CompareTo(ky.DblKey))),
                     _ => 0,
                 };
-                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(x.Title, y.Title);
+                return cmp != 0 ? cmp : StringComparer.CurrentCultureIgnoreCase.Compare(kx.TieTitle, ky.TieTitle);
             });
+            for (int i = 0; i < keyed.Length; i++)
+            {
+                blocks[i] = keyed[i].Block;
+            }
         }
 
         var flattened = new List<TrackItem>(list.Count);
@@ -2801,9 +2988,30 @@ public sealed partial class MainViewModel
         InspectorHeaderSubtitle = track.ArtistsDisplay;
         InspectorHeaderSubline = track.ClassicalFourLevelSummary;
         CurrentBookletPath = track.BookletPdfPath;
-        HasBookletPdf = !string.IsNullOrWhiteSpace(track.BookletPdfPath) && File.Exists(track.BookletPdfPath);
-        UpdateClassicalAndBiographyPanel(track);
-        TrackChanged?.Invoke(track);
+
+        void CompleteTrackInspection()
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !ReferenceEquals(InspectedTrack, track)) return;
+            HasBookletPdf = !string.IsNullOrWhiteSpace(track.BookletPdfPath) && File.Exists(track.BookletPdfPath);
+            UpdateClassicalAndBiographyPanel(track);
+            TrackChanged?.Invoke(track);
+        }
+
+        if (_uiContext is null)
+        {
+            CompleteTrackInspection();
+            return;
+        }
+
+        lock (_inspectDebounceLock)
+        {
+            _inspectDebounceTimer?.Dispose();
+            _inspectDebounceTimer = new System.Threading.Timer(_ =>
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                _uiContext.Post(__ => CompleteTrackInspection(), null);
+            }, null, 80, Timeout.Infinite);
+        }
     }
 
     private void RestartLibraryFileWatcher(string? musicRoot)
@@ -2856,6 +3064,7 @@ public sealed partial class MainViewModel
                 return;
 
             _allTracks = loaded;
+            BumpLibraryDataVersion();
             UpdateClassicalAdaptiveState();
             RefreshInboxAuditCounts();
             TriggerFilterRefresh();

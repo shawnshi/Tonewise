@@ -2,11 +2,11 @@
 
 基于 .NET 11 / C# / WinUI 3 的 Windows 11 原生桌面端工程与同步宿主（`Tonewise.sln`）：
 
-- **src/Tonewise.Desktop**：基于 WinUI 3 `ExtendsContentIntoTitleBar` 的 Zune / Metro 纯黑数字美学工作台（`quickplay · collection · now playing · studio` 一级枢纽与 10 维 `collection` 子视图、`CoverArtImageCache` + 单遍封面探测、`ZuneMosaicRenderer` 专辑拼贴画廊与可收起队列、`ZuneMotionHelper` 硬件合成动效、两阶段异步冷启动、属性检查器与独立纯黑 OLED 壁挂钟 `DeskClockWidgetWindow`）。
-- **src/Tonewise.Audio**：64-bit `BiquadFilter64` 参数均衡、EqualizerAPO 解析、FIR/SOFA 零延迟卷积、Modern Standby 锁屏/息屏播放保活（`WindowsPlaybackPowerGuard` / `WasapiMediaCategoryHelper` / `AudioEndpointReconciler`）与 Event-Driven WASAPI Exclusive / ASIO 输出组件。
-- **src/Tonewise.SyncHost**：mDNS (`_tonewise._tcp`) 服务广播、局域网 HTTP 同步宿主（LAN Sync v2）、基于 ADB Reverse 的 USB 自动双向同步组件（`Usb/`）及双语种歌单匹配与 Zune 导航/聚合逻辑（`Workbench/`）。
+- **src/Tonewise.Desktop**：基于 WinUI 3 `ExtendsContentIntoTitleBar` 的 Zune / Metro 纯黑数字美学工作台（`quickplay · collection · now playing · studio` 一级枢纽与 9 维 `collection` 子视图、Schema v3 FTS5 与歌单/百科索引缓存、`SKCodec` 降采样与单遍封面探测、`ZuneMosaicRenderer` 专辑拼贴画廊与可收起队列、`ZuneMotionHelper` 硬件合成动效、两阶段异步冷启动、属性检查器与独立纯黑 OLED 壁挂钟 `DeskClockWidgetWindow`）。
+- **src/Tonewise.Audio**：64-bit `BiquadFilter64` 参数均衡、EqualizerAPO 解析、缓存级 FIR/SOFA 零延迟卷积、Modern Standby 锁屏/息屏播放保活（`WindowsPlaybackPowerGuard` / `WasapiMediaCategoryHelper` / `AudioEndpointReconciler`）与 Event-Driven WASAPI Exclusive（192 kHz 零分配 PCM 适配器）/ ASIO 输出组件。
+- **src/Tonewise.SyncHost**：mDNS (`_tonewise._tcp`) 服务广播、局域网 HTTP 同步宿主（LAN Sync v2，单趟 `/api/v2/report` 快照与按需 WAL checkpoint）、基于 ADB Reverse 的 USB 自动双向同步组件（`Usb/`）及双语种歌单匹配与 Zune 导航/聚合逻辑（`Workbench/`）。
 - **src/Tonewise.Interop**：对接 `core/` 产出的 `tonewise_core.dll` P/Invoke 封装。
-- **tests/Tonewise.Desktop.Tests**：桌面端核心模块单元测试（201 项测试全覆盖）。
+- **tests/Tonewise.Desktop.Tests**：桌面端核心模块单元测试（274 项单元测试覆盖）。
 
 ```powershell
 dotnet test desktop/Tonewise.sln -p:Platform=x64

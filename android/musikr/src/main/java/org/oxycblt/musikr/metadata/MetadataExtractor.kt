@@ -20,7 +20,6 @@ package org.oxycblt.musikr.metadata
 
 import android.content.ContentResolver
 import android.content.Context
-import java.io.FileInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.oxycblt.musikr.fs.File
@@ -48,9 +47,8 @@ private class MetadataExtractorImpl(private val contentResolver: ContentResolver
     MetadataExtractor {
     override suspend fun extract(deviceFile: File): MetadataResult =
         withContext(Dispatchers.IO) {
-            contentResolver.openFileDescriptor(deviceFile.uri, "r")?.use { fd ->
-                val fis = FileInputStream(fd.fileDescriptor)
-                TagLibJNI.open(deviceFile, fis).also { fis.close() }
+            contentResolver.openFileDescriptor(deviceFile.uri, "r")?.use { pfd ->
+                TagLibJNI.openPfd(deviceFile, pfd)
             } ?: MetadataResult.ProviderFailed
         }
 }

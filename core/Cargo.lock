@@ -806,6 +806,7 @@ version = "1.0.13"
 dependencies = [
  "jni",
  "lofty",
+ "rayon",
  "serde",
  "serde_json",
  "tonewise-dsp-core",

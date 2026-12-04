@@ -49,6 +49,38 @@
             <Style x:Key="GoldActionButtonStyle" BasedOn="{StaticResource ZuneAccentActionButtonStyle}" TargetType="Button" />
             <Style x:Key="FilterPillDropDownStyle" BasedOn="{StaticResource ZuneFilterDropDownStyle}" TargetType="DropDownButton" />
             <Style x:Key="StudioCardStyle" BasedOn="{StaticResource ZuneEditorialPanelStyle}" TargetType="Border" />
+            <CommandBarFlyout x:Key="ClassicalWorkContextFlyout" Opening="OnClassicalContextFlyoutOpening">
+                <AppBarButton Icon="Play" Label="播放整部" Click="OnPlayClassicalWorkClick" AutomationProperties.Name="按顺序连播整部作品" />
+                <AppBarButton Icon="Edit" Label="F2 · 编辑" Click="OnContextF2BasicMetadataClick" AutomationProperties.Name="在属性检查器中编辑该作品曲目" />
+                <AppBarButton Icon="Tag" Label="T · 打标" Click="OnContextTagMatrixClick" AutomationProperties.Name="为该作品曲目打五维标签" />
+                <AppBarButton Label="发送到手机" Click="OnContextSendTracksToPhoneClick" AutomationProperties.Name="将该作品曲目发送到手机">
+                    <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
+                </AppBarButton>
+                <CommandBarFlyout.SecondaryCommands>
+                    <AppBarButton Icon="Add" Label="添加到歌单..." Click="OnContextAddToPlaylistClick" />
+                    <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Click="OnContextDeleteTracksClick" />
+                </CommandBarFlyout.SecondaryCommands>
+            </CommandBarFlyout>
+            <CommandBarFlyout x:Key="ClassicalMovementContextFlyout" Opening="OnClassicalContextFlyoutOpening">
+                <AppBarButton Icon="Play" Label="播放" Click="OnPlayClassicalMovementClick" AutomationProperties.Name="从此乐章开始播放" />
+                <AppBarButton Icon="Add" Label="下一首" Click="OnContextEnqueueNextClick" AutomationProperties.Name="加入下一首播放" />
+                <AppBarButton Label="追加队尾" Click="OnContextEnqueueEndClick" AutomationProperties.Name="追加到播放列表末尾">
+                    <AppBarButton.Icon><FontIcon Glyph="&#xE90B;" /></AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton Label="喜爱" Click="OnContextToggleLovedClick" AutomationProperties.Name="切换喜爱并同步至 Last.fm">
+                    <AppBarButton.Icon><FontIcon Glyph="&#xEB51;" /></AppBarButton.Icon>
+                </AppBarButton>
+                <AppBarButton Icon="Tag" Label="T · 打标" Click="OnContextTagMatrixClick" AutomationProperties.Name="打开 Lexicon 五维胶囊打标矩阵" />
+                <AppBarButton Icon="Edit" Label="F2 · 编辑" Click="OnContextF2BasicMetadataClick" AutomationProperties.Name="在右侧属性检查器中精修基本属性" />
+                <AppBarButton Label="发送到手机" Click="OnContextSendTracksToPhoneClick" AutomationProperties.Name="将所选曲目发送到手机">
+                    <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
+                </AppBarButton>
+                <CommandBarFlyout.SecondaryCommands>
+                    <AppBarButton Icon="MusicInfo" Label="添加到歌单..." Click="OnContextAddToPlaylistClick" />
+                    <AppBarButton Icon="Folder" Label="打开文件所在目录" Click="OnContextRevealInExplorerClick" />
+                    <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Click="OnContextDeleteTracksClick" />
+                </CommandBarFlyout.SecondaryCommands>
+            </CommandBarFlyout>
         </Grid.Resources>
 
         <Grid.RowDefinitions>
@@ -760,6 +792,7 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock
                                             Grid.Column="0"
@@ -768,8 +801,24 @@
                                             Foreground="{ThemeResource ZuneInkSecondaryBrush}"
                                             VerticalAlignment="Center"
                                             TextTrimming="CharacterEllipsis" />
-                                        <Button
+                                        <ComboBox
+                                            x:Name="AlbumSortComboBox"
                                             Grid.Column="1"
+                                            SelectedIndex="0"
+                                            FontSize="12"
+                                            Padding="8,3"
+                                            MinWidth="112"
+                                            SelectionChanged="OnAlbumSortSelectionChanged"
+                                            Visibility="{x:Bind ViewModel.IsAlbumsGridMode, Mode=OneWay}"
+                                            AutomationProperties.Name="专辑排序方式">
+                                            <ComboBoxItem Content="按曲目数" Tag="count" />
+                                            <ComboBoxItem Content="按专辑名" Tag="title" />
+                                            <ComboBoxItem Content="按艺人" Tag="artist" />
+                                            <ComboBoxItem Content="按年份" Tag="year" />
+                                            <ComboBoxItem Content="按最近播放" Tag="recent" />
+                                        </ComboBox>
+                                        <Button
+                                            Grid.Column="2"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Command="{x:Bind ViewModel.CloseSelectedAlbumCommand}"
                                             Visibility="{x:Bind VisibleWhenBoth(ViewModel.IsAlbumsGridMode, ViewModel.HasSelectedEntityGroup), Mode=OneWay}"
@@ -781,14 +830,14 @@
                                             </StackPanel>
                                         </Button>
                                         <ToggleButton
-                                            Grid.Column="1"
+                                            Grid.Column="2"
                                             Content="显示全部演职员"
                                             FontSize="12"
                                             Padding="10,4"
                                             IsChecked="{x:Bind ViewModel.ShowAllPerformers, Mode=TwoWay}"
                                             Visibility="{x:Bind ViewModel.IsNavArtists, Mode=OneWay}" />
                                         <Button
-                                            Grid.Column="2"
+                                            Grid.Column="3"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnAddSelectedEntityGroupToPlaylistClick"
                                             Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
@@ -799,7 +848,7 @@
                                             </StackPanel>
                                         </Button>
                                         <Button
-                                            Grid.Column="3"
+                                            Grid.Column="4"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnPinSelectedEntityGroupToQuickplayClick"
                                             Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
@@ -810,7 +859,7 @@
                                             </StackPanel>
                                         </Button>
                                         <Button
-                                            Grid.Column="4"
+                                            Grid.Column="5"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnSendSelectedEntityGroupToPhoneClick"
                                             Visibility="{x:Bind ViewModel.HasSelectedEntityGroup, Mode=OneWay}"
@@ -821,7 +870,7 @@
                                             </StackPanel>
                                         </Button>
                                         <Button
-                                            Grid.Column="5"
+                                            Grid.Column="6"
                                             Style="{StaticResource StudioChipButtonStyle}"
                                             Click="OnDeleteSelectedAlbumClick"
                                             Visibility="{x:Bind VisibleWhenBoth(ViewModel.IsAlbumsGridMode, ViewModel.HasSelectedEntityGroup), Mode=OneWay}"
@@ -1637,6 +1686,16 @@
                                 </ListView.ItemTemplate>
                             </ListView>
 
+                            <StackPanel
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Spacing="10"
+                                Visibility="{x:Bind VisibleWhenBoth(ViewModel.IsAlbumsWallExpanded, ViewModel.HasZeroEntityGroups), Mode=OneWay}">
+                                <TextBlock Text="no matching albums" FontSize="24" FontWeight="Light" Foreground="{ThemeResource ZuneInkPrimaryBrush}" HorizontalAlignment="Center" />
+                                <TextBlock Text="没有匹配当前搜索词的专辑，试试清空搜索或调整筛选条件" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" HorizontalAlignment="Center" />
+                                <Button Style="{StaticResource StudioChipButtonStyle}" Content="重置筛选" Command="{x:Bind ViewModel.ResetAllFiltersCommand}" HorizontalAlignment="Center" />
+                            </StackPanel>
+
                             <!-- A0) Two-Stage Classical Collection Hierarchy (Composer -> Work -> Recording -> Movement) -->
                             <Grid x:Name="ClassicalCollectionPanel" Visibility="{x:Bind ViewModel.IsClassicalComposerViewVisible, Mode=OneWay}">
                                 <!-- Stage 1: Minimalist Lowercase Composer Index -->
@@ -1824,21 +1883,8 @@
                                                             BorderThickness="2,0,0,0"
                                                             BorderBrush="{x:Bind models:ClassicalUiPalette.PickSelectionBorder(IsSelected), Mode=OneWay}"
                                                             Padding="6,2,2,2"
+                                                            ContextFlyout="{StaticResource ClassicalWorkContextFlyout}"
                                                             RightTapped="OnClassicalWorkRightTapped">
-                                                            <Border.ContextFlyout>
-                                                                <CommandBarFlyout>
-                                                                    <AppBarButton Icon="Play" Label="播放整部" Tag="{x:Bind}" Click="OnPlayClassicalWorkClick" AutomationProperties.Name="按顺序连播整部作品" />
-                                                                    <AppBarButton Icon="Edit" Label="F2 · 编辑" Tag="{x:Bind}" Click="OnContextF2BasicMetadataClick" AutomationProperties.Name="在属性检查器中编辑该作品曲目" />
-                                                                    <AppBarButton Icon="Tag" Label="T · 打标" Tag="{x:Bind}" Click="OnContextTagMatrixClick" AutomationProperties.Name="为该作品曲目打五维标签" />
-                                                                    <AppBarButton Label="发送到手机" Tag="{x:Bind}" Click="OnContextSendTracksToPhoneClick" AutomationProperties.Name="将该作品曲目发送到手机">
-                                                                        <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
-                                                                    </AppBarButton>
-                                                                    <CommandBarFlyout.SecondaryCommands>
-                                                                        <AppBarButton Icon="Add" Label="添加到歌单..." Tag="{x:Bind}" Click="OnContextAddToPlaylistClick" />
-                                                                        <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Tag="{x:Bind}" Click="OnContextDeleteTracksClick" />
-                                                                    </CommandBarFlyout.SecondaryCommands>
-                                                                </CommandBarFlyout>
-                                                            </Border.ContextFlyout>
                                                             <Grid ColumnSpacing="8">
                                                                 <Grid.ColumnDefinitions>
                                                                     <ColumnDefinition Width="Auto" />
@@ -1955,31 +2001,10 @@
                                                                             BorderThickness="2,0,0,0"
                                                                             BorderBrush="{x:Bind models:ClassicalUiPalette.PickSelectionBorder(IsSelected), Mode=OneWay}"
                                                                             Padding="6,5"
+                                                                            ContextFlyout="{StaticResource ClassicalMovementContextFlyout}"
                                                                             Tapped="OnClassicalMovementTapped"
                                                                             DoubleTapped="OnClassicalMovementDoubleTapped"
                                                                             RightTapped="OnClassicalMovementRightTapped">
-                                                                            <Border.ContextFlyout>
-                                                                                <CommandBarFlyout>
-                                                                                    <AppBarButton Icon="Play" Label="播放" Tag="{x:Bind}" Click="OnPlayClassicalMovementClick" AutomationProperties.Name="从此乐章开始播放" />
-                                                                                    <AppBarButton Icon="Add" Label="下一首" Tag="{x:Bind}" Click="OnContextEnqueueNextClick" AutomationProperties.Name="加入下一首播放" />
-                                                                                    <AppBarButton Label="追加队尾" Tag="{x:Bind}" Click="OnContextEnqueueEndClick" AutomationProperties.Name="追加到播放列表末尾">
-                                                                                        <AppBarButton.Icon><FontIcon Glyph="&#xE90B;" /></AppBarButton.Icon>
-                                                                                    </AppBarButton>
-                                                                                    <AppBarButton Label="喜爱" Tag="{x:Bind}" Click="OnContextToggleLovedClick" AutomationProperties.Name="切换喜爱并同步至 Last.fm">
-                                                                                        <AppBarButton.Icon><FontIcon Glyph="&#xEB51;" /></AppBarButton.Icon>
-                                                                                    </AppBarButton>
-                                                                                    <AppBarButton Icon="Tag" Label="T · 打标" Tag="{x:Bind}" Click="OnContextTagMatrixClick" AutomationProperties.Name="打开 Lexicon 五维胶囊打标矩阵" />
-                                                                                    <AppBarButton Icon="Edit" Label="F2 · 编辑" Tag="{x:Bind}" Click="OnContextF2BasicMetadataClick" AutomationProperties.Name="在右侧属性检查器中精修基本属性" />
-                                                                                    <AppBarButton Label="发送到手机" Tag="{x:Bind}" Click="OnContextSendTracksToPhoneClick" AutomationProperties.Name="将所选曲目发送到手机">
-                                                                                        <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
-                                                                                    </AppBarButton>
-                                                                                    <CommandBarFlyout.SecondaryCommands>
-                                                                                        <AppBarButton Icon="MusicInfo" Label="添加到歌单..." Tag="{x:Bind}" Click="OnContextAddToPlaylistClick" />
-                                                                                        <AppBarButton Icon="Folder" Label="打开文件所在目录" Tag="{x:Bind}" Click="OnContextRevealInExplorerClick" />
-                                                                                        <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Tag="{x:Bind}" Click="OnContextDeleteTracksClick" />
-                                                                                    </CommandBarFlyout.SecondaryCommands>
-                                                                                </CommandBarFlyout>
-                                                                            </Border.ContextFlyout>
                                                                             <Grid ColumnSpacing="8">
                                                                                 <Grid.ColumnDefinitions>
                                                                                     <ColumnDefinition Width="Auto" />
@@ -2237,6 +2262,17 @@
                                         </DataTemplate>
                                     </ListView.ItemTemplate>
                                 </ListView>
+
+                                <StackPanel
+                                    Grid.Row="1"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Spacing="10"
+                                    Visibility="{x:Bind ViewModel.HasZeroFilteredTracks, Mode=OneWay}">
+                                    <TextBlock Text="no tracks found" FontSize="24" FontWeight="Light" Foreground="{ThemeResource ZuneInkPrimaryBrush}" HorizontalAlignment="Center" />
+                                    <TextBlock Text="当前五维筛选或搜索条件未命中任何曲目" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" HorizontalAlignment="Center" />
+                                    <Button Style="{StaticResource GoldActionButtonStyle}" Content="重置全部筛选" Command="{x:Bind ViewModel.ResetAllFiltersCommand}" HorizontalAlignment="Center" />
+                                </StackPanel>
                             </Grid>
 
                             <!-- B) Sync & Scrobble Full Page (inside studio hub) -->

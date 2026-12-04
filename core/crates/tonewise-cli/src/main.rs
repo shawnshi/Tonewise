@@ -5,7 +5,7 @@ use lofty::tag::{Accessor, ItemKey, Tag};
 use rayon::prelude::*;
 use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -17,9 +17,10 @@ use tonewise_metadata::{
     split_artists_preserving_whitelist, split_composers_preserving_whitelist, split_multi_value,
     split_work_and_movement,
 };
-use tonewise_rules::MoodDictionary;
+use tonewise_rules::{MoodDictionary, dj_scene_bitmask};
 use tonewise_sync::{
-    AudioFrameFingerprint, WaveformArchive, compute_audio_frame_fingerprint, normalize_m3u8_path,
+    AudioFrameFingerprint, WaveformArchive, WaveformArchiveIndex, compute_audio_frame_fingerprint,
+    normalize_m3u8_path,
 };
 use walkdir::WalkDir;
 
@@ -65,8 +66,24 @@ pub struct ScannedTrackRecord {
     pub tempo_bpm: Option<f32>,
     pub tempo_bucket: Option<TempoBucket>,
     pub moods: Vec<String>,
+    pub artists_json: String,
+    pub composers_json: String,
+    pub conductors_json: String,
+    pub dj_scene_json: String,
+    pub mood_json: String,
+    pub dj_scene_mask: u8,
+    pub mood_cluster_mask: u8,
     pub tempo_backfilled: bool,
     pub replaygain_backfilled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ExistingManifestRow {
+    track_uid: String,
+    audio_frame_blake3: [u8; 32],
+    file_size: u64,
+    mtime_ms: u64,
+    waveform_offset: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,7 +229,48 @@ pub fn scan_library_with_options(
         .collect();
     audio_files.sort();
 
-    let results: Vec<Result<ScannedTrackRecord, String>> = audio_files
+    let db_path = tonewise_dir.join("manifest.db");
+    let existing_by_rel = if db_path.is_file() {
+        read_existing_manifest_index(&db_path).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let mut seen_rel_paths: HashSet<String> = HashSet::with_capacity(audio_files.len());
+    let mut kept_rows: Vec<ExistingManifestRow> = Vec::new();
+    let mut kept_hashes: HashSet<[u8; 32]> = HashSet::new();
+    let mut to_process: Vec<PathBuf> = Vec::new();
+
+    for path in audio_files {
+        let rel_path = path
+            .strip_prefix(music_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        seen_rel_paths.insert(rel_path.clone());
+
+        if let Some(existing) = existing_by_rel.get(&rel_path)
+            && let Ok(meta) = fs::metadata(&path)
+        {
+            let file_size = meta.len();
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let wf_ok = fast_mode || existing.waveform_offset.is_some();
+            if existing.file_size == file_size && existing.mtime_ms == mtime_ms && wf_ok {
+                if kept_hashes.insert(existing.audio_frame_blake3) {
+                    kept_rows.push(existing.clone());
+                }
+                continue;
+            }
+        }
+        to_process.push(path);
+    }
+
+    let results: Vec<Result<ScannedTrackRecord, String>> = to_process
         .par_iter()
         .map(|path| process_single_track(music_root, path, write_tags, fast_mode))
         .collect();
@@ -225,7 +283,7 @@ pub fn scan_library_with_options(
         }
     }
 
-    let mut seen_uids = HashSet::with_capacity(tracks.len());
+    let mut seen_uids = kept_hashes;
     tracks.retain(|t| seen_uids.insert(t.audio_frame_blake3));
 
     fs::create_dir_all(tonewise_dir)
@@ -242,40 +300,120 @@ pub fn scan_library_with_options(
     .map_err(|e| format!("failed writing protocol_version.json: {e}"))?;
 
     let wf_path = tonewise_dir.join("waveforms.bin");
-    let waveforms_bytes = if fast_mode
-        && fs::metadata(&wf_path).map(|m| m.len() > 12).unwrap_or(false)
-    {
-        fs::metadata(&wf_path).map(|m| m.len() as usize).unwrap_or(0)
-    } else {
-        let waveform_entries: Vec<([u8; 32], [u8; 150])> = tracks
-            .iter()
-            .filter(|t| !t.analysis.waveform_150.is_empty())
-            .map(|t| {
+    let mut existing_wf_map: HashMap<[u8; 16], [u8; 150]> = HashMap::new();
+    let existing_wf_len = fs::metadata(&wf_path).map(|m| m.len()).unwrap_or(0);
+    let need_wf_rebuild = !fast_mode && (!tracks.is_empty() || existing_wf_len <= 12);
+
+    let (waveforms_bytes, wf_offset_by_prefix) = if need_wf_rebuild {
+        if existing_wf_len > 12
+            && let Ok(mut f) = fs::File::open(&wf_path)
+            && let Ok(entries) = WaveformArchiveIndex::read_all_entries(&mut f)
+        {
+            existing_wf_map.reserve(entries.len());
+            for (pref, pts) in entries {
+                existing_wf_map.insert(pref, pts);
+            }
+        }
+
+        let mut merged_entries: Vec<([u8; 16], [u8; 150])> =
+            Vec::with_capacity(kept_rows.len() + tracks.len());
+        for k in &kept_rows {
+            let mut pref = [0u8; 16];
+            pref.copy_from_slice(&k.audio_frame_blake3[..16]);
+            if let Some(pts) = existing_wf_map.get(&pref) {
+                merged_entries.push((pref, *pts));
+            }
+        }
+        for t in &tracks {
+            if !t.analysis.waveform_150.is_empty() {
+                let mut pref = [0u8; 16];
+                pref.copy_from_slice(&t.audio_frame_blake3[..16]);
                 let mut pts = [0u8; 150];
                 let len = t.analysis.waveform_150.len().min(150);
                 pts[..len].copy_from_slice(&t.analysis.waveform_150[..len]);
-                (t.audio_frame_blake3, pts)
-            })
-            .collect();
-        let waveforms_bin = WaveformArchive::encode(&waveform_entries);
+                merged_entries.push((pref, pts));
+            }
+        }
+
+        let waveforms_bin = WaveformArchive::encode_prefixes(&merged_entries);
         let len = waveforms_bin.len();
         fs::write(&wf_path, &waveforms_bin)
             .map_err(|e| format!("failed writing waveforms.bin: {e}"))?;
-        len
+
+        let mut prefixes: Vec<[u8; 16]> = merged_entries.iter().map(|(p, _)| *p).collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let payload_base = 12usize + prefixes.len() * 20usize;
+        let offsets: HashMap<[u8; 16], i64> = prefixes
+            .iter()
+            .enumerate()
+            .map(|(sorted_idx, prefix)| (*prefix, (payload_base + sorted_idx * 150) as i64))
+            .collect();
+        (len, offsets)
+    } else {
+        (existing_wf_len as usize, HashMap::new())
     };
 
-    write_manifest_db(&tonewise_dir.join("manifest.db"), music_root, &tracks, true)?;
+    write_manifest_db(
+        &db_path,
+        &tracks,
+        &kept_rows,
+        &seen_rel_paths,
+        &wf_offset_by_prefix,
+        true,
+    )?;
 
     let tempo_backfilled = tracks.iter().filter(|t| t.tempo_backfilled).count();
     let replaygain_backfilled = tracks.iter().filter(|t| t.replaygain_backfilled).count();
 
     Ok(ScanSummary {
-        scanned_tracks: tracks.len(),
+        scanned_tracks: kept_rows.len() + tracks.len(),
         tempo_backfilled,
         replaygain_backfilled,
         waveforms_bytes,
         elapsed_ms: start.elapsed().as_millis(),
     })
+}
+
+fn read_existing_manifest_index(db_path: &Path) -> Result<HashMap<String, ExistingManifestRow>, String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open manifest ro failed: {e}"))?;
+    let mut stmt = conn
+        .prepare("SELECT track_uid, audio_frame_blake3, rel_path, file_size, mtime_ms, waveform_offset FROM tracks")
+        .map_err(|e| format!("prepare existing index failed: {e}"))?;
+    let mut map = HashMap::new();
+    let rows = stmt
+        .query_map([], |r| {
+            let uid: String = r.get(0)?;
+            let af_blob: Vec<u8> = r.get(1)?;
+            let rel: String = r.get(2)?;
+            let fsize: i64 = r.get(3)?;
+            let mtime: i64 = r.get(4)?;
+            let wf_off: Option<i64> = r.get(5)?;
+            Ok((uid, af_blob, rel, fsize, mtime, wf_off))
+        })
+        .map_err(|e| format!("query existing index failed: {e}"))?;
+    for row in rows.flatten() {
+        let (uid, af_blob, rel, fsize, mtime, wf_off) = row;
+        if af_blob.len() == 32 && fsize >= 0 && mtime >= 0 {
+            let mut af = [0u8; 32];
+            af.copy_from_slice(&af_blob);
+            map.insert(
+                rel,
+                ExistingManifestRow {
+                    track_uid: uid,
+                    audio_frame_blake3: af,
+                    file_size: fsize as u64,
+                    mtime_ms: mtime as u64,
+                    waveform_offset: wf_off,
+                },
+            );
+        }
+    }
+    Ok(map)
 }
 
 fn process_single_track(
@@ -300,6 +438,7 @@ fn process_single_track(
     let read_opts = |read_props: bool| {
         ParseOptions::new()
             .read_properties(read_props)
+            .read_cover_art(write_tags)
             .parsing_mode(ParsingMode::Relaxed)
     };
     let mut tagged = match Probe::open(path).and_then(|p| p.options(read_opts(true)).read()) {
@@ -622,7 +761,7 @@ fn process_single_track(
         .ok_or_else(|| "invalid blake3 hex".to_string())?;
     let header_blake3 =
         hex_to_32(&fp.header_blake3_hex).ok_or_else(|| "invalid header blake3 hex".to_string())?;
-    let padding_bytes = detect_flac_padding(path).unwrap_or(0);
+    let padding_bytes = fp.padding_bytes;
 
     let meta = fs::metadata(path).map_err(|e| format!("{}: metadata failed: {e}", path.display()))?;
     let mtime_ms = meta
@@ -634,6 +773,21 @@ fn process_single_track(
 
     dedup_preserve_order(&mut dj_scene);
     dedup_preserve_order(&mut moods);
+
+    let serialize_vec = |v: &[String]| -> String {
+        if v.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(v).unwrap()
+        }
+    };
+    let artists_json = serialize_vec(&raw_artists);
+    let composers_json = serialize_vec(&composers);
+    let conductors_json = serialize_vec(&conductors);
+    let dj_scene_json = serialize_vec(&dj_scene);
+    let mood_json = serialize_vec(&moods);
+    let dj_scene_mask = dj_scene_bitmask(&dj_scene);
+    let mood_cluster_mask = MoodDictionary::global().resolve_cluster_bitmask(&moods);
 
     Ok(ScannedTrackRecord {
         track_uid: fp.audio_frame_blake3_hex.clone(),
@@ -670,6 +824,13 @@ fn process_single_track(
         tempo_bpm,
         tempo_bucket,
         moods,
+        artists_json,
+        composers_json,
+        conductors_json,
+        dj_scene_json,
+        mood_json,
+        dj_scene_mask,
+        mood_cluster_mask,
         tempo_backfilled,
         replaygain_backfilled,
     })
@@ -763,7 +924,18 @@ fn save_tagged_file_atomically(
     }
 }
 
-fn ensure_manifest_v2_schema(conn: &Connection) -> Result<(), String> {
+fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
+    let current_ver: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if current_ver.as_deref() == Some("3") {
+        return Ok(());
+    }
+
     let mut existing = HashSet::new();
     {
         let mut stmt = conn
@@ -781,36 +953,141 @@ fn ensure_manifest_v2_schema(conn: &Connection) -> Result<(), String> {
         return Ok(());
     }
 
-    let v2_cols: &[(&str, &str)] = &[
+    let upgrade_cols: &[(&str, &str)] = &[
         ("disc_number", "ALTER TABLE tracks ADD COLUMN disc_number INTEGER NOT NULL DEFAULT 0"),
         ("track_number", "ALTER TABLE tracks ADD COLUMN track_number INTEGER NOT NULL DEFAULT 0"),
         ("publisher", "ALTER TABLE tracks ADD COLUMN publisher TEXT"),
         ("legacy_play_count", "ALTER TABLE tracks ADD COLUMN legacy_play_count INTEGER NOT NULL DEFAULT 0"),
         ("lastfm_pulled_count", "ALTER TABLE tracks ADD COLUMN lastfm_pulled_count INTEGER NOT NULL DEFAULT 0"),
         ("local_unsynced_expired_count", "ALTER TABLE tracks ADD COLUMN local_unsynced_expired_count INTEGER NOT NULL DEFAULT 0"),
+        ("dj_scene_mask", "ALTER TABLE tracks ADD COLUMN dj_scene_mask INTEGER NOT NULL DEFAULT 0"),
+        ("mood_cluster_mask", "ALTER TABLE tracks ADD COLUMN mood_cluster_mask INTEGER NOT NULL DEFAULT 0"),
     ];
-    for (col, sql) in v2_cols {
+    for (col, sql) in upgrade_cols {
         if !existing.contains(*col) {
             conn.execute_batch(sql)
-                .map_err(|e| format!("manifest v2 alter column {col} failed: {e}"))?;
+                .map_err(|e| format!("manifest v3 alter column {col} failed: {e}"))?;
         }
     }
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks (album);
+        "CREATE INDEX IF NOT EXISTS idx_tracks_rel_path ON tracks (rel_path);
+         CREATE INDEX IF NOT EXISTS idx_tracks_rel_path_stat ON tracks (rel_path, file_size, mtime_ms, waveform_offset);
+         CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks (album);
+         CREATE INDEX IF NOT EXISTS idx_tracks_album_order ON tracks (album, disc_number, track_number);
          CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks (genre);
+         CREATE INDEX IF NOT EXISTS idx_tracks_energy ON tracks (dj_energy);
+         CREATE INDEX IF NOT EXISTS idx_tracks_vocals ON tracks (dj_vocals);
+         CREATE INDEX IF NOT EXISTS idx_tracks_tempo_bucket ON tracks (tempo_bucket);
+         CREATE INDEX IF NOT EXISTS idx_tracks_rating ON tracks (rating);
+         CREATE INDEX IF NOT EXISTS idx_tracks_year ON tracks (year);
+         CREATE INDEX IF NOT EXISTS idx_tracks_play_count ON tracks (play_count_total);
+         CREATE INDEX IF NOT EXISTS idx_tracks_scene_mask ON tracks (dj_scene_mask);
+         CREATE INDEX IF NOT EXISTS idx_tracks_mood_mask ON tracks (mood_cluster_mask);
+         CREATE INDEX IF NOT EXISTS idx_tracks_work ON tracks (album_artist, work_name);
          CREATE INDEX IF NOT EXISTS idx_tracks_work_name ON tracks (work_name);
-         INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2')
-         ON CONFLICT(key) DO UPDATE SET value = '2';",
+         CREATE INDEX IF NOT EXISTS idx_tracks_last_played ON tracks (last_played_ts);
+         CREATE INDEX IF NOT EXISTS idx_tracks_pending_wf ON tracks (track_uid) WHERE waveform_offset IS NULL;
+         CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+             title, album, album_artist, artists_json, composers_json, conductors_json,
+             work_name, movement_name, genre, publisher,
+             content='tracks', content_rowid='rowid',
+             tokenize='unicode61 remove_diacritics 2'
+         );
+         CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+             INSERT INTO tracks_fts(
+                 rowid, title, album, album_artist, artists_json, composers_json,
+                 conductors_json, work_name, movement_name, genre, publisher
+             ) VALUES (
+                 new.rowid, new.title, new.album, new.album_artist, new.artists_json, new.composers_json,
+                 new.conductors_json, new.work_name, new.movement_name, new.genre, new.publisher
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+             INSERT INTO tracks_fts(
+                 tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
+                 conductors_json, work_name, movement_name, genre, publisher
+             ) VALUES (
+                 'delete', old.rowid, old.title, old.album, old.album_artist, old.artists_json, old.composers_json,
+                 old.conductors_json, old.work_name, old.movement_name, old.genre, old.publisher
+             );
+         END;
+         CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF
+             title, album, album_artist, artists_json, composers_json,
+             conductors_json, work_name, movement_name, genre, publisher
+         ON tracks BEGIN
+             INSERT INTO tracks_fts(
+                 tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
+                 conductors_json, work_name, movement_name, genre, publisher
+             ) VALUES (
+                 'delete', old.rowid, old.title, old.album, old.album_artist, old.artists_json, old.composers_json,
+                 old.conductors_json, old.work_name, old.movement_name, old.genre, old.publisher
+             );
+             INSERT INTO tracks_fts(
+                 rowid, title, album, album_artist, artists_json, composers_json,
+                 conductors_json, work_name, movement_name, genre, publisher
+             ) VALUES (
+                 new.rowid, new.title, new.album, new.album_artist, new.artists_json, new.composers_json,
+                 new.conductors_json, new.work_name, new.movement_name, new.genre, new.publisher
+             );
+         END;",
     )
-    .map_err(|e| format!("manifest v2 schema stamp failed: {e}"))?;
+    .map_err(|e| format!("manifest v3 index/fts init failed: {e}"))?;
+
+    // Backfill bitmasks for upgraded v1/v2 rows and rebuild FTS5 index once.
+    {
+        let mut updates: Vec<(String, i64, i64)> = Vec::new();
+        let dict = MoodDictionary::global();
+        let mut q = conn
+            .prepare("SELECT track_uid, dj_scene_json, mood_json FROM tracks WHERE dj_scene_json <> '[]' OR mood_json <> '[]'")
+            .map_err(|e| format!("manifest v3 mask query failed: {e}"))?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("manifest v3 mask read failed: {e}"))?;
+        for row in rows.flatten() {
+            let (uid, sc_json, md_json) = row;
+            let scenes: Vec<String> = serde_json::from_str(&sc_json).unwrap_or_default();
+            let moods: Vec<String> = serde_json::from_str(&md_json).unwrap_or_default();
+            let sm = dj_scene_bitmask(&scenes) as i64;
+            let mm = dict.resolve_cluster_bitmask(&moods) as i64;
+            if sm != 0 || mm != 0 {
+                updates.push((uid, sm, mm));
+            }
+        }
+        drop(q);
+        if !updates.is_empty() {
+            let mut u = conn
+                .prepare("UPDATE tracks SET dj_scene_mask = ?1, mood_cluster_mask = ?2 WHERE track_uid = ?3")
+                .map_err(|e| format!("manifest v3 mask prepare failed: {e}"))?;
+            for (uid, sm, mm) in updates {
+                u.execute(rusqlite::params![sm, mm, uid])
+                    .map_err(|e| format!("manifest v3 mask update failed: {e}"))?;
+            }
+        }
+    }
+
+    conn.execute_batch(
+        "INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+         CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+         ON CONFLICT(key) DO UPDATE SET value = '3';",
+    )
+    .map_err(|e| format!("manifest v3 fts rebuild/stamp failed: {e}"))?;
     Ok(())
 }
 
 fn write_manifest_db(
     db_path: &Path,
-    music_root: &Path,
     tracks: &[ScannedTrackRecord],
+    kept_rows: &[ExistingManifestRow],
+    seen_rel_paths: &HashSet<String>,
+    wf_offset_by_prefix: &HashMap<[u8; 16], i64>,
     prune_deleted: bool,
 ) -> Result<(), String> {
     let mut conn =
@@ -818,41 +1095,43 @@ fn write_manifest_db(
     conn.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|e| format!("sqlite busy_timeout failed: {e}"))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA cache_size = -65536;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;",
     )
     .map_err(|e| format!("sqlite pragma setup failed: {e}"))?;
-    conn.execute_batch(MANIFEST_SCHEMA_SQL)
-        .map_err(|e| format!("sqlite schema init failed: {e}"))?;
-    ensure_manifest_v2_schema(&conn)?;
+
+    let ver_opt: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    match ver_opt.as_deref() {
+        Some("3") => {}
+        None => {
+            conn.execute_batch(MANIFEST_SCHEMA_SQL)
+                .map_err(|e| format!("sqlite schema init failed: {e}"))?;
+        }
+        Some(_) => {
+            ensure_manifest_v3_schema(&conn)?;
+        }
+    }
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let mut wf_prefixes: Vec<[u8; 16]> = tracks
-        .iter()
-        .filter(|t| !t.analysis.waveform_150.is_empty())
-        .map(|t| {
-            let mut p = [0u8; 16];
-            p.copy_from_slice(&t.audio_frame_blake3[..16]);
-            p
-        })
-        .collect();
-    wf_prefixes.sort();
-    wf_prefixes.dedup();
-    let wf_payload_base = 12usize + wf_prefixes.len() * 20usize;
-    let wf_offset_by_prefix: std::collections::HashMap<[u8; 16], i64> = wf_prefixes
-        .iter()
-        .enumerate()
-        .map(|(sorted_idx, prefix)| (*prefix, (wf_payload_base + sorted_idx * 150) as i64))
-        .collect();
-
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("sqlite tx begin failed: {e}"))?;
 
-    {
+    if !tracks.is_empty() {
         let mut dedup_af_stmt = tx
             .prepare("DELETE FROM tracks WHERE audio_frame_blake3 = ?1 AND track_uid <> ?2")
             .map_err(|e| format!("sqlite prepare dedup failed: {e}"))?;
@@ -867,6 +1146,7 @@ fn write_manifest_db(
                     replaygain_track_db, replaygain_album_db, replaygain_peak,
                     dj_scene_json, dj_scene_ts, dj_vocals, dj_vocals_ts, dj_energy, dj_energy_ts,
                     tempo_bpm, tempo_bucket, tempo_ts, mood_json, mood_ts,
+                    dj_scene_mask, mood_cluster_mask,
                     waveform_offset
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
@@ -877,7 +1157,8 @@ fn write_manifest_db(
                     ?30, ?31, ?32,
                     ?33, ?34, ?35, ?36, ?37, ?38,
                     ?39, ?40, ?41, ?42, ?43,
-                    ?44
+                    ?44, ?45,
+                    ?46
                 )
                 ON CONFLICT(track_uid) DO UPDATE SET
                     header_size = excluded.header_size,
@@ -912,6 +1193,7 @@ fn write_manifest_db(
                     replaygain_peak = excluded.replaygain_peak,
                     dj_scene_json = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_json ELSE tracks.dj_scene_json END,
                     dj_scene_ts = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_ts ELSE tracks.dj_scene_ts END,
+                    dj_scene_mask = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_mask ELSE tracks.dj_scene_mask END,
                     dj_vocals = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals ELSE tracks.dj_vocals END,
                     dj_vocals_ts = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals_ts ELSE tracks.dj_vocals_ts END,
                     dj_energy = CASE WHEN tracks.dj_energy_ts = 0 THEN excluded.dj_energy ELSE tracks.dj_energy END,
@@ -921,6 +1203,7 @@ fn write_manifest_db(
                     tempo_ts = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_ts ELSE tracks.tempo_ts END,
                     mood_json = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_json ELSE tracks.mood_json END,
                     mood_ts = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_ts ELSE tracks.mood_ts END,
+                    mood_cluster_mask = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_cluster_mask ELSE tracks.mood_cluster_mask END,
                     waveform_offset = COALESCE(excluded.waveform_offset, tracks.waveform_offset)",
             )
             .map_err(|e| format!("sqlite prepare failed: {e}"))?;
@@ -963,9 +1246,9 @@ fn write_manifest_db(
                 t.title,
                 t.album,
                 t.album_artist,
-                serde_json::to_string(&t.artists).unwrap(),
-                serde_json::to_string(&t.composers).unwrap(),
-                serde_json::to_string(&t.conductors).unwrap(),
+                t.artists_json,
+                t.composers_json,
+                t.conductors_json,
                 t.work_name,
                 t.movement_name,
                 t.movement_number.map(|v| v as i64),
@@ -979,7 +1262,7 @@ fn write_manifest_db(
                 t.replaygain_track_db,
                 t.replaygain_album_db,
                 t.replaygain_peak,
-                serde_json::to_string(&t.dj_scene).unwrap(),
+                t.dj_scene_json,
                 if t.dj_scene.is_empty() { 0i64 } else { now_ms },
                 dj_vocals_str,
                 if dj_vocals_str.is_some() { now_ms } else { 0i64 },
@@ -988,16 +1271,42 @@ fn write_manifest_db(
                 t.tempo_bpm,
                 tempo_bucket_str,
                 if t.tempo_bpm.is_some() { now_ms } else { 0i64 },
-                serde_json::to_string(&t.moods).unwrap(),
+                t.mood_json,
                 if t.moods.is_empty() { 0i64 } else { now_ms },
+                t.dj_scene_mask as i64,
+                t.mood_cluster_mask as i64,
                 wf_offset,
             ])
             .map_err(|e| format!("sqlite insert failed for {}: {e}", t.rel_path))?;
         }
     }
 
+    if !wf_offset_by_prefix.is_empty() && !kept_rows.is_empty() {
+        let mut wf_stmt = tx
+            .prepare("UPDATE tracks SET waveform_offset = ?1 WHERE track_uid = ?2")
+            .map_err(|e| format!("sqlite prepare wf offset update failed: {e}"))?;
+        for k in kept_rows {
+            let mut prefix = [0u8; 16];
+            prefix.copy_from_slice(&k.audio_frame_blake3[..16]);
+            if let Some(&new_off) = wf_offset_by_prefix.get(&prefix)
+                && k.waveform_offset != Some(new_off)
+            {
+                wf_stmt
+                    .execute(rusqlite::params![new_off, k.track_uid])
+                    .map_err(|e| format!("sqlite wf offset update failed: {e}"))?;
+            }
+        }
+    }
+
     if prune_deleted {
-        let active_uids: HashSet<&str> = tracks.iter().map(|t| t.track_uid.as_str()).collect();
+        let mut active_uids: HashSet<&str> =
+            HashSet::with_capacity(kept_rows.len() + tracks.len());
+        for k in kept_rows {
+            active_uids.insert(k.track_uid.as_str());
+        }
+        for t in tracks {
+            active_uids.insert(t.track_uid.as_str());
+        }
         let mut to_delete: Vec<String> = Vec::new();
         {
             let mut q = tx
@@ -1007,11 +1316,8 @@ fn write_manifest_db(
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(|e| format!("sqlite prune row read failed: {e}"))?;
             for (uid, rel) in rows.flatten() {
-                if !active_uids.contains(uid.as_str()) {
-                    let abs_path = music_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if !abs_path.exists() {
-                        to_delete.push(uid);
-                    }
+                if !active_uids.contains(uid.as_str()) && !seen_rel_paths.contains(rel.as_str()) {
+                    to_delete.push(uid);
                 }
             }
         }
@@ -1029,6 +1335,7 @@ fn write_manifest_db(
 
     tx.commit()
         .map_err(|e| format!("sqlite commit failed: {e}"))?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
     Ok(())
 }
 
@@ -1205,36 +1512,6 @@ fn hex_to_32(hex: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
-}
-
-fn detect_flac_padding(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut f = fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).ok()?;
-    if &magic != b"fLaC" {
-        return None;
-    }
-    let mut total_padding = 0u64;
-    loop {
-        let mut hdr = [0u8; 4];
-        if f.read_exact(&mut hdr).is_err() {
-            break;
-        }
-        let is_last = (hdr[0] & 0x80) != 0;
-        let block_type = hdr[0] & 0x7F;
-        let len = ((hdr[1] as u64) << 16) | ((hdr[2] as u64) << 8) | (hdr[3] as u64);
-        if block_type == 1 {
-            total_padding += len;
-        }
-        if std::io::Seek::seek(&mut f, std::io::SeekFrom::Current(len as i64)).is_err() {
-            break;
-        }
-        if is_last {
-            break;
-        }
-    }
-    Some(total_padding)
 }
 
 fn dedup_preserve_order(items: &mut Vec<String>) {
@@ -1546,7 +1823,7 @@ mod tests {
             ).unwrap();
         }
 
-        // First scan must upgrade schema_version to '2', replace conflicting audio_frame_blake3 UID without UNIQUE error, and record both tracks
+        // First scan must upgrade schema_version to '3', replace conflicting audio_frame_blake3 UID without UNIQUE error, and record both tracks
         let s1 = scan_library(&music, &tonewise_dir, false).expect("scan upgrades v1 cleanly");
         assert_eq!(s1.scanned_tracks, 2);
 
@@ -1559,7 +1836,16 @@ mod tests {
         let schema_ver: String = conn
             .query_row("SELECT value FROM schema_meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(schema_ver, "2");
+        assert_eq!(schema_ver, "3");
+
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM tracks_fts WHERE tracks_fts MATCH '\"01_Keep\"*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1);
 
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
@@ -1571,6 +1857,58 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_rel, "AlbumCD2/01_Keep.wav");
 
+        drop(conn);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_incremental_scan_skips_unchanged_and_carries_forward_waveforms() {
+        let base = std::env::temp_dir().join("tw_cli_incremental_test");
+        let _ = fs::remove_dir_all(&base);
+        let music = base.join("Music");
+        let album = music.join("Suite");
+        fs::create_dir_all(&album).unwrap();
+        let wav1 = album.join("01.wav");
+        let wav2 = album.join("02.wav");
+        write_test_wav(&wav1, 44100, 4);
+        write_test_wav(&wav2, 48000, 4);
+
+        let tonewise_dir = music.join(".tonewise");
+        let s1 = scan_library(&music, &tonewise_dir, false).expect("initial scan");
+        assert_eq!(s1.scanned_tracks, 2);
+
+        // Second scan with no file modifications must skip decoding/backfilling and retain 2 tracks + waveforms
+        let s2 = scan_library(&music, &tonewise_dir, false).expect("incremental rescan");
+        assert_eq!(s2.scanned_tracks, 2);
+        assert_eq!(s2.tempo_backfilled, 0);
+        assert_eq!(s2.replaygain_backfilled, 0);
+
+        // Add 3rd track -> incremental scan processes only 3rd track and carries forward waveforms for 1 & 2
+        let wav3 = album.join("03.wav");
+        write_test_wav(&wav3, 44100, 5);
+        let s3 = scan_library(&music, &tonewise_dir, false).expect("incremental add 3rd track");
+        assert_eq!(s3.scanned_tracks, 3);
+        assert_eq!(s3.tempo_backfilled, 1);
+
+        let conn = Connection::open(tonewise_dir.join("manifest.db")).unwrap();
+        let wf_bytes = fs::read(tonewise_dir.join("waveforms.bin")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT waveform_offset, audio_frame_blake3 FROM tracks")
+            .unwrap();
+        let rows: Vec<(i64, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (off, fp) in rows {
+            let mut pref = [0u8; 16];
+            pref.copy_from_slice(&fp[..16]);
+            let pts = WaveformArchive::lookup_bytes(&wf_bytes, &pref).unwrap();
+            assert_eq!(&wf_bytes[off as usize..off as usize + 150], &pts);
+        }
+
+        drop(stmt);
         drop(conn);
         let _ = fs::remove_dir_all(&base);
     }

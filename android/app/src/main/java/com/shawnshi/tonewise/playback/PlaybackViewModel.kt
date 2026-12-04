@@ -79,6 +79,7 @@ constructor(
 
     val signalPath: StateFlow<SignalPathState> = audioOutputManager.signalPath
     val sleepTimerState: StateFlow<SleepTimerState> = sleepTimerController.state
+    val playbackErrors = playbackManager.playbackErrors
 
     val isPlaybackSheetExpanded: StateFlow<Boolean>
         field = MutableStateFlow(false)

@@ -20,6 +20,8 @@ package org.oxycblt.musikr
 
 import android.content.Context
 import android.net.Uri
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
@@ -136,16 +138,26 @@ private class MusikrImpl(
 ) : Musikr {
     override suspend fun run(onProgress: suspend (IndexingProgress) -> Unit) = coroutineScope {
         onProgress(IndexingProgress.Songs(0, 0))
-        var explored = 0
-        var loaded = 0
+        val explored = AtomicInteger(0)
+        val loaded = AtomicInteger(0)
+        val lastProgressNs = AtomicLong(0L)
+        suspend fun emitProgressIfDue(force: Boolean = false) {
+            val now = System.nanoTime()
+            val prev = lastProgressNs.get()
+            if (force || now - prev >= 150_000_000L) {
+                if (force || lastProgressNs.compareAndSet(prev, now)) {
+                    onProgress(IndexingProgress.Songs(loaded.get(), explored.get()))
+                }
+            }
+        }
         val exploredChannel = Channel<Explored>(Channel.UNLIMITED)
         val exploredTask = exploreStep.explore(this, exploredChannel)
         val trackedExploredChannel = Channel<Explored>(Channel.UNLIMITED)
         val trackedExploredTask =
-            tryAsyncWith(trackedExploredChannel, Dispatchers.Main) {
+            tryAsyncWith(trackedExploredChannel, Dispatchers.Default) {
                 for (item in exploredChannel) {
-                    explored++
-                    onProgress(IndexingProgress.Songs(loaded, explored))
+                    explored.incrementAndGet()
+                    emitProgressIfDue()
                     trackedExploredChannel.send(item)
                 }
             }
@@ -153,12 +165,13 @@ private class MusikrImpl(
         val extractedTask = extractStep.extract(this, trackedExploredChannel, extractedChannel)
         val trackedExtractedChannel = Channel<Extracted>(Channel.UNLIMITED)
         val trackedExtractedTask =
-            tryAsyncWith(trackedExtractedChannel, Dispatchers.Main) {
+            tryAsyncWith(trackedExtractedChannel, Dispatchers.Default) {
                 for (item in extractedChannel) {
-                    loaded++
-                    onProgress(IndexingProgress.Songs(loaded, explored))
+                    loaded.incrementAndGet()
+                    emitProgressIfDue()
                     trackedExtractedChannel.send(item)
                 }
+                emitProgressIfDue(force = true)
                 onProgress(IndexingProgress.Indeterminate)
             }
         val evaluated = evaluateStep.evaluate(trackedExtractedChannel)

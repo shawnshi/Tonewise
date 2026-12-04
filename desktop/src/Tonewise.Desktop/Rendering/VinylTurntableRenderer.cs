@@ -139,7 +139,7 @@ public sealed class VinylTurntableRenderer : IDisposable
                     return;
                 }
 
-                using var raw = SKBitmap.Decode(normalized);
+                using var raw = ZuneMosaicRenderer.DecodeScaledBitmap(normalized, CoverDecodeSize);
                 if (raw is null || raw.Width <= 0 || raw.Height <= 0) return;
 
                 using var target = new SKBitmap(CoverDecodeSize, CoverDecodeSize, SKColorType.Bgra8888, SKAlphaType.Premul);

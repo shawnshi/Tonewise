@@ -1228,7 +1228,7 @@ public sealed partial class MainWindow : Window
         bool isDark)
     {
         if (!File.Exists(coverArtPath)) return (null, null);
-        using var raw = SKBitmap.Decode(coverArtPath);
+        using var raw = Rendering.ZuneMosaicRenderer.DecodeScaledBitmap(coverArtPath, 48);
         if (raw is null || raw.Width <= 0 || raw.Height <= 0) return (null, null);
 
         const int sampleDim = 24;
@@ -1341,12 +1341,28 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private SolidColorBrush? _cachedQueueAccentBrush;
+    private (byte R, byte G, byte B) _cachedQueueAccentRgb;
+    private SolidColorBrush? _cachedQueueNormalBrush;
+    private ElementTheme _cachedQueueNormalTheme;
+
     private void RefreshQueuePlayingHighlights()
     {
         void HighlightList(ListView? listView)
         {
             if (listView is null) return;
-            for (int i = 0; i < ViewModel.PlaybackQueue.Count; i++)
+            int count = ViewModel.PlaybackQueue.Count;
+            if (count == 0) return;
+
+            int first = 0;
+            int last = count - 1;
+            if (listView.ItemsPanelRoot is ItemsStackPanel panel && panel.FirstVisibleIndex >= 0 && panel.LastVisibleIndex >= panel.FirstVisibleIndex)
+            {
+                first = Math.Max(0, panel.FirstVisibleIndex - 2);
+                last = Math.Min(count - 1, panel.LastVisibleIndex + 2);
+            }
+
+            for (int i = first; i <= last; i++)
             {
                 if (listView.ContainerFromIndex(i) is ListViewItem container)
                 {
@@ -1380,15 +1396,133 @@ public sealed partial class MainWindow : Window
             }
             else if (isPlayingRow)
             {
-                titleText.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, _currentAccentInkRgb.R, _currentAccentInkRgb.G, _currentAccentInkRgb.B));
+                if (_cachedQueueAccentBrush is null || _cachedQueueAccentRgb != _currentAccentInkRgb)
+                {
+                    _cachedQueueAccentRgb = _currentAccentInkRgb;
+                    _cachedQueueAccentBrush = new SolidColorBrush(Color.FromArgb(0xFF, _currentAccentInkRgb.R, _currentAccentInkRgb.G, _currentAccentInkRgb.B));
+                }
+                titleText.Foreground = _cachedQueueAccentBrush;
             }
             else
             {
-                bool isLight = RootWorkbench?.ActualTheme == ElementTheme.Light;
-                titleText.Foreground = new SolidColorBrush(isLight
-                    ? Color.FromArgb(0xFF, 0x00, 0x00, 0x00)
-                    : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+                ElementTheme theme = RootWorkbench?.ActualTheme ?? ElementTheme.Default;
+                if (_cachedQueueNormalBrush is null || _cachedQueueNormalTheme != theme)
+                {
+                    _cachedQueueNormalTheme = theme;
+                    bool isLight = theme == ElementTheme.Light;
+                    _cachedQueueNormalBrush = new SolidColorBrush(isLight
+                        ? Color.FromArgb(0xFF, 0x00, 0x00, 0x00)
+                        : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+                }
+                titleText.Foreground = _cachedQueueNormalBrush;
             }
+        }
+    }
+
+    private void SyncCurrentTrackVisuals()
+    {
+        string? uid = ViewModel.CurrentTrack?.TrackUid;
+        if (!string.Equals(_lastUiCurrentTrackUid, uid, StringComparison.Ordinal))
+        {
+            _lastUiCurrentTrackUid = uid;
+            UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
+            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
+            _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
+            _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+        }
+    }
+
+    private void SyncInspectedTrackVisuals()
+    {
+        string? inspUid = ViewModel.InspectedTrack?.TrackUid;
+        if (!string.Equals(_lastUiInspectedTrackUid, inspUid, StringComparison.Ordinal))
+        {
+            _lastUiInspectedTrackUid = inspUid;
+            UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);
+            _ = LoadBookletForTrackAsync(ViewModel.InspectedTrack);
+        }
+        var selected =
+            ViewModel.IsNavClassicalWorks && ViewModel.IsClassicalComposerDetailOpen
+                ? ViewModel.GetSelectedClassicalTracks()
+                : TrackListView.SelectedItems.OfType<TrackItem>().ToList();
+        if (selected.Count <= 1)
+        {
+            SyncInlineInspectorTargets(ViewModel.InspectedTrack is null ? [] : [ViewModel.InspectedTrack]);
+        }
+    }
+
+    private async Task HandleTrackChangedEventAsync()
+    {
+        try
+        {
+            string? curUid = ViewModel.CurrentTrack?.TrackUid;
+            string? inspUid = ViewModel.InspectedTrack?.TrackUid;
+            bool currentChanged = !string.Equals(_lastUiCurrentTrackUid, curUid, StringComparison.Ordinal);
+            bool inspectedChanged = !string.Equals(_lastUiInspectedTrackUid, inspUid, StringComparison.Ordinal);
+
+            if (currentChanged)
+            {
+                _lastUiCurrentTrackUid = curUid;
+                UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
+                UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
+                _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
+                    DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+                RefreshQueuePlayingHighlights();
+                await ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
+                await UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
+                await LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+            }
+            if (inspectedChanged)
+            {
+                _lastUiInspectedTrackUid = inspUid;
+                UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);
+                await LoadBookletForTrackAsync(ViewModel.InspectedTrack);
+            }
+            UpdateMainWindowTimers();
+            if (ViewModel.IsNowPlayingViewVisible)
+            {
+                NowPlayingMosaicCanvas?.Invalidate();
+                NowPlayingVinylCanvas?.Invalidate();
+            }
+        }
+        catch (Exception ex)
+        {
+            App.WriteCrashLog("MainWindow.TrackChanged", ex);
+        }
+    }
+
+    private void EndSeekDragCommit()
+    {
+        if (!_isSeekDragging) return;
+        _isSeekDragging = false;
+        if (SeekSlider is null || ViewModel.PlaybackDurationSeconds <= 0) return;
+        ViewModel.SeekToSeconds(SeekSlider.Value);
+        _lastWaveformProgress = ViewModel.PlaybackProgress;
+        WaveformCanvas?.Invalidate();
+        SyncSmtcTimeline(force: true);
+    }
+
+    private void OnClassicalContextFlyoutOpening(object sender, object e)
+    {
+        if (sender is not CommandBarFlyout flyout) return;
+        object? ctx = (flyout.Target as FrameworkElement)?.DataContext
+                      ?? (flyout.Target as FrameworkElement)?.Tag;
+        if (ctx is null) return;
+        foreach (var cmd in flyout.PrimaryCommands)
+        {
+            if (cmd is FrameworkElement fe) fe.Tag = ctx;
+        }
+        foreach (var cmd in flyout.SecondaryCommands)
+        {
+            if (cmd is FrameworkElement fe) fe.Tag = ctx;
+        }
+    }
+
+    private void OnAlbumSortSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (sender is ComboBox { SelectedItem: ComboBoxItem { Tag: string mode } } && !string.IsNullOrWhiteSpace(mode))
+        {
+            ViewModel.AlbumSortMode = mode;
         }
     }
 

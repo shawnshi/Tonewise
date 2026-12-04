@@ -123,7 +123,118 @@ public static class DesktopStateStore
                 pinned_at_ms INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_quickplay_pins_order ON quickplay_pins (sort_order ASC, pinned_at_ms DESC);
+
+            CREATE TABLE IF NOT EXISTS album_asset_cache (
+                album_dir    TEXT PRIMARY KEY,
+                dir_mtime_ms INTEGER NOT NULL,
+                cover_path   TEXT,
+                booklet_path TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS waveform_cache (
+                track_uid     TEXT PRIMARY KEY,
+                peaks_blob    BLOB NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public static Dictionary<string, (long DirMtimeMs, string? CoverPath, string? BookletPath)> LoadAlbumAssetCache(string stateDbPath)
+    {
+        var map = new Dictionary<string, (long, string?, string?)>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(stateDbPath) || !File.Exists(stateDbPath))
+            return map;
+
+        EnsureSchemaOnce(stateDbPath);
+        using var conn = TonewiseSqlite.OpenReadOnly(stateDbPath);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT album_dir, dir_mtime_ms, cover_path, booklet_path FROM album_asset_cache;";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            string dir = r.GetString(0);
+            long mtime = r.IsDBNull(1) ? 0 : r.GetInt64(1);
+            string? cover = r.IsDBNull(2) ? null : r.GetString(2);
+            string? booklet = r.IsDBNull(3) ? null : r.GetString(3);
+            map[dir] = (mtime, cover, booklet);
+        }
+        return map;
+    }
+
+    public static void UpsertAlbumAssetCache(
+        string stateDbPath,
+        IReadOnlyList<(string AlbumDir, long DirMtimeMs, string? CoverPath, string? BookletPath)> entries)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || entries.Count == 0) return;
+        EnsureSchemaOnce(stateDbPath);
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO album_asset_cache (album_dir, dir_mtime_ms, cover_path, booklet_path)
+            VALUES ($dir, $mt, $cov, $bk)
+            ON CONFLICT(album_dir) DO UPDATE SET
+                dir_mtime_ms = excluded.dir_mtime_ms,
+                cover_path = excluded.cover_path,
+                booklet_path = excluded.booklet_path;
+            """;
+        var pDir = cmd.Parameters.Add("$dir", SqliteType.Text);
+        var pMt = cmd.Parameters.Add("$mt", SqliteType.Integer);
+        var pCov = cmd.Parameters.Add("$cov", SqliteType.Text);
+        var pBk = cmd.Parameters.Add("$bk", SqliteType.Text);
+        foreach (var (dir, mt, cov, bk) in entries)
+        {
+            pDir.Value = dir;
+            pMt.Value = mt;
+            pCov.Value = (object?)cov ?? DBNull.Value;
+            pBk.Value = (object?)bk ?? DBNull.Value;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public static float[]? TryLoadCachedWaveform(string stateDbPath, string trackUid)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || string.IsNullOrWhiteSpace(trackUid) || !File.Exists(stateDbPath))
+            return null;
+
+        EnsureSchemaOnce(stateDbPath);
+        using var conn = TonewiseSqlite.OpenReadOnly(stateDbPath);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT peaks_blob FROM waveform_cache WHERE track_uid = $uid;";
+        cmd.Parameters.AddWithValue("$uid", trackUid);
+        if (cmd.ExecuteScalar() is not byte[] blob || blob.Length == 0)
+            return null;
+
+        var res = new float[blob.Length];
+        for (int i = 0; i < blob.Length; i++)
+        {
+            res[i] = blob[i] / 255f;
+        }
+        return res;
+    }
+
+    public static void SaveCachedWaveform(string stateDbPath, string trackUid, IReadOnlyList<byte> peaks)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || string.IsNullOrWhiteSpace(trackUid) || peaks.Count == 0)
+            return;
+
+        EnsureSchemaOnce(stateDbPath);
+        byte[] blob = peaks as byte[] ?? [.. peaks];
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO waveform_cache (track_uid, peaks_blob, updated_at_ms)
+            VALUES ($uid, $blob, $ts)
+            ON CONFLICT(track_uid) DO UPDATE SET
+                peaks_blob = excluded.peaks_blob,
+                updated_at_ms = excluded.updated_at_ms;
+            """;
+        cmd.Parameters.AddWithValue("$uid", trackUid);
+        cmd.Parameters.AddWithValue("$blob", blob);
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         cmd.ExecuteNonQuery();
     }
 

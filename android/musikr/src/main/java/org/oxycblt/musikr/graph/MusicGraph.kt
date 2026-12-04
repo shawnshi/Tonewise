@@ -316,18 +316,29 @@ private class MusicGraphBuilderImpl : MusicGraph.Builder {
             it.artistVertices = it.artistVertices.distinct().toMutableList()
         }
 
+        val playlistByPointer = mutableMapOf<SongPointer, MutableList<Pair<PlaylistVertex, Int>>>()
+        for (playlist in playlistVertices) {
+            for ((pointer, indices) in playlist.pointerMap) {
+                val targets = playlistByPointer.getOrPut(pointer) { mutableListOf() }
+                for (index in indices) {
+                    targets.add(playlist to index)
+                }
+            }
+        }
+
         songVertices.entries.forEach { entry ->
             val vertex = entry.value
             vertex.artistVertices = vertex.artistVertices.distinct().toMutableList()
             vertex.genreVertices = vertex.genreVertices.distinct().toMutableList()
 
-            playlistVertices.forEach {
-                val v363Pointer = SongPointer.UID(entry.key)
-                it.pointerMap[v363Pointer]?.forEach { index -> it.songVertices[index] = vertex }
-                val v400Pointer = SongPointer.UID(entry.value.preSong.v400Uid)
-                it.pointerMap[v400Pointer]?.forEach { index -> it.songVertices[index] = vertex }
-                val v401Pointer = SongPointer.UID(entry.value.preSong.v401Uid)
-                it.pointerMap[v401Pointer]?.forEach { index -> it.songVertices[index] = vertex }
+            playlistByPointer[SongPointer.UID(entry.key)]?.forEach { (playlist, index) ->
+                playlist.songVertices[index] = vertex
+            }
+            playlistByPointer[SongPointer.UID(vertex.preSong.v400Uid)]?.forEach { (playlist, index) ->
+                playlist.songVertices[index] = vertex
+            }
+            playlistByPointer[SongPointer.UID(vertex.preSong.v401Uid)]?.forEach { (playlist, index) ->
+                playlist.songVertices[index] = vertex
             }
         }
 

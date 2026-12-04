@@ -280,25 +280,34 @@ object AutoDjEngine {
         val freqPool: MutableList<UnitNode>
         val discPool: MutableList<UnitNode>
         if (sceneBias?.preferRediscovery == true) {
-            val discCandidate = units.filter { it.isRediscoveryCandidate }
+            val (discCandidate, nonDiscCandidate) = units.partition { it.isRediscoveryCandidate }
             if (discCandidate.sumOf { it.nodes.size } >= targetDiscovery) {
                 discPool = discCandidate.toMutableList()
-                freqPool = units.filter { !it.isRediscoveryCandidate }.toMutableList()
+                freqPool = nonDiscCandidate.toMutableList()
             } else {
-                discPool = units.filter { it.effectivePlayCount <= 1 || it.isRediscoveryCandidate }.toMutableList()
-                freqPool = units.filter { it !in discPool }.toMutableList()
+                val (discAll, freqRest) =
+                    units.partition { it.effectivePlayCount <= 1 || it.isRediscoveryCandidate }
+                discPool = discAll.toMutableList()
+                freqPool = freqRest.toMutableList()
             }
         } else {
-            val freqAtLeast2 = units.filter { it.effectivePlayCount >= 2 }.sumOf { it.nodes.size }
-            val freqAtLeast1 = units.filter { it.effectivePlayCount >= 1 }.sumOf { it.nodes.size }
+            var freqAtLeast2 = 0
+            var freqAtLeast1 = 0
+            for (u in units) {
+                val sz = u.nodes.size
+                if (u.effectivePlayCount >= 2) freqAtLeast2 += sz
+                if (u.effectivePlayCount >= 1) freqAtLeast1 += sz
+            }
             when {
                 freqAtLeast2 >= targetFrequent -> {
-                    freqPool = units.filter { it.effectivePlayCount >= 2 }.toMutableList()
-                    discPool = units.filter { it.effectivePlayCount <= 1 }.toMutableList()
+                    val (freq, disc) = units.partition { it.effectivePlayCount >= 2 }
+                    freqPool = freq.toMutableList()
+                    discPool = disc.toMutableList()
                 }
                 freqAtLeast1 > 0 -> {
-                    freqPool = units.filter { it.effectivePlayCount >= 1 }.toMutableList()
-                    discPool = units.filter { it.effectivePlayCount == 0 }.toMutableList()
+                    val (freq, disc) = units.partition { it.effectivePlayCount >= 1 }
+                    freqPool = freq.toMutableList()
+                    discPool = disc.toMutableList()
                 }
                 else -> {
                     val orderedFallback =

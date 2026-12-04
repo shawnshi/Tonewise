@@ -68,6 +68,8 @@ constructor(
 
     private val dspEngine = TonewiseDspEngine()
     private val defaultDspConfig = DspChainConfig()
+    @Volatile private var lastObservedDspConfig: DspChainConfig? = null
+    @Volatile private var lastObservedNonIdentityDsp: Boolean = false
     private var workBuffer = DoubleArray(0)
     private val pendingDspReset = AtomicBoolean(false)
     @Volatile private var gainState = GainState(1f, 0f)
@@ -254,8 +256,12 @@ constructor(
                 dspEngine.resetState()
             }
             val dspCfg = dspConfigSource?.config?.value ?: defaultDspConfig
-            dspEngine.updateConfig(dspCfg)
-            val nonIdentityDsp = dspCfg.hasNonIdentityProcessing()
+            if (dspCfg !== lastObservedDspConfig) {
+                dspEngine.updateConfig(dspCfg)
+                lastObservedNonIdentityDsp = dspCfg.hasNonIdentityProcessing()
+                lastObservedDspConfig = dspCfg
+            }
+            val nonIdentityDsp = lastObservedNonIdentityDsp
 
             val gs = gainState
             val volume = gs.volume

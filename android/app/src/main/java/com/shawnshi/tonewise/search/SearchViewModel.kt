@@ -24,10 +24,11 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.yield
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.list.BasicHeader
 import com.shawnshi.tonewise.list.Item
@@ -62,6 +63,10 @@ constructor(
     val searchResults: StateFlow<List<Item>>
         field = MutableStateFlow(listOf<Item>())
 
+    /** The query associated with the latest completed search emission, if any. */
+    val lastCompletedQuery: StateFlow<String?>
+        field = MutableStateFlow<String?>(null)
+
     /** The [PlaySong] instructions to use when playing a [Song]. */
     val playWith
         get() = playbackSettings.playInListWith
@@ -93,17 +98,22 @@ constructor(
         lastQuery = query
 
         val library = musicRepository.library
-        if (query.isNullOrEmpty() || library == null) {
+        if (query.isNullOrBlank() || library == null) {
             L.d("Cannot search for the current query, aborting")
+            lastCompletedQuery.value = null
             searchResults.value = listOf()
             return
         }
 
-        // Searching is time-consuming, so do it in the background.
+        // Searching is time-consuming, so do it in the background with a short input debounce.
         L.d("Searching music library for $query")
         currentSearchJob =
             viewModelScope.launch(Dispatchers.Default) {
-                searchResults.value = searchImpl(library, query).also { yield() }
+                delay(120L)
+                val items = searchImpl(library, query)
+                ensureActive()
+                lastCompletedQuery.value = query
+                searchResults.value = items
             }
     }
 

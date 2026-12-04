@@ -6,7 +6,7 @@
 - **crates/tonewise-rules**：Mood 五簇同义词字典、`Tempo IS NULL` 容错 AST 求值与能量弧线排序。
 - **crates/tonewise-dsp-core**：64-bit Biquad PEQ、EqualizerAPO `.txt` 解析、150 点 RMS 包络提取与 BPM 瞬态检测。
 - **crates/tonewise-sync**：Blake3 分块哈希、Header-Only 微补丁、`.m3u8` 三路归并与 `history.jsonl` 幂等合并。
-- **crates/tonewise-ffi**：对外导出 Windows C-FFI (`.dll`) 与 Android JNI (`libtonewise_core.so`)。
+- **crates/tonewise-ffi**：对外导出 Windows C-FFI (`.dll`) 与 Android JNI (`libtonewise_core.so`)，涵盖批处理场景评估、批量轨道探测、LWW 变更与零 JSON 二进制波形查表。
 - **crates/tonewise-cli**：PC 多核离线回填工具与车载 U 盘导出 CLI。
 
 ```powershell

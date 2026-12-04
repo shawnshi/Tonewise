@@ -37,7 +37,14 @@ struct ArtistAliasTable {
     composer_short_aliases: HashMap<String, String>,
 }
 
+struct WhitelistEntry {
+    raw: String,
+    lower_chars: Vec<char>,
+    is_ascii: bool,
+}
+
 static WHITELIST: OnceLock<Vec<String>> = OnceLock::new();
+static WHITELIST_COMPILED: OnceLock<Vec<WhitelistEntry>> = OnceLock::new();
 static ALIASES: OnceLock<ArtistAliasTable> = OnceLock::new();
 
 pub fn artist_whitelist() -> &'static [String] {
@@ -46,6 +53,26 @@ pub fn artist_whitelist() -> &'static [String] {
             let parsed: ArtistWhitelistFile = serde_json::from_str(ARTIST_WHITELIST_JSON)
                 .expect("invalid protocol/dictionaries/artist_whitelist.json");
             parsed.protected_names
+        })
+        .as_slice()
+}
+
+fn compiled_whitelist() -> &'static [WhitelistEntry] {
+    WHITELIST_COMPILED
+        .get_or_init(|| {
+            artist_whitelist()
+                .iter()
+                .map(|raw| {
+                    let lower_chars: Vec<char> =
+                        raw.chars().flat_map(char::to_lowercase).collect();
+                    let is_ascii = raw.is_ascii();
+                    WhitelistEntry {
+                        raw: raw.clone(),
+                        lower_chars,
+                        is_ascii,
+                    }
+                })
+                .collect()
         })
         .as_slice()
 }
@@ -236,9 +263,26 @@ pub fn split_multi_value(raw: &str) -> Vec<String> {
     out
 }
 
-fn find_case_insensitive_span(haystack: &str, needle: &str) -> Option<(usize, usize)> {
-    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+fn find_case_insensitive_span_precompiled(
+    haystack: &str,
+    needle_raw: &str,
+    needle_lower: &[char],
+    needle_ascii: bool,
+) -> Option<(usize, usize)> {
     if needle_lower.is_empty() {
+        return None;
+    }
+    if needle_ascii && haystack.is_ascii() {
+        let nb = needle_raw.as_bytes();
+        let hb = haystack.as_bytes();
+        if hb.len() < nb.len() {
+            return None;
+        }
+        for i in 0..=(hb.len() - nb.len()) {
+            if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return Some((i, i + nb.len()));
+            }
+        }
         return None;
     }
     for (start_byte, _) in haystack.char_indices() {
@@ -303,22 +347,26 @@ fn normalize_punctuation_and_whitespace(raw: &str) -> String {
 pub fn normalize_punctuation_and_hygiene(raw: &str) -> String {
     let mut s = normalize_punctuation_and_whitespace(raw);
     loop {
-        let lower = s.to_ascii_lowercase();
-        if lower.ends_with("(writer)") {
-            let new_len = s.len() - "(writer)".len();
-            s.truncate(new_len);
-            s = s.trim_end().to_string();
+        let len = s.len();
+        if len >= 8 && s.is_char_boundary(len - 8) && s.as_bytes()[len - 8..].eq_ignore_ascii_case(b"(writer)") {
+            s.truncate(len - 8);
+            let trimmed_len = s.trim_end().len();
+            s.truncate(trimmed_len);
         } else {
             break;
         }
     }
-    s.trim().to_string()
+    let trimmed = s.trim();
+    if trimmed.len() == s.len() {
+        s
+    } else {
+        trimmed.to_string()
+    }
 }
 
-pub fn normalize_performer_name(raw: &str) -> String {
-    let clean = normalize_punctuation_and_hygiene(raw);
+fn normalize_performer_already_clean(clean: String) -> String {
     if clean.is_empty() {
-        return String::new();
+        return clean;
     }
     let table = artist_aliases();
     let key = clean.to_lowercase();
@@ -328,10 +376,9 @@ pub fn normalize_performer_name(raw: &str) -> String {
     clean
 }
 
-pub fn normalize_composer_name(raw: &str) -> String {
-    let clean = normalize_punctuation_and_hygiene(raw);
+fn normalize_composer_already_clean(clean: String) -> String {
     if clean.is_empty() {
-        return String::new();
+        return clean;
     }
     let table = artist_aliases();
     let key = clean.to_lowercase();
@@ -348,17 +395,34 @@ pub fn normalize_composer_name(raw: &str) -> String {
     clean
 }
 
-fn protect_whitelist_and_jrsr(working: &mut String) -> Vec<(String, String)> {
+pub fn normalize_performer_name(raw: &str) -> String {
+    normalize_performer_already_clean(normalize_punctuation_and_hygiene(raw))
+}
+
+pub fn normalize_composer_name(raw: &str) -> String {
+    normalize_composer_already_clean(normalize_punctuation_and_hygiene(raw))
+}
+
+fn protect_whitelist_and_jrsr(working: &mut String, check_jrsr: bool) -> Vec<(String, String)> {
     let mut replacements: Vec<(String, String)> = Vec::new();
     let mut seq = 0usize;
-    for (idx, protected) in artist_whitelist().iter().enumerate() {
-        while let Some((start, end)) = find_case_insensitive_span(working, protected) {
+    for (idx, entry) in compiled_whitelist().iter().enumerate() {
+        while let Some((start, end)) = find_case_insensitive_span_precompiled(
+            working,
+            &entry.raw,
+            &entry.lower_chars,
+            entry.is_ascii,
+        ) {
             let token = format!("__TW_PROTECTED_{idx}_{seq}__");
             seq += 1;
             let original_slice = working[start..end].to_string();
             working.replace_range(start..end, &token);
             replacements.push((token, original_slice));
         }
+    }
+
+    if !check_jrsr || !working.contains(',') {
+        return replacements;
     }
 
     loop {
@@ -415,14 +479,21 @@ fn protect_whitelist_and_jrsr(working: &mut String) -> Vec<(String, String)> {
     replacements
 }
 
-fn restore_placeholders(s: &str, replacements: &[(String, String)]) -> String {
-    let mut res = s.trim().to_string();
+fn restore_placeholders<'a>(
+    s: &'a str,
+    replacements: &[(String, String)],
+) -> std::borrow::Cow<'a, str> {
+    let trimmed = s.trim();
+    if replacements.is_empty() {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let mut res = trimmed.to_string();
     for (token, original) in replacements.iter().rev() {
         if res.contains(token.as_str()) {
             res = res.replace(token.as_str(), original);
         }
     }
-    res.trim().to_string()
+    std::borrow::Cow::Owned(res.trim().to_string())
 }
 
 pub fn normalize_album_artist(raw: &str) -> String {
@@ -439,8 +510,12 @@ pub fn normalize_album_artist(raw: &str) -> String {
         return canonical.clone();
     }
 
+    if !clean.contains([';', ',', '&']) {
+        return clean;
+    }
+
     let mut working = clean;
-    let replacements = protect_whitelist_and_jrsr(&mut working);
+    let replacements = protect_whitelist_and_jrsr(&mut working, true);
 
     let delimiters = ["; ", ", ", " & ", ";", ","];
     let mut out = String::new();
@@ -473,7 +548,7 @@ pub fn normalize_album_artist(raw: &str) -> String {
             if let Some(multi) = table.multi_value_aliases.get(&seg_key) {
                 out.push_str(&multi.join(", "));
             } else {
-                out.push_str(&normalize_performer_name(&seg_clean));
+                out.push_str(&normalize_performer_already_clean(seg_clean));
             }
         }
 
@@ -492,7 +567,12 @@ fn split_entities_internal(raw: &str, composer_mode: bool) -> Vec<String> {
         return Vec::new();
     }
 
-    let replacements = protect_whitelist_and_jrsr(&mut working);
+    let has_split_delim = working.contains([';', '/', '\0']);
+    let replacements = if has_split_delim {
+        protect_whitelist_and_jrsr(&mut working, false)
+    } else {
+        Vec::new()
+    };
     let table = artist_aliases();
     let mut result = Vec::new();
     let mut seen = HashSet::new();
@@ -517,9 +597,9 @@ fn split_entities_internal(raw: &str, composer_mode: bool) -> Vec<String> {
             }
         } else {
             let normalized = if composer_mode {
-                normalize_composer_name(&cleaned)
+                normalize_composer_already_clean(cleaned)
             } else {
-                normalize_performer_name(&cleaned)
+                normalize_performer_already_clean(cleaned)
             };
             if !normalized.is_empty() && seen.insert(normalized.to_lowercase()) {
                 result.push(normalized);

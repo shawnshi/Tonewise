@@ -19,6 +19,9 @@
 package com.shawnshi.tonewise.playback.state
 
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import com.shawnshi.tonewise.BuildConfig
 import com.shawnshi.tonewise.list.adapter.UpdateInstructions
 import com.shawnshi.tonewise.playback.state.PlaybackStateManager.Listener
@@ -72,6 +75,13 @@ interface PlaybackStateManager {
 
     /** The audio session ID of the internal player. Null if no internal player exists. */
     val currentAudioSessionId: Int?
+
+    /** User-visible playback error messages emitted when track decoding/playback fails. */
+    val playbackErrors: SharedFlow<String>
+        get() = EmptyPlaybackErrors
+
+    /** Emit a user-visible playback error notification. */
+    fun emitPlaybackError(message: String) {}
 
     /**
      * Add a [Listener] to this instance. This can be used to receive changes in the playback state.
@@ -342,9 +352,20 @@ interface PlaybackStateManager {
         val index: Int,
         val songUid: Music.UID,
     )
+    companion object {
+        private val EmptyPlaybackErrors = MutableSharedFlow<String>().asSharedFlow()
+    }
 }
 
 class PlaybackStateManagerImpl @Inject constructor() : PlaybackStateManager {
+    private val _playbackErrors = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    override val playbackErrors: SharedFlow<String> = _playbackErrors.asSharedFlow()
+
+    override fun emitPlaybackError(message: String) {
+        if (message.isNotBlank()) {
+            _playbackErrors.tryEmit(message)
+        }
+    }
     private data class StateMirror(
         val progression: Progression,
         val repeatMode: RepeatMode,

@@ -45,11 +45,14 @@ public static class TonewiseSqlite
                   PRAGMA synchronous = NORMAL;
                   PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
+                  PRAGMA cache_size = -16000;
+                  PRAGMA temp_store = MEMORY;
                   """
                 : $"""
-                  PRAGMA synchronous = NORMAL;
                   PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
+                  PRAGMA cache_size = -16000;
+                  PRAGMA temp_store = MEMORY;
                   """;
             cmd.ExecuteNonQuery();
             if (needsWalInit && !isMemory)
@@ -82,6 +85,8 @@ public static class TonewiseSqlite
             cmd.CommandText = $"""
                 PRAGMA busy_timeout = {clampedMs};
                 PRAGMA query_only = ON;
+                PRAGMA cache_size = -16000;
+                PRAGMA temp_store = MEMORY;
                 """;
             cmd.ExecuteNonQuery();
             return conn;

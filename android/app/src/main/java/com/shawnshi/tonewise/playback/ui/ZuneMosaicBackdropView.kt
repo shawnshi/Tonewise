@@ -59,7 +59,19 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var lastScrimHeight = -1
     private var lastScrimBaseColor = 0
-    private var lastAmbientKey = ""
+    private var cachedBaseColor: Int = Color.BLACK
+    private var cachedColorValid: Boolean = false
+    private var lastAmbW = -1
+    private var lastAmbH = -1
+    private var lastAmbBaseColor = 0
+    private var lastAmbSeed = 0
+    private var lastAmbDark = false
+    private var mosaicCacheBitmap: Bitmap? = null
+    private var lastMosaicW = -1
+    private var lastMosaicH = -1
+    private var lastMosaicDark = false
+    private var lastMosaicSig: String? = null
+    private val bitmapBlitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dstRect = RectF()
     private val srcRect = Rect()
 
@@ -78,6 +90,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             return
         }
         lastSignature = signature
+        cachedColorValid = false
+        mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+        mosaicCacheBitmap = null
         loadJob?.cancel()
         if (sample.isEmpty()) {
             tiles = emptyList()
@@ -113,7 +128,14 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        cachedColorValid = false
         maybeStartPanAnimator()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        cachedColorValid = false
+        invalidate()
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
@@ -131,6 +153,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         panAnimator = null
         loadJob?.cancel()
         loadJob = null
+        mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+        mosaicCacheBitmap = null
         super.onDetachedFromWindow()
     }
 
@@ -148,7 +172,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         if (ambientEnabled == enabled && ambientSeedArgb == seedArgb) return
         ambientEnabled = enabled
         ambientSeedArgb = seedArgb
-        lastAmbientKey = ""
+        lastAmbW = -1
         maybeStartPanAnimator()
         invalidate()
     }
@@ -189,19 +213,26 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         val h = height
         if (w <= 0 || h <= 0) return
 
-        val fallbackColor = if (isDarkSurface) Color.BLACK else Color.WHITE
-        val baseColor = MaterialColors.getColor(this, MaterialR.attr.colorSurface, fallbackColor)
+        if (!cachedColorValid) {
+            val fallbackColor = if (isDarkSurface) Color.BLACK else Color.WHITE
+            cachedBaseColor = MaterialColors.getColor(this, MaterialR.attr.colorSurface, fallbackColor)
+            cachedColorValid = true
+        }
+        val baseColor = cachedBaseColor
         canvas.drawColor(baseColor)
 
         if (ambientEnabled) {
             val seed =
                 ambientSeedArgb
                     ?: if (isDarkSurface) Color.parseColor("#8A6D3B") else Color.parseColor("#3B6E8C")
-            val glowAlpha = if (isDarkSurface) 0.28f else 0.18f
-            val midAlpha = if (isDarkSurface) 0.12f else 0.08f
-            val key = "$w:$h:$baseColor:$seed:$isDarkSurface"
-            if (key != lastAmbientKey) {
-                lastAmbientKey = key
+            if (w != lastAmbW || h != lastAmbH || baseColor != lastAmbBaseColor || seed != lastAmbSeed || isDarkSurface != lastAmbDark) {
+                lastAmbW = w
+                lastAmbH = h
+                lastAmbBaseColor = baseColor
+                lastAmbSeed = seed
+                lastAmbDark = isDarkSurface
+                val glowAlpha = if (isDarkSurface) 0.28f else 0.18f
+                val midAlpha = if (isDarkSurface) 0.12f else 0.08f
                 val glowColor = ColorUtils.blendARGB(baseColor, seed or 0xFF000000.toInt(), glowAlpha)
                 val midColor = ColorUtils.blendARGB(baseColor, seed or 0xFF000000.toInt(), midAlpha)
                 ambientPaint.shader =
@@ -219,21 +250,46 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
 
         if (tiles.isNotEmpty()) {
-            val cols = if (w > h) 8 else 5
-            val cell = (w.toFloat() / cols).coerceAtLeast(1f)
-            val rows = (h / cell).toInt() + 2
-            var idx = 0
-            for (r in 0 until rows) {
-                for (c in -1 until cols + 1) {
-                    val bmp = tiles[idx % tiles.size]
-                    idx++
-                    if (bmp.isRecycled) continue
-                    val left = c * cell - panOffsetPx
-                    val top = r * cell
-                    dstRect.set(left, top, left + cell, top + cell)
-                    srcRect.set(0, 0, bmp.width, bmp.height)
-                    canvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
+            val maxDriftPx = (resources.displayMetrics.density * 28f).toInt() + 4
+            val curSig = lastSignature
+            val needsRebuild =
+                mosaicCacheBitmap == null ||
+                    mosaicCacheBitmap?.isRecycled == true ||
+                    lastMosaicW != w ||
+                    lastMosaicH != h ||
+                    lastMosaicDark != isDarkSurface ||
+                    lastMosaicSig != curSig
+            if (needsRebuild) {
+                mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+                val cols = if (w > h) 8 else 5
+                val cell = (w.toFloat() / cols).coerceAtLeast(1f)
+                val rows = (h / cell).toInt() + 2
+                val cacheW = (w + maxDriftPx + cell.toInt() * 2).coerceAtLeast(w)
+                val offscreen = Bitmap.createBitmap(cacheW, h, Bitmap.Config.ARGB_8888)
+                val cCanvas = Canvas(offscreen)
+                var idx = 0
+                for (r in 0 until rows) {
+                    for (c in -1 until cols + 1) {
+                        val bmp = tiles[idx % tiles.size]
+                        idx++
+                        if (bmp.isRecycled) continue
+                        val left = (c + 1) * cell
+                        val top = r * cell
+                        dstRect.set(left, top, left + cell, top + cell)
+                        srcRect.set(0, 0, bmp.width, bmp.height)
+                        cCanvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
+                    }
                 }
+                mosaicCacheBitmap = offscreen
+                lastMosaicW = w
+                lastMosaicH = h
+                lastMosaicDark = isDarkSurface
+                lastMosaicSig = curSig
+            }
+            val baked = mosaicCacheBitmap
+            if (baked != null && !baked.isRecycled) {
+                val cell = (w.toFloat() / (if (w > h) 8 else 5)).coerceAtLeast(1f)
+                canvas.drawBitmap(baked, -(cell + panOffsetPx), 0f, bitmapBlitPaint)
             }
         }
 

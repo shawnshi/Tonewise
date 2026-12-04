@@ -610,7 +610,7 @@ public sealed class ZuneUiUpgradeTests
 
             // C7: Protocol SSOT schema alignment
             string manifestSql = File.ReadAllText(Path.Combine(repoRoot, "protocol", "schemas", "manifest.sql"));
-            Assert.Contains("(v2)", manifestSql, StringComparison.Ordinal);
+            Assert.Contains("(v3)", manifestSql, StringComparison.Ordinal);
             string scenesSchema = File.ReadAllText(Path.Combine(repoRoot, "protocol", "schemas", "scenes_5d.schema.json"));
             Assert.Contains("\"composer\"", scenesSchema, StringComparison.Ordinal);
             Assert.Contains("\"conductor\"", scenesSchema, StringComparison.Ordinal);

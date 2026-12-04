@@ -20,8 +20,11 @@ package com.shawnshi.tonewise.search
 
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.lang.ref.WeakReference
 import java.text.Normalizer
 import javax.inject.Inject
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.shawnshi.tonewise.music.resolve
 import org.oxycblt.musikr.Album
 import org.oxycblt.musikr.Artist
@@ -69,79 +72,119 @@ interface SearchEngine {
 
 class SearchEngineImpl @Inject constructor(@ApplicationContext private val context: Context) :
     SearchEngine {
+    private class IndexedItem<T : Music>(
+        val item: T,
+        val resolvedLower: String,
+        val sortLower: String?,
+        val normalizedLower: String,
+        val extraLower: String,
+    )
+
+    private class IndexedBucket<T : Music>(
+        val sourceRef: WeakReference<Collection<T>>,
+        val size: Int,
+        val entries: List<IndexedItem<T>>,
+    )
+
+    private val indexCacheLock = Any()
+    private val bucketCache = ArrayList<IndexedBucket<*>>(8)
+
     override suspend fun search(items: SearchEngine.Items, query: String): SearchEngine.Items {
         L.d("Launching search for $query")
+        val qLower = query.lowercase()
+        val qNorm = normalizeForSearch(qLower)
         return SearchEngine.Items(
             songs =
-                items.songs?.searchListImpl(query) { q, song ->
-                    song.path.name?.contains(q, ignoreCase = true) == true ||
-                        song.workName?.contains(q, ignoreCase = true) == true ||
-                        song.movementName?.contains(q, ignoreCase = true) == true ||
-                        song.composers.any { it.contains(q, ignoreCase = true) } ||
-                        song.conductors.any { it.contains(q, ignoreCase = true) }
+                items.songs?.searchIndexed(qLower, qNorm) { song ->
+                    buildString {
+                        song.path.name?.let { append(it.lowercase()).append('\u0000') }
+                        song.workName?.let { append(it.lowercase()).append('\u0000') }
+                        song.movementName?.let { append(it.lowercase()).append('\u0000') }
+                        for (c in song.composers) append(c.lowercase()).append('\u0000')
+                        for (c in song.conductors) append(c.lowercase()).append('\u0000')
+                    }
                 },
-            albums = items.albums?.searchListImpl(query),
-            artists = items.artists?.searchListImpl(query),
-            genres = items.genres?.searchListImpl(query),
-            playlists = items.playlists?.searchListImpl(query),
-            composers = items.composers?.searchListImpl(query),
-            conductors = items.conductors?.searchListImpl(query),
+            albums = items.albums?.searchIndexed(qLower, qNorm),
+            artists = items.artists?.searchIndexed(qLower, qNorm),
+            genres = items.genres?.searchIndexed(qLower, qNorm),
+            playlists = items.playlists?.searchIndexed(qLower, qNorm),
+            composers = items.composers?.searchIndexed(qLower, qNorm),
+            conductors = items.conductors?.searchIndexed(qLower, qNorm),
         )
     }
 
-    /**
-     * Search a given [Music] list.
-     *
-     * @param query The query to search for. The routine will compare this query to the names of
-     *   each object in the list and
-     * @param fallback Additional comparison code to run if the item does not match the query
-     *   initially. This can be used to compare against additional attributes to improve search
-     *   result quality.
-     */
-    private inline fun <T : Music> Collection<T>.searchListImpl(
-        query: String,
-        fallback: (String, T) -> Boolean = { _, _ -> false },
-    ) =
-        filter {
-                // See if the plain resolved name matches the query. This works for most
-                // situations.
-                val name = it.name
+    private fun normalizeForSearch(raw: String): String {
+        val decomposed = Normalizer.normalize(raw, Normalizer.Form.NFKD)
+        return NORMALIZE_POST_PROCESSING_REGEX.replace(decomposed, "").lowercase()
+    }
 
-                val resolvedName = name.resolve(context)
-                if (resolvedName.contains(query, ignoreCase = true)) {
-                    return@filter true
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <T : Music> Collection<T>.getOrBuildIndex(
+        extraExtractor: ((T) -> String)?
+    ): List<IndexedItem<T>> {
+        val sz = size
+        synchronized(indexCacheLock) {
+            val iter = bucketCache.iterator()
+            while (iter.hasNext()) {
+                val b = iter.next()
+                val ref = b.sourceRef.get()
+                if (ref == null) {
+                    iter.remove()
+                } else if (ref === this && b.size == sz) {
+                    return (b as IndexedBucket<T>).entries
                 }
-
-                // See if the sort name matches. This can sometimes be helpful as certain
-                // libraries
-                // will tag sort names to have a alphabetized version of the title.
-                if (name is Name.Known) {
-                    val sortName = name.sort
-                    if (sortName != null && sortName.contains(query, ignoreCase = true)) {
-                        return@filter true
-                    }
-                }
-
-                // As a last-ditch effort, see if the normalized name matches. This will replace
-                // any non-alphabetical characters with their alphabetical representations,
-                // which
-                // could make it match the query.
-                val normalizedName =
-                    NORMALIZE_POST_PROCESSING_REGEX.replace(
-                        Normalizer.normalize(resolvedName, Normalizer.Form.NFKD),
-                        "",
-                    )
-                if (normalizedName.contains(query, ignoreCase = true)) {
-                    return@filter true
-                }
-
-                fallback(query, it)
             }
-            .ifEmpty { null }
+        }
+        val entries = ArrayList<IndexedItem<T>>(sz)
+        val ctx = currentCoroutineContext()
+        var idx = 0
+        for (item in this) {
+            if ((idx++ and 0xFF) == 0) {
+                ctx.ensureActive()
+            }
+            val name = item.name
+            val resolvedLower = name.resolve(context).lowercase()
+            val sortLower = (name as? Name.Known)?.sort?.lowercase()
+            val normalizedLower = normalizeForSearch(resolvedLower)
+            val extraLower = extraExtractor?.invoke(item) ?: ""
+            entries.add(IndexedItem(item, resolvedLower, sortLower, normalizedLower, extraLower))
+        }
+        synchronized(indexCacheLock) {
+            if (bucketCache.size >= 14) {
+                bucketCache.removeAt(0)
+            }
+            bucketCache.add(IndexedBucket(WeakReference(this), sz, entries))
+        }
+        return entries
+    }
+
+    private suspend inline fun <T : Music> Collection<T>.searchIndexed(
+        qLower: String,
+        qNorm: String,
+        noinline extraExtractor: ((T) -> String)? = null,
+    ): List<T>? {
+        val entries = getOrBuildIndex(extraExtractor)
+        val ctx = currentCoroutineContext()
+        val matches = ArrayList<T>()
+        for (i in entries.indices) {
+            if ((i and 0xFF) == 0) {
+                ctx.ensureActive()
+            }
+            val entry = entries[i]
+            if (entry.resolvedLower.contains(qLower) ||
+                (entry.sortLower != null && entry.sortLower.contains(qLower)) ||
+                (qNorm.isNotEmpty() && entry.normalizedLower.contains(qNorm)) ||
+                (entry.extraLower.isNotEmpty() && entry.extraLower.contains(qLower))
+            ) {
+                matches.add(entry.item)
+            }
+        }
+        return matches.ifEmpty { null }
+    }
 
     private companion object {
         /**
-         * Converts the output of [Normalizer] to remove any junk characters added by it's
+         * Converts the output of [Normalizer] to remove any junk characters added by its
          * replacements, alongside punctuation.
          */
         val NORMALIZE_POST_PROCESSING_REGEX by lazy {

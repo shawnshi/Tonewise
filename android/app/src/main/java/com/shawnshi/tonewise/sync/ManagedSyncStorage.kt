@@ -58,6 +58,7 @@ data class LocalMusicAudioFile(
     val relativePath: String,
     val documentUri: String,
     val fileSize: Long,
+    val modifiedMs: Long = 0L,
 )
 
 data class PruneExecutionResult(
@@ -77,13 +78,33 @@ constructor(
     private val resolver = context.contentResolver
     private val safCache = SafPathCache()
     private val safDirLock = Any()
-    private val uriInspectCache = ConcurrentHashMap<String, ExistingManagedFile>()
+    private val uriInspectCacheLock = Any()
+    private val uriInspectCache =
+        object : LinkedHashMap<String, ExistingManagedFile>(512, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ExistingManagedFile>?): Boolean =
+                size > 8192
+        }
     @Volatile private var legacyMediaStoreTonewiseAbsent: Boolean? = null
     @Volatile private var legacyFileTonewiseAbsent: Boolean? = null
 
+    private fun getUriInspectCached(key: String): ExistingManagedFile? =
+        synchronized(uriInspectCacheLock) { uriInspectCache[key] }
+
+    private fun putUriInspectCached(key: String, value: ExistingManagedFile) {
+        synchronized(uriInspectCacheLock) { uriInspectCache[key] = value }
+    }
+
+    private fun removeUriInspectCached(key: String) {
+        synchronized(uriInspectCacheLock) { uriInspectCache.remove(key) }
+    }
+
+    private fun clearUriInspectCache() {
+        synchronized(uriInspectCacheLock) { uriInspectCache.clear() }
+    }
+
     fun invalidatePathCache() {
         safCache.clear()
-        uriInspectCache.clear()
+        clearUriInspectCache()
         legacyMediaStoreTonewiseAbsent = null
         legacyFileTonewiseAbsent = null
     }
@@ -205,7 +226,7 @@ constructor(
 
             if (deleted) {
                 deletedFiles.add(file)
-                uriInspectCache.remove(file.documentUri)
+                removeUriInspectCached(file.documentUri)
                 val parentRel = file.relativePath.replace('\\', '/').substringBeforeLast('/', "")
                 if (parentRel.isNotBlank()) {
                     collectAncestorSubDirs(parentRel, touchedParentDirs)
@@ -289,6 +310,7 @@ constructor(
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
                 DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
             )
 
         while (stack.isNotEmpty()) {
@@ -300,6 +322,7 @@ constructor(
                     val nameIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     val mimeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
                     val sizeIdx = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_SIZE)
+                    val mtimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                     while (cursor.moveToNext()) {
                         val name = cursor.getString(nameIdx) ?: continue
                         if (name.startsWith(".")) continue
@@ -312,8 +335,10 @@ constructor(
                             stack.addLast(docId to rel)
                         } else if (isAudioFilename(name)) {
                             val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx)
+                            val mtimeMs =
+                                if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) cursor.getLong(mtimeIdx) else 0L
                             val docUri = DocumentsContract.buildDocumentUriUsingTree(rootUri, docId)
-                            result.add(LocalMusicAudioFile(rel, docUri.toString(), size))
+                            result.add(LocalMusicAudioFile(rel, docUri.toString(), size, mtimeMs))
                         }
                     }
                 }
@@ -333,6 +358,7 @@ constructor(
                 MediaStore.Audio.Media.DISPLAY_NAME,
                 MediaStore.Audio.Media.RELATIVE_PATH,
                 MediaStore.Audio.Media.SIZE,
+                MediaStore.Audio.Media.DATE_MODIFIED,
             )
         val selection =
             "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Audio.Media.IS_PENDING} = 0"
@@ -345,6 +371,7 @@ constructor(
                 val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
                 val relDirIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.RELATIVE_PATH)
                 val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val mtimeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_MODIFIED)
                 while (cursor.moveToNext()) {
                     val name = cursor.getString(nameIdx) ?: continue
                     if (name.startsWith(".") || !isAudioFilename(name)) continue
@@ -356,8 +383,10 @@ constructor(
                     val rel = if (subDir.isEmpty()) name else "$subDir/$name"
                     val id = cursor.getLong(idIdx)
                     val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx)
+                    val mtimeMs =
+                        if (mtimeIdx >= 0 && !cursor.isNull(mtimeIdx)) cursor.getLong(mtimeIdx) * 1000L else 0L
                     val uri = ContentUris.withAppendedId(collection, id)
-                    result.add(LocalMusicAudioFile(rel, uri.toString(), size))
+                    result.add(LocalMusicAudioFile(rel, uri.toString(), size, mtimeMs))
                 }
             }
         }.onFailure { L.w(it, "MediaStore audio scan failed under $musicPrefix") }
@@ -382,7 +411,7 @@ constructor(
                     if (rel.equals("Tonewise/Playlists", ignoreCase = true)) continue
                     stack.addLast(child to rel)
                 } else if (child.isFile && isAudioFilename(name)) {
-                    result.add(LocalMusicAudioFile(rel, child.absolutePath, child.length()))
+                    result.add(LocalMusicAudioFile(rel, child.absolutePath, child.length(), child.lastModified()))
                 }
             }
         }
@@ -484,8 +513,39 @@ constructor(
                     commitAudioLegacy(parentDirs, fileName, safeRelPath, partFile)
             }
         cleanupLegacyTonewiseDuplicate(safLocation, parentDirs, fileName)
-        uriInspectCache.remove(committed.documentUri)
+        removeUriInspectCached(committed.documentUri)
         return committed
+    }
+
+    fun hasAlbumCover(targetRelPath: String): Boolean {
+        val segments = LanSyncV2Client.sanitizeRelativePathSegments(targetRelPath)
+        val parentDirs = segments.dropLast(1)
+        val safLocation = pickWritableSafLocation()
+        if (safLocation != null) {
+            return runCatching {
+                val rootUri = safLocation.uri
+                val musicRootId = DocumentsContract.getTreeDocumentId(rootUri)
+                var curDirId = musicRootId
+                for (seg in parentDirs) {
+                    val found = findSafChild(rootUri, curDirId, seg) ?: return@runCatching false
+                    if (!found.isDirectory) return@runCatching false
+                    curDirId = found.docId
+                }
+                findSafChild(rootUri, curDirId, "cover.jpg") != null
+            }.getOrDefault(false)
+        }
+        val safeKey =
+            (if (parentDirs.isNotEmpty()) parentDirs.joinToString("_") else "root").take(120)
+        val privateCover = File(context.filesDir, ".tonewise/covers/$safeKey.jpg")
+        if (privateCover.isFile && privateCover.length() > 0L) return true
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+            var dir = musicDir
+            for (seg in parentDirs) dir = File(dir, seg)
+            val coverFile = File(dir, "cover.jpg")
+            coverFile.isFile && coverFile.length() > 0L
+        }.getOrDefault(false)
     }
 
     fun commitAlbumCoverIfMissing(targetRelPath: String, coverBytes: ByteArray) {
@@ -929,7 +989,7 @@ constructor(
     }
 
     private fun inspectUriOrPath(rawUri: String): ExistingManagedFile? {
-        uriInspectCache[rawUri]?.let { return it }
+        getUriInspectCached(rawUri)?.let { return it }
         return try {
             if (rawUri.startsWith("content://")) {
                 val uri = Uri.parse(rawUri)
@@ -978,15 +1038,13 @@ constructor(
                         if (statSize > 0L) statSize else queriedSize.coerceAtLeast(0L)
                     }
                 ExistingManagedFile(rawUri, finalSize, queriedMtime).also {
-                    if (uriInspectCache.size > 8192) uriInspectCache.clear()
-                    uriInspectCache[rawUri] = it
+                    putUriInspectCached(rawUri, it)
                 }
             } else {
                 val f = File(rawUri)
                 if (f.isFile) {
                     ExistingManagedFile(rawUri, f.length(), f.lastModified()).also {
-                        if (uriInspectCache.size > 8192) uriInspectCache.clear()
-                        uriInspectCache[rawUri] = it
+                        putUriInspectCached(rawUri, it)
                     }
                 } else {
                     null
@@ -1395,7 +1453,13 @@ constructor(
     )
 
     internal class SafPathCache {
-        private val dirs = ConcurrentHashMap<String, ConcurrentHashMap<String, SafChildInfo>>()
+        private val lock = Any()
+        private val dirs =
+            object : LinkedHashMap<String, ConcurrentHashMap<String, SafChildInfo>>(256, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<String, ConcurrentHashMap<String, SafChildInfo>>?
+                ): Boolean = size > 2048
+            }
 
         private fun dirKey(treeKey: String, parentDocId: String): String = "$treeKey|$parentDocId"
 
@@ -1404,28 +1468,27 @@ constructor(
             parentDocId: String,
             displayName: String,
         ): Pair<Boolean, SafChildInfo?> {
-            val map = dirs[dirKey(treeKey, parentDocId)] ?: return false to null
+            val map = synchronized(lock) { dirs[dirKey(treeKey, parentDocId)] } ?: return false to null
             return true to map[displayName.lowercase()]
         }
 
         fun putDir(treeKey: String, parentDocId: String, entries: Map<String, SafChildInfo>) {
-            if (dirs.size > 2048) {
-                dirs.clear()
-            }
             val copy = ConcurrentHashMap<String, SafChildInfo>(entries.size.coerceAtLeast(4))
             for ((k, v) in entries) {
                 copy[k.lowercase()] = v
             }
-            dirs[dirKey(treeKey, parentDocId)] = copy
+            synchronized(lock) {
+                dirs[dirKey(treeKey, parentDocId)] = copy
+            }
         }
 
         fun putEntry(treeKey: String, parentDocId: String, displayName: String, info: SafChildInfo) {
             val key = dirKey(treeKey, parentDocId)
-            dirs.compute(key) { _, existing ->
-                val map = existing ?: ConcurrentHashMap()
-                map[displayName.lowercase()] = info
-                map
-            }
+            val map =
+                synchronized(lock) {
+                    dirs.getOrPut(key) { ConcurrentHashMap() }
+                }
+            map[displayName.lowercase()] = info
         }
 
         fun removeEntry(treeKey: String, parentDocId: String, displayName: String) {

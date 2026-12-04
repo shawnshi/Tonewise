@@ -23,6 +23,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.EnumMap
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -379,42 +380,69 @@ constructor(
         homeGenerator.release()
     }
 
+    private val sortJobs = EnumMap<MusicType, Job>(MusicType::class.java)
+
     override fun invalidateEmpty() {
         empty.value = homeGenerator.empty()
     }
 
     override fun invalidateMusic(type: MusicType, instructions: UpdateInstructions) {
-        when (type) {
-            MusicType.SONGS -> {
-                songInstructions.put(instructions)
-                songList.value = homeGenerator.songs()
+        if (type == MusicType.SCENES) return
+        sortJobs.remove(type)?.cancel()
+        sortJobs[type] =
+            viewModelScope.launch {
+                val sorted =
+                    withContext(Dispatchers.Default) {
+                        when (type) {
+                            MusicType.SONGS -> homeGenerator.songs()
+                            MusicType.ALBUMS -> homeGenerator.albums()
+                            MusicType.ARTISTS -> homeGenerator.artists()
+                            MusicType.COMPOSERS -> homeGenerator.composers()
+                            MusicType.CONDUCTORS -> homeGenerator.conductors()
+                            MusicType.GENRES -> homeGenerator.genres()
+                            MusicType.PLAYLISTS -> homeGenerator.playlists()
+                            MusicType.SCENES -> null
+                        }
+                    }
+                when (type) {
+                    MusicType.SONGS -> {
+                        songInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        songList.value = sorted as List<Song>
+                    }
+                    MusicType.ALBUMS -> {
+                        albumInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        albumList.value = sorted as List<Album>
+                    }
+                    MusicType.ARTISTS -> {
+                        artistInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        _artistList.value = sorted as List<Artist>
+                    }
+                    MusicType.COMPOSERS -> {
+                        composerInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        _composerList.value = sorted as List<Artist>
+                    }
+                    MusicType.CONDUCTORS -> {
+                        conductorInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        _conductorList.value = sorted as List<Artist>
+                    }
+                    MusicType.GENRES -> {
+                        genreInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        genreList.value = sorted as List<Genre>
+                    }
+                    MusicType.PLAYLISTS -> {
+                        playlistInstructions.put(instructions)
+                        @Suppress("UNCHECKED_CAST")
+                        playlistList.value = sorted as List<Playlist>
+                    }
+                    MusicType.SCENES -> {}
+                }
             }
-            MusicType.ALBUMS -> {
-                albumInstructions.put(instructions)
-                albumList.value = homeGenerator.albums()
-            }
-            MusicType.ARTISTS -> {
-                artistInstructions.put(instructions)
-                _artistList.value = homeGenerator.artists()
-            }
-            MusicType.COMPOSERS -> {
-                composerInstructions.put(instructions)
-                _composerList.value = homeGenerator.composers()
-            }
-            MusicType.CONDUCTORS -> {
-                conductorInstructions.put(instructions)
-                _conductorList.value = homeGenerator.conductors()
-            }
-            MusicType.GENRES -> {
-                genreInstructions.put(instructions)
-                genreList.value = homeGenerator.genres()
-            }
-            MusicType.PLAYLISTS -> {
-                playlistInstructions.put(instructions)
-                playlistList.value = homeGenerator.playlists()
-            }
-            MusicType.SCENES -> {}
-        }
     }
 
     /**

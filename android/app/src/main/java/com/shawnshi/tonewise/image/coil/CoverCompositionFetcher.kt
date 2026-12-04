@@ -53,15 +53,39 @@ abstract class CoverCompositionFetcher(
     private val size: Size,
 ) : Fetcher {
     final override suspend fun fetch(): FetchResult? {
+        val squareSize =
+            min(size.width.pxOrElse { 512 }, size.height.pxOrElse { 512 }).coerceAtLeast(1)
+        val targetCellPx = (squareSize / 2).coerceAtLeast(128)
         val bitmaps =
             data.covers.covers
                 .asFlow()
                 .mapNotNull { cover -> cover.open() }
-                .mapNotNull { stream -> BitmapFactory.decodeStream(stream).also { stream.close() } }
+                .mapNotNull { stream ->
+                    stream.use { s ->
+                        val bytes = s.readBytes()
+                        if (bytes.isEmpty()) {
+                            null
+                        } else {
+                            val bounds =
+                                BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            val opts =
+                                BitmapFactory.Options().apply {
+                                    inSampleSize =
+                                        calculateInSampleSize(bounds.outWidth, bounds.outHeight, targetCellPx)
+                                    inPreferredConfig = Bitmap.Config.RGB_565
+                                }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        }
+                    }
+                }
                 .take(4)
                 .toList()
         if (bitmaps.size < 4) {
             val first = bitmaps.firstOrNull() ?: return null
+            for (i in 1 until bitmaps.size) {
+                bitmaps[i].recycle()
+            }
             return ImageFetchResult(
                 image = first.toDrawable(context.resources).asImage(),
                 isSampled = true,
@@ -69,8 +93,6 @@ abstract class CoverCompositionFetcher(
             )
         }
 
-        val squareSize =
-            min(size.width.pxOrElse { 512 }, size.height.pxOrElse { 512 }).coerceAtLeast(1)
         val random = Random(data.seed)
         for (i in 0..10) {
             // cycle random a few times
@@ -80,11 +102,29 @@ abstract class CoverCompositionFetcher(
             // then cycle it some more
             random.nextLong()
         }
+        val composed = compose(bitmaps, squareSize, random)
+        for (bmp in bitmaps) {
+            if (bmp !== composed && !bmp.isRecycled) {
+                bmp.recycle()
+            }
+        }
         return ImageFetchResult(
-            image = compose(bitmaps, squareSize, random).toDrawable(context.resources).asImage(),
+            image = composed.toDrawable(context.resources).asImage(),
             isSampled = true,
             dataSource = DataSource.DISK,
         )
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, targetPx: Int): Int {
+        var inSampleSize = 1
+        if (height > targetPx || width > targetPx) {
+            val halfHeight = height / 2
+            val halfWidth = width / 2
+            while (halfHeight / inSampleSize >= targetPx && halfWidth / inSampleSize >= targetPx) {
+                inSampleSize = inSampleSize shl 1
+            }
+        }
+        return inSampleSize
     }
 
     /**

@@ -385,6 +385,17 @@ private fun BookletPdfSheet(
     val highResZoom = zoom > 1.5f
     var renderedPage by remember(resolved) { mutableStateOf<ImageBitmap?>(null) }
     var renderer by remember(resolved) { mutableStateOf<PdfRenderer?>(null) }
+    val retainedBitmaps = remember(resolved) { ArrayDeque<Bitmap>() }
+
+    DisposableEffect(resolved) {
+        onDispose {
+            renderedPage = null
+            while (retainedBitmaps.isNotEmpty()) {
+                val old = retainedBitmaps.removeFirst()
+                if (!old.isRecycled) old.recycle()
+            }
+        }
+    }
 
     LaunchedEffect(pageIndex, resolved?.displayName) {
         zoom = 1f
@@ -456,7 +467,7 @@ private fun BookletPdfSheet(
             renderedPage = null
             return@LaunchedEffect
         }
-        val (count, bmp) =
+        val (count, bmpPair) =
             withContext(pdfDispatcher) {
                 runCatching {
                         val totalPages = active.pageCount
@@ -485,7 +496,7 @@ private fun BookletPdfSheet(
                                         null,
                                         PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY,
                                     )
-                                    bitmap.asImageBitmap()
+                                    bitmap to bitmap.asImageBitmap()
                                 }
                             totalPages to rendered
                         }
@@ -496,7 +507,14 @@ private fun BookletPdfSheet(
         if (count > 0 && pageIndex >= count) {
             pageIndex = count - 1
         }
-        renderedPage = bmp
+        renderedPage = bmpPair?.second
+        if (bmpPair != null) {
+            retainedBitmaps.addLast(bmpPair.first)
+            while (retainedBitmaps.size > 2) {
+                val evicted = retainedBitmaps.removeFirst()
+                if (!evicted.isRecycled) evicted.recycle()
+            }
+        }
     }
 
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {

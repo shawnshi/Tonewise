@@ -21,6 +21,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "JniCache.h"
 #include "JClassRef.h"
 #include "JByteArrayRef.h"
 #include "JStringRef.h"
@@ -28,24 +29,18 @@
 
 JInputStream::JInputStream(JNIEnv *env, jobject jInputStream) : env(env), jInputStream(
         jInputStream) {
-    JClassRef jInputStreamClass = { env,
-            "org/oxycblt/musikr/metadata/NativeInputStream" };
-    if (!env->IsInstanceOf(jInputStream, *jInputStreamClass)) {
+    const JniCache &cache = getJniCache(env);
+    if (!env->IsInstanceOf(jInputStream, cache.nativeInputStreamClass)) {
         throw std::runtime_error("Object is not NativeInputStream");
     }
-    jmethodID jInputStreamNameMethod = jInputStreamClass.method("name",
-            "()Ljava/lang/String;");
-    jInputStreamReadBlockMethod = jInputStreamClass.method("readBlock",
-            "(Ljava/nio/ByteBuffer;)I");
-    jInputStreamIsOpenMethod = jInputStreamClass.method("isOpen", "()Z");
-    jInputStreamSeekFromBeginningMethod = jInputStreamClass.method(
-            "seekFromBeginning", "(J)Z");
-    jInputStreamSeekFromCurrentMethod = jInputStreamClass.method(
-            "seekFromCurrent", "(J)Z");
-    jInputStreamSeekFromEndMethod = jInputStreamClass.method("seekFromEnd",
-            "(J)Z");
-    jInputStreamTellMethod = jInputStreamClass.method("tell", "()J");
-    jInputStreamLengthMethod = jInputStreamClass.method("length", "()J");
+    jmethodID jInputStreamNameMethod = cache.nisName;
+    jInputStreamReadBlockMethod = cache.nisReadBlock;
+    jInputStreamIsOpenMethod = cache.nisIsOpen;
+    jInputStreamSeekFromBeginningMethod = cache.nisSeekBeginning;
+    jInputStreamSeekFromCurrentMethod = cache.nisSeekCurrent;
+    jInputStreamSeekFromEndMethod = cache.nisSeekEnd;
+    jInputStreamTellMethod = cache.nisTell;
+    jInputStreamLengthMethod = cache.nisLength;
     jstring rawName = reinterpret_cast<jstring>(env->CallObjectMethod(
             jInputStream, jInputStreamNameMethod));
     throwOnJniException(env, "JInputStream::name");

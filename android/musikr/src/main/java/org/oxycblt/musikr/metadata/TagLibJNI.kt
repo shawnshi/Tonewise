@@ -18,6 +18,7 @@
  
 package org.oxycblt.musikr.metadata
 
+import android.os.ParcelFileDescriptor
 import java.io.FileInputStream
 import org.oxycblt.musikr.fs.File
 
@@ -38,5 +39,17 @@ internal object TagLibJNI {
         return tag
     }
 
+    fun openPfd(deviceFile: File, pfd: ParcelFileDescriptor): MetadataResult {
+        val fd = pfd.fd
+        if (fd >= 0) {
+            val fileName = requireNotNull(deviceFile.path.name)
+            openNativeFd(fileName, fd)?.let { return it }
+        }
+        FileInputStream(pfd.fileDescriptor).use { fis ->
+            return open(deviceFile, fis)
+        }
+    }
+
     private external fun openNative(inputStream: NativeInputStream): MetadataResult
+    private external fun openNativeFd(name: String, fd: Int): MetadataResult?
 }

@@ -24,6 +24,7 @@ import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.widget.Toast
+import androidx.appcompat.widget.TooltipCompat
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.fragment.app.activityViewModels
@@ -118,6 +119,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         binding.playbackPlayPause.setOnClickListener { playbackModel.togglePlaying() }
         binding.playbackAppbarMore.apply {
             contentDescription = getString(R.string.lbl_queue)
+            TooltipCompat.setTooltipText(this, "播放队列（长按更多）")
             setOnClickListener {
                 playbackModel.openPlayback()
                 playbackModel.openQueue()

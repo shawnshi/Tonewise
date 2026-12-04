@@ -923,7 +923,7 @@ public sealed class PlaylistTrackMatcherUpgradeTests
         {
             new("Clarinet Quintet in B minor, Op. 115 I. Allegro", "Brahms"),
             new("Swan Lake (Suite), Op. 20a: I. Scene", "Tchaikovsky"),
-            new("J.S. Bach: Partita No. 1 in B-Flat Major, BWV 825: I. Praeludium", "Dinu Lipatti"), // Strategy 1 OFF
+            new("J.S. Bach: Partita No. 1 in B-Flat Major, BWV 825: I. Praeludium", "Dinu Lipatti"), // Stage 2C cross-performer match
             new("Sunflower - Spider-Man: Into the Spider-Verse", "Post Malone & Swae Lee"),
             new("Bailando - Spanish Version", "Enrique Iglesias, Descemer Bueno"),
             new("Boléro", "Ravel"),
@@ -938,7 +938,7 @@ public sealed class PlaylistTrackMatcherUpgradeTests
         var resolved = PlaylistTrackMatcher.ResolveSeeds(seeds, lib);
         Assert.Equal("cls_brahms", resolved[0].MatchedTrackUid);
         Assert.Equal("cls_tchaik", resolved[1].MatchedTrackUid);
-        Assert.False(resolved[2].IsLocalMatched);
+        Assert.Equal("cls_bach_gould", resolved[2].MatchedTrackUid);
         Assert.Equal("pop_sunflower", resolved[3].MatchedTrackUid);
         Assert.Equal("pop_bailando", resolved[4].MatchedTrackUid);
         Assert.Equal("cls_bolero", resolved[5].MatchedTrackUid);
@@ -1166,5 +1166,235 @@ public sealed class PlaylistTrackMatcherUpgradeTests
         Assert.Equal("coll_bxm", resolved[13].MatchedTrackUid);
         Assert.Equal("coll_sg", resolved[14].MatchedTrackUid);
         Assert.False(resolved[15].IsLocalMatched);
+    }
+
+    [Fact]
+    public void ClassicalUpgrade_CrossMovementWorkNameGuard_TruncatedArtists_AndStage2CWithNegativeGuards()
+    {
+        var lib = new List<LocalLibraryTrackRef>
+        {
+            MakeTrack("nut_waltz", "Waltz of the Flowers", "Vienna Philharmonic",
+                composers: "Pyotr Ilyich Tchaikovsky", conductors: "Tugan Sokhiev",
+                work: "The Nutcracker, Op. 71", movement: "Waltz of the Flowers"),
+            MakeTrack("swan_20a", "Der Schwanensee (Suite aus dem Ballett), op. 20a: I. Scène", "Pyotr Ilyich Tchaikovsky",
+                composers: "Pyotr Ilyich Tchaikovsky", conductors: "Mstislav Rostropovich",
+                work: "Swan Lake Suite, Op. 20a", movement: "I. Scène"),
+            MakeTrack("zadok_king", "The Anthems for the Coronation of King George II and Queen Caroline: I Zadok the Priest, HWV 258",
+                "George Frideric Handel", albumArtist: "Choir of King's College, Cambridge, Sir David Willcocks",
+                composers: "George Frideric Handel", conductors: "David Willcocks",
+                work: "Coronation Anthem No. 1 \"Zadok the Priest\", HWV 258"),
+            MakeTrack("moonlight_1", "Sonata for Piano No. 14 in C-sharp minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto",
+                "Arthur Rubinstein", composers: "Ludwig van Beethoven",
+                work: "Piano Sonata No. 14 in C-sharp minor, Op. 27 No. 2 \"Moonlight\"", movement: "I. Adagio sostenuto"),
+            MakeTrack("goldberg_aria", "Goldberg Variations, BWV 988: Aria", "Glenn Gould",
+                composers: "Johann Sebastian Bach", work: "Goldberg Variations, BWV 988"),
+            MakeTrack("goldberg_var11", "Goldberg Variations, BWV 988: Variatio 11 a 2 Clav.", "Glenn Gould",
+                composers: "Johann Sebastian Bach", work: "Goldberg Variations, BWV 988"),
+            MakeTrack("wtc_854_prel", "Prelude no. 9 in E major", "Glenn Gould",
+                composers: "Johann Sebastian Bach", work: "The Well-Tempered Clavier, Book I, BWV 846-869",
+                movement: "No. 9 in E major, BWV 854: Prelude"),
+            MakeTrack("wtc_854_fugue", "The Well-Tempered Clavier, Book I: Prelude & Fugue No. 9 In E Major, BWV 854: Fugue", "Glenn Gould",
+                composers: "Johann Sebastian Bach", work: "The Well-Tempered Clavier, Book I, BWV 846-869",
+                movement: "No. 9 in E major, BWV 854: Fugue"),
+            MakeTrack("blue_danube", "An der schönen blauen Donau, op. 314", "Johann Strauss",
+                composers: "Johann Strauss II", conductors: "Andris Nelsons", work: "An der schönen blauen Donau, Op. 314"),
+            MakeTrack("william_tell", "Guillaume Tell", "Gioachino Rossini",
+                album: "Overtures", composers: "Gioachino Rossini", work: "Guillaume Tell"),
+            MakeTrack("mountain_king", "Peer Gynt: Suite n.º 1, op. 46: En la gruta del rey de la montaña",
+                "Bergen filharmoniske orkester", composers: "Edvard Grieg",
+                work: "Peer Gynt, Suite No. 1, Op. 46", movement: "IV. I Dovregubbens hall"),
+            MakeTrack("mozart_lacrimosa", "Requiem d‐Moll, KV 626: Lacrimosa", "Vienna Philharmonic",
+                composers: "Wolfgang Amadeus Mozart", conductors: "Karl Böhm",
+                work: "Requiem in D minor, K. 626", movement: "III. Sequenz: f. Lacrimosa dies illa"),
+            MakeTrack("mozart_dies", "Requiem d‐Moll, KV 626: Dies irae", "Vienna Philharmonic",
+                composers: "Wolfgang Amadeus Mozart", conductors: "Karl Böhm",
+                work: "Requiem in D minor, K. 626", movement: "III. Sequenz: a. Dies irae"),
+            MakeTrack("chopin_10_4", "12 Études Op. 10, Nr. 4 cis-moll: Presto", "Maurizio Pollini",
+                composers: "Frédéric Chopin", work: "12 Études, Op. 10", movement: "No. 4 in C-sharp minor"),
+            MakeTrack("chopin_28_15", "24 Préludes, op. 28: No. 15 Des-dur, Sostenuto", "Martha Argerich",
+                composers: "Frédéric Chopin", work: "24 Preludes, Op. 28", movement: "No. 15 in D-flat major \"Raindrop\""),
+            MakeTrack("vivaldi_winter_2", "Concerto no. 4 in F minor, op. 8, RV 297, \"L'inverno\" (Winter): II. Largo",
+                "Anne Akiko Meyers", composers: "Antonio Vivaldi",
+                work: "Concerto in F minor, Op. 8 No. 4, RV 297 \"L'inverno\"", movement: "II. Largo"),
+            MakeTrack("scarlatti_k87", "Keyboard Sonata in B minor, K. 87", "Mikhail Pletnev",
+                composers: "Domenico Scarlatti", work: "Keyboard Sonata in B minor, K. 87"),
+            MakeTrack("bach_gloria", "h-Moll-Messe, BWV 232: Gloria in excelsis Deo", "Johann Sebastian Bach",
+                composers: "Johann Sebastian Bach", work: "Mass in B minor, BWV 232", movement: "I. Missa: IV. Gloria in excelsis Deo"),
+            MakeTrack("arlesienne_2", "Bizet:L'Arlésienne Suite No. 2: Farandole", "Vienna Philharmonic",
+                composers: "Georges Bizet", work: "L'Arlésienne, Suite No. 2", movement: "Farandole"),
+            MakeTrack("figaro_act1", "Mozart:The Marriage of Figaro: Act I", "Vienna Philharmonic",
+                composers: "Wolfgang Amadeus Mozart", work: "The Marriage of Figaro"),
+            MakeTrack("corelli_7", "Concerto Grosso, op. 6 no. 7 in D major", "Arcangelo Corelli",
+                composers: "Arcangelo Corelli", work: "Concerto Grosso in D major, Op. 6 No. 7"),
+            MakeTrack("dvorak_106_alb96", "I. Allegro ma non troppo", "Pavel Haas Quartet",
+                album: "Dvorak String Quartets in G Major, Op. 106 and in F Major, Op. 96 American",
+                composers: "Antonín Dvořák", work: "String Quartet No. 13 in G major Op. 106", movement: "Allegro ma non troppo"),
+            MakeTrack("adele_hello", "Hello", "Adele", album: "25"),
+            MakeTrack("pop_john", "Random Pop Song", "John Legend", album: "Singles"),
+        };
+
+        var seeds = new List<ImportedTrackSeed>
+        {
+            // Positive classical & truncated artist cases
+            new("The Nutcracker, Op. 71: Dance of the Sugar Plum Fairy", "Tugan Sokhiev, Vienna Philharmonic"), // Must NOT hit Waltz of the Flowers
+            new("Swan Lake Suite, Op. 20a: I. Scène", "Berlin Philharmonic, Mstislav Rost..."),
+            new("Zadok the Priest", "Alastair Ross, The Choir of King's..."),
+            new("Piano Sonata No. 14 in C-Sharp Minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto", "Alice Sara Ott"),
+            new("Goldberg Variations, BWV 988: Aria (Live at Carnegie Hall, New York, 2025)", "Yunchan Lim"),
+            new("The Well-Tempered Clavier, Book I: No. 9, Prelude and Fugue in E Major, BWV 854: No. 1, Prelude", "Víkingur Ólafsson"),
+            new("The Beautiful Blue Danube, Op. 314", "Berlin Philharmonic, Herbert von ..."),
+            new("William Tell: Overture. Finale", "Marko Letonja, Orchestre philhar..."),
+            new("In the Hall of the Mountain King", "Paavo Berglund, Bournemouth Sy..."),
+            new("Requiem, K. 626: III. Sequentia \"Lacrimosa\"", "Nikolaus Harnoncourt, Arnold Sc..."),
+            new("12 Études, Op. 10: No. 4 in C-Sharp Minor \"Torrent\"", "Daniel Barenboim"),
+            new("Concerto for Violin and Strings in F Minor, Op. 8, No. 4, R. 297 \"L'inverno\": II. Largo", "Alan Loveday"),
+            // Negative guards
+            new("12 Études, Op. 10: No. 12 in C Minor \"Revolutionary\"", "Yunchan Lim"), // No. 12 != No. 4
+            new("24 Preludes, Op. 28: No. 19 in E-Flat Major. Vivace", "Jan Lisiecki"), // No. 19 != No. 15
+            new("Raindrop Postlude (Inspired by Chopin's Raindrop Prelude, Op. 28 No. 15)", "Hayato Sumino"), // Inspired by
+            new("Recomposed By Max Richter: Vivaldi, The Four Seasons: Winter 2", "Max Richter"), // Recomposed
+            new("Mitridate, rè di Ponto, K. 87, Act I: \"Al destin, che la minaccia\"", "Marc Minkowski"), // Mozart K.87 != Scarlatti K.87
+            new("Messa Da Requiem: Dies Irae - Tuba Mirum", "London Philharmonic Orchestra"), // Verdi != Mozart K.626
+            new("Gloria in D Major, RV 589: I. Gloria in excelsis Deo", "Sir Stephen Cleobury"), // Vivaldi RV589 != Bach BWV232
+            new("L'Arlésienne - Suite No.1: Carillon", "Academy of St Martin in the Field..."), // Suite 1 != Suite 2
+            new("Le nozze di Figaro, K. 492: Sinfonia", "Yannick Nézet-Séguin"), // Overture != Act I
+            new("Concerto grosso No. 2 in F Major, Op. 6: I. Vivace", "Gli Incogniti"), // No. 2 != No. 7
+            new("String Quartet No. 12 in F Major, Op. 96 \"American\": I. Allegro ma non troppo", "Vlach Quartet Prague"), // Album Op.96 must not pollute Op.106
+            new("Hello", "Lionel Richie"), // Non-classical strict artist guard preserved
+            new("Random Pop Song", "Boston Symphony Orchestra, Joh..."), // Short truncated "Joh..." must NOT match "John Legend"
+        };
+
+        var resolved = PlaylistTrackMatcher.ResolveSeeds(seeds, lib);
+        Assert.False(resolved[0].IsLocalMatched);
+        Assert.Equal("swan_20a", resolved[1].MatchedTrackUid);
+        Assert.Equal("zadok_king", resolved[2].MatchedTrackUid);
+        Assert.Equal("moonlight_1", resolved[3].MatchedTrackUid);
+        Assert.Equal("goldberg_aria", resolved[4].MatchedTrackUid);
+        Assert.Equal("wtc_854_prel", resolved[5].MatchedTrackUid);
+        Assert.Equal("blue_danube", resolved[6].MatchedTrackUid);
+        Assert.Equal("william_tell", resolved[7].MatchedTrackUid);
+        Assert.Equal("mountain_king", resolved[8].MatchedTrackUid);
+        Assert.Equal("mozart_lacrimosa", resolved[9].MatchedTrackUid);
+        Assert.Equal("chopin_10_4", resolved[10].MatchedTrackUid);
+        Assert.Equal("vivaldi_winter_2", resolved[11].MatchedTrackUid);
+
+        for (int i = 12; i < seeds.Count; i++)
+        {
+            Assert.False(resolved[i].IsLocalMatched, $"Negative guard failed at seed[{i}]: {seeds[i].Artist} - {seeds[i].Title} -> matched {resolved[i].RelPath}");
+        }
+    }
+
+    [Fact]
+    public void ClassicalPrecision_MovementOrdinal_KeyGuard_DualComposer_AndNamedSections()
+    {
+        var lib = new List<LocalLibraryTrackRef>
+        {
+            // 1. Beethoven Op. 61 #1 (must NOT match Op. 61 III)
+            MakeTrack("beeth_61_1", "Concerto for Violin and Orchestra in D major, op. 61: 1. Allegro ma non troppo",
+                "Ludwig van Beethoven", composers: "Ludwig van Beethoven", conductors: "Herbert von Karajan",
+                work: "Violin Concerto in D major, Op. 61", movement: "I. Allegro ma non troppo"),
+            // 2. Vivaldi Winter I (must NOT match II. Largo)
+            MakeTrack("vivaldi_winter_1", "Concerto no. 4 in F minor, op. 8, RV 297, \"L'inverno\" (Winter): I. Allegro non molto",
+                "Anne Akiko Meyers", composers: "Antonio Vivaldi",
+                work: "Concerto in F minor, Op. 8 No. 4, RV 297 \"L'inverno\"",
+                movement: "Concerto no. 4 in F minor, op. 8, RV 297, \"L'inverno\" (Winter): I. Allegro non molto"),
+            // 3. Vivaldi Winter II
+            MakeTrack("vivaldi_winter_2", "Concerto no. 4 in F minor, op. 8, RV 297, \"L'inverno\" (Winter): II. Largo",
+                "Anne Akiko Meyers", composers: "Antonio Vivaldi",
+                work: "Concerto in F minor, Op. 8 No. 4, RV 297 \"L'inverno\"",
+                movement: "Concerto no. 4 in F minor, op. 8, RV 297, \"L'inverno\" (Winter): II. Largo"),
+            // 4. Chopin Op. 65 (must NOT match Britten Op. 65) + Schubert D. 821 (MUST match Rostropovich/Britten)
+            MakeTrack("chopin_65_4", "Cello Sonata in G minor op. 65: IV. Finale: Allegro",
+                "Jacqueline du Pré", composers: "Frédéric Chopin",
+                work: "Cello Sonata in G minor, Op. 65", movement: "IV. Finale. Allegro"),
+            MakeTrack("schubert_821_1", "Sonata in A minor, D 821, op. post. 114 \"Arpeggione\": I. Allegro moderato",
+                "Franz Schubert", composers: "Franz Schubert",
+                work: "Sonata in A minor for Arpeggione and Piano, D. 821",
+                movement: "Sonata in A minor, D 821, op. post. 114 \"Arpeggione\": I. Allegro moderato"),
+            // 5. Wieniawski Op. 14 (must NOT match composerless Barber Violin Concerto Op. 14)
+            MakeTrack("wien_14_1", "Concerto pour violon et orchestre n° 1 en fa dièse mineur op 14: allegro moderato",
+                "Ivry Gitlis", composers: "Henryk Wieniawski",
+                work: "Violin Concerto No. 1 in F-sharp minor, Op. 14", movement: "I. Allegro moderato"),
+            // 6. Multi-number opera/ballet/suite/cycle negative guards
+            MakeTrack("tosca_lucevan", "Tosca: Act 3. “E lucevan le stelle”",
+                "Giacomo Puccini", composers: "Giacomo Puccini",
+                work: "Tosca", movement: "Atto III. \"E lucevan le stelle\" (Cavaradossi)"),
+            MakeTrack("peer_anitra", "Peer Gynt, op. 23: Act IV, Scene 6. “Anitras dans”",
+                "Edvard Grieg", composers: "Edvard Grieg",
+                work: "Peer Gynt, Op. 23", movement: "4. akt: Anitras dans"),
+            MakeTrack("rj_masks", "Masks (From \"Romeo and Juliet\")",
+                "Jascha Heifetz", composers: "Sergei Prokofiev",
+                work: "Romeo and Juliet, Op. 64", movement: "Act I: Masks"),
+            MakeTrack("nut_arab", "Nutcracker: Arab Dance",
+                "Pyotr Ilyich Tchaikovsky", composers: "Pyotr Ilyich Tchaikovsky",
+                work: "The Nutcracker Suite, Op. 71a", movement: "II. Danses caractéristiques: d) Danse arabe. Allegretto"),
+            MakeTrack("bwv1006_5_min", "Partita no. 3 for Solo Violin in E major, BWV 1006: V. Menuett II",
+                "Johann Sebastian Bach", composers: "Johann Sebastian Bach",
+                work: "Violin Partita No. 3 in E major, BWV 1006", movement: "V. Menuet II"),
+            MakeTrack("bwv988_11", "Goldberg Variations, BWV 988 (1981 digital recording): Variatio 11 a 2 Clav.",
+                "Glenn Gould", composers: "Johann Sebastian Bach", work: "Goldberg Variations, BWV 988"),
+            MakeTrack("wtc_848", "Fugue no. 3 in C-sharp major",
+                "Glenn Gould", composers: "Johann Sebastian Bach",
+                work: "The Well-Tempered Clavier, Book I, BWV 846-869", movement: "No. 3 in C-sharp major, BWV 848: Fugue"),
+            MakeTrack("neue_pizz", "Neue Pizzicato-Polka, op. 449",
+                "Johann Strauss", composers: "Johann Strauss II", work: "Neue Pizzicato-Polka, Op. 449"),
+            // 7. Positive recoveries
+            MakeTrack("mozart_lacrimosa", "Requiem d‐Moll, KV 626: Lacrimosa",
+                "Vienna Philharmonic", composers: "Wolfgang Amadeus Mozart", conductors: "Karl Böhm",
+                work: "Requiem in D minor, K. 626", movement: "III. Sequenz: f. Lacrimosa dies illa"),
+            MakeTrack("chopin_27_2", "Nocturne no. 8 in D‐flat major, op. 27 no. 2",
+                "Ivan Moravec", composers: "Frédéric Chopin", work: "Nocturnes, Op. 27",
+                movement: "No. 2 in D-flat major: Lento sostenuto"),
+            MakeTrack("scarlatti_k9", "Keyboard Sonata in D minor, K. 9",
+                "Mikhail Pletnev", composers: "Domenico Scarlatti", work: "Keyboard Sonata in D minor, K. 9", movement: "Allegro"),
+            MakeTrack("mahler_5_4", "Symphonie no. 5: Dritter Teil: 4. Adagietto. Sehr langsam",
+                "Claudio Abbado", composers: "Gustav Mahler", work: "Symphony No. 5 in C-sharp minor",
+                movement: "IV. Adagietto. Sehr langsam"),
+            MakeTrack("swan_espagnole", "Swan Lake: Act III: No. 21: Danse espagnole",
+                "Pyotr Ilyich Tchaikovsky", composers: "Pyotr Ilyich Tchaikovsky",
+                work: "Swan Lake, Op. 20", movement: "Act III, No. 21: Danse espagnole: Allegro non troppo (Tempo di bolero)"),
+        };
+
+        var negativeSeeds = new List<ImportedTrackSeed>
+        {
+            new("Violin Concerto in D Major, Op. 61: III. Rondo. Allegro", "Stella Chen, Academy of St Marti..."),
+            new("Britten: Cello Sonata in C Major, Op. 65: IV. Marcia: Energico", "Mstislav Rostropovich, Benjamin Britten"),
+            new("Violin Concerto, Op. 14: I. Allegro", "Renaud Capuçon"),
+            new("Tosca, Act III: O dolci mani", "Eleonora Buratto"),
+            new("Peer Gynt, Op. 23, Act IV: Morning", "Academy of St Martin in the Field..."),
+            new("Romeo and Juliet, Op. 64, Act I: No. 13, Dance of the Knights", "Los Angeles Philharmonic"),
+            new("The Nutcracker: \"Russian Dance (Trepak)\"", "Tchaikovsky"),
+            new("J.S. Bach: Partita for Solo Violin No. 3 in E Major, BWV 1006: V. Bourrée", "Hilary Hahn"),
+            new("1-24 Goldberg Variations, BWV 988  XXIV. Variatio 23 a 2 clav._1", ""),
+            new("1-04 The Well-Tempered Clavier, Book 1  Fugue #2 In C Minor, BWV 847_1", ""),
+            new("Pizzicato-Polka", "Sir John Barbirolli, Hallé"),
+            new("Swan Lake: \"Dance of the Little Swans\"", "Tchaikovsky"),
+        };
+
+        var negResolved = PlaylistTrackMatcher.ResolveSeeds(negativeSeeds, lib);
+        for (int i = 0; i < negativeSeeds.Count; i++)
+        {
+            Assert.False(negResolved[i].IsLocalMatched, $"Unexpected match for negative seed[{i}]: {negativeSeeds[i].Artist} - {negativeSeeds[i].Title} -> {negResolved[i].RelPath}");
+        }
+
+        var positiveSeeds = new List<ImportedTrackSeed>
+        {
+            new("Concerto for Violin and Strings in F Minor, Op. 8, No. 4, R. 297 \"L'inverno\": II. Largo", "Alan Loveday"),
+            new("Schubert: Sonata for Arpeggione and Piano in A Minor, D. 821: I. Allegro moderato", "Mstislav Rostropovich, Benjamin Britten"),
+            new("Requiem in D Minor, K. 626: No. 6, Lacrimosa", "London Symphony Chorus"),
+            new("Nocturne No. 8 in D-Flat Major, Op. 27 No. 2", "Bruce Liu"),
+            new("Keyboard Sonata in D Minor, Kk. 9", "Ivo Pogorelich"),
+            new("Symphony No. 5 in C-Sharp Minor, Pt. 3: IV. Adagietto. Sehr langsam", "Michael Tilson Thomas"),
+            new("Swan Lake: \"Spanish Dance\"", "Tchaikovsky"),
+        };
+
+        var posResolved = PlaylistTrackMatcher.ResolveSeeds(positiveSeeds, lib);
+        Assert.Equal("vivaldi_winter_2", posResolved[0].MatchedTrackUid);
+        Assert.Equal("schubert_821_1", posResolved[1].MatchedTrackUid);
+        Assert.Equal("mozart_lacrimosa", posResolved[2].MatchedTrackUid);
+        Assert.Equal("chopin_27_2", posResolved[3].MatchedTrackUid);
+        Assert.Equal("scarlatti_k9", posResolved[4].MatchedTrackUid);
+        Assert.Equal("mahler_5_4", posResolved[5].MatchedTrackUid);
+        Assert.Equal("swan_espagnole", posResolved[6].MatchedTrackUid);
     }
 }

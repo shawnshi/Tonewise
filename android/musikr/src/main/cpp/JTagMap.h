@@ -59,7 +59,7 @@ private:
     jmethodID jTagMapAddCombinedListMethod;
     jmethodID jTagMapGetObjectMethod;
 
-    std::unique_ptr<JClassRef> jArrayListClass;
+    jclass arrayListClass;
     jmethodID jArrayListInitMethod;
     jmethodID jArrayListAddMethod;
 };

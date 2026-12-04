@@ -83,6 +83,8 @@ public sealed partial class MainWindow : Window
     private bool _isSeekDragging;
     private bool _updatingSeekSlider;
     private double _lastWaveformProgress = -1.0;
+    private string? _lastUiCurrentTrackUid;
+    private string? _lastUiInspectedTrackUid;
 
     private readonly ZuneMosaicRenderer _mosaicRenderer = new();
     private readonly VinylTurntableRenderer _vinylRenderer = new();
@@ -313,10 +315,11 @@ public sealed partial class MainWindow : Window
         ApplyAppTheme();
         ApplyInspectorState();
 
-        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         _searchDebounceTimer.Tick += (_, _) =>
         {
             _searchDebounceTimer.Stop();
+            ViewModel.UpdateSearchSuggestions(_pendingSearchText);
             ViewModel.ApplySearchSuggestionOrQuery(_pendingSearchText);
         };
 
@@ -337,10 +340,12 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.CurrentTrack))
             {
-                UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-                UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
-                _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
-                _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+                SyncCurrentTrackVisuals();
+            }
+            else if (args.PropertyName == nameof(MainViewModel.IsNowPlayingViewVisible))
+            {
+                if (ViewModel.IsNowPlayingViewVisible && !_mosaicRenderer.HasCovers) RefreshNowPlayingMosaic();
+                UpdateMainWindowTimers();
             }
             else if (args.PropertyName == nameof(MainViewModel.EnableDynamicCoverAccent))
             {
@@ -362,16 +367,7 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.InspectedTrack))
             {
-                UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);
-                _ = LoadBookletForTrackAsync(ViewModel.InspectedTrack);
-                var selected =
-                    ViewModel.IsNavClassicalWorks && ViewModel.IsClassicalComposerDetailOpen
-                        ? ViewModel.GetSelectedClassicalTracks()
-                        : TrackListView.SelectedItems.OfType<TrackItem>().ToList();
-                if (selected.Count <= 1)
-                {
-                    SyncInlineInspectorTargets(ViewModel.InspectedTrack is null ? [] : [ViewModel.InspectedTrack]);
-                }
+                SyncInspectedTrackVisuals();
             }
             else if (args.PropertyName == nameof(MainViewModel.LibraryNavMode))
             {
@@ -427,32 +423,7 @@ public sealed partial class MainWindow : Window
         TrackListView?.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnTrackListPointerPressed), handledEventsToo: true);
         RootWorkbench.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnNowPlayingPointerActivity), handledEventsToo: true);
         RootWorkbench.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnNowPlayingPointerActivity), handledEventsToo: true);
-        ViewModel.TrackChanged += async track =>
-        {
-            try
-            {
-                UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-                UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
-                UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);
-                _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
-                    DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
-                RefreshQueuePlayingHighlights();
-                await ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
-                await UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
-                await LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
-                await LoadBookletForTrackAsync(ViewModel.InspectedTrack);
-                UpdateMainWindowTimers();
-                if (ViewModel.IsNowPlayingViewVisible)
-                {
-                    NowPlayingMosaicCanvas?.Invalidate();
-                    NowPlayingVinylCanvas?.Invalidate();
-                }
-            }
-            catch (Exception ex)
-            {
-                App.WriteCrashLog("MainWindow.TrackChanged", ex);
-            }
-        };
+        ViewModel.TrackChanged += async _ => await HandleTrackChangedEventAsync();
 
         _notificationTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
         _notificationTimer.Tick += (_, _) =>
@@ -490,8 +461,8 @@ public sealed partial class MainWindow : Window
         _nowPlayingIdleTimer.Tick += (_, _) => UpdateNowPlayingChromeAutoFade();
 
         SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => _isSeekDragging = true), handledEventsToo: true);
-        SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => _isSeekDragging = false), handledEventsToo: true);
-        SeekSlider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => _isSeekDragging = false), handledEventsToo: true);
+        SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => EndSeekDragCommit()), handledEventsToo: true);
+        SeekSlider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => EndSeekDragCommit()), handledEventsToo: true);
 
         ViewModel.LibraryLoaded += () =>
         {
@@ -508,10 +479,6 @@ public sealed partial class MainWindow : Window
             {
                 RefreshNowPlayingMosaic();
                 NowPlayingVinylCanvas?.Invalidate();
-            }
-            else
-            {
-                _ = PrewarmNowPlayingMosaicAsync();
             }
         };
 
@@ -1279,8 +1246,14 @@ public sealed partial class MainWindow : Window
 
     private void OnSeekSliderValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_updatingSeekSlider) return;
-        if (ViewModel.PlaybackDurationSeconds <= 0) return;
+        if (_updatingSeekSlider || ViewModel.PlaybackDurationSeconds <= 0) return;
+        if (_isSeekDragging)
+        {
+            ViewModel.PreviewSeekSeconds(e.NewValue);
+            _lastWaveformProgress = ViewModel.PlaybackProgress;
+            WaveformCanvas?.Invalidate();
+            return;
+        }
         if (Math.Abs(e.NewValue - ViewModel.PlaybackPositionSeconds) < 0.75)
         {
             WaveformCanvas?.Invalidate();

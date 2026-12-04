@@ -336,16 +336,18 @@ constructor(
     override val libraryRevision: StateFlow<Long> = _libraryRevision.asStateFlow()
     @Volatile private var composerMap: Map<String, PersonArtist> = emptyMap()
     @Volatile private var conductorMap: Map<String, PersonArtist> = emptyMap()
+    @Volatile private var cachedComposers: List<PersonArtist> = emptyList()
+    @Volatile private var cachedConductors: List<PersonArtist> = emptyList()
     @Volatile private var personUidMap: Map<Music.UID, PersonArtist> = emptyMap()
     @Volatile private var workBySongUid: Map<Music.UID, ClassicalWork> = emptyMap()
     @Volatile private var allClassicalWorks: List<ClassicalWork> = emptyList()
     @Volatile private var previousCompletedState: IndexingState.Completed? = null
     @Volatile private var currentIndexingState: IndexingState? = null
     override val composers: Collection<PersonArtist>
-        get() = composerMap.values.distinctBy { it.uid }
+        get() = cachedComposers
 
     override val conductors: Collection<PersonArtist>
-        get() = conductorMap.values.distinctBy { it.uid }
+        get() = cachedConductors
 
     override val classicalWorks: List<ClassicalWork>
         get() = allClassicalWorks
@@ -712,6 +714,8 @@ constructor(
 
         composerMap = composers
         conductorMap = conductors
+        cachedComposers = composers.values.distinctBy { it.uid }
+        cachedConductors = conductors.values.distinctBy { it.uid }
         personUidMap = byUid
         val builtWorks = buildClassicalWorkIndex(lib)
         workBySongUid = builtWorks.first

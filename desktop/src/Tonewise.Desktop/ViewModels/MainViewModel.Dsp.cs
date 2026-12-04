@@ -322,8 +322,33 @@ public sealed partial class MainViewModel
         {
             _suppressDspSync = false;
         }
-        PushEnginePreferences();
+        ScheduleThrottledDspPush();
         SaveUserSettings();
+    }
+
+    private readonly object _dspPushLock = new();
+    private System.Threading.Timer? _dspPushDebounceTimer;
+
+    private void ScheduleThrottledDspPush()
+    {
+        if (_uiContext is null)
+        {
+            PushEnginePreferences();
+            return;
+        }
+        DspCurveChanged?.Invoke();
+        lock (_dspPushLock)
+        {
+            _dspPushDebounceTimer ??= new System.Threading.Timer(_ =>
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                _uiContext.Post(__ =>
+                {
+                    if (Volatile.Read(ref _disposed) == 0) PushEnginePreferences();
+                }, null);
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            _dspPushDebounceTimer.Change(45, Timeout.Infinite);
+        }
     }
 
     [RelayCommand]
@@ -378,7 +403,7 @@ public sealed partial class MainViewModel
         {
             _suppressDspSync = false;
         }
-        PushEnginePreferences();
+        ScheduleThrottledDspPush();
         SaveUserSettings();
     }
 
@@ -627,6 +652,14 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (!_autoEqPolicy.Enabled && _activeAutoEqResolution is null)
+        {
+            _lastAutoEqWorkKey = BuildTrackWorkKey(track);
+            _activeAutoEqTrackUid = track.TrackUid;
+            _activeAutoEqTrackMetaKey = BuildAutoEqMetaFingerprint(track);
+            return;
+        }
+
         string? prevWorkKey = keepWorkLockFromPrevious
             ? (previousWorkKeyOverride ?? _lastAutoEqWorkKey)
             : null;
@@ -643,49 +676,81 @@ public sealed partial class MainViewModel
         UpdateAutoEqBadge();
     }
 
-    private GaplessDspTransition BuildGaplessDspTransition(TrackItem nextTrack, double nextReplayGainDb)
+    private sealed record GaplessTransitionContext(
+        DesktopDspChainConfig ExtDsp,
+        EqualizerApoProfile? LayerAProfile,
+        bool UsingExternalEq,
+        AutoEqPolicyDto Policy,
+        TrackAutoEqInputDto TrackInput,
+        string? LastWorkKey,
+        ResolvedAutoEqDto? PrevResolution,
+        double NextReplayGainDb);
+
+    private GaplessTransitionContext CaptureGaplessTransitionContext(TrackItem nextTrack, double nextReplayGainDb)
     {
         var extDsp = BuildCurrentExtendedDspConfig();
         var layerAProfile = _usingExternalEqFile
             ? _eqProfile
             : (extDsp.Enabled ? extDsp.ToEqualizerApoProfile() : null);
-
-        var nextResolved = TonewiseCoreClient.ResolveAutoEq(
+        return new GaplessTransitionContext(
+            extDsp,
+            layerAProfile,
+            _usingExternalEqFile,
             _autoEqPolicy,
             BuildTrackAutoEqInput(nextTrack),
             _lastAutoEqWorkKey,
-            _activeAutoEqResolution);
+            _activeAutoEqResolution,
+            nextReplayGainDb);
+    }
 
+    private GaplessDspTransition ComputeGaplessDspTransition(GaplessTransitionContext ctx)
+    {
+        ResolvedAutoEqDto? nextResolved = ctx.Policy.Enabled
+            ? TonewiseCoreClient.ResolveAutoEq(ctx.Policy, ctx.TrackInput, ctx.LastWorkKey, ctx.PrevResolution)
+            : null;
         var (composedProfile, effectiveCrossfeed) = ComposeActiveDspProfile(
-            extDsp,
-            layerAProfile,
-            nextResolved);
+            ctx.ExtDsp,
+            ctx.LayerAProfile,
+            nextResolved,
+            ctx.UsingExternalEq,
+            ctx.Policy);
 
         return new GaplessDspTransition(
-            ReplayGainDb: nextReplayGainDb,
+            ReplayGainDb: ctx.NextReplayGainDb,
             ComposedProfile: composedProfile,
             HasProfileOverride: true,
             CrossfeedEnabled: effectiveCrossfeed);
     }
 
+    private GaplessDspTransition BuildGaplessDspTransition(TrackItem nextTrack, double nextReplayGainDb) =>
+        ComputeGaplessDspTransition(CaptureGaplessTransitionContext(nextTrack, nextReplayGainDb));
+
     private (EqualizerApoProfile? Profile, bool EffectiveCrossfeed) ComposeActiveDspProfile(
         DesktopDspChainConfig layerAConfig,
         EqualizerApoProfile? externalLayerA,
-        ResolvedAutoEqDto? layerB)
+        ResolvedAutoEqDto? layerB) =>
+        ComposeActiveDspProfile(layerAConfig, externalLayerA, layerB, _usingExternalEqFile, _autoEqPolicy);
+
+    private static (EqualizerApoProfile? Profile, bool EffectiveCrossfeed) ComposeActiveDspProfile(
+        DesktopDspChainConfig layerAConfig,
+        EqualizerApoProfile? externalLayerA,
+        ResolvedAutoEqDto? layerB,
+        bool usingExternalEqFile,
+        AutoEqPolicyDto autoEqPolicy)
     {
-        bool masterActive = layerAConfig.Enabled || _usingExternalEqFile;
+        bool masterActive = layerAConfig.Enabled || usingExternalEqFile;
         if (!masterActive)
         {
             return (null, false);
         }
 
-        bool layerBActive = _autoEqPolicy.Enabled && layerB is { Applied: true };
+        bool layerBActive = autoEqPolicy.Enabled && layerB is { Applied: true };
         if (!layerBActive || layerB is null)
         {
             return (externalLayerA ?? layerAConfig.ToEqualizerApoProfile(), layerAConfig.CrossfeedEnabled);
         }
 
-        var deviceFilters = _usingExternalEqFile && externalLayerA is not null
+        var deviceFilters = usingExternalEqFile && externalLayerA is not null
             ? externalLayerA.Filters
                 .Select(f => new AutoEqBiquadDto(f.Kind.ToString(), (float)f.FrequencyHz, (float)f.GainDb, (float)f.Q))
                 .ToList()
@@ -693,7 +758,7 @@ public sealed partial class MainViewModel
                 .Where(b => b.Enabled)
                 .Select(b => new AutoEqBiquadDto(b.Kind.ToString(), (float)b.FrequencyHz, (float)b.GainDb, (float)b.Q))
                 .ToList();
-        float devicePreamp = (float)(_usingExternalEqFile && externalLayerA is not null
+        float devicePreamp = (float)(usingExternalEqFile && externalLayerA is not null
             ? externalLayerA.PreampDb
             : layerAConfig.PreampDb);
 

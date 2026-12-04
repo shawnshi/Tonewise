@@ -230,6 +230,118 @@ public sealed class SpotifyPlaylistImportTests
         Assert.False(resolved[4].IsLocalMatched);
     }
 
+    [Fact]
+    public void ImporterFixes_SpotifyArtistsArray_AppleAllSubtitleLinks_CsvExportify_AndSeedPreservation()
+    {
+        // 1. Spotify Embed: structured artists[] must take priority over truncated subtitle
+        const string spotifyHtml = """
+            <!DOCTYPE html>
+            <html><body><script id="__NEXT_DATA__" type="application/json">
+            {
+              "props":{"pageProps":{"state":{"data":{"entity":{
+                "name":"DG Classical",
+                "trackList":[
+                  {
+                    "entityType":"track",
+                    "title":"Swan Lake Suite, Op. 20a: I. Scène",
+                    "subtitle":"Berlin Philharmonic, Mstislav Rost...",
+                    "artists":[{"name":"Berlin Philharmonic"},{"name":"Mstislav Rostropovich"}],
+                    "duration":178000
+                  }
+                ]
+              }}}}}
+            }
+            </script></body></html>
+            """;
+        var spotify = PlaylistImporter.ParseSpotifyEmbedHtml(spotifyHtml);
+        Assert.Single(spotify.Tracks);
+        Assert.Equal("Berlin Philharmonic, Mstislav Rostropovich", spotify.Tracks[0].Artist);
+
+        // 2. Apple Music: subtitleLinks joins all performers instead of taking only the first
+        const string appleHtml = """
+            <html><body><script id="serialized-server-data" type="application/json">
+            {"data":[{
+              "itemKind":"trackLockup",
+              "title":"Piano Concerto No. 1",
+              "subtitleLinks":[{"title":"Martha Argerich"},{"title":"Charles Dutoit"}],
+              "tertiaryLinks":[{"title":"The Great Concertos"}],
+              "durationInMillis":1120000
+            }]}
+            </script></body></html>
+            """;
+        var apple = PlaylistImporter.ParseAppleMusicHtml(appleHtml);
+        Assert.Single(apple.Tracks);
+        Assert.Equal("Martha Argerich, Charles Dutoit", apple.Tracks[0].Artist);
+        Assert.Equal("The Great Concertos", apple.Tracks[0].Album);
+
+        // 3. Exportify / generic CSV import with quoted commas, escaped quotes, and semicolon-delimited artists
+        const string csv = """
+            Track URI,Track Name,Artist Name(s),Album Name,Track Duration (ms)
+            spotify:track:1,"Piano Sonata No. 14, Op. 27 No. 2 ""Moonlight"": I. Adagio sostenuto","Ludwig van Beethoven;Alice Sara Ott","Beethoven: Sonatas",365000
+            spotify:track:2,"Clair de lune","Claude Debussy;Nikolai Lugansky","Debussy, Works",302000
+            """;
+        var parsedCsv = PlaylistImporter.ParseTextPlaylist(csv, "Classical CSV");
+        Assert.Equal("Classical CSV", parsedCsv.Title);
+        Assert.Equal(2, parsedCsv.Tracks.Count);
+        Assert.Equal("Piano Sonata No. 14, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto", parsedCsv.Tracks[0].Title);
+        Assert.Equal("Ludwig van Beethoven, Alice Sara Ott", parsedCsv.Tracks[0].Artist);
+        Assert.Equal("Beethoven: Sonatas", parsedCsv.Tracks[0].Album);
+        Assert.Equal(365000, parsedCsv.Tracks[0].DurationMs);
+        Assert.Equal("Claude Debussy, Nikolai Lugansky", parsedCsv.Tracks[1].Artist);
+        Assert.Equal("Debussy, Works", parsedCsv.Tracks[1].Album);
+
+        // 4. #EXTTW-SEED: preservation round-trip, broken-path fallback, and RematchPlaylist idempotency
+        string tempRoot = Path.Combine(Path.GetTempPath(), "tw_seed_preserve_" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            string plDir = Path.Combine(tempRoot, "Playlists");
+            Directory.CreateDirectory(plDir);
+            string plPath = Path.Combine(plDir, "Classical Seed.m3u8");
+            File.WriteAllText(
+                plPath,
+                "#EXTM3U\n#PLAYLIST:Classical Seed\n#EXTINF:0,Alice Sara Ott - Piano Sonata No. 14 in C-Sharp Minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto\n#EXTTW-SEED:Alice Sara Ott\tPiano Sonata No. 14 in C-Sharp Minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto\t\n",
+                new UTF8Encoding(false));
+            // Rewrite using standard unmatched line first to verify unmatched -> matched + #EXTTW-SEED persistence
+            File.WriteAllText(
+                plPath,
+                "#EXTM3U\n#PLAYLIST:Classical Seed\n#EXTINF:0,Alice Sara Ott - Piano Sonata No. 14 in C-Sharp Minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto\n#EXTTW-UNMATCHED:Alice Sara Ott\tPiano Sonata No. 14 in C-Sharp Minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto\tBeethoven Album\n",
+                new UTF8Encoding(false));
+
+            var lib = new List<LocalLibraryTrackRef>
+            {
+                new("u_moon", "Beethoven/Sonatas/01.flac", Path.Combine(tempRoot, "Beethoven", "Sonatas", "01.flac"),
+                    "Sonata for Piano No. 14 in C-sharp minor, Op. 27 No. 2 \"Moonlight\": I. Adagio sostenuto",
+                    "Arthur Rubinstein", "Beethoven Piano Sonatas", 370_000, 44100,
+                    ComposersDisplay: "Ludwig van Beethoven",
+                    WorkName: "Piano Sonata No. 14 in C-sharp minor, Op. 27 No. 2 \"Moonlight\"",
+                    MovementName: "I. Adagio sostenuto")
+            };
+
+            var first = PlaylistStore.RematchPlaylist(plPath, lib, tempRoot);
+            Assert.True(first.WasSaved);
+            Assert.Equal(1, first.MatchedCount);
+            string disk = File.ReadAllText(plPath, Encoding.UTF8);
+            Assert.Contains("#EXTTW-SEED:Alice Sara Ott\tPiano Sonata No. 14", disk, StringComparison.Ordinal);
+
+            // Second rematch must be strictly idempotent
+            var second = PlaylistStore.RematchPlaylist(plPath, lib, tempRoot);
+            Assert.False(second.WasSaved);
+            Assert.Equal(1, second.MatchedCount);
+
+            // Broken persisted path must re-resolve via preserved #EXTTW-SEED
+            string brokenPath = disk.Replace("Beethoven/Sonatas/01.flac", "Moved/Other/Missing.flac", StringComparison.Ordinal);
+            File.WriteAllText(plPath, brokenPath, new UTF8Encoding(false));
+            var repaired = PlaylistStore.RematchPlaylist(plPath, lib, tempRoot);
+            Assert.True(repaired.WasSaved);
+            Assert.Equal(1, repaired.MatchedCount);
+            Assert.Equal(1, repaired.PathRepairedCount);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
     private sealed class StubSpotifyHttpHandler : HttpMessageHandler
     {
         public List<string> RequestedUrls { get; } = [];

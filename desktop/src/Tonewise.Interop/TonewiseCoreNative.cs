@@ -23,6 +23,12 @@ internal static class TonewiseCoreNative
     );
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_evaluate_scenes_batch_json(
+        IntPtr scenesJson,
+        IntPtr tracksJson
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_merge_m3u8_json(IntPtr requestJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -35,7 +41,17 @@ internal static class TonewiseCoreNative
     );
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_lookup_waveform_bin(
+        IntPtr archivePathUtf8,
+        IntPtr blake3HexUtf8,
+        byte* out150
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_apply_lww_mutations_json(IntPtr requestJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_apply_lww_mutations_batch_json(IntPtr requestJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_merge_sessions_json(IntPtr requestJson);
@@ -53,6 +69,9 @@ internal static class TonewiseCoreNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_probe_track_path(IntPtr pathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_probe_tracks_batch_json(IntPtr pathsJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_write_audio_tags_json(IntPtr requestJson);

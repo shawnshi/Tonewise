@@ -1,5 +1,6 @@
-use crate::fingerprint::compute_audio_frame_fingerprint;
+use crate::fingerprint::detect_audio_span;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,117 +54,135 @@ fn should_apply_lww(ev_ts: u64, ev_dev: &str, cur_ts: u64, cur_dev: &str) -> boo
     ev_ts > cur_ts || (ev_ts == cur_ts && ev_dev >= cur_dev)
 }
 
+fn apply_event_to_state(state: &mut LwwTrackState, ev: &TagMutationEvent) -> usize {
+    match ev.field.as_str() {
+        "dj_scene"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.dj_scene_ts,
+                &state.dj_scene_device,
+            ) =>
+        {
+            if ev.value.is_null() {
+                state.dj_scene.clear();
+                state.dj_scene_ts = ev.lww_ts_ms;
+                state.dj_scene_device = ev.device_id.clone();
+                return 1;
+            } else if let Some(arr) = ev.value.as_array() {
+                state.dj_scene = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                state.dj_scene_ts = ev.lww_ts_ms;
+                state.dj_scene_device = ev.device_id.clone();
+                return 1;
+            }
+        }
+        "dj_vocals"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.dj_vocals_ts,
+                &state.dj_vocals_device,
+            ) =>
+        {
+            state.dj_vocals = ev.value.as_str().map(str::to_string);
+            state.dj_vocals_ts = ev.lww_ts_ms;
+            state.dj_vocals_device = ev.device_id.clone();
+            return 1;
+        }
+        "dj_energy"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.dj_energy_ts,
+                &state.dj_energy_device,
+            ) =>
+        {
+            state.dj_energy = ev.value.as_str().map(str::to_string);
+            state.dj_energy_ts = ev.lww_ts_ms;
+            state.dj_energy_device = ev.device_id.clone();
+            return 1;
+        }
+        "tempo_bucket"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.tempo_ts,
+                &state.tempo_device,
+            ) =>
+        {
+            state.tempo_bucket = ev.value.as_str().map(str::to_string);
+            state.tempo_ts = ev.lww_ts_ms;
+            state.tempo_device = ev.device_id.clone();
+            return 1;
+        }
+        "mood"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.mood_ts,
+                &state.mood_device,
+            ) =>
+        {
+            if ev.value.is_null() {
+                state.mood.clear();
+                state.mood_ts = ev.lww_ts_ms;
+                state.mood_device = ev.device_id.clone();
+                return 1;
+            } else if let Some(arr) = ev.value.as_array() {
+                state.mood = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                state.mood_ts = ev.lww_ts_ms;
+                state.mood_device = ev.device_id.clone();
+                return 1;
+            }
+        }
+        "rating"
+            if should_apply_lww(
+                ev.lww_ts_ms,
+                &ev.device_id,
+                state.rating_ts,
+                &state.rating_device,
+            ) =>
+        {
+            if let Some(r) = ev.value.as_u64() {
+                state.rating = (r.min(5)) as u8;
+                state.rating_ts = ev.lww_ts_ms;
+                state.rating_device = ev.device_id.clone();
+                return 1;
+            }
+        }
+        _ => {}
+    }
+    0
+}
+
 /// Applies per-tag LWW vector clock mutations onto `state`, ensuring concurrent edits across
 /// distinct 5D dimensions never clobber one another, and breaking same-millisecond ties
 /// deterministically by `(lww_ts_ms, device_id)`.
 pub fn apply_lww_mutations(state: &mut LwwTrackState, mutations: &[TagMutationEvent]) -> usize {
     let mut applied = 0usize;
     for ev in mutations {
-        if ev.track_uid != state.track_uid {
-            continue;
+        if ev.track_uid == state.track_uid {
+            applied += apply_event_to_state(state, ev);
         }
-        match ev.field.as_str() {
-            "dj_scene"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.dj_scene_ts,
-                    &state.dj_scene_device,
-                ) =>
-            {
-                if ev.value.is_null() {
-                    state.dj_scene.clear();
-                    state.dj_scene_ts = ev.lww_ts_ms;
-                    state.dj_scene_device = ev.device_id.clone();
-                    applied += 1;
-                } else if let Some(arr) = ev.value.as_array() {
-                    state.dj_scene = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
-                    state.dj_scene_ts = ev.lww_ts_ms;
-                    state.dj_scene_device = ev.device_id.clone();
-                    applied += 1;
-                }
-            }
-            "dj_vocals"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.dj_vocals_ts,
-                    &state.dj_vocals_device,
-                ) =>
-            {
-                state.dj_vocals = ev.value.as_str().map(str::to_string);
-                state.dj_vocals_ts = ev.lww_ts_ms;
-                state.dj_vocals_device = ev.device_id.clone();
-                applied += 1;
-            }
-            "dj_energy"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.dj_energy_ts,
-                    &state.dj_energy_device,
-                ) =>
-            {
-                state.dj_energy = ev.value.as_str().map(str::to_string);
-                state.dj_energy_ts = ev.lww_ts_ms;
-                state.dj_energy_device = ev.device_id.clone();
-                applied += 1;
-            }
-            "tempo_bucket"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.tempo_ts,
-                    &state.tempo_device,
-                ) =>
-            {
-                state.tempo_bucket = ev.value.as_str().map(str::to_string);
-                state.tempo_ts = ev.lww_ts_ms;
-                state.tempo_device = ev.device_id.clone();
-                applied += 1;
-            }
-            "mood"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.mood_ts,
-                    &state.mood_device,
-                ) =>
-            {
-                if ev.value.is_null() {
-                    state.mood.clear();
-                    state.mood_ts = ev.lww_ts_ms;
-                    state.mood_device = ev.device_id.clone();
-                    applied += 1;
-                } else if let Some(arr) = ev.value.as_array() {
-                    state.mood = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
-                    state.mood_ts = ev.lww_ts_ms;
-                    state.mood_device = ev.device_id.clone();
-                    applied += 1;
-                }
-            }
-            "rating"
-                if should_apply_lww(
-                    ev.lww_ts_ms,
-                    &ev.device_id,
-                    state.rating_ts,
-                    &state.rating_device,
-                ) =>
-            {
-                if let Some(r) = ev.value.as_u64() {
-                    state.rating = (r.min(5)) as u8;
-                    state.rating_ts = ev.lww_ts_ms;
-                    state.rating_device = ev.device_id.clone();
-                    applied += 1;
-                }
-            }
-            _ => {}
+    }
+    applied
+}
+
+/// Applies a batch of LWW mutations across multiple tracks in `O(T + M)` time.
+pub fn apply_lww_mutations_batch(
+    states: &mut HashMap<String, LwwTrackState>,
+    mutations: &[TagMutationEvent],
+) -> usize {
+    let mut applied = 0usize;
+    for ev in mutations {
+        if let Some(state) = states.get_mut(&ev.track_uid) {
+            applied += apply_event_to_state(state, ev);
         }
     }
     applied
@@ -188,34 +207,113 @@ pub enum HeaderPatchOutcome {
 
 /// Applies an in-place header-only micro-patch `[0, header_size)` when `new_header_bytes` fits
 /// inside the existing metadata/padding region before pure audio frames.
+/// Single-pass: detects span once, checks footer & size before reading/hashing `[0, header_size)`,
+/// and avoids redundant audio-frame hashing.
 pub fn apply_header_delta_patch<RW: Read + Write + Seek>(
     stream: &mut RW,
     expected_old_header_blake3_hex: &str,
     new_header_bytes: &[u8],
 ) -> io::Result<HeaderPatchOutcome> {
-    let fp = compute_audio_frame_fingerprint(stream)?;
-    if !fp
-        .header_blake3_hex
-        .eq_ignore_ascii_case(expected_old_header_blake3_hex.trim())
-    {
-        return Ok(HeaderPatchOutcome::HeaderHashMismatch {
-            expected: expected_old_header_blake3_hex.to_string(),
-            actual: fp.header_blake3_hex,
-        });
-    }
+    apply_header_delta_patch_with_backup(stream, expected_old_header_blake3_hex, new_header_bytes, None)
+}
 
-    if fp.footer_size > 0 {
-        return Ok(HeaderPatchOutcome::PaddingInsufficient {
-            required: new_header_bytes.len(),
-            available: 0,
-        });
-    }
+/// Same as `apply_header_delta_patch`, optionally capturing the original header bytes for rollback.
+pub fn apply_header_delta_patch_with_backup<RW: Read + Write + Seek>(
+    stream: &mut RW,
+    expected_old_header_blake3_hex: &str,
+    new_header_bytes: &[u8],
+    backup_out: Option<&mut Option<Vec<u8>>>,
+) -> io::Result<HeaderPatchOutcome> {
+    let file_size = stream.seek(SeekFrom::End(0))?;
+    let span = detect_audio_span(stream, file_size)?;
+    let header_size = span.start;
+    let footer_size = file_size.saturating_sub(span.end);
 
-    if (new_header_bytes.len() as u64) != fp.header_size {
-        return Ok(HeaderPatchOutcome::PaddingInsufficient {
-            required: new_header_bytes.len(),
-            available: fp.header_size,
-        });
+    if header_size <= 64 * 1024 * 1024 {
+        let mut header_buf = vec![0u8; header_size as usize];
+        if header_size > 0 {
+            stream.seek(SeekFrom::Start(0))?;
+            stream.read_exact(&mut header_buf)?;
+        }
+        let mut hasher = blake3::Hasher::new();
+        if header_size > 0 {
+            hasher.update(&header_buf);
+        }
+        if footer_size > 0 {
+            stream.seek(SeekFrom::Start(span.end))?;
+            let mut rem = footer_size;
+            let mut tmp = [0u8; 64 * 1024];
+            while rem > 0 {
+                let to_read = rem.min(tmp.len() as u64) as usize;
+                let n = stream.read(&mut tmp[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&tmp[..n]);
+                rem -= n as u64;
+            }
+        }
+        let actual_hex = hasher.finalize().to_hex().to_string();
+        if !actual_hex.eq_ignore_ascii_case(expected_old_header_blake3_hex.trim()) {
+            return Ok(HeaderPatchOutcome::HeaderHashMismatch {
+                expected: expected_old_header_blake3_hex.to_string(),
+                actual: actual_hex,
+            });
+        }
+        if footer_size > 0 {
+            return Ok(HeaderPatchOutcome::PaddingInsufficient {
+                required: new_header_bytes.len(),
+                available: 0,
+            });
+        }
+        if (new_header_bytes.len() as u64) != header_size {
+            return Ok(HeaderPatchOutcome::PaddingInsufficient {
+                required: new_header_bytes.len(),
+                available: header_size,
+            });
+        }
+        if let Some(slot) = backup_out {
+            *slot = Some(header_buf);
+        }
+    } else {
+        // Fallback streaming hash for unusually huge (>64 MB) headers
+        let mut hasher = blake3::Hasher::new();
+        let mut tmp = [0u8; 64 * 1024];
+        for (start, end) in [(0u64, header_size), (span.end, file_size)] {
+            let mut rem = end.saturating_sub(start);
+            if rem == 0 {
+                continue;
+            }
+            stream.seek(SeekFrom::Start(start))?;
+            while rem > 0 {
+                let to_read = rem.min(tmp.len() as u64) as usize;
+                let n = stream.read(&mut tmp[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&tmp[..n]);
+                rem -= n as u64;
+            }
+        }
+        let actual_hex = hasher.finalize().to_hex().to_string();
+        if !actual_hex.eq_ignore_ascii_case(expected_old_header_blake3_hex.trim()) {
+            return Ok(HeaderPatchOutcome::HeaderHashMismatch {
+                expected: expected_old_header_blake3_hex.to_string(),
+                actual: actual_hex,
+            });
+        }
+        if footer_size > 0 {
+            return Ok(HeaderPatchOutcome::PaddingInsufficient {
+                required: new_header_bytes.len(),
+                available: 0,
+            });
+        }
+        if (new_header_bytes.len() as u64) != header_size {
+            return Ok(HeaderPatchOutcome::PaddingInsufficient {
+                required: new_header_bytes.len(),
+                available: header_size,
+            });
+        }
     }
 
     stream.seek(SeekFrom::Start(0))?;
@@ -231,6 +329,7 @@ pub fn apply_header_delta_patch<RW: Read + Write + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fingerprint::compute_audio_frame_fingerprint;
     use std::io::Cursor;
 
     #[test]

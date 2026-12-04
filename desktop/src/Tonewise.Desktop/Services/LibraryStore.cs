@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.IO.Enumeration;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Data.Sqlite;
 using Tonewise.Desktop.Models;
 using Tonewise.Interop;
@@ -9,7 +12,7 @@ using Tonewise.SyncHost.Ledger;
 
 namespace Tonewise.Desktop.Services;
 
-public sealed class LibraryStore
+public sealed partial class LibraryStore
 {
     private static readonly string[] AudioExtensions =
         [".flac", ".mp3", ".wav", ".m4a", ".mp4", ".alac", ".aac", ".ogg", ".opus", ".dsf", ".dff", ".aiff", ".aif"];
@@ -42,10 +45,22 @@ public sealed class LibraryStore
         return _cachedStagingDiffStore;
     }
 
-    public EncyclopediaService? GetEncyclopediaService() =>
-        !string.IsNullOrWhiteSpace(EncyclopediaDbPath)
-            ? new EncyclopediaService(EncyclopediaDbPath)
-            : null;
+    private EncyclopediaService? _cachedEncyclopediaService;
+    private string? _cachedEncyclopediaDbPath;
+
+    public EncyclopediaService? GetEncyclopediaService()
+    {
+        if (string.IsNullOrWhiteSpace(EncyclopediaDbPath))
+            return null;
+        if (_cachedEncyclopediaService is not null
+            && string.Equals(_cachedEncyclopediaDbPath, EncyclopediaDbPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return _cachedEncyclopediaService;
+        }
+        _cachedEncyclopediaDbPath = EncyclopediaDbPath;
+        _cachedEncyclopediaService = new EncyclopediaService(EncyclopediaDbPath);
+        return _cachedEncyclopediaService;
+    }
 
     public bool ScanAndBuildManifestIfMissing(string musicRoot, bool forceRebuild = false, bool fastMode = true)
     {
@@ -194,12 +209,55 @@ public sealed class LibraryStore
             return [];
         }
 
-        var albumAssetsCache = new Dictionary<string, (string? Cover, string? Booklet)>(StringComparer.OrdinalIgnoreCase);
-        using var conn = TonewiseSqlite.OpenReadOnly(dbPath);
+        string stateDbPath = DesktopStateStore.ResolveStateDbPath(dbPath);
+        Dictionary<string, (long DirMtimeMs, string? CoverPath, string? BookletPath)> persistedAssets;
+        try
+        {
+            persistedAssets = DesktopStateStore.LoadAlbumAssetCache(stateDbPath);
+        }
+        catch
+        {
+            persistedAssets = new Dictionary<string, (long, string?, string?)>(StringComparer.OrdinalIgnoreCase);
+        }
 
-        var cols = ReadExistingColumns(conn);
-        string selectSql = BuildTrackSelectSql(cols, "ORDER BY album, rel_path");
-        return ReadTracksFromSql(conn, musicRoot, selectSql, albumAssetsCache);
+        var albumAssetsCache = new Dictionary<string, (string? Cover, string? Booklet)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in persistedAssets)
+        {
+            albumAssetsCache[kv.Key] = (kv.Value.CoverPath, kv.Value.BookletPath);
+        }
+        var discoveredAssetsToPersist = new List<(string AlbumDir, long DirMtimeMs, string? CoverPath, string? BookletPath)>();
+
+        List<TrackItem> loaded;
+        using (var conn = TonewiseSqlite.OpenReadOnly(dbPath))
+        {
+            var cols = ReadExistingColumns(conn);
+            string selectSql = BuildTrackSelectSql(cols, "ORDER BY album, rel_path");
+            loaded = ReadTracksFromSql(conn, musicRoot, selectSql, albumAssetsCache, onNewAlbumAssetsDiscovered: (dir, cov, bk) =>
+            {
+                long dirMtime = 0;
+                try
+                {
+                    string ioDir = LongPathHelper.ToExtendedIfLong(dir);
+                    if (Directory.Exists(ioDir))
+                        dirMtime = new DateTimeOffset(Directory.GetLastWriteTimeUtc(ioDir)).ToUnixTimeMilliseconds();
+                }
+                catch { }
+                discoveredAssetsToPersist.Add((dir, dirMtime, cov, bk));
+            });
+        }
+
+        if (discoveredAssetsToPersist.Count > 0)
+        {
+            try
+            {
+                DesktopStateStore.UpsertAlbumAssetCache(stateDbPath, discoveredAssetsToPersist);
+            }
+            catch
+            {
+                // Non-fatal operational cache write
+            }
+        }
+        return loaded;
     }
 
     public IReadOnlyDictionary<string, TrackItem> LoadTracksByUids(string musicRoot, IReadOnlyCollection<string> trackUids)
@@ -281,7 +339,8 @@ public sealed class LibraryStore
         string musicRoot,
         string selectSql,
         Dictionary<string, (string? Cover, string? Booklet)> albumAssetsCache,
-        Action<SqliteCommand>? bindParameters = null)
+        Action<SqliteCommand>? bindParameters = null,
+        Action<string, string?, string?>? onNewAlbumAssetsDiscovered = null)
     {
         var items = new List<TrackItem>();
         using var cmd = conn.CreateCommand();
@@ -301,6 +360,7 @@ public sealed class LibraryStore
             {
                 assets = DiscoverAlbumAssets(albumDir, musicRoot);
                 albumAssetsCache[albumDir] = assets;
+                onNewAlbumAssetsDiscovered?.Invoke(albumDir, assets.Cover, assets.Booklet);
             }
 
             var artists = ParseStringArray(reader.GetString(5));
@@ -324,9 +384,14 @@ public sealed class LibraryStore
             int dbTrack = reader.IsDBNull(31) ? 0 : reader.GetInt32(31);
             string albumArtist = reader.IsDBNull(32) ? "" : reader.GetString(32);
             long mtimeMs = reader.IsDBNull(33) ? 0 : reader.GetInt64(33);
-            var (pathDisc, pathTrack) = ParseDiscAndTrackFromRelPath(relPath);
-            int discNumber = dbDisc > 0 ? dbDisc : pathDisc;
-            int trackNumber = dbTrack > 0 ? dbTrack : pathTrack;
+            int discNumber = dbDisc;
+            int trackNumber = dbTrack;
+            if (dbDisc <= 0 || dbTrack <= 0)
+            {
+                var (pathDisc, pathTrack) = ParseDiscAndTrackFromRelPath(relPath);
+                if (dbDisc <= 0) discNumber = pathDisc;
+                if (dbTrack <= 0) trackNumber = pathTrack;
+            }
 
             items.Add(
                 new TrackItem(
@@ -501,7 +566,9 @@ public sealed class LibraryStore
         string? TempoBucket,
         long TempoTs,
         string MoodJson,
-        long MoodTs
+        long MoodTs,
+        int DjSceneMask,
+        int MoodClusterMask
     );
 
     private static void FlushManifestUpsertBatch(SqliteConnection conn, List<PendingTrackUpsert> batch)
@@ -509,119 +576,172 @@ public sealed class LibraryStore
         if (batch.Count == 0) return;
 
         using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+        using var ins = conn.CreateCommand();
+        ins.Transaction = tx;
+        ins.CommandText = """
+            INSERT INTO tracks (
+                track_uid, audio_frame_blake3, header_size, header_blake3, padding_bytes,
+                rel_path, file_size, mtime_ms, codec, sample_rate_hz, bit_depth,
+                bitrate_kbps, duration_ms, title, album, album_artist, artists_json,
+                composers_json, conductors_json, work_name, movement_name, movement_number,
+                disc_number, track_number, publisher, genre, year, original_date, release_type,
+                replaygain_track_db, replaygain_album_db, replaygain_peak,
+                dj_scene_json, dj_scene_ts, dj_vocals, dj_vocals_ts, dj_energy, dj_energy_ts,
+                tempo_bpm, tempo_bucket, tempo_ts, mood_json, mood_ts,
+                dj_scene_mask, mood_cluster_mask
+            ) VALUES (
+                $uid, $af, $hsz, $hb, $pad,
+                $rel, $fsz, $mt, $cdc, $sr, $bd,
+                $br, $dur, $ti, $al, $aa, $ar,
+                $cmp, $cnd, $wk, $mvn, $mvi,
+                $dsc, $trk, $pub, $gen, $yr, $odt, $rtyp,
+                $rg, $rga, $rgp,
+                $djs, $djst, $djv, $djvt, $dje, $djet,
+                $bpm, $bkt, $bmpt, $md, $mdt,
+                $djsm, $mdm
+            )
+            ON CONFLICT(track_uid) DO UPDATE SET
+                audio_frame_blake3 = excluded.audio_frame_blake3,
+                header_size = excluded.header_size,
+                header_blake3 = excluded.header_blake3,
+                padding_bytes = excluded.padding_bytes,
+                rel_path = excluded.rel_path,
+                file_size = excluded.file_size,
+                mtime_ms = excluded.mtime_ms,
+                codec = excluded.codec,
+                sample_rate_hz = CASE WHEN excluded.sample_rate_hz > 0 THEN excluded.sample_rate_hz ELSE tracks.sample_rate_hz END,
+                bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
+                bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
+                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
+                title = CASE WHEN length(trim(excluded.title)) > 0 THEN excluded.title ELSE tracks.title END,
+                album = COALESCE(NULLIF(excluded.album, ''), tracks.album),
+                album_artist = COALESCE(excluded.album_artist, tracks.album_artist),
+                artists_json = CASE WHEN excluded.artists_json <> '[]' THEN excluded.artists_json ELSE tracks.artists_json END,
+                composers_json = CASE WHEN excluded.composers_json <> '[]' THEN excluded.composers_json ELSE tracks.composers_json END,
+                conductors_json = CASE WHEN excluded.conductors_json <> '[]' THEN excluded.conductors_json ELSE tracks.conductors_json END,
+                work_name = COALESCE(NULLIF(excluded.work_name, ''), tracks.work_name),
+                movement_name = COALESCE(NULLIF(excluded.movement_name, ''), tracks.movement_name),
+                movement_number = COALESCE(excluded.movement_number, tracks.movement_number),
+                disc_number = CASE WHEN excluded.disc_number > 0 THEN excluded.disc_number ELSE tracks.disc_number END,
+                track_number = CASE WHEN excluded.track_number > 0 THEN excluded.track_number ELSE tracks.track_number END,
+                publisher = COALESCE(NULLIF(excluded.publisher, ''), tracks.publisher),
+                genre = COALESCE(NULLIF(excluded.genre, ''), tracks.genre),
+                year = COALESCE(excluded.year, tracks.year),
+                original_date = COALESCE(NULLIF(excluded.original_date, ''), tracks.original_date),
+                release_type = COALESCE(NULLIF(excluded.release_type, ''), tracks.release_type),
+                replaygain_track_db = COALESCE(excluded.replaygain_track_db, tracks.replaygain_track_db),
+                replaygain_album_db = COALESCE(excluded.replaygain_album_db, tracks.replaygain_album_db),
+                replaygain_peak = COALESCE(excluded.replaygain_peak, tracks.replaygain_peak),
+                dj_scene_json = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_json ELSE tracks.dj_scene_json END,
+                dj_scene_ts = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_ts ELSE tracks.dj_scene_ts END,
+                dj_scene_mask = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_mask ELSE tracks.dj_scene_mask END,
+                dj_vocals = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals ELSE tracks.dj_vocals END,
+                dj_vocals_ts = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals_ts ELSE tracks.dj_vocals_ts END,
+                dj_energy = CASE WHEN tracks.dj_energy_ts = 0 THEN excluded.dj_energy ELSE tracks.dj_energy END,
+                dj_energy_ts = CASE WHEN tracks.dj_energy_ts = 0 THEN excluded.dj_energy_ts ELSE tracks.dj_energy_ts END,
+                tempo_bpm = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_bpm ELSE tracks.tempo_bpm END,
+                tempo_bucket = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_bucket ELSE tracks.tempo_bucket END,
+                tempo_ts = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_ts ELSE tracks.tempo_ts END,
+                mood_json = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_json ELSE tracks.mood_json END,
+                mood_ts = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_ts ELSE tracks.mood_ts END,
+                mood_cluster_mask = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_cluster_mask ELSE tracks.mood_cluster_mask END;
+            """;
+        var pUid = ins.Parameters.Add("$uid", SqliteType.Text);
+        var pAf = ins.Parameters.Add("$af", SqliteType.Blob);
+        var pHsz = ins.Parameters.Add("$hsz", SqliteType.Integer);
+        var pHb = ins.Parameters.Add("$hb", SqliteType.Blob);
+        var pPad = ins.Parameters.Add("$pad", SqliteType.Integer);
+        var pRel = ins.Parameters.Add("$rel", SqliteType.Text);
+        var pFsz = ins.Parameters.Add("$fsz", SqliteType.Integer);
+        var pMt = ins.Parameters.Add("$mt", SqliteType.Integer);
+        var pCdc = ins.Parameters.Add("$cdc", SqliteType.Text);
+        var pSr = ins.Parameters.Add("$sr", SqliteType.Integer);
+        var pBd = ins.Parameters.Add("$bd", SqliteType.Integer);
+        var pBr = ins.Parameters.Add("$br", SqliteType.Integer);
+        var pDur = ins.Parameters.Add("$dur", SqliteType.Integer);
+        var pTi = ins.Parameters.Add("$ti", SqliteType.Text);
+        var pAl = ins.Parameters.Add("$al", SqliteType.Text);
+        var pAa = ins.Parameters.Add("$aa", SqliteType.Text);
+        var pAr = ins.Parameters.Add("$ar", SqliteType.Text);
+        var pCmp = ins.Parameters.Add("$cmp", SqliteType.Text);
+        var pCnd = ins.Parameters.Add("$cnd", SqliteType.Text);
+        var pWk = ins.Parameters.Add("$wk", SqliteType.Text);
+        var pMvn = ins.Parameters.Add("$mvn", SqliteType.Text);
+        var pMvi = ins.Parameters.Add("$mvi", SqliteType.Integer);
+        var pDsc = ins.Parameters.Add("$dsc", SqliteType.Integer);
+        var pTrk = ins.Parameters.Add("$trk", SqliteType.Integer);
+        var pPub = ins.Parameters.Add("$pub", SqliteType.Text);
+        var pGen = ins.Parameters.Add("$gen", SqliteType.Text);
+        var pYr = ins.Parameters.Add("$yr", SqliteType.Integer);
+        var pOdt = ins.Parameters.Add("$odt", SqliteType.Text);
+        var pRtyp = ins.Parameters.Add("$rtyp", SqliteType.Text);
+        var pRg = ins.Parameters.Add("$rg", SqliteType.Real);
+        var pRga = ins.Parameters.Add("$rga", SqliteType.Real);
+        var pRgp = ins.Parameters.Add("$rgp", SqliteType.Real);
+        var pDjs = ins.Parameters.Add("$djs", SqliteType.Text);
+        var pDjst = ins.Parameters.Add("$djst", SqliteType.Integer);
+        var pDjv = ins.Parameters.Add("$djv", SqliteType.Text);
+        var pDjvt = ins.Parameters.Add("$djvt", SqliteType.Integer);
+        var pDje = ins.Parameters.Add("$dje", SqliteType.Text);
+        var pDjet = ins.Parameters.Add("$djet", SqliteType.Integer);
+        var pBpm = ins.Parameters.Add("$bpm", SqliteType.Real);
+        var pBkt = ins.Parameters.Add("$bkt", SqliteType.Text);
+        var pBmpt = ins.Parameters.Add("$bmpt", SqliteType.Integer);
+        var pMd = ins.Parameters.Add("$md", SqliteType.Text);
+        var pMdt = ins.Parameters.Add("$mdt", SqliteType.Integer);
+        var pDjsm = ins.Parameters.Add("$djsm", SqliteType.Integer);
+        var pMdm = ins.Parameters.Add("$mdm", SqliteType.Integer);
+        ins.Prepare();
+
         foreach (var item in batch)
         {
             PrepareUidMigrationAndMergeLedger(conn, tx, item);
 
-            using var ins = conn.CreateCommand();
-            ins.Transaction = tx;
-            ins.CommandText = """
-                INSERT INTO tracks (
-                    track_uid, audio_frame_blake3, header_size, header_blake3, padding_bytes,
-                    rel_path, file_size, mtime_ms, codec, sample_rate_hz, bit_depth,
-                    bitrate_kbps, duration_ms, title, album, album_artist, artists_json,
-                    composers_json, conductors_json, work_name, movement_name, movement_number,
-                    disc_number, track_number, publisher, genre, year, original_date, release_type,
-                    replaygain_track_db, replaygain_album_db, replaygain_peak,
-                    dj_scene_json, dj_scene_ts, dj_vocals, dj_vocals_ts, dj_energy, dj_energy_ts,
-                    tempo_bpm, tempo_bucket, tempo_ts, mood_json, mood_ts
-                ) VALUES (
-                    $uid, $af, $hsz, $hb, $pad,
-                    $rel, $fsz, $mt, $cdc, $sr, $bd,
-                    $br, $dur, $ti, $al, $aa, $ar,
-                    $cmp, $cnd, $wk, $mvn, $mvi,
-                    $dsc, $trk, $pub, $gen, $yr, $odt, $rtyp,
-                    $rg, $rga, $rgp,
-                    $djs, $djst, $djv, $djvt, $dje, $djet,
-                    $bpm, $bkt, $bmpt, $md, $mdt
-                )
-                ON CONFLICT(track_uid) DO UPDATE SET
-                    audio_frame_blake3 = excluded.audio_frame_blake3,
-                    header_size = excluded.header_size,
-                    header_blake3 = excluded.header_blake3,
-                    padding_bytes = excluded.padding_bytes,
-                    rel_path = excluded.rel_path,
-                    file_size = excluded.file_size,
-                    mtime_ms = excluded.mtime_ms,
-                    codec = excluded.codec,
-                    sample_rate_hz = CASE WHEN excluded.sample_rate_hz > 0 THEN excluded.sample_rate_hz ELSE tracks.sample_rate_hz END,
-                    bit_depth = COALESCE(excluded.bit_depth, tracks.bit_depth),
-                    bitrate_kbps = COALESCE(excluded.bitrate_kbps, tracks.bitrate_kbps),
-                    duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE tracks.duration_ms END,
-                    title = CASE WHEN length(trim(excluded.title)) > 0 THEN excluded.title ELSE tracks.title END,
-                    album = COALESCE(NULLIF(excluded.album, ''), tracks.album),
-                    album_artist = COALESCE(excluded.album_artist, tracks.album_artist),
-                    artists_json = CASE WHEN excluded.artists_json <> '[]' THEN excluded.artists_json ELSE tracks.artists_json END,
-                    composers_json = CASE WHEN excluded.composers_json <> '[]' THEN excluded.composers_json ELSE tracks.composers_json END,
-                    conductors_json = CASE WHEN excluded.conductors_json <> '[]' THEN excluded.conductors_json ELSE tracks.conductors_json END,
-                    work_name = COALESCE(NULLIF(excluded.work_name, ''), tracks.work_name),
-                    movement_name = COALESCE(NULLIF(excluded.movement_name, ''), tracks.movement_name),
-                    movement_number = COALESCE(excluded.movement_number, tracks.movement_number),
-                    disc_number = CASE WHEN excluded.disc_number > 0 THEN excluded.disc_number ELSE tracks.disc_number END,
-                    track_number = CASE WHEN excluded.track_number > 0 THEN excluded.track_number ELSE tracks.track_number END,
-                    publisher = COALESCE(NULLIF(excluded.publisher, ''), tracks.publisher),
-                    genre = COALESCE(NULLIF(excluded.genre, ''), tracks.genre),
-                    year = COALESCE(excluded.year, tracks.year),
-                    original_date = COALESCE(NULLIF(excluded.original_date, ''), tracks.original_date),
-                    release_type = COALESCE(NULLIF(excluded.release_type, ''), tracks.release_type),
-                    replaygain_track_db = COALESCE(excluded.replaygain_track_db, tracks.replaygain_track_db),
-                    replaygain_album_db = COALESCE(excluded.replaygain_album_db, tracks.replaygain_album_db),
-                    replaygain_peak = COALESCE(excluded.replaygain_peak, tracks.replaygain_peak),
-                    dj_scene_json = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_json ELSE tracks.dj_scene_json END,
-                    dj_scene_ts = CASE WHEN tracks.dj_scene_ts = 0 THEN excluded.dj_scene_ts ELSE tracks.dj_scene_ts END,
-                    dj_vocals = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals ELSE tracks.dj_vocals END,
-                    dj_vocals_ts = CASE WHEN tracks.dj_vocals_ts = 0 THEN excluded.dj_vocals_ts ELSE tracks.dj_vocals_ts END,
-                    dj_energy = CASE WHEN tracks.dj_energy_ts = 0 THEN excluded.dj_energy ELSE tracks.dj_energy END,
-                    dj_energy_ts = CASE WHEN tracks.dj_energy_ts = 0 THEN excluded.dj_energy_ts ELSE tracks.dj_energy_ts END,
-                    tempo_bpm = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_bpm ELSE tracks.tempo_bpm END,
-                    tempo_bucket = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_bucket ELSE tracks.tempo_bucket END,
-                    tempo_ts = CASE WHEN tracks.tempo_ts = 0 THEN excluded.tempo_ts ELSE tracks.tempo_ts END,
-                    mood_json = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_json ELSE tracks.mood_json END,
-                    mood_ts = CASE WHEN tracks.mood_ts = 0 THEN excluded.mood_ts ELSE tracks.mood_ts END;
-                """;
-            ins.Parameters.AddWithValue("$uid", item.TrackUid);
-            ins.Parameters.AddWithValue("$af", item.AudioHash);
-            ins.Parameters.AddWithValue("$hsz", item.HeaderSize);
-            ins.Parameters.AddWithValue("$hb", item.HeaderHash);
-            ins.Parameters.AddWithValue("$pad", item.PaddingBytes);
-            ins.Parameters.AddWithValue("$rel", item.RelPath);
-            ins.Parameters.AddWithValue("$fsz", item.FileSize);
-            ins.Parameters.AddWithValue("$mt", item.MtimeMs);
-            ins.Parameters.AddWithValue("$cdc", item.Codec);
-            ins.Parameters.AddWithValue("$sr", item.SampleRateHz);
-            ins.Parameters.AddWithValue("$bd", item.BitDepth.HasValue ? item.BitDepth.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$br", item.BitrateKbps.HasValue ? item.BitrateKbps.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$dur", item.DurationMs);
-            ins.Parameters.AddWithValue("$ti", item.Title);
-            ins.Parameters.AddWithValue("$al", (object?)item.Album ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$aa", (object?)item.AlbumArtist ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$ar", item.ArtistsJson);
-            ins.Parameters.AddWithValue("$cmp", item.ComposersJson);
-            ins.Parameters.AddWithValue("$cnd", item.ConductorsJson);
-            ins.Parameters.AddWithValue("$wk", (object?)item.WorkName ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$mvn", (object?)item.MovementName ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$mvi", item.MovementNumber.HasValue ? item.MovementNumber.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$dsc", item.DiscNo);
-            ins.Parameters.AddWithValue("$trk", item.TrackNo);
-            ins.Parameters.AddWithValue("$pub", (object?)item.Publisher ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$gen", (object?)item.Genre ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$yr", item.Year.HasValue ? item.Year.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$odt", (object?)item.OriginalDate ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$rtyp", (object?)item.ReleaseType ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$rg", item.RgTrack.HasValue ? item.RgTrack.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$rga", item.RgAlbum.HasValue ? item.RgAlbum.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$rgp", item.RgPeak.HasValue ? item.RgPeak.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$djs", item.DjSceneJson);
-            ins.Parameters.AddWithValue("$djst", item.DjSceneTs);
-            ins.Parameters.AddWithValue("$djv", (object?)item.DjVocals ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$djvt", item.DjVocalsTs);
-            ins.Parameters.AddWithValue("$dje", (object?)item.DjEnergy ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$djet", item.DjEnergyTs);
-            ins.Parameters.AddWithValue("$bpm", item.EstBpm.HasValue ? item.EstBpm.Value : DBNull.Value);
-            ins.Parameters.AddWithValue("$bkt", (object?)item.TempoBucket ?? DBNull.Value);
-            ins.Parameters.AddWithValue("$bmpt", item.TempoTs);
-            ins.Parameters.AddWithValue("$md", item.MoodJson);
-            ins.Parameters.AddWithValue("$mdt", item.MoodTs);
+            pUid.Value = item.TrackUid;
+            pAf.Value = item.AudioHash;
+            pHsz.Value = item.HeaderSize;
+            pHb.Value = item.HeaderHash;
+            pPad.Value = item.PaddingBytes;
+            pRel.Value = item.RelPath;
+            pFsz.Value = item.FileSize;
+            pMt.Value = item.MtimeMs;
+            pCdc.Value = item.Codec;
+            pSr.Value = item.SampleRateHz;
+            pBd.Value = item.BitDepth.HasValue ? item.BitDepth.Value : DBNull.Value;
+            pBr.Value = item.BitrateKbps.HasValue ? item.BitrateKbps.Value : DBNull.Value;
+            pDur.Value = item.DurationMs;
+            pTi.Value = item.Title;
+            pAl.Value = (object?)item.Album ?? DBNull.Value;
+            pAa.Value = (object?)item.AlbumArtist ?? DBNull.Value;
+            pAr.Value = item.ArtistsJson;
+            pCmp.Value = item.ComposersJson;
+            pCnd.Value = item.ConductorsJson;
+            pWk.Value = (object?)item.WorkName ?? DBNull.Value;
+            pMvn.Value = (object?)item.MovementName ?? DBNull.Value;
+            pMvi.Value = item.MovementNumber.HasValue ? item.MovementNumber.Value : DBNull.Value;
+            pDsc.Value = item.DiscNo;
+            pTrk.Value = item.TrackNo;
+            pPub.Value = (object?)item.Publisher ?? DBNull.Value;
+            pGen.Value = (object?)item.Genre ?? DBNull.Value;
+            pYr.Value = item.Year.HasValue ? item.Year.Value : DBNull.Value;
+            pOdt.Value = (object?)item.OriginalDate ?? DBNull.Value;
+            pRtyp.Value = (object?)item.ReleaseType ?? DBNull.Value;
+            pRg.Value = item.RgTrack.HasValue ? item.RgTrack.Value : DBNull.Value;
+            pRga.Value = item.RgAlbum.HasValue ? item.RgAlbum.Value : DBNull.Value;
+            pRgp.Value = item.RgPeak.HasValue ? item.RgPeak.Value : DBNull.Value;
+            pDjs.Value = item.DjSceneJson;
+            pDjst.Value = item.DjSceneTs;
+            pDjv.Value = (object?)item.DjVocals ?? DBNull.Value;
+            pDjvt.Value = item.DjVocalsTs;
+            pDje.Value = (object?)item.DjEnergy ?? DBNull.Value;
+            pDjet.Value = item.DjEnergyTs;
+            pBpm.Value = item.EstBpm.HasValue ? item.EstBpm.Value : DBNull.Value;
+            pBkt.Value = (object?)item.TempoBucket ?? DBNull.Value;
+            pBmpt.Value = item.TempoTs;
+            pMd.Value = item.MoodJson;
+            pMdt.Value = item.MoodTs;
+            pDjsm.Value = item.DjSceneMask;
+            pMdm.Value = item.MoodClusterMask;
             ins.ExecuteNonQuery();
         }
         tx.Commit();
@@ -652,29 +772,28 @@ public sealed class LibraryStore
     private static void PrepareUidMigrationAndMergeLedger(SqliteConnection conn, SqliteTransaction tx, PendingTrackUpsert item)
     {
         var matches = new List<LedgerAndLwwRow>();
-        using (var sel = conn.CreateCommand())
+        var seenUids = new HashSet<string>(StringComparer.Ordinal);
+        void QuerySinglePredicate(string whereClause, string paramName, object paramValue)
         {
+            using var sel = conn.CreateCommand();
             sel.Transaction = tx;
-            sel.CommandText = """
+            sel.CommandText = $"""
                 SELECT track_uid,
                        rating, rating_ts, play_count_total, last_played_ts,
                        legacy_play_count, lastfm_pulled_count, local_unsynced_expired_count,
                        dj_scene_json, dj_scene_ts, dj_vocals, dj_vocals_ts, dj_energy, dj_energy_ts,
                        tempo_bpm, tempo_bucket, tempo_ts, mood_json, mood_ts
                 FROM tracks
-                WHERE track_uid = $uid
-                   OR audio_frame_blake3 = $af
-                   OR ($oldUid IS NOT NULL AND track_uid = $oldUid);
+                WHERE {whereClause};
                 """;
-            sel.Parameters.AddWithValue("$uid", item.TrackUid);
-            sel.Parameters.AddWithValue("$af", item.AudioHash);
-            sel.Parameters.AddWithValue("$oldUid", (object?)item.PrevUidForRel ?? DBNull.Value);
-
+            sel.Parameters.AddWithValue(paramName, paramValue);
             using var reader = sel.ExecuteReader();
             while (reader.Read())
             {
+                string uid = reader.GetString(0);
+                if (!seenUids.Add(uid)) continue;
                 matches.Add(new LedgerAndLwwRow(
-                    TrackUid: reader.GetString(0),
+                    TrackUid: uid,
                     Rating: reader.IsDBNull(1) ? null : reader.GetDouble(1),
                     RatingTs: reader.IsDBNull(2) ? 0 : reader.GetInt64(2),
                     PlayCountTotal: reader.IsDBNull(3) ? 0 : reader.GetInt32(3),
@@ -694,6 +813,15 @@ public sealed class LibraryStore
                     MoodJson: reader.IsDBNull(17) ? "[]" : reader.GetString(17),
                     MoodTs: reader.IsDBNull(18) ? 0 : reader.GetInt64(18)));
             }
+        }
+
+        // Three indexed single-key lookups guarantee SQLite uses PK / UNIQUE indexes instead of OR table scans.
+        QuerySinglePredicate("track_uid = $uid", "$uid", item.TrackUid);
+        QuerySinglePredicate("audio_frame_blake3 = $af", "$af", item.AudioHash);
+        if (!string.IsNullOrWhiteSpace(item.PrevUidForRel)
+            && !string.Equals(item.PrevUidForRel, item.TrackUid, StringComparison.Ordinal))
+        {
+            QuerySinglePredicate("track_uid = $oldUid", "$oldUid", item.PrevUidForRel);
         }
 
         if (matches.Count == 0)
@@ -1100,30 +1228,49 @@ public sealed class LibraryStore
 
             string cleanRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(musicRoot)).TrimEnd('\\', '/');
             var seenRelPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string file in LongPathHelper.SafeEnumerateFiles(cleanRoot, "*.*", recursive: true, skipHiddenDirectories: true))
+            var enumOptions = new EnumerationOptions
             {
-                string ext = Path.GetExtension(file);
-                if (!AudioExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase)) continue;
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+            };
+            var entries = new FileSystemEnumerable<(string Rel, string Ext, long Size, long MtimeMs)>(
+                LongPathHelper.ToExtendedIfLong(cleanRoot),
+                (ref FileSystemEntry entry) =>
+                {
+                    string ext = Path.GetExtension(entry.FileName).ToString();
+                    string cleanFile = LongPathHelper.StripExtendedPrefix(entry.ToFullPath());
+                    string rel = Path.GetRelativePath(cleanRoot, cleanFile).Replace('\\', '/');
+                    long mt = entry.LastWriteTimeUtc.ToUnixTimeMilliseconds();
+                    return (rel, ext, entry.Length, mt);
+                },
+                enumOptions)
+            {
+                ShouldIncludePredicate = (ref FileSystemEntry entry) =>
+                {
+                    if (entry.IsDirectory) return false;
+                    string ext = Path.GetExtension(entry.FileName).ToString();
+                    return AudioExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
+                },
+                ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                    entry.FileName.Length == 0 || entry.FileName[0] != '.'
+            };
 
-                string cleanFile = LongPathHelper.StripExtendedPrefix(file);
-                string rel = Path.GetRelativePath(cleanRoot, cleanFile).Replace('\\', '/');
+            foreach (var (rel, ext, fsz, mt) in entries)
+            {
                 seenRelPaths.Add(rel);
-
-                string ioPath = LongPathHelper.ToExtendedIfLong(cleanFile);
-                var fi = new FileInfo(ioPath);
-                long mt = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
 
                 if (!existingByRel.TryGetValue(rel, out var prev))
                 {
-                    if (IsActiveKnownSkip(knownSkips, rel, fi.Length, mt, existingUids))
+                    if (IsActiveKnownSkip(knownSkips, rel, fsz, mt, existingUids))
                         continue;
                     return true;
                 }
 
-                if (prev.FileSize != fi.Length || Math.Abs(prev.MtimeMs - mt) > 2000)
+                if (prev.FileSize != fsz || Math.Abs(prev.MtimeMs - mt) > 2000)
                     return true;
 
-                if (NeedsSelfHealRescan(prev, rel, ext) && !IsActiveKnownSkip(knownSkips, rel, fi.Length, mt, existingUids))
+                if (NeedsSelfHealRescan(prev, rel, ext) && !IsActiveKnownSkip(knownSkips, rel, fsz, mt, existingUids))
                     return true;
             }
 
@@ -1148,7 +1295,7 @@ public sealed class LibraryStore
             init.CommandText = ManifestSchemaProvider.ManifestSql;
             init.ExecuteNonQuery();
         }
-        ManifestSchemaProvider.EnsureSchemaV2(conn);
+        ManifestSchemaProvider.EnsureSchemaV3(conn);
 
         var existingByRel = LoadExistingTrackStates(conn);
         var existingRelByUid = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -1187,22 +1334,17 @@ public sealed class LibraryStore
         orderedFiles.AddRange(existingFiles);
         orderedFiles.AddRange(newFiles);
 
-        // Perform all disk traversal & Rust FFI work outside SQLite transactions; commit in short 150-track batches.
+        var filesToProbe = new List<(string CleanFile, string IoPath, string Rel, string Ext, string? PrevUidForRel, long Size, long Mtime)>();
         foreach (var (cleanFile, rel, ext) in orderedFiles)
         {
             seenRelPaths.Add(rel);
             string? prevUidForRel = null;
-            long? observedSize = null;
-            long? observedMtime = null;
-
             try
             {
                 string ioPath = LongPathHelper.ToExtendedIfLong(cleanFile);
                 var fi = new FileInfo(ioPath);
                 long fsz = fi.Length;
                 long mt = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds();
-                observedSize = fsz;
-                observedMtime = mt;
 
                 if (existingByRel.TryGetValue(rel, out var prev))
                 {
@@ -1214,172 +1356,221 @@ public sealed class LibraryStore
                     }
                     prevUidForRel = prev.Uid;
                 }
+                filesToProbe.Add((cleanFile, ioPath, rel, ext, prevUidForRel, fsz, mt));
+            }
+            catch
+            {
+                // Ignore inaccessible file metadata
+            }
+        }
 
-                var probe = TonewiseCoreClient.ProbeTrack(ioPath);
-                byte[] audioHash = Convert.FromHexString(probe.AudioFrameBlake3Hex);
-                byte[] headerHash = Convert.FromHexString(probe.HeaderBlake3Hex);
-                long headerSize = (long)probe.HeaderSize;
-                long paddingBytes = (long)probe.PaddingBytes;
-                fsz = (long)probe.FileSize;
-                observedSize = fsz;
-                string trackUid = probe.AudioFrameBlake3Hex;
-
-                if (claimedUidToRel.TryGetValue(trackUid, out string? claimedRel)
-                    && !string.Equals(claimedRel, rel, StringComparison.OrdinalIgnoreCase))
+        // Batch-probe via rayon in Rust across chunks of 128 files to utilize all CPU cores & NVMe queues.
+        const int probeBatchChunkSize = 128;
+        for (int chunkStart = 0; chunkStart < filesToProbe.Count; chunkStart += probeBatchChunkSize)
+        {
+            int chunkLen = Math.Min(probeBatchChunkSize, filesToProbe.Count - chunkStart);
+            var chunkFiles = filesToProbe.GetRange(chunkStart, chunkLen);
+            Dictionary<string, BatchProbeItemDto>? batchByPath = null;
+            try
+            {
+                var batchRes = TonewiseCoreClient.ProbeTracksBatch(chunkFiles.Select(f => f.IoPath).ToList());
+                batchByPath = new Dictionary<string, BatchProbeItemDto>(batchRes.Count, StringComparer.Ordinal);
+                foreach (var item in batchRes)
                 {
-                    if (prevUidForRel is not null && !string.Equals(prevUidForRel, trackUid, StringComparison.Ordinal))
-                    {
-                        duplicateRowRetirements.Add((prevUidForRel, trackUid));
-                    }
-                    activeUids.Add(trackUid);
-                    newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "duplicate_audio", trackUid);
-                    continue;
-                }
-
-                if (existingRelByUid.TryGetValue(trackUid, out string? prevOwnerRel)
-                    && !string.Equals(prevOwnerRel, rel, StringComparison.OrdinalIgnoreCase)
-                    && IsIndexedOwnerStillValidOnDisk(cleanRoot, prevOwnerRel, existingByRel))
-                {
-                    if (prevUidForRel is not null && !string.Equals(prevUidForRel, trackUid, StringComparison.Ordinal))
-                    {
-                        duplicateRowRetirements.Add((prevUidForRel, trackUid));
-                    }
-                    claimedUidToRel[trackUid] = prevOwnerRel;
-                    activeUids.Add(trackUid);
-                    newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "duplicate_audio", trackUid);
-                    continue;
-                }
-
-                claimedUidToRel[trackUid] = rel;
-                activeUids.Add(trackUid);
-
-                string codec = !string.IsNullOrWhiteSpace(probe.Codec)
-                    ? probe.Codec
-                    : ext.TrimStart('.').ToLowerInvariant();
-                int sampleRateHz = (int)probe.SampleRateHz;
-                int? bitDepth = probe.BitDepth.HasValue ? (int)probe.BitDepth.Value : null;
-                int? bitrateKbps = probe.BitrateKbps.HasValue ? (int)probe.BitrateKbps.Value : null;
-                long durationMs = (long)probe.DurationMs;
-                double? rgTrack = probe.ReplayGainTrackDb;
-                double? rgAlbum = probe.ReplayGainAlbumDb;
-                double? rgPeak = probe.ReplayGainPeak;
-                double? estBpm = probe.TempoBpm;
-                string? tempoBucket = probe.TempoBucket;
-
-                if (!fastMode)
-                {
-                    var analysis = TonewiseCoreClient.AnalyzeAudioFile(ioPath);
-                    if (analysis.SampleRateHz > 0) sampleRateHz = (int)analysis.SampleRateHz;
-                    if (analysis.BitDepth.HasValue) bitDepth = (int)analysis.BitDepth.Value;
-                    if (analysis.BitrateKbps.HasValue) bitrateKbps = (int)analysis.BitrateKbps.Value;
-                    if (analysis.DurationMs > 0) durationMs = (long)analysis.DurationMs;
-                    rgTrack ??= analysis.ReplayGainTrackDb;
-                    estBpm ??= analysis.EstimatedBpm;
-                    tempoBucket ??= analysis.TempoBucket;
-                }
-
-                bool isDsd = ext.Equals(".dsf", StringComparison.OrdinalIgnoreCase)
-                    || ext.Equals(".dff", StringComparison.OrdinalIgnoreCase);
-                if ((!isDsd && durationMs <= 0)
-                    || sampleRateHz <= 0
-                    || (ext.Equals(".flac", StringComparison.OrdinalIgnoreCase) && (bitDepth is null or <= 0)))
-                {
-                    newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "unhealable_probe", trackUid);
-                }
-
-                string title = !string.IsNullOrWhiteSpace(probe.Title)
-                    ? probe.Title.Trim()
-                    : Path.GetFileNameWithoutExtension(cleanFile);
-                string? album = !string.IsNullOrWhiteSpace(probe.Album) ? probe.Album.Trim() : null;
-                string? albumArtist = !string.IsNullOrWhiteSpace(probe.AlbumArtist) ? probe.AlbumArtist.Trim() : null;
-
-                IReadOnlyList<string> artists = probe.Artists.Count > 0
-                    ? probe.Artists
-                    : (!string.IsNullOrWhiteSpace(albumArtist)
-                        ? Tonewise.SyncHost.Workbench.ArtistEntitySplitter.SplitPerformers(albumArtist)
-                        : []);
-                string artistsJson = artists.Count > 0 ? JsonSerializer.Serialize(artists) : "[]";
-                string composersJson = probe.Composers.Count > 0 ? JsonSerializer.Serialize(probe.Composers) : "[]";
-                string conductorsJson = probe.Conductors.Count > 0 ? JsonSerializer.Serialize(probe.Conductors) : "[]";
-
-                string? workName = !string.IsNullOrWhiteSpace(probe.WorkName) ? probe.WorkName.Trim() : null;
-                string? movementName = !string.IsNullOrWhiteSpace(probe.MovementName) ? probe.MovementName.Trim() : null;
-                int? movementNumber = probe.MovementNumber is > 0 ? (int)probe.MovementNumber.Value : null;
-                var (pathDiscNo, pathTrackNo) = ParseDiscAndTrackFromRelPath(rel);
-                int discNo = probe.DiscNumber > 0 ? (int)probe.DiscNumber : pathDiscNo;
-                int trackNo = probe.TrackNumber > 0 ? (int)probe.TrackNumber : pathTrackNo;
-                string? publisher = !string.IsNullOrWhiteSpace(probe.Publisher) ? probe.Publisher.Trim() : null;
-                string? genre = !string.IsNullOrWhiteSpace(probe.Genre) ? probe.Genre.Trim() : null;
-                int? year = probe.Year;
-                string? originalDate = !string.IsNullOrWhiteSpace(probe.OriginalDate) ? probe.OriginalDate.Trim() : null;
-                string? releaseType = !string.IsNullOrWhiteSpace(probe.ReleaseType) ? probe.ReleaseType.Trim() : null;
-
-                string djSceneJson = probe.DjScene.Count > 0 ? JsonSerializer.Serialize(probe.DjScene) : "[]";
-                long djSceneTs = probe.DjScene.Count > 0 ? nowMs : 0;
-                string? djVocals = !string.IsNullOrWhiteSpace(probe.DjVocals) ? probe.DjVocals : null;
-                long djVocalsTs = djVocals is not null ? nowMs : 0;
-                string? djEnergy = !string.IsNullOrWhiteSpace(probe.DjEnergy) ? probe.DjEnergy : null;
-                long djEnergyTs = djEnergy is not null ? nowMs : 0;
-                long tempoTs = estBpm.HasValue ? nowMs : 0;
-                string moodJson = probe.Moods.Count > 0 ? JsonSerializer.Serialize(probe.Moods) : "[]";
-                long moodTs = probe.Moods.Count > 0 ? nowMs : 0;
-
-                pendingBatch.Add(new PendingTrackUpsert(
-                    PrevUidForRel: prevUidForRel,
-                    TrackUid: trackUid,
-                    AudioHash: audioHash,
-                    HeaderSize: headerSize,
-                    HeaderHash: headerHash,
-                    PaddingBytes: paddingBytes,
-                    RelPath: rel,
-                    FileSize: fsz,
-                    MtimeMs: mt,
-                    Codec: codec,
-                    SampleRateHz: sampleRateHz,
-                    BitDepth: bitDepth,
-                    BitrateKbps: bitrateKbps,
-                    DurationMs: durationMs,
-                    Title: title,
-                    Album: album,
-                    AlbumArtist: albumArtist,
-                    ArtistsJson: artistsJson,
-                    ComposersJson: composersJson,
-                    ConductorsJson: conductorsJson,
-                    WorkName: workName,
-                    MovementName: movementName,
-                    MovementNumber: movementNumber,
-                    DiscNo: discNo,
-                    TrackNo: trackNo,
-                    Publisher: publisher,
-                    Genre: genre,
-                    Year: year,
-                    OriginalDate: originalDate,
-                    ReleaseType: releaseType,
-                    RgTrack: rgTrack,
-                    RgAlbum: rgAlbum,
-                    RgPeak: rgPeak,
-                    DjSceneJson: djSceneJson,
-                    DjSceneTs: djSceneTs,
-                    DjVocals: djVocals,
-                    DjVocalsTs: djVocalsTs,
-                    DjEnergy: djEnergy,
-                    DjEnergyTs: djEnergyTs,
-                    EstBpm: estBpm,
-                    TempoBucket: tempoBucket,
-                    TempoTs: tempoTs,
-                    MoodJson: moodJson,
-                    MoodTs: moodTs));
-
-                if (pendingBatch.Count >= batchCommitSize)
-                {
-                    FlushManifestUpsertBatch(conn, pendingBatch);
+                    batchByPath[item.Path] = item;
                 }
             }
             catch
             {
-                if (observedSize.HasValue && observedMtime.HasValue)
+                batchByPath = null;
+            }
+
+            foreach (var (cleanFile, ioPath, rel, ext, prevUidForRel, observedSize, mt) in chunkFiles)
+            {
+                try
                 {
-                    newKnownSkips[rel] = new KnownSkipEntry(observedSize.Value, observedMtime.Value, "unreadable_probe", prevUidForRel);
+                    NativeTrackProbeDto probe;
+                    if (batchByPath is not null && batchByPath.TryGetValue(ioPath, out var batchItem))
+                    {
+                        if (batchItem.Probe is null)
+                            throw new InvalidOperationException(batchItem.Error ?? "batch probe failed");
+                        probe = batchItem.Probe;
+                    }
+                    else
+                    {
+                        probe = TonewiseCoreClient.ProbeTrack(ioPath);
+                    }
+
+                    byte[] audioHash = Convert.FromHexString(probe.AudioFrameBlake3Hex);
+                    byte[] headerHash = Convert.FromHexString(probe.HeaderBlake3Hex);
+                    long headerSize = (long)probe.HeaderSize;
+                    long paddingBytes = (long)probe.PaddingBytes;
+                    long fsz = (long)probe.FileSize;
+                    string trackUid = probe.AudioFrameBlake3Hex;
+
+                    if (claimedUidToRel.TryGetValue(trackUid, out string? claimedRel)
+                        && !string.Equals(claimedRel, rel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (prevUidForRel is not null && !string.Equals(prevUidForRel, trackUid, StringComparison.Ordinal))
+                        {
+                            duplicateRowRetirements.Add((prevUidForRel, trackUid));
+                        }
+                        activeUids.Add(trackUid);
+                        newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "duplicate_audio", trackUid);
+                        continue;
+                    }
+
+                    if (existingRelByUid.TryGetValue(trackUid, out string? prevOwnerRel)
+                        && !string.Equals(prevOwnerRel, rel, StringComparison.OrdinalIgnoreCase)
+                        && IsIndexedOwnerStillValidOnDisk(cleanRoot, prevOwnerRel, existingByRel))
+                    {
+                        if (prevUidForRel is not null && !string.Equals(prevUidForRel, trackUid, StringComparison.Ordinal))
+                        {
+                            duplicateRowRetirements.Add((prevUidForRel, trackUid));
+                        }
+                        claimedUidToRel[trackUid] = prevOwnerRel;
+                        activeUids.Add(trackUid);
+                        newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "duplicate_audio", trackUid);
+                        continue;
+                    }
+
+                    claimedUidToRel[trackUid] = rel;
+                    activeUids.Add(trackUid);
+
+                    string codec = !string.IsNullOrWhiteSpace(probe.Codec)
+                        ? probe.Codec
+                        : ext.TrimStart('.').ToLowerInvariant();
+                    int sampleRateHz = (int)probe.SampleRateHz;
+                    int? bitDepth = probe.BitDepth.HasValue ? (int)probe.BitDepth.Value : null;
+                    int? bitrateKbps = probe.BitrateKbps.HasValue ? (int)probe.BitrateKbps.Value : null;
+                    long durationMs = (long)probe.DurationMs;
+                    double? rgTrack = probe.ReplayGainTrackDb;
+                    double? rgAlbum = probe.ReplayGainAlbumDb;
+                    double? rgPeak = probe.ReplayGainPeak;
+                    double? estBpm = probe.TempoBpm;
+                    string? tempoBucket = probe.TempoBucket;
+
+                    if (!fastMode)
+                    {
+                        var analysis = TonewiseCoreClient.AnalyzeAudioFile(ioPath);
+                        if (analysis.SampleRateHz > 0) sampleRateHz = (int)analysis.SampleRateHz;
+                        if (analysis.BitDepth.HasValue) bitDepth = (int)analysis.BitDepth.Value;
+                        if (analysis.BitrateKbps.HasValue) bitrateKbps = (int)analysis.BitrateKbps.Value;
+                        if (analysis.DurationMs > 0) durationMs = (long)analysis.DurationMs;
+                        rgTrack ??= analysis.ReplayGainTrackDb;
+                        estBpm ??= analysis.EstimatedBpm;
+                        tempoBucket ??= analysis.TempoBucket;
+                    }
+
+                    bool isDsd = ext.Equals(".dsf", StringComparison.OrdinalIgnoreCase)
+                        || ext.Equals(".dff", StringComparison.OrdinalIgnoreCase);
+                    if ((!isDsd && durationMs <= 0)
+                        || sampleRateHz <= 0
+                        || (ext.Equals(".flac", StringComparison.OrdinalIgnoreCase) && (bitDepth is null or <= 0)))
+                    {
+                        newKnownSkips[rel] = new KnownSkipEntry(fsz, mt, "unhealable_probe", trackUid);
+                    }
+
+                    string title = !string.IsNullOrWhiteSpace(probe.Title)
+                        ? probe.Title.Trim()
+                        : Path.GetFileNameWithoutExtension(cleanFile);
+                    string? album = !string.IsNullOrWhiteSpace(probe.Album) ? probe.Album.Trim() : null;
+                    string? albumArtist = !string.IsNullOrWhiteSpace(probe.AlbumArtist) ? probe.AlbumArtist.Trim() : null;
+
+                    IReadOnlyList<string> artists = probe.Artists.Count > 0
+                        ? probe.Artists
+                        : (!string.IsNullOrWhiteSpace(albumArtist)
+                            ? Tonewise.SyncHost.Workbench.ArtistEntitySplitter.SplitPerformers(albumArtist)
+                            : []);
+                    string artistsJson = artists.Count > 0 ? JsonSerializer.Serialize(artists) : "[]";
+                    string composersJson = probe.Composers.Count > 0 ? JsonSerializer.Serialize(probe.Composers) : "[]";
+                    string conductorsJson = probe.Conductors.Count > 0 ? JsonSerializer.Serialize(probe.Conductors) : "[]";
+
+                    string? workName = !string.IsNullOrWhiteSpace(probe.WorkName) ? probe.WorkName.Trim() : null;
+                    string? movementName = !string.IsNullOrWhiteSpace(probe.MovementName) ? probe.MovementName.Trim() : null;
+                    int? movementNumber = probe.MovementNumber is > 0 ? (int)probe.MovementNumber.Value : null;
+                    int discNo = (int)probe.DiscNumber;
+                    int trackNo = (int)probe.TrackNumber;
+                    if (discNo <= 0 || trackNo <= 0)
+                    {
+                        var (pathDiscNo, pathTrackNo) = ParseDiscAndTrackFromRelPath(rel);
+                        if (discNo <= 0) discNo = pathDiscNo;
+                        if (trackNo <= 0) trackNo = pathTrackNo;
+                    }
+                    string? publisher = !string.IsNullOrWhiteSpace(probe.Publisher) ? probe.Publisher.Trim() : null;
+                    string? genre = !string.IsNullOrWhiteSpace(probe.Genre) ? probe.Genre.Trim() : null;
+                    int? year = probe.Year;
+                    string? originalDate = !string.IsNullOrWhiteSpace(probe.OriginalDate) ? probe.OriginalDate.Trim() : null;
+                    string? releaseType = !string.IsNullOrWhiteSpace(probe.ReleaseType) ? probe.ReleaseType.Trim() : null;
+
+                    string djSceneJson = probe.DjScene.Count > 0 ? JsonSerializer.Serialize(probe.DjScene) : "[]";
+                    long djSceneTs = probe.DjScene.Count > 0 ? nowMs : 0;
+                    int djSceneMask = FiveDimBitmasks.ComputeSceneMask(probe.DjScene);
+                    string? djVocals = !string.IsNullOrWhiteSpace(probe.DjVocals) ? probe.DjVocals : null;
+                    long djVocalsTs = djVocals is not null ? nowMs : 0;
+                    string? djEnergy = !string.IsNullOrWhiteSpace(probe.DjEnergy) ? probe.DjEnergy : null;
+                    long djEnergyTs = djEnergy is not null ? nowMs : 0;
+                    long tempoTs = estBpm.HasValue ? nowMs : 0;
+                    string moodJson = probe.Moods.Count > 0 ? JsonSerializer.Serialize(probe.Moods) : "[]";
+                    long moodTs = probe.Moods.Count > 0 ? nowMs : 0;
+                    int moodClusterMask = FiveDimBitmasks.ComputeMoodClusterMask(probe.Moods);
+
+                    pendingBatch.Add(new PendingTrackUpsert(
+                        PrevUidForRel: prevUidForRel,
+                        TrackUid: trackUid,
+                        AudioHash: audioHash,
+                        HeaderSize: headerSize,
+                        HeaderHash: headerHash,
+                        PaddingBytes: paddingBytes,
+                        RelPath: rel,
+                        FileSize: fsz,
+                        MtimeMs: mt,
+                        Codec: codec,
+                        SampleRateHz: sampleRateHz,
+                        BitDepth: bitDepth,
+                        BitrateKbps: bitrateKbps,
+                        DurationMs: durationMs,
+                        Title: title,
+                        Album: album,
+                        AlbumArtist: albumArtist,
+                        ArtistsJson: artistsJson,
+                        ComposersJson: composersJson,
+                        ConductorsJson: conductorsJson,
+                        WorkName: workName,
+                        MovementName: movementName,
+                        MovementNumber: movementNumber,
+                        DiscNo: discNo,
+                        TrackNo: trackNo,
+                        Publisher: publisher,
+                        Genre: genre,
+                        Year: year,
+                        OriginalDate: originalDate,
+                        ReleaseType: releaseType,
+                        RgTrack: rgTrack,
+                        RgAlbum: rgAlbum,
+                        RgPeak: rgPeak,
+                        DjSceneJson: djSceneJson,
+                        DjSceneTs: djSceneTs,
+                        DjVocals: djVocals,
+                        DjVocalsTs: djVocalsTs,
+                        DjEnergy: djEnergy,
+                        DjEnergyTs: djEnergyTs,
+                        EstBpm: estBpm,
+                        TempoBucket: tempoBucket,
+                        TempoTs: tempoTs,
+                        MoodJson: moodJson,
+                        MoodTs: moodTs,
+                        DjSceneMask: djSceneMask,
+                        MoodClusterMask: moodClusterMask));
+
+                    if (pendingBatch.Count >= batchCommitSize)
+                    {
+                        FlushManifestUpsertBatch(conn, pendingBatch);
+                    }
+                }
+                catch
+                {
+                    newKnownSkips[rel] = new KnownSkipEntry(observedSize, mt, "unreadable_probe", prevUidForRel);
                 }
             }
         }
@@ -1425,12 +1616,100 @@ public sealed class LibraryStore
 
     public float[]? LoadWaveform(TrackItem track)
     {
-        if (WaveformsBinPath is null || !File.Exists(WaveformsBinPath))
+        if (WaveformsBinPath is not null && File.Exists(WaveformsBinPath))
+        {
+            var binWf = TonewiseCoreClient.LookupWaveform(WaveformsBinPath, track.AudioFrameBlake3Hex);
+            if (binWf is not null) return binWf;
+        }
+        if (!string.IsNullOrWhiteSpace(ManifestDbPath))
+        {
+            try
+            {
+                string stateDbPath = DesktopStateStore.ResolveStateDbPath(ManifestDbPath);
+                return DesktopStateStore.TryLoadCachedWaveform(stateDbPath, track.TrackUid);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    public void SaveCachedWaveform(string trackUid, IReadOnlyList<byte> peaks)
+    {
+        if (string.IsNullOrWhiteSpace(ManifestDbPath) || string.IsNullOrWhiteSpace(trackUid) || peaks.Count == 0)
+            return;
+        try
+        {
+            string stateDbPath = DesktopStateStore.ResolveStateDbPath(ManifestDbPath);
+            DesktopStateStore.SaveCachedWaveform(stateDbPath, trackUid, peaks);
+        }
+        catch
+        {
+            // Non-fatal waveform cache persistence
+        }
+    }
+
+    public static HashSet<string>? SearchTrackUidsFts5(string manifestDbPath, string query, int limit = 4000)
+    {
+        if (string.IsNullOrWhiteSpace(manifestDbPath) || string.IsNullOrWhiteSpace(query) || !File.Exists(manifestDbPath))
+            return null;
+
+        string ftsQuery = BuildSafeFts5Query(query);
+        if (string.IsNullOrEmpty(ftsQuery))
+            return null;
+
+        try
+        {
+            using var conn = TonewiseSqlite.OpenReadOnly(manifestDbPath);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT t.track_uid
+                FROM tracks_fts f
+                JOIN tracks t ON t.rowid = f.rowid
+                WHERE tracks_fts MATCH $q
+                LIMIT $lim;
+                """;
+            cmd.Parameters.AddWithValue("$q", ftsQuery);
+            cmd.Parameters.AddWithValue("$lim", Math.Clamp(limit, 1, 50_000));
+            var hits = new HashSet<string>(StringComparer.Ordinal);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                hits.Add(r.GetString(0));
+            }
+            return hits;
+        }
+        catch
         {
             return null;
         }
-        return TonewiseCoreClient.LookupWaveform(WaveformsBinPath, track.AudioFrameBlake3Hex);
     }
+
+    private static string BuildSafeFts5Query(string raw)
+    {
+        var tokens = raw.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length == 0) return "";
+        var sb = new StringBuilder();
+        foreach (string tok in tokens)
+        {
+            string clean = tok.Replace("\"", "", StringComparison.Ordinal).Trim();
+            if (clean.Length == 0) continue;
+            if (sb.Length > 0) sb.Append(" AND ");
+            sb.Append('"').Append(clean).Append("\"*");
+        }
+        return sb.ToString();
+    }
+
+    [GeneratedRegex(@"^0*(?<disc>\d{1,2})-0*(?<track>\d{1,3})(?:[\s._-]+|$)")]
+    private static partial Regex DiscTrackFileRegex();
+
+    [GeneratedRegex(@"^0*(?<track>\d{1,3})(?:[\s._-]+|$)")]
+    private static partial Regex TrackOnlyFileRegex();
+
+    [GeneratedRegex(@"(?:^|/)(?:CD|Disc|Disk)\s*0*(?<disc>\d{1,2})(?=$|[/\s_-])", RegexOptions.IgnoreCase)]
+    private static partial Regex DiscFolderRegex();
 
     public static (int DiscNumber, int TrackNumber) ParseDiscAndTrackFromRelPath(string? relPath)
     {
@@ -1438,9 +1717,7 @@ public sealed class LibraryStore
         string norm = relPath.Replace('\\', '/');
         string fileStem = Path.GetFileNameWithoutExtension(norm);
 
-        var discTrack = System.Text.RegularExpressions.Regex.Match(
-            fileStem,
-            @"^0*(?<disc>\d{1,2})-0*(?<track>\d{1,3})(?:[\s._-]+|$)");
+        var discTrack = DiscTrackFileRegex().Match(fileStem);
         if (discTrack.Success
             && int.TryParse(discTrack.Groups["disc"].Value, out int d1)
             && int.TryParse(discTrack.Groups["track"].Value, out int t1))
@@ -1449,9 +1726,7 @@ public sealed class LibraryStore
         }
 
         int trackNo = 0;
-        var trackOnly = System.Text.RegularExpressions.Regex.Match(
-            fileStem,
-            @"^0*(?<track>\d{1,3})(?:[\s._-]+|$)");
+        var trackOnly = TrackOnlyFileRegex().Match(fileStem);
         if (trackOnly.Success && int.TryParse(trackOnly.Groups["track"].Value, out int t2))
         {
             trackNo = Math.Max(0, t2);
@@ -1462,10 +1737,7 @@ public sealed class LibraryStore
         if (lastSlash > 0)
         {
             string parentDir = norm[..lastSlash];
-            var discDir = System.Text.RegularExpressions.Regex.Match(
-                parentDir,
-                @"(?:^|/)(?:CD|Disc|Disk)\s*0*(?<disc>\d{1,2})(?=$|[/\s_-])",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var discDir = DiscFolderRegex().Match(parentDir);
             if (discDir.Success && int.TryParse(discDir.Groups["disc"].Value, out int d2))
             {
                 discNo = Math.Max(0, d2);
@@ -1601,6 +1873,10 @@ public sealed class LibraryStore
 
     private static IReadOnlyList<string> ParseStringArray(string json)
     {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]")
+        {
+            return [];
+        }
         try
         {
             return JsonSerializer.Deserialize<List<string>>(json) ?? [];

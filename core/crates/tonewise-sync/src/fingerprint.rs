@@ -11,13 +11,16 @@ pub struct AudioFrameFingerprint {
     pub header_size: u64,
     #[serde(default)]
     pub footer_size: u64,
+    #[serde(default)]
+    pub padding_bytes: u64,
     pub file_size: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AudioSpan {
-    start: u64,
-    end: u64,
+pub(crate) struct AudioSpan {
+    pub start: u64,
+    pub end: u64,
+    pub padding_bytes: u64,
 }
 
 /// Computes `audio_frame_blake3` over pure audio frames while hashing the full header and
@@ -28,8 +31,6 @@ pub fn compute_audio_frame_fingerprint<R: Read + Seek>(
     reader: &mut R,
 ) -> io::Result<AudioFrameFingerprint> {
     let file_size = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(0))?;
-
     let span = detect_audio_span(reader, file_size)?;
 
     let mut header_hasher = blake3::Hasher::new();
@@ -51,6 +52,7 @@ pub fn compute_audio_frame_fingerprint<R: Read + Seek>(
         header_blake3_hex: header_hasher.finalize().to_hex().to_string(),
         header_size: span.start,
         footer_size,
+        padding_bytes: span.padding_bytes,
         file_size,
     })
 }
@@ -112,25 +114,48 @@ fn hash_exact_len<R: Read>(
     Ok(())
 }
 
-fn detect_audio_span<R: Read + Seek>(reader: &mut R, file_size: u64) -> io::Result<AudioSpan> {
+pub(crate) fn detect_audio_span<R: Read + Seek>(reader: &mut R, file_size: u64) -> io::Result<AudioSpan> {
     if file_size < 4 {
         return Ok(AudioSpan {
             start: 0,
             end: file_size,
+            padding_bytes: 0,
         });
     }
 
-    let mut offset = skip_id3v2_if_present(reader, file_size)?;
+    // Single 32-byte stack read at offset 0 avoids 5+ redundant seek(0) syscalls for magic probing.
+    reader.seek(SeekFrom::Start(0))?;
+    let head_len = file_size.min(32) as usize;
+    let mut head = [0u8; 32];
+    reader.read_exact(&mut head[..head_len])?;
+
+    let mut offset = if head_len >= 10 && &head[0..3] == b"ID3" {
+        let flags = head[5];
+        let size = (((head[6] & 0x7F) as u64) << 21)
+            | (((head[7] & 0x7F) as u64) << 14)
+            | (((head[8] & 0x7F) as u64) << 7)
+            | ((head[9] & 0x7F) as u64);
+        let footer = if (flags & 0x10) != 0 { 10 } else { 0 };
+        (10 + size + footer).min(file_size)
+    } else {
+        0
+    };
 
     if offset + 4 <= file_size {
-        reader.seek(SeekFrom::Start(offset))?;
         let mut magic = [0u8; 4];
-        reader.read_exact(&mut magic)?;
+        if offset == 0 {
+            magic.copy_from_slice(&head[0..4]);
+        } else {
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(&mut magic)?;
+        }
         if &magic == b"fLaC" {
-            let flac_audio_start = skip_flac_metadata_blocks(reader, offset + 4, file_size)?;
+            let (flac_audio_start, padding_bytes) =
+                skip_flac_metadata_blocks(reader, offset + 4, file_size)?;
             return Ok(AudioSpan {
                 start: flac_audio_start,
                 end: file_size,
+                padding_bytes,
             });
         }
         if &magic == b"OggS" {
@@ -138,69 +163,68 @@ fn detect_audio_span<R: Read + Seek>(reader: &mut R, file_size: u64) -> io::Resu
             return Ok(AudioSpan {
                 start: ogg_audio_start,
                 end: file_size,
+                padding_bytes: 0,
             });
         }
     }
 
     // Check MP4/M4A top-level `ftyp` + `mdat` atom, RIFF WAVE `data`, DSF `data`, or AIFF/AIFC `SSND`
-    if offset == 0 && file_size >= 12 {
-        if let Some(wave_span) = find_riff_wave_data_span(reader, file_size)? {
+    if offset == 0 && head_len >= 12 {
+        if &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE"
+            && let Some(wave_span) = find_riff_wave_data_span(reader, file_size)?
+        {
             return Ok(wave_span);
         }
-        if let Some(mdat_span) = find_mp4_mdat_span(reader, file_size)? {
+        if &head[4..8] == b"ftyp"
+            && let Some(mdat_span) = find_mp4_mdat_span(reader, file_size)?
+        {
             return Ok(mdat_span);
         }
-        if let Some(dsf_span) = find_dsf_data_span(reader, file_size)? {
+        if head_len >= 28 && &head[0..4] == b"DSD "
+            && let Some(dsf_span) = find_dsf_data_span(reader, file_size)?
+        {
             return Ok(dsf_span);
         }
-        if let Some(aiff_span) = find_aiff_ssnd_span(reader, file_size)? {
+        if &head[0..4] == b"FORM" && (&head[8..12] == b"AIFF" || &head[8..12] == b"AIFC")
+            && let Some(aiff_span) = find_aiff_ssnd_span(reader, file_size)?
+        {
             return Ok(aiff_span);
         }
     }
 
     offset = offset.min(file_size);
     let end = strip_trailing_id3v1_and_apev2(reader, offset, file_size)?;
-    Ok(AudioSpan { start: offset, end })
-}
-
-fn skip_id3v2_if_present<R: Read + Seek>(reader: &mut R, file_size: u64) -> io::Result<u64> {
-    if file_size < 10 {
-        return Ok(0);
-    }
-    reader.seek(SeekFrom::Start(0))?;
-    let mut header = [0u8; 10];
-    reader.read_exact(&mut header)?;
-    if &header[0..3] != b"ID3" {
-        return Ok(0);
-    }
-    let flags = header[5];
-    let size = (((header[6] & 0x7F) as u64) << 21)
-        | (((header[7] & 0x7F) as u64) << 14)
-        | (((header[8] & 0x7F) as u64) << 7)
-        | ((header[9] & 0x7F) as u64);
-    let footer = if (flags & 0x10) != 0 { 10 } else { 0 };
-    Ok((10 + size + footer).min(file_size))
+    Ok(AudioSpan {
+        start: offset,
+        end,
+        padding_bytes: 0,
+    })
 }
 
 fn skip_flac_metadata_blocks<R: Read + Seek>(
     reader: &mut R,
     mut pos: u64,
     file_size: u64,
-) -> io::Result<u64> {
+) -> io::Result<(u64, u64)> {
+    let mut total_padding = 0u64;
     while pos + 4 <= file_size {
         reader.seek(SeekFrom::Start(pos))?;
         let mut block_hdr = [0u8; 4];
         reader.read_exact(&mut block_hdr)?;
         let is_last = (block_hdr[0] & 0x80) != 0;
+        let block_type = block_hdr[0] & 0x7F;
         let len = ((block_hdr[1] as u64) << 16)
             | ((block_hdr[2] as u64) << 8)
             | (block_hdr[3] as u64);
+        if block_type == 1 {
+            total_padding += len;
+        }
         pos = (pos + 4 + len).min(file_size);
         if is_last {
             break;
         }
     }
-    Ok(pos)
+    Ok((pos, total_padding))
 }
 
 fn skip_ogg_header_pages<R: Read + Seek>(
@@ -371,6 +395,7 @@ fn find_mp4_mdat_span<R: Read + Seek>(
             return Ok(Some(AudioSpan {
                 start: pos + header_bytes,
                 end,
+                padding_bytes: 0,
             }));
         }
         pos = end;
@@ -400,6 +425,7 @@ fn find_riff_wave_data_span<R: Read + Seek>(
             return Ok(Some(AudioSpan {
                 start: data_start,
                 end: data_end,
+                padding_bytes: 0,
             }));
         }
         let padded = chunk_len + (chunk_len & 1);
@@ -451,6 +477,7 @@ fn find_dsf_data_span<R: Read + Seek>(
             return Ok(Some(AudioSpan {
                 start: pos + 12,
                 end,
+                padding_bytes: 0,
             }));
         }
         pos = end;
@@ -492,6 +519,7 @@ fn find_aiff_ssnd_span<R: Read + Seek>(
             return Ok(Some(AudioSpan {
                 start: ssnd_start,
                 end: body_end,
+                padding_bytes: 0,
             }));
         }
         let padded = chunk_len + (chunk_len & 1);

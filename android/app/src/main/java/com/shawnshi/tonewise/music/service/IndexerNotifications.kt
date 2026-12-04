@@ -85,7 +85,7 @@ class IndexingNotification(private val context: Context) :
                 setContentText(
                     context.getString(R.string.fmt_indexing, progress.loaded, progress.explored)
                 )
-                setProgress(progress.loaded, progress.explored, false)
+                setProgress(progress.explored, progress.loaded, false)
                 return true
             }
         }

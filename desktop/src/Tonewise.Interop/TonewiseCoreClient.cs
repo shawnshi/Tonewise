@@ -142,6 +142,17 @@ public sealed record AutoEqCatalogEntryDto(
     [property: JsonPropertyName("default_crossfeed")] bool DefaultCrossfeed
 );
 
+public sealed record SceneBatchEvalResultDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("track_uids")] List<string> TrackUids
+);
+
+public sealed record BatchProbeItemDto(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("probe")] NativeTrackProbeDto? Probe,
+    [property: JsonPropertyName("error")] string? Error
+);
+
 public static class TonewiseCoreClient
 {
     private const uint ExpectedAbiVersion = 1;
@@ -201,6 +212,28 @@ public static class TonewiseCoreClient
         }
     }
 
+    public static List<SceneBatchEvalResultDto> EvaluateScenesBatch(string scenesJson, string tracksJson)
+    {
+        EnsureAbiVersion();
+        IntPtr pScenes = IntPtr.Zero;
+        IntPtr pTracks = IntPtr.Zero;
+        try
+        {
+            pScenes = TonewiseCoreNative.AllocUtf8(scenesJson);
+            pTracks = TonewiseCoreNative.AllocUtf8(tracksJson);
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_evaluate_scenes_batch_json(pScenes, pTracks)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<List<SceneBatchEvalResultDto>>(json) ?? [];
+        }
+        finally
+        {
+            if (pScenes != IntPtr.Zero) Marshal.FreeHGlobal(pScenes);
+            if (pTracks != IntPtr.Zero) Marshal.FreeHGlobal(pTracks);
+        }
+    }
+
     public static M3u8MergeResult MergeM3u8(
         IReadOnlyList<string> @base,
         IReadOnlyList<string> ours,
@@ -244,7 +277,7 @@ public static class TonewiseCoreClient
         }
     }
 
-    public static float[]? LookupWaveform(string archivePath, string blake3Hex)
+    public static unsafe float[]? LookupWaveform(string archivePath, string blake3Hex)
     {
         EnsureAbiVersion();
         IntPtr pArchive = IntPtr.Zero;
@@ -253,20 +286,16 @@ public static class TonewiseCoreClient
         {
             pArchive = TonewiseCoreNative.AllocUtf8(archivePath);
             pHex = TonewiseCoreNative.AllocUtf8(blake3Hex);
-            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
-                TonewiseCoreNative.tonewise_lookup_waveform_json(pArchive, pHex)
-            );
-            if (json == "null")
+            byte* buf = stackalloc byte[150];
+            int rc = TonewiseCoreNative.tonewise_lookup_waveform_bin(pArchive, pHex, buf);
+            if (rc != 1)
             {
                 return null;
             }
-            ThrowIfError(json);
-            byte[]? raw = JsonSerializer.Deserialize<byte[]>(json);
-            if (raw is null) return null;
-            float[] result = new float[raw.Length];
-            for (int i = 0; i < raw.Length; i++)
+            float[] result = new float[150];
+            for (int i = 0; i < 150; i++)
             {
-                result[i] = raw[i] / 255f;
+                result[i] = buf[i] / 255f;
             }
             return result;
         }
@@ -307,6 +336,24 @@ public static class TonewiseCoreClient
         {
             string json = TonewiseCoreNative.ConsumeOwnedUtf8(
                 TonewiseCoreNative.tonewise_apply_lww_mutations_json(pReq)
+            );
+            ThrowIfError(json);
+            return json;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pReq);
+        }
+    }
+
+    public static string ApplyLwwMutationsBatchJson(string requestJson)
+    {
+        EnsureAbiVersion();
+        IntPtr pReq = TonewiseCoreNative.AllocUtf8(requestJson);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_apply_lww_mutations_batch_json(pReq)
             );
             ThrowIfError(json);
             return json;
@@ -379,6 +426,26 @@ public static class TonewiseCoreClient
         finally
         {
             Marshal.FreeHGlobal(pPath);
+        }
+    }
+
+    public static List<BatchProbeItemDto> ProbeTracksBatch(IReadOnlyList<string> filePaths)
+    {
+        if (filePaths.Count == 0) return [];
+        EnsureAbiVersion();
+        string req = JsonSerializer.Serialize(filePaths);
+        IntPtr pReq = TonewiseCoreNative.AllocUtf8(req);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_probe_tracks_batch_json(pReq)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<List<BatchProbeItemDto>>(json) ?? [];
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pReq);
         }
     }
 

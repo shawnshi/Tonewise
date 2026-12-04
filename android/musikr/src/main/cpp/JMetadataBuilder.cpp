@@ -18,6 +18,7 @@
  
 #include "JMetadataBuilder.h"
 
+#include "JniCache.h"
 #include "util.h"
 
 #include <taglib/mp4tag.h>
@@ -223,13 +224,11 @@ void JMetadataBuilder::setProperties(TagLib::AudioProperties *properties) {
 }
 
 jobject JMetadataBuilder::build() {
-    JClassRef jPropertiesClass { env, "org/oxycblt/musikr/metadata/Properties" };
-    jmethodID jPropertiesInitMethod = jPropertiesClass.method("<init>",
-            "(Ljava/lang/String;JII)V");
+    const JniCache &cache = getJniCache(env);
     JStringRef jMimeType { env, this->mimeType };
 
-    jobject propsObj = env->NewObject(*jPropertiesClass,
-            jPropertiesInitMethod, *jMimeType,
+    jobject propsObj = env->NewObject(cache.propertiesClass,
+            cache.propertiesInit, *jMimeType,
             (jlong) properties->lengthInMilliseconds(), properties->bitrate(),
             properties->sampleRate());
     throwOnJniException(env, "JMetadataBuilder::Properties.<init>");
@@ -238,20 +237,16 @@ jobject JMetadataBuilder::build() {
     }
     JObjectRef jProperties { env, propsObj };
 
-    JClassRef jMetadataClass { env, "org/oxycblt/musikr/metadata/Metadata" };
-    jmethodID jMetadataInitMethod = jMetadataClass.method("<init>",
-            "(Ljava/util/Map;Ljava/util/Map;Ljava/util/Map;[BLorg/"
-                    "oxycblt/musikr/metadata/Properties;)V");
     auto jId3v2Map = id3v2.getObject();
     auto jXiphMap = xiph.getObject();
     auto jMp4Map = mp4.getObject();
     jobject result = nullptr;
     if (cover.has_value()) {
         JByteArrayRef jCoverArray { env, cover.value() };
-        result = env->NewObject(*jMetadataClass, jMetadataInitMethod,
+        result = env->NewObject(cache.metadataClass, cache.metadataInit,
                 **jId3v2Map, **jXiphMap, **jMp4Map, *jCoverArray, *jProperties);
     } else {
-        result = env->NewObject(*jMetadataClass, jMetadataInitMethod, **jId3v2Map,
+        result = env->NewObject(cache.metadataClass, cache.metadataInit, **jId3v2Map,
                 **jXiphMap, **jMp4Map, nullptr, *jProperties);
     }
     throwOnJniException(env, "JMetadataBuilder::Metadata.<init>");

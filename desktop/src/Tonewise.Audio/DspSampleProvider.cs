@@ -570,11 +570,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             return;
         }
 
-        var (left, right) = PartitionedFirConvolver.ReadImpulseArraysFromSofaOrWav(wavPath, WaveFormat.SampleRate);
         lock (_dspLock)
         {
             _firConvolver.DryWetMix = dryWetMix;
-            _firConvolver.LoadImpulse(left, right, normalizeEnergy: true, sourceLabel: wavPath);
+            _firConvolver.LoadImpulseFromSofaOrWav(wavPath, normalizeEnergy: true, targetSampleRateHz: WaveFormat.SampleRate);
         }
     }
 

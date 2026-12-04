@@ -70,23 +70,9 @@ fn normalize_rms_buckets(rms: &[f32; ENVELOPE_POINTS]) -> [u8; ENVELOPE_POINTS] 
     out
 }
 
-/// Estimates track BPM in `[40.0, 240.0]` using energy onset detection + autocorrelation.
-pub fn estimate_bpm(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
-    if sample_rate_hz == 0 || mono_samples.len() < sample_rate_hz as usize * 3 {
-        return None;
-    }
-
-    // 10 ms frame step (100 Hz onset envelope resolution)
-    let hop = (sample_rate_hz as usize / 100).max(1);
-    let env_rate = sample_rate_hz as f32 / hop as f32;
-    let max_samples = mono_samples.len().min(sample_rate_hz as usize * 90);
-    let mut frame_energies = Vec::with_capacity(max_samples / hop);
-
-    for chunk in mono_samples[..max_samples].chunks_exact(hop) {
-        let e: f32 = chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32;
-        frame_energies.push(e.sqrt());
-    }
-    if frame_energies.len() < 300 {
+/// Estimates track BPM in `[40.0, 240.0]` from a 10 ms RMS energy envelope (~100 Hz).
+pub fn estimate_bpm_from_energies(frame_energies: &[f32], env_rate: f32) -> Option<f32> {
+    if frame_energies.len() < 300 || env_rate <= 0.0 {
         return None;
     }
 
@@ -113,9 +99,24 @@ pub fn estimate_bpm(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
     let mut best_score = 0.0f64;
 
     for lag in min_lag..=max_lag {
-        let mut corr = 0.0f64;
-        for i in 0..(onset.len() - lag) {
-            corr += (onset[i] as f64) * (onset[i + lag] as f64);
+        let len = onset.len() - lag;
+        let a = &onset[..len];
+        let b = &onset[lag..lag + len];
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let chunks = len / 4;
+        for c in 0..chunks {
+            let base = c * 4;
+            s0 += (a[base] as f64) * (b[base] as f64);
+            s1 += (a[base + 1] as f64) * (b[base + 1] as f64);
+            s2 += (a[base + 2] as f64) * (b[base + 2] as f64);
+            s3 += (a[base + 3] as f64) * (b[base + 3] as f64);
+        }
+        let mut corr = s0 + s1 + s2 + s3;
+        for i in (chunks * 4)..len {
+            corr += (a[i] as f64) * (b[i] as f64);
         }
         // Mild tempo prior favoring musical 75..155 BPM to avoid sub-harmonic / double-time drift
         let candidate_bpm = 60.0 * env_rate / lag as f32;
@@ -145,6 +146,25 @@ pub fn estimate_bpm(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
     Some((bpm * 10.0).round() / 10.0)
 }
 
+/// Estimates track BPM in `[40.0, 240.0]` using energy onset detection + autocorrelation.
+pub fn estimate_bpm(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
+    if sample_rate_hz == 0 || mono_samples.len() < sample_rate_hz as usize * 3 {
+        return None;
+    }
+
+    // 10 ms frame step (100 Hz onset envelope resolution)
+    let hop = (sample_rate_hz as usize / 100).max(1);
+    let env_rate = sample_rate_hz as f32 / hop as f32;
+    let max_samples = mono_samples.len().min(sample_rate_hz as usize * 90);
+    let mut frame_energies = Vec::with_capacity(max_samples / hop);
+
+    for chunk in mono_samples[..max_samples].chunks_exact(hop) {
+        let e: f32 = chunk.iter().map(|&s| s * s).sum::<f32>() / chunk.len() as f32;
+        frame_energies.push(e.sqrt());
+    }
+    estimate_bpm_from_energies(&frame_energies, env_rate)
+}
+
 /// Estimates ReplayGain 2.0 track gain in dB referenced to `-18.0 dBFS` RMS.
 pub fn estimate_track_replaygain_db(mono_samples: &[f32]) -> Option<f32> {
     if mono_samples.is_empty() {
@@ -160,9 +180,75 @@ pub fn estimate_track_replaygain_db(mono_samples: &[f32]) -> Option<f32> {
     Some(((gain * 100.0).round() / 100.0) as f32)
 }
 
+#[inline]
+fn process_pcm_chunk(
+    interleaved: &[f32],
+    start_frame: usize,
+    chunk_frames: usize,
+    ch_count: usize,
+    peak_linear: &mut f32,
+) -> f64 {
+    let mut sum_sq = 0.0f64;
+    match ch_count {
+        1 => {
+            let mut pk = *peak_linear;
+            for &s in &interleaved[start_frame..start_frame + chunk_frames] {
+                let a = s.abs();
+                if a > pk {
+                    pk = a;
+                }
+                let sd = s as f64;
+                sum_sq += sd * sd;
+            }
+            *peak_linear = pk;
+        }
+        2 => {
+            let mut pk = *peak_linear;
+            let start = start_frame * 2;
+            let end = start + chunk_frames * 2;
+            for pair in interleaved[start..end].chunks_exact(2) {
+                let s0 = pair[0];
+                let s1 = pair[1];
+                let a0 = s0.abs();
+                let a1 = s1.abs();
+                if a0 > pk {
+                    pk = a0;
+                }
+                if a1 > pk {
+                    pk = a1;
+                }
+                let mono = ((s0 + s1) * 0.5) as f64;
+                sum_sq += mono * mono;
+            }
+            *peak_linear = pk;
+        }
+        _ => {
+            let mut pk = *peak_linear;
+            let inv_ch = 1.0 / (ch_count as f32);
+            let start = start_frame * ch_count;
+            let end = start + chunk_frames * ch_count;
+            for frame in interleaved[start..end].chunks_exact(ch_count) {
+                let mut acc = 0.0f32;
+                for &s in frame {
+                    let a = s.abs();
+                    if a > pk {
+                        pk = a;
+                    }
+                    acc += s;
+                }
+                let mono = (acc * inv_ch) as f64;
+                sum_sq += mono * mono;
+            }
+            *peak_linear = pk;
+        }
+    }
+    sum_sq
+}
+
 /// Streams and decodes any Symphonia-supported audio file in one pass to extract duration,
 /// 150-point RMS waveform, transient BPM estimate, and ReplayGain estimate.
 pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnalysisError> {
+    let file_meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -201,12 +287,16 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     let mut peak_linear = 0.0f32;
     let mut total_frames: u64 = 0;
 
-    // Accumulate up to 90s of mono audio for BPM detection; keep streaming RMS buckets bounded
-    let bpm_cap = sample_rate_hz as usize * 90;
-    let mut bpm_mono = Vec::with_capacity(bpm_cap.min(sample_rate_hz as usize * 30));
+    // Stream 10 ms hop RMS directly into a tiny Vec<f32> (<= 9,000 floats = 36 KB) for BPM detection,
+    // eliminating the 16-69 MB/thread raw mono PCM allocation.
+    let hop = (sample_rate_hz as usize / 100).max(1);
+    let env_rate = sample_rate_hz as f32 / hop as f32;
+    let max_bpm_hops = (sample_rate_hz as usize * 90) / hop;
+    let mut frame_energies = Vec::with_capacity(max_bpm_hops.min(9000));
+    let mut cur_hop_sum_sq = 0.0f64;
+    let mut cur_hop_count = 0usize;
 
-    // Also keep per-block RMS history (~20ms blocks) that re-bins cleanly to 150 points
-    // without holding full multi-hour PCM buffers in memory.
+    // Keep per-block RMS history (~20ms blocks) that re-bins cleanly to 150 points.
     let block_frames = (sample_rate_hz as usize / 50).max(256);
     let mut block_rms_sq: Vec<f64> = Vec::with_capacity(
         total_frames_hint
@@ -256,32 +346,46 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
         buf.copy_interleaved_ref(decoded);
         let interleaved = buf.samples();
 
-        for frame_slice in interleaved.chunks_exact(ch_count) {
-            let mut mono = 0.0f32;
-            for &s in frame_slice {
-                let a = s.abs();
-                if a > peak_linear {
-                    peak_linear = a;
-                }
-                mono += s;
-            }
-            mono /= ch_count as f32;
+        let mut frame_pos = 0usize;
+        while frame_pos < frames {
+            let block_rem = block_frames - cur_block_count;
+            let hop_rem = if frame_energies.len() < max_bpm_hops {
+                hop - cur_hop_count
+            } else {
+                usize::MAX
+            };
+            let chunk_frames = (frames - frame_pos).min(block_rem).min(hop_rem);
+            let chunk_sq = process_pcm_chunk(
+                interleaved,
+                frame_pos,
+                chunk_frames,
+                ch_count,
+                &mut peak_linear,
+            );
 
-            let sq = (mono as f64) * (mono as f64);
-            global_sum_sq += sq;
-            cur_block_sum_sq += sq;
-            cur_block_count += 1;
-            if cur_block_count >= block_frames {
-                block_rms_sq.push(cur_block_sum_sq / cur_block_count as f64);
+            global_sum_sq += chunk_sq;
+            cur_block_sum_sq += chunk_sq;
+            cur_block_count += chunk_frames;
+            if cur_block_count == block_frames {
+                block_rms_sq.push(cur_block_sum_sq / (block_frames as f64));
                 cur_block_sum_sq = 0.0;
                 cur_block_count = 0;
             }
 
-            if bpm_mono.len() < bpm_cap {
-                bpm_mono.push(mono);
+            if frame_energies.len() < max_bpm_hops {
+                cur_hop_sum_sq += chunk_sq;
+                cur_hop_count += chunk_frames;
+                if cur_hop_count == hop {
+                    let e = (cur_hop_sum_sq as f32) / (hop as f32);
+                    frame_energies.push(e.sqrt());
+                    cur_hop_sum_sq = 0.0;
+                    cur_hop_count = 0;
+                }
             }
-            total_frames += 1;
+
+            frame_pos += chunk_frames;
         }
+        total_frames += frames as u64;
     }
 
     if cur_block_count > 0 {
@@ -308,12 +412,15 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
         0
     };
 
-    let file_len_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let bitrate_kbps = (file_len_bytes * 8)
+    let bitrate_kbps = (file_meta_len * 8)
         .checked_div(duration_ms)
         .map(|v| v as u32);
 
-    let estimated_bpm = estimate_bpm(&bpm_mono, sample_rate_hz);
+    let estimated_bpm = if total_frames >= sample_rate_hz as u64 * 3 {
+        estimate_bpm_from_energies(&frame_energies, env_rate)
+    } else {
+        None
+    };
     let tempo_bucket = estimated_bpm.and_then(bpm_to_tempo_bucket);
 
     let replaygain_track_db = if total_frames > 0 {

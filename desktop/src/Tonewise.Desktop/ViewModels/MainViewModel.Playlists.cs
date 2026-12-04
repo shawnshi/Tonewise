@@ -57,14 +57,105 @@ public sealed partial class MainViewModel
             ? new PlaylistEntry(null, track.Title, track.ArtistsDisplay, track.Album, track.DurationMs, false, null)
             : new PlaylistEntry(track.RelPath, track.Title, track.ArtistsDisplay, track.Album, track.DurationMs, true, track.TrackUid);
 
+    private readonly Dictionary<string, (DateTime WriteUtc, long Length, long DataVersion, PlaylistSummary Summary)> _playlistSummaryCache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (DateTime WriteUtc, long Length, long DataVersion, PlaylistDocument Doc)> _playlistDocumentCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private PlaylistDocument LoadPlaylistDocumentCached(
+        string filePath,
+        PlaylistTrackMatcher.LibraryIndex index,
+        string? musicRoot,
+        long dataVersion)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return PlaylistStore.LoadPlaylist(filePath, index, musicRoot);
+        }
+
+        try
+        {
+            var fi = new FileInfo(filePath);
+            if (fi.Exists)
+            {
+                DateTime writeUtc = fi.LastWriteTimeUtc;
+                long len = fi.Length;
+                if (_playlistDocumentCache.TryGetValue(filePath, out var cached)
+                    && cached.WriteUtc == writeUtc
+                    && cached.Length == len
+                    && cached.DataVersion == dataVersion)
+                {
+                    return cached.Doc;
+                }
+                var loaded = PlaylistStore.LoadPlaylist(filePath, index, musicRoot);
+                _playlistDocumentCache[filePath] = (writeUtc, len, dataVersion, loaded);
+                int matched = loaded.Entries.Count(e => e.IsLocalMatched);
+                _playlistSummaryCache[filePath] = (writeUtc, len, dataVersion, new PlaylistSummary(filePath, loaded.Name, filePath, loaded.Entries.Count, matched));
+                return loaded;
+            }
+        }
+        catch
+        {
+            // Fall back to direct load below
+        }
+
+        return PlaylistStore.LoadPlaylist(filePath, index, musicRoot);
+    }
+
+    private IReadOnlyList<PlaylistSummary> ListPlaylistsCached(
+        string? musicRoot,
+        PlaylistTrackMatcher.LibraryIndex index,
+        long dataVersion)
+    {
+        string dir = PlaylistStore.GetPlaylistsDirectory(musicRoot);
+        if (!Directory.Exists(dir)) return [];
+
+        var files = Directory.EnumerateFiles(dir, "*.m3u8")
+            .Concat(Directory.EnumerateFiles(dir, "*.m3u"))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var summaries = new List<PlaylistSummary>(files.Count);
+        foreach (string file in files)
+        {
+            try
+            {
+                var fi = new FileInfo(file);
+                if (!fi.Exists) continue;
+                DateTime writeUtc = fi.LastWriteTimeUtc;
+                long len = fi.Length;
+                if (_playlistSummaryCache.TryGetValue(file, out var cached)
+                    && cached.WriteUtc == writeUtc
+                    && cached.Length == len
+                    && cached.DataVersion == dataVersion)
+                {
+                    summaries.Add(cached.Summary);
+                    continue;
+                }
+
+                var doc = PlaylistStore.LoadPlaylist(file, index, musicRoot);
+                int matched = doc.Entries.Count(e => e.IsLocalMatched);
+                var summary = new PlaylistSummary(file, doc.Name, file, doc.Entries.Count, matched);
+                _playlistSummaryCache[file] = (writeUtc, len, dataVersion, summary);
+                _playlistDocumentCache[file] = (writeUtc, len, dataVersion, doc);
+                summaries.Add(summary);
+            }
+            catch
+            {
+                // Skip unreadable/corrupt playlist file
+            }
+        }
+        return summaries.OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     public PlaylistDocument LoadPlaylistDocument(PlaylistSummary summary) =>
-        PlaylistStore.LoadPlaylist(summary.FilePath, GetLibraryRefs(), _store.MusicRoot);
+        LoadPlaylistDocumentCached(summary.FilePath, BuildPlaylistLibraryIndex(), _store.MusicRoot, _libraryDataVersion);
 
     public void RefreshPlaylists()
     {
         string? prevPath = SelectedPlaylist?.FilePath;
         Playlists.Clear();
-        foreach (var p in PlaylistStore.ListPlaylists(_store.MusicRoot, GetLibraryRefs()))
+        foreach (var p in ListPlaylistsCached(_store.MusicRoot, BuildPlaylistLibraryIndex(), _libraryDataVersion))
         {
             Playlists.Add(p);
         }
@@ -96,8 +187,8 @@ public sealed partial class MainViewModel
 
     private void LoadPlaylistTracksIntoView(PlaylistSummary playlist)
     {
-        var doc = PlaylistStore.LoadPlaylist(playlist.FilePath, GetLibraryRefs(), _store.MusicRoot);
-        var byUid = _allTracks.ToDictionary(t => t.TrackUid, StringComparer.Ordinal);
+        var doc = LoadPlaylistDocumentCached(playlist.FilePath, BuildPlaylistLibraryIndex(), _store.MusicRoot, _libraryDataVersion);
+        var byUid = GetTrackByUidMap();
 
         var loaded = new List<TrackItem>(doc.Entries.Count);
         for (int i = 0; i < doc.Entries.Count; i++)
@@ -285,8 +376,24 @@ public sealed partial class MainViewModel
     {
         string? prevPath = SelectedPlaylist?.FilePath;
         string? musicRoot = _store.MusicRoot;
+        long ver = _libraryDataVersion;
         var index = await GetOrBuildPlaylistLibraryIndexAsync(ct);
         var list = await Task.Run(() => PlaylistStore.ListPlaylists(musicRoot, index), ct);
+        if (ver == _libraryDataVersion)
+        {
+            foreach (var p in list)
+            {
+                try
+                {
+                    var fi = new FileInfo(p.FilePath);
+                    if (fi.Exists)
+                    {
+                        _playlistSummaryCache[p.FilePath] = (fi.LastWriteTimeUtc, fi.Length, ver, p);
+                    }
+                }
+                catch { }
+            }
+        }
 
         Playlists.Clear();
         foreach (var p in list)
@@ -310,7 +417,7 @@ public sealed partial class MainViewModel
             return 0;
 
         var index = cachedIndex ?? BuildPlaylistLibraryIndex();
-        var doc = PlaylistStore.LoadPlaylist(target.FilePath, index, _store.MusicRoot);
+        var doc = LoadPlaylistDocumentCached(target.FilePath, index, _store.MusicRoot, _libraryDataVersion);
         var candidates = tracks.Select(ToPlaylistEntry).ToList();
         return PlaylistStore.CountExistingMatches(doc.Entries, candidates);
     }

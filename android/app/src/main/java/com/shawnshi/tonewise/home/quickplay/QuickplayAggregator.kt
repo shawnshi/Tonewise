@@ -315,39 +315,64 @@ object QuickplayAggregator {
         nowMs: Long,
         limit: Int = 12,
     ): QuickplaySections {
-        if (candidates.isEmpty()) {
+        if (candidates.isEmpty() || limit <= 0) {
             return QuickplaySections(emptyList(), emptyList(), emptyList())
         }
 
+        val cutoff = nowMs - REDISCOVERY_AGE_MS
+        val historyByAlbum = HashMap<String, QuickplayTrackCandidate>()
+        val newByAlbum = HashMap<String, QuickplayTrackCandidate>()
+        val rediscByAlbum = HashMap<String, QuickplayTrackCandidate>()
+
+        for (c in candidates) {
+            val album = c.albumUid
+            if (c.lastPlayedMs > 0L) {
+                val prev = historyByAlbum[album]
+                if (prev == null || c.lastPlayedMs > prev.lastPlayedMs) {
+                    historyByAlbum[album] = c
+                }
+            }
+
+            val prevNew = newByAlbum[album]
+            if (prevNew == null ||
+                c.addedMs > prevNew.addedMs ||
+                (c.addedMs == prevNew.addedMs && c.albumTitle < prevNew.albumTitle)
+            ) {
+                newByAlbum[album] = c
+            }
+
+            if (c.playCount > 0 && c.lastPlayedMs in 1L until cutoff) {
+                val prevRedisc = rediscByAlbum[album]
+                if (prevRedisc == null ||
+                    c.lastPlayedMs < prevRedisc.lastPlayedMs ||
+                    (c.lastPlayedMs == prevRedisc.lastPlayedMs && c.playCount > prevRedisc.playCount)
+                ) {
+                    rediscByAlbum[album] = c
+                }
+            }
+        }
+
         val history =
-            dedupByAlbum(
-                candidates
-                    .filter { it.lastPlayedMs > 0L }
-                    .sortedByDescending { it.lastPlayedMs },
+            selectTopK(
+                items = historyByAlbum.values,
                 limit = limit,
+                comparator = compareBy<QuickplayTrackCandidate> { it.lastPlayedMs },
                 timestampSelector = { it.lastPlayedMs },
             )
 
         val newlyAdded =
-            dedupByAlbum(
-                candidates.sortedWith(
-                    compareByDescending<QuickplayTrackCandidate> { it.addedMs }
-                        .thenBy { it.albumTitle }
-                ),
+            selectTopK(
+                items = newByAlbum.values,
                 limit = limit,
+                comparator = compareBy<QuickplayTrackCandidate> { it.addedMs }.thenByDescending { it.albumTitle },
                 timestampSelector = { it.addedMs },
             )
 
-        val cutoff = nowMs - REDISCOVERY_AGE_MS
         val rediscovery =
-            dedupByAlbum(
-                candidates
-                    .filter { it.playCount > 0 && it.lastPlayedMs in 1L until cutoff }
-                    .sortedWith(
-                        compareBy<QuickplayTrackCandidate> { it.lastPlayedMs }
-                            .thenByDescending { it.playCount }
-                    ),
+            selectTopK(
+                items = rediscByAlbum.values,
                 limit = limit,
+                comparator = compareByDescending<QuickplayTrackCandidate> { it.lastPlayedMs }.thenBy { it.playCount },
                 timestampSelector = { it.lastPlayedMs },
             )
 
@@ -358,28 +383,38 @@ object QuickplayAggregator {
         )
     }
 
-    private inline fun dedupByAlbum(
-        ordered: List<QuickplayTrackCandidate>,
+    private inline fun selectTopK(
+        items: Collection<QuickplayTrackCandidate>,
         limit: Int,
+        comparator: Comparator<QuickplayTrackCandidate>,
         timestampSelector: (QuickplayTrackCandidate) -> Long,
     ): List<QuickplayAlbumSummary> {
-        val seenAlbums = LinkedHashSet<String>()
-        val result = ArrayList<QuickplayAlbumSummary>(limit)
-        for (item in ordered) {
-            if (!seenAlbums.add(item.albumUid)) continue
-            result.add(
-                QuickplayAlbumSummary(
-                    albumUid = item.albumUid,
-                    representativeSongUid = item.songUid,
-                    albumTitle = item.albumTitle,
-                    artist = item.artist,
-                    timestampMs = timestampSelector(item),
-                    playCount = item.playCount,
-                    coverId = item.coverId,
-                )
-            )
-            if (result.size >= limit) break
+        if (items.isEmpty()) return emptyList()
+        // Min-heap of size <= limit ordered by `comparator` (smallest/worst element at head).
+        val heap = java.util.PriorityQueue(limit + 1, comparator)
+        for (item in items) {
+            if (heap.size < limit) {
+                heap.offer(item)
+            } else if (comparator.compare(item, heap.peek()) > 0) {
+                heap.poll()
+                heap.offer(item)
+            }
         }
-        return result
+        val ordered = ArrayList<QuickplayTrackCandidate>(heap.size)
+        while (heap.isNotEmpty()) {
+            ordered.add(heap.poll())
+        }
+        ordered.reverse()
+        return ordered.map { item ->
+            QuickplayAlbumSummary(
+                albumUid = item.albumUid,
+                representativeSongUid = item.songUid,
+                albumTitle = item.albumTitle,
+                artist = item.artist,
+                timestampMs = timestampSelector(item),
+                playCount = item.playCount,
+                coverId = item.coverId,
+            )
+        }
     }
 }

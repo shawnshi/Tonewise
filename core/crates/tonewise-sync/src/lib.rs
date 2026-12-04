@@ -6,10 +6,10 @@ pub mod waveform;
 pub use fingerprint::{AudioFrameFingerprint, compute_audio_frame_fingerprint};
 pub use patch::{
     HeaderPatchOutcome, LwwTrackState, TagMutationEvent, apply_header_delta_patch,
-    apply_lww_mutations,
+    apply_header_delta_patch_with_backup, apply_lww_mutations, apply_lww_mutations_batch,
 };
 pub use session::{SessionSlot, merge_session_slots};
-pub use waveform::{WAVEFORM_POINTS, WaveformArchive, decode_hex_prefix16};
+pub use waveform::{WAVEFORM_POINTS, WaveformArchive, WaveformArchiveIndex, decode_hex_prefix16};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -105,17 +105,19 @@ fn default_true() -> bool {
 }
 
 /// Idempotently merges append-only playback logs using `(track_uid, utc_ts_ms, device_id)`.
-pub fn merge_history_events(events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
-    let mut seen = HashSet::new();
-    let mut deduped = Vec::new();
-    for ev in events {
-        let key = (ev.track_uid.clone(), ev.utc_ts_ms, ev.device_id.clone());
-        if seen.insert(key) {
-            deduped.push(ev);
-        }
-    }
-    deduped.sort_by_key(|e| (e.utc_ts_ms, e.track_uid.clone(), e.device_id.clone()));
-    deduped
+pub fn merge_history_events(mut events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
+    events.sort_by(|a, b| {
+        a.utc_ts_ms
+            .cmp(&b.utc_ts_ms)
+            .then_with(|| a.track_uid.cmp(&b.track_uid))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    events.dedup_by(|a, b| {
+        a.utc_ts_ms == b.utc_ts_ms
+            && a.track_uid == b.track_uid
+            && a.device_id == b.device_id
+    });
+    events
 }
 
 #[cfg(test)]

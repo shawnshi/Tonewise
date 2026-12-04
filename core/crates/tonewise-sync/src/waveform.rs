@@ -8,22 +8,149 @@ const INDEX_ENTRY_SIZE: usize = 20;
 
 pub struct WaveformArchive;
 
+/// Cached in-memory index table for a `TWWF` waveform archive (~20 bytes per track).
+/// Reduces lookup from ~16 unbuffered `seek`+`read` syscalls to 1 `seek`+150B `read`.
+#[derive(Debug, Clone)]
+pub struct WaveformArchiveIndex {
+    count: usize,
+    payload_base: u64,
+    entries: Vec<([u8; 16], u32)>,
+}
+
+impl WaveformArchiveIndex {
+    pub fn from_reader<R: Read + Seek>(reader: &mut R) -> io::Result<Option<Self>> {
+        reader.seek(SeekFrom::Start(0))?;
+        let mut hdr = [0u8; HEADER_SIZE];
+        if reader.read_exact(&mut hdr).is_err() || hdr[0..4] != WAVEFORM_MAGIC {
+            return Ok(None);
+        }
+        let version = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let points = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+        let count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        if version != WAVEFORM_VERSION || points != WAVEFORM_POINTS || count == 0 {
+            return Ok(None);
+        }
+        let Some(index_bytes) = count.checked_mul(INDEX_ENTRY_SIZE) else {
+            return Ok(None);
+        };
+        let Some(payload_base) = HEADER_SIZE.checked_add(index_bytes) else {
+            return Ok(None);
+        };
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let Some(payload_bytes) = count.checked_mul(WAVEFORM_POINTS) else {
+            return Ok(None);
+        };
+        let Some(total_len) = payload_base.checked_add(payload_bytes) else {
+            return Ok(None);
+        };
+        if (total_len as u64) > file_len {
+            return Ok(None);
+        }
+
+        reader.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+        let mut raw_index = vec![0u8; index_bytes];
+        reader.read_exact(&mut raw_index)?;
+
+        let mut entries = Vec::with_capacity(count);
+        for chunk in raw_index.chunks_exact(INDEX_ENTRY_SIZE) {
+            let mut prefix = [0u8; 16];
+            prefix.copy_from_slice(&chunk[0..16]);
+            let idx = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            entries.push((prefix, idx));
+        }
+
+        Ok(Some(Self {
+            count,
+            payload_base: payload_base as u64,
+            entries,
+        }))
+    }
+
+    #[inline]
+    pub fn find_offset(&self, prefix16: &[u8; 16]) -> Option<u64> {
+        let pos = self
+            .entries
+            .binary_search_by(|(p, _)| p.cmp(prefix16))
+            .ok()?;
+        let idx = self.entries[pos].1 as usize;
+        if idx >= self.count {
+            return None;
+        }
+        Some(self.payload_base + (idx as u64) * (WAVEFORM_POINTS as u64))
+    }
+
+    pub fn lookup_reader<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        prefix16: &[u8; 16],
+    ) -> io::Result<Option<[u8; WAVEFORM_POINTS]>> {
+        let Some(offset) = self.find_offset(prefix16) else {
+            return Ok(None);
+        };
+        WaveformArchive::lookup_at_offset(reader, offset)
+    }
+
+    /// Reads all `(prefix16, [u8; 150])` entries from an existing archive in a single sequential read
+    /// so incremental scans can carry forward cached waveforms without re-decoding unchanged audio.
+    pub fn read_all_entries<R: Read + Seek>(
+        reader: &mut R,
+    ) -> io::Result<Vec<([u8; 16], [u8; WAVEFORM_POINTS])>> {
+        let Some(index) = Self::from_reader(reader)? else {
+            return Ok(Vec::new());
+        };
+        let payload_len = index.count * WAVEFORM_POINTS;
+        reader.seek(SeekFrom::Start(index.payload_base))?;
+        let mut payload = vec![0u8; payload_len];
+        reader.read_exact(&mut payload)?;
+
+        let mut out = Vec::with_capacity(index.count);
+        for (prefix, idx) in index.entries {
+            let idx_usize = idx as usize;
+            if idx_usize < index.count {
+                let start = idx_usize * WAVEFORM_POINTS;
+                let mut pts = [0u8; WAVEFORM_POINTS];
+                pts.copy_from_slice(&payload[start..start + WAVEFORM_POINTS]);
+                out.push((prefix, pts));
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl WaveformArchive {
     /// Encodes `(audio_frame_blake3_32, [u8; 150])` pairs into compact `TWWF` binary format
     /// sorted by 16-byte Blake3 prefix for O(log N) binary-search lookup.
     pub fn encode(entries: &[([u8; 32], [u8; WAVEFORM_POINTS])]) -> Vec<u8> {
-        let mut items: Vec<([u8; 16], [u8; WAVEFORM_POINTS])> = entries
+        let mut keys: Vec<([u8; 16], usize)> = entries
             .iter()
-            .map(|(hash, points)| {
+            .enumerate()
+            .map(|(src_idx, (hash, _))| {
                 let mut prefix = [0u8; 16];
                 prefix.copy_from_slice(&hash[..16]);
-                (prefix, *points)
+                (prefix, src_idx)
             })
             .collect();
-        items.sort_by_key(|a| a.0);
-        items.dedup_by(|a, b| a.0 == b.0);
+        Self::encode_indexed_pairs(&mut keys, |src_idx| &entries[src_idx].1)
+    }
 
-        let count = items.len();
+    /// Encodes precomputed `(prefix16, [u8; 150])` pairs directly without 32-byte expansion.
+    pub fn encode_prefixes(entries: &[([u8; 16], [u8; WAVEFORM_POINTS])]) -> Vec<u8> {
+        let mut keys: Vec<([u8; 16], usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(src_idx, (prefix, _))| (*prefix, src_idx))
+            .collect();
+        Self::encode_indexed_pairs(&mut keys, |src_idx| &entries[src_idx].1)
+    }
+
+    fn encode_indexed_pairs<'a>(
+        keys: &mut Vec<([u8; 16], usize)>,
+        get_points: impl Fn(usize) -> &'a [u8; WAVEFORM_POINTS],
+    ) -> Vec<u8> {
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        keys.dedup_by(|a, b| a.0 == b.0);
+
+        let count = keys.len();
         let mut out =
             Vec::with_capacity(HEADER_SIZE + count * (INDEX_ENTRY_SIZE + WAVEFORM_POINTS));
 
@@ -32,14 +159,28 @@ impl WaveformArchive {
         out.extend_from_slice(&(WAVEFORM_POINTS as u16).to_le_bytes());
         out.extend_from_slice(&(count as u32).to_le_bytes());
 
-        for (idx, (prefix, _)) in items.iter().enumerate() {
+        for (idx, (prefix, _)) in keys.iter().enumerate() {
             out.extend_from_slice(prefix);
             out.extend_from_slice(&(idx as u32).to_le_bytes());
         }
-        for (_, points) in &items {
-            out.extend_from_slice(points);
+        for (_, src_idx) in keys.iter() {
+            out.extend_from_slice(get_points(*src_idx));
         }
         out
+    }
+
+    /// O(1) direct waveform read when byte offset from `manifest.db` is known.
+    pub fn lookup_at_offset<R: Read + Seek>(
+        reader: &mut R,
+        offset: u64,
+    ) -> io::Result<Option<[u8; WAVEFORM_POINTS]>> {
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut out = [0u8; WAVEFORM_POINTS];
+        match reader.read_exact(&mut out) {
+            Ok(()) => Ok(Some(out)),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn lookup_bytes(archive: &[u8], prefix16: &[u8; 16]) -> Option<[u8; WAVEFORM_POINTS]> {

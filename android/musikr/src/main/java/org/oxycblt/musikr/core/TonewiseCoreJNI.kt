@@ -65,6 +65,8 @@ internal object TonewiseCoreJNI {
 
     external fun nativeEvaluateSceneJson(sceneJson: String, tracksJson: String): String
 
+    external fun nativeEvaluateScenesBatchJson(scenesJson: String, tracksJson: String): String
+
     external fun nativeMergeM3u8Json(requestJson: String): String
 
     external fun nativeAudioFingerprintFd(fd: Int): String
@@ -75,7 +77,13 @@ internal object TonewiseCoreJNI {
 
     external fun nativeLookupWaveformPath(archivePath: String, blake3Hex: String): String
 
+    external fun nativeLookupWaveformBytes(archivePath: String, blake3Hex: String): ByteArray?
+
+    external fun nativeLookupWaveformFdBytes(fd: Int, blake3Hex: String): ByteArray?
+
     external fun nativeApplyLwwMutationsJson(requestJson: String): String
+
+    external fun nativeApplyLwwMutationsBatchJson(requestJson: String): String
 
     external fun nativeMergeSessionsJson(requestJson: String): String
 

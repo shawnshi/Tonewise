@@ -87,9 +87,6 @@ private constructor(
                 }
             }
 
-            // Collect all files and track unique directories
-            val allFiles = mutableListOf<File>()
-
             context.contentResolverSafe.useQuery(
                 AOSPMediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                 projection,
@@ -133,7 +130,6 @@ private constructor(
                             parent = null,
                         )
 
-                    allFiles.add(deviceFile)
                     channel.send(deviceFile)
                 }
             }

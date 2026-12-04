@@ -19,6 +19,9 @@ namespace Tonewise.Desktop.ViewModels;
 public sealed partial class MainViewModel
 {
     private readonly ClassicalSessionShuffleLock _sessionShuffleLock = new();
+    private readonly SemaphoreSlim _playbackWorkerLock = new(1, 1);
+    private readonly SemaphoreSlim _waveformLoadLock = new(1, 1);
+    private long _playbackRequestGen;
 
     public bool IsSessionShuffleLockActive => _sessionShuffleLock.IsLocked;
 
@@ -416,86 +419,9 @@ public sealed partial class MainViewModel
 
         ResolveAndUpdateCurrentAutoEq(track, keepWorkLockFromPrevious: true, previousWorkKeyOverride: BuildTrackWorkKey(previousTrack));
         PushEnginePreferences();
-        if (LongPathHelper.FileExists(track.FullPath))
+        if (!LongPathHelper.FileExists(track.FullPath))
         {
-            try
-            {
-                _engine.PlayFile(track.FullPath, initialSeekFraction: initialSeekFraction, startPaused: startPaused);
-                if (startPaused)
-                {
-                    IsPlaying = false;
-                    _pausedSinceUtc = DateTime.UtcNow;
-                }
-                else
-                {
-                    IsPlaying = true;
-                    _pausedSinceUtc = null;
-                }
-
-                ResetScrobbleSession(track);
-                if (previousTrack is not null
-                    && !string.Equals(previousTrack.TrackUid, track.TrackUid, StringComparison.Ordinal)
-                    && (_playbackHistory.Count == 0 || !string.Equals(_playbackHistory[^1].TrackUid, previousTrack.TrackUid, StringComparison.Ordinal)))
-                {
-                    _playbackHistory.Add(previousTrack);
-                    if (_playbackHistory.Count > 200) _playbackHistory.RemoveAt(0);
-                }
-
-                RefreshQuickplayCollections();
-
-                if (!startPaused)
-                {
-                    StatusMessage = $"正在播放：{track.Title}";
-                    SendNowPlayingInBackground(track);
-                }
-                PreloadNextGaplessTrack();
-                PersistPlaybackSessionSnapshot(force: true);
-            }
-            catch (Exception ex)
-            {
-                IsPlaying = false;
-                StatusMessage = $"播放失败 ({track.Title}): {ex.Message}";
-                return false;
-            }
-
-            if (CurrentWaveform is null)
-            {
-                string uid = track.TrackUid;
-                string fullPath = track.FullPath;
-                _ = Task.Run(() =>
-                {
-                    try
-                    {
-                        var analysis = TonewiseCoreClient.AnalyzeAudioFile(fullPath);
-                        if (analysis.Waveform150.Count == 0) return;
-                        float[] wf = new float[analysis.Waveform150.Count];
-                        for (int i = 0; i < wf.Length; i++)
-                        {
-                            wf[i] = analysis.Waveform150[i] / 255f;
-                        }
-                        void ApplyWaveform()
-                        {
-                            if (CurrentTrack?.TrackUid == uid)
-                            {
-                                CurrentWaveform = wf;
-                                WaveformUpdated?.Invoke();
-                            }
-                        }
-                        if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
-                            _uiContext.Post(_ => ApplyWaveform(), null);
-                        else
-                            ApplyWaveform();
-                    }
-                    catch
-                    {
-                        // Non-fatal on-demand waveform fallback
-                    }
-                });
-            }
-            return true;
-        }
-        else
-        {
+            Interlocked.Increment(ref _playbackRequestGen);
             _engine.Stop();
             IsPlaying = false;
             StatusMessage = string.IsNullOrWhiteSpace(track.FullPath)
@@ -503,6 +429,155 @@ public sealed partial class MainViewModel
                 : $"文件不存在：{track.FullPath}";
             return false;
         }
+
+        if (_uiContext is null)
+        {
+            try
+            {
+                _engine.PlayFile(track.FullPath, initialSeekFraction: initialSeekFraction, startPaused: startPaused);
+                CompleteTrackOpenUi(track, previousTrack, startPaused);
+            }
+            catch (Exception ex)
+            {
+                IsPlaying = false;
+                StatusMessage = $"播放失败 ({track.Title}): {ex.Message}";
+                return false;
+            }
+            ScheduleOnDemandWaveformLoad(track);
+            return true;
+        }
+
+        long reqGen = Interlocked.Increment(ref _playbackRequestGen);
+        string fullPath = track.FullPath;
+        CompleteTrackOpenUi(track, previousTrack, startPaused, pendingOpen: true);
+        ScheduleOnDemandWaveformLoad(track);
+
+        _ = Task.Run(async () =>
+        {
+            if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+            await _playbackWorkerLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+                _engine.PlayFile(fullPath, initialSeekFraction: initialSeekFraction, startPaused: startPaused);
+                _uiContext.Post(_ =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    if (!startPaused)
+                    {
+                        StatusMessage = $"正在播放：{track.Title}";
+                    }
+                    PreloadNextGaplessTrack();
+                    PersistPlaybackSessionSnapshot(force: true);
+                }, null);
+            }
+            catch (Exception ex)
+            {
+                _uiContext.Post(_ =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    IsPlaying = false;
+                    StatusMessage = $"播放失败 ({track.Title}): {ex.Message}";
+                }, null);
+            }
+            finally
+            {
+                _playbackWorkerLock.Release();
+            }
+        });
+        return true;
+    }
+
+    private void CompleteTrackOpenUi(TrackItem track, TrackItem? previousTrack, bool startPaused, bool pendingOpen = false)
+    {
+        if (startPaused)
+        {
+            IsPlaying = false;
+            _pausedSinceUtc = DateTime.UtcNow;
+        }
+        else
+        {
+            IsPlaying = true;
+            _pausedSinceUtc = null;
+        }
+
+        ResetScrobbleSession(track);
+        if (previousTrack is not null
+            && !string.Equals(previousTrack.TrackUid, track.TrackUid, StringComparison.Ordinal)
+            && (_playbackHistory.Count == 0 || !string.Equals(_playbackHistory[^1].TrackUid, previousTrack.TrackUid, StringComparison.Ordinal)))
+        {
+            _playbackHistory.Add(previousTrack);
+            if (_playbackHistory.Count > 200) _playbackHistory.RemoveAt(0);
+        }
+
+        RefreshQuickplayCollections();
+
+        if (!startPaused)
+        {
+            StatusMessage = pendingOpen ? $"正在打开：{track.Title}..." : $"正在播放：{track.Title}";
+            SendNowPlayingInBackground(track);
+        }
+        if (!pendingOpen)
+        {
+            PreloadNextGaplessTrack();
+            PersistPlaybackSessionSnapshot(force: true);
+        }
+    }
+
+    private void ScheduleOnDemandWaveformLoad(TrackItem track)
+    {
+        if (CurrentWaveform is not null) return;
+        string uid = track.TrackUid;
+        string fullPath = track.FullPath;
+        var nextCts = new CancellationTokenSource();
+        var oldCts = Interlocked.Exchange(ref _waveformLoadCts, nextCts);
+        if (oldCts is not null)
+        {
+            try { oldCts.Cancel(); } catch { }
+            oldCts.Dispose();
+        }
+        CancellationToken ct = nextCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+            await _waveformLoadLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+                var analysis = TonewiseCoreClient.AnalyzeAudioFile(fullPath);
+                if (ct.IsCancellationRequested || analysis.Waveform150.Count == 0) return;
+                _store.SaveCachedWaveform(uid, analysis.Waveform150);
+                float[] wf = new float[analysis.Waveform150.Count];
+                for (int i = 0; i < wf.Length; i++)
+                {
+                    wf[i] = analysis.Waveform150[i] / 255f;
+                }
+                void ApplyWaveform()
+                {
+                    if (CurrentTrack?.TrackUid == uid)
+                    {
+                        CurrentWaveform = wf;
+                        WaveformUpdated?.Invoke();
+                    }
+                }
+                if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+                    _uiContext.Post(_ => ApplyWaveform(), null);
+                else
+                    ApplyWaveform();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+                // Non-fatal on-demand waveform fallback
+            }
+            finally
+            {
+                _waveformLoadLock.Release();
+            }
+        }, ct);
     }
 
     private void ReopenCurrentOutputAtCurrentPosition()
@@ -512,21 +587,65 @@ public sealed partial class MainViewModel
         TimeSpan pos = _engine.Position;
         if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
         if (!LongPathHelper.FileExists(CurrentTrack.FullPath)) return;
-        try
+
+        var targetTrack = CurrentTrack;
+        string fullPath = targetTrack.FullPath;
+        if (_uiContext is null)
         {
-            _engine.PlayFile(
-                CurrentTrack.FullPath,
-                initialPosition: pos > TimeSpan.Zero ? pos : null,
-                startPaused: !wasPlaying);
-            IsPlaying = wasPlaying;
-            _pausedSinceUtc = wasPlaying ? null : DateTime.UtcNow;
-            PreloadNextGaplessTrack();
+            try
+            {
+                _engine.PlayFile(
+                    fullPath,
+                    initialPosition: pos > TimeSpan.Zero ? pos : null,
+                    startPaused: !wasPlaying);
+                IsPlaying = wasPlaying;
+                _pausedSinceUtc = wasPlaying ? null : DateTime.UtcNow;
+                PreloadNextGaplessTrack();
+            }
+            catch (Exception ex)
+            {
+                IsPlaying = false;
+                StatusMessage = $"切换输出设备失败 ({targetTrack.Title}): {ex.Message}";
+            }
+            return;
         }
-        catch (Exception ex)
+
+        long reqGen = Interlocked.Increment(ref _playbackRequestGen);
+        StatusMessage = "正在切换音频输出通道...";
+        _ = Task.Run(async () =>
         {
-            IsPlaying = false;
-            StatusMessage = $"切换输出设备失败 ({CurrentTrack.Title}): {ex.Message}";
-        }
+            if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+            await _playbackWorkerLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+                _engine.PlayFile(
+                    fullPath,
+                    initialPosition: pos > TimeSpan.Zero ? pos : null,
+                    startPaused: !wasPlaying);
+                _uiContext.Post(_ =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    IsPlaying = wasPlaying;
+                    _pausedSinceUtc = wasPlaying ? null : DateTime.UtcNow;
+                    StatusMessage = wasPlaying ? $"正在播放：{targetTrack.Title}" : $"已切换输出通道：{targetTrack.Title}";
+                    PreloadNextGaplessTrack();
+                }, null);
+            }
+            catch (Exception ex)
+            {
+                _uiContext.Post(_ =>
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    IsPlaying = false;
+                    StatusMessage = $"切换输出设备失败 ({targetTrack.Title}): {ex.Message}";
+                }, null);
+            }
+            finally
+            {
+                _playbackWorkerLock.Release();
+            }
+        });
     }
 
     public void SwitchAlternateRecording(TrackItem alternate)
@@ -611,9 +730,14 @@ public sealed partial class MainViewModel
         HasInspectedPublisher = !string.IsNullOrWhiteSpace(InspectedPublisherChip);
 
         AlternateRecordings.Clear();
+        IReadOnlyList<TrackItem> altCandidates =
+            !string.IsNullOrWhiteSpace(track.WorkName)
+            && GetWorkNameIndex().TryGetValue(track.WorkName.Trim(), out var workBucket)
+                ? workBucket
+                : [];
         var alts = ClassicalAbSwitchHelper.FindAlternateRecordings(
             track,
-            _allTracks,
+            altCandidates,
             t => t.TrackUid,
             t => t.WorkName,
             t => t.MovementName,
@@ -940,9 +1064,11 @@ public sealed partial class MainViewModel
 
         string nextPath = next.FullPath;
         double nextRg = ResolveReplayGainForTrack(next);
-        GaplessDspTransition nextTransition = BuildGaplessDspTransition(next, nextRg);
+        GaplessTransitionContext transitionCtx = CaptureGaplessTransitionContext(next, nextRg);
         _ = Task.Run(() =>
         {
+            if (Volatile.Read(ref _gaplessPreloadGen) != gen) return;
+            GaplessDspTransition nextTransition = ComputeGaplessDspTransition(transitionCtx);
             if (Volatile.Read(ref _gaplessPreloadGen) != gen) return;
             _engine.PreloadNextFile(nextPath, nextRg, nextTransition);
             if (Volatile.Read(ref _gaplessPreloadGen) != gen)
@@ -1052,6 +1178,15 @@ public sealed partial class MainViewModel
         }
         _engine.Seek(fraction);
         RefreshProgress();
+    }
+
+    public void PreviewSeekSeconds(double seconds)
+    {
+        double dur = PlaybackDurationSeconds;
+        if (dur <= 0) return;
+        double clamped = Math.Clamp(seconds, 0.0, dur);
+        PlaybackPositionSeconds = clamped;
+        PlaybackProgress = Math.Clamp(clamped / dur, 0.0, 1.0);
     }
 
     public void SeekToSeconds(double seconds)

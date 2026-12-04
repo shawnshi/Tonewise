@@ -319,4 +319,186 @@ public sealed class DatabaseArchitectureAuditTests
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void ManifestSchemaProvider_EnsureSchemaV3_CreatesFts5BitmasksAndMatchesPrefixQueries()
+    {
+        string dir = CreateTempDir("tw_schema_v3_fts5");
+        try
+        {
+            string tonewiseDir = Path.Combine(dir, ".tonewise");
+            Directory.CreateDirectory(tonewiseDir);
+            string manifestPath = Path.Combine(tonewiseDir, "manifest.db");
+
+            using (var conn = TonewiseSqlite.OpenReadWrite(manifestPath))
+            {
+                using (var createV2 = conn.CreateCommand())
+                {
+                    createV2.CommandText = """
+                        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                        INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2');
+                        CREATE TABLE tracks (
+                            track_uid TEXT PRIMARY KEY,
+                            audio_frame_blake3 BLOB NOT NULL UNIQUE,
+                            header_blake3 BLOB NOT NULL,
+                            rel_path TEXT NOT NULL,
+                            file_size INTEGER NOT NULL,
+                            mtime_ms INTEGER NOT NULL,
+                            codec TEXT NOT NULL,
+                            sample_rate_hz INTEGER NOT NULL,
+                            bit_depth INTEGER,
+                            channels INTEGER NOT NULL DEFAULT 2,
+                            duration_ms INTEGER NOT NULL,
+                            waveform_offset INTEGER,
+                            title TEXT NOT NULL,
+                            album TEXT NOT NULL DEFAULT '',
+                            album_artist TEXT NOT NULL DEFAULT '',
+                            artists_json TEXT NOT NULL DEFAULT '[]',
+                            artists_display TEXT NOT NULL DEFAULT '',
+                            composers_json TEXT NOT NULL DEFAULT '[]',
+                            composers_display TEXT NOT NULL DEFAULT '',
+                            conductors_json TEXT NOT NULL DEFAULT '[]',
+                            conductors_display TEXT NOT NULL DEFAULT '',
+                            work_name TEXT,
+                            movement_name TEXT,
+                            movement_number INTEGER,
+                            year INTEGER,
+                            genre TEXT NOT NULL DEFAULT '',
+                            publisher TEXT,
+                            replaygain_track_db REAL,
+                            replaygain_album_db REAL,
+                            rating INTEGER NOT NULL DEFAULT 0,
+                            rating_ts INTEGER NOT NULL DEFAULT 0,
+                            play_count_total INTEGER NOT NULL DEFAULT 0,
+                            play_count_pc INTEGER NOT NULL DEFAULT 0,
+                            play_count_mobile INTEGER NOT NULL DEFAULT 0,
+                            last_played_ts INTEGER NOT NULL DEFAULT 0,
+                            dj_scene_json TEXT NOT NULL DEFAULT '[]',
+                            mood_json TEXT NOT NULL DEFAULT '[]',
+                            dj_vocals TEXT NOT NULL DEFAULT 'unknown',
+                            dj_energy TEXT NOT NULL DEFAULT 'medium',
+                            tempo_bpm REAL,
+                            tempo_bucket TEXT,
+                            lww_ts_ms INTEGER NOT NULL DEFAULT 0
+                        );
+                        """;
+                    createV2.ExecuteNonQuery();
+                }
+
+                ManifestSchemaProvider.EnsureSchemaV2(conn);
+                ManifestSchemaProvider.EnsureSchemaV3(conn);
+
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO tracks (
+                        track_uid, audio_frame_blake3, header_blake3, rel_path,
+                        file_size, mtime_ms, codec, sample_rate_hz, duration_ms,
+                        title, album, artists_json, artists_display, composers_json, composers_display,
+                        conductors_json, conductors_display, work_name, genre, publisher,
+                        dj_scene_json, mood_json, dj_scene_mask, mood_cluster_mask
+                    ) VALUES
+                        ('uid_bach', zeroblob(32), zeroblob(32), 'Bach/Goldberg.flac',
+                         2048, 1000, 'flac', 96000, 210000,
+                         'Aria', 'Goldberg Variations', '["Glenn Gould"]', 'Glenn Gould', '["Johann Sebastian Bach"]', 'Johann Sebastian Bach',
+                         '[]', '', 'Goldberg Variations BWV 988', 'Classical', 'Sony Classical',
+                         '["focus","coding"]', '["contemplative"]', $sceneMask, $moodMask),
+                        ('uid_bill', X'0000000000000000000000000000000000000000000000000000000000000002', zeroblob(32), 'Evans/Waltz.flac',
+                         1024, 1000, 'flac', 44100, 180000,
+                         'Waltz for Debby', 'Sunday at the Village Vanguard', '["Bill Evans Trio"]', 'Bill Evans Trio', '[]', '',
+                         '[]', '', '', 'Jazz', 'Riverside',
+                         '["relax"]', '["warm"]', 0, 0);
+                    """;
+                ins.Parameters.AddWithValue("$sceneMask", FiveDimBitmasks.ComputeSceneMask(["focus", "coding"]));
+                ins.Parameters.AddWithValue("$moodMask", FiveDimBitmasks.ComputeMoodClusterMask(["contemplative"]));
+                ins.ExecuteNonQuery();
+
+                using var chkCols = conn.CreateCommand();
+                chkCols.CommandText = "SELECT dj_scene_mask, mood_cluster_mask FROM tracks WHERE track_uid = 'uid_bach';";
+                using var r = chkCols.ExecuteReader();
+                Assert.True(r.Read());
+                Assert.Equal(FiveDimBitmasks.ComputeSceneMask(["focus", "coding"]), r.GetInt32(0));
+                Assert.Equal(FiveDimBitmasks.ComputeMoodClusterMask(["contemplative"]), r.GetInt32(1));
+            }
+
+            var ftsBach = LibraryStore.SearchTrackUidsFts5(manifestPath, "Goldberg Bac");
+            Assert.NotNull(ftsBach);
+            Assert.Contains("uid_bach", ftsBach!);
+            Assert.DoesNotContain("uid_bill", ftsBach!);
+
+            // Verify UPDATE & DELETE FTS5 triggers stay synchronized.
+            using (var conn = TonewiseSqlite.OpenReadWrite(manifestPath))
+            {
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE tracks SET title = 'Aria da Capo' WHERE track_uid = 'uid_bach';";
+                upd.ExecuteNonQuery();
+            }
+
+            var ftsCapo = LibraryStore.SearchTrackUidsFts5(manifestPath, "Capo");
+            Assert.NotNull(ftsCapo);
+            Assert.Contains("uid_bach", ftsCapo!);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DesktopStateStore_CachesAlbumAssetsAndWaveformsWithoutMutatingManifestHash()
+    {
+        string dir = CreateTempDir("tw_state_caches");
+        try
+        {
+            string tonewiseDir = Path.Combine(dir, ".tonewise");
+            Directory.CreateDirectory(tonewiseDir);
+            string manifestPath = Path.Combine(tonewiseDir, "manifest.db");
+            string statePath = DesktopStateStore.ResolveStateDbPath(manifestPath);
+
+            using (var conn = TonewiseSqlite.OpenReadWrite(manifestPath))
+            {
+                using var init = conn.CreateCommand();
+                init.CommandText = ManifestSchemaProvider.ManifestSql;
+                init.ExecuteNonQuery();
+
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO tracks (
+                        track_uid, audio_frame_blake3, header_blake3, rel_path,
+                        file_size, mtime_ms, codec, sample_rate_hz, duration_ms, title
+                    ) VALUES ('uid_wf', zeroblob(32), zeroblob(32), 'Artist/Album/01.flac', 1000, 1000, 'flac', 44100, 120000, 'Track 01');
+                    """;
+                ins.ExecuteNonQuery();
+            }
+
+            string manifestBefore = ComputeSnapshotSha256(manifestPath);
+
+            DesktopStateStore.UpsertAlbumAssetCache(statePath,
+            [
+                ("Artist/Album", 123456L, @"C:\music\Artist\Album\cover.jpg", @"C:\music\Artist\Album\booklet.pdf"),
+            ]);
+            var albumAssets = DesktopStateStore.LoadAlbumAssetCache(statePath);
+            Assert.True(albumAssets.TryGetValue("Artist/Album", out var entry));
+            Assert.Equal(123456L, entry.DirMtimeMs);
+            Assert.Equal(@"C:\music\Artist\Album\cover.jpg", entry.CoverPath);
+            Assert.Equal(@"C:\music\Artist\Album\booklet.pdf", entry.BookletPath);
+
+            byte[] peaks = [0, 128, 255];
+            DesktopStateStore.SaveCachedWaveform(statePath, "uid_wf", peaks);
+            float[]? loadedWf = DesktopStateStore.TryLoadCachedWaveform(statePath, "uid_wf");
+            Assert.NotNull(loadedWf);
+            Assert.Equal(3, loadedWf!.Length);
+            Assert.Equal(0f, loadedWf[0], 3);
+            Assert.InRange(loadedWf[1], 0.49f, 0.51f);
+            Assert.Equal(1f, loadedWf[2], 3);
+
+            string manifestAfter = ComputeSnapshotSha256(manifestPath);
+            Assert.Equal(manifestBefore, manifestAfter);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
 }

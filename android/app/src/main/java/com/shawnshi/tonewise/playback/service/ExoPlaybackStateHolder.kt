@@ -42,6 +42,7 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.MediaSource
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Provider
 import kotlin.math.abs
@@ -117,6 +118,8 @@ class ExoPlaybackStateHolder(
     private val restoreScope = CoroutineScope(Dispatchers.IO + saveJob)
     private val mainScope = CoroutineScope(Dispatchers.Main.immediate + saveJob)
     private var currentSaveJob: Job? = null
+    private var shuffleBuildJob: Job? = null
+    private val shuffleGen = AtomicLong(0L)
     private var openAudioEffectSession = false
     private var activePlaySong: Song? = null
     private var accumulatedPlayMs = 0L
@@ -200,6 +203,8 @@ class ExoPlaybackStateHolder(
     }
 
     fun release() {
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
         flushActivePlayTime()
         commitPlayCountIfQualified(completedNaturally = false)
         if (sessionOngoing) {
@@ -387,9 +392,10 @@ class ExoPlaybackStateHolder(
                 ?.let { command.queue.indexOf(it) }
                 .also { check(it != -1) { "Start song not in queue" } }
         if (effectiveShuffled) {
-            player.setShuffleOrder(
-                WorkShuffleOrder.fromSongs(command.queue, startIndex ?: -1)
-            )
+            applyShuffleOrderForSongs(command.queue, startIndex ?: -1)
+        } else {
+            shuffleBuildJob?.cancel()
+            shuffleGen.incrementAndGet()
         }
         val target = startIndex ?: player.currentTimeline.getFirstWindowIndex(effectiveShuffled)
         sessionOngoing = true
@@ -402,19 +408,52 @@ class ExoPlaybackStateHolder(
         deferSave()
     }
 
+    private fun applyShuffleOrderForSongs(songs: List<Song>, anchorIndex: Int) {
+        shuffleBuildJob?.cancel()
+        val gen = shuffleGen.incrementAndGet()
+        if (songs.size <= 128) {
+            player.setShuffleOrder(WorkShuffleOrder.fromSongs(songs, anchorIndex))
+            return
+        }
+        // Apply fast O(N) order immediately so UI/timeline transitions stay lock-free, then upgrade
+        // to classical work-grouped order off Main thread.
+        player.setShuffleOrder(BetterShuffleOrder(songs.size, anchorIndex))
+        val snapshot = songs.toList()
+        shuffleBuildJob =
+            mainScope.launch {
+                val order =
+                    withContext(Dispatchers.Default) {
+                        WorkShuffleOrder.fromSongs(snapshot, anchorIndex)
+                    }
+                if (gen == shuffleGen.get() &&
+                    player.shuffleModeEnabled &&
+                    player.mediaItemCount == snapshot.size
+                ) {
+                    player.setShuffleOrder(order)
+                    playbackManager.ack(this@ExoPlaybackStateHolder, StateAck.QueueReordered)
+                    deferSave()
+                }
+            }
+    }
+
     override fun shuffled(shuffled: Boolean) {
         classicalShuffleLock.clearOnUserToggle()
         player.setShuffleModeEnabled(shuffled)
         if (player.shuffleModeEnabled) {
             // Have to manually refresh the shuffle seed and anchor it to the new current songs
             val queueSongs = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).song }
-            val order =
-                if (queueSongs.size == player.mediaItemCount) {
-                    WorkShuffleOrder.fromSongs(queueSongs, player.currentMediaItemIndex)
-                } else {
+            if (queueSongs.size == player.mediaItemCount) {
+                applyShuffleOrderForSongs(queueSongs, player.currentMediaItemIndex)
+            } else {
+                shuffleBuildJob?.cancel()
+                shuffleGen.incrementAndGet()
+                player.setShuffleOrder(
                     BetterShuffleOrder(player.mediaItemCount, player.currentMediaItemIndex)
-                }
-            player.setShuffleOrder(order)
+                )
+            }
+        } else {
+            shuffleBuildJob?.cancel()
+            shuffleGen.incrementAndGet()
         }
         updatePauseAtEndOfMediaItems()
         playbackManager.ack(this, StateAck.QueueReordered)
@@ -576,8 +615,19 @@ class ExoPlaybackStateHolder(
         }
         val toRemoveDescending =
             (curIdx + 1 until indices.size).map { indices[it] }.sortedDescending()
-        for (trueIdx in toRemoveDescending) {
-            player.removeMediaItem(trueIdx)
+        var idx = 0
+        while (idx < toRemoveDescending.size) {
+            val high = toRemoveDescending[idx]
+            var low = high
+            while (idx + 1 < toRemoveDescending.size && toRemoveDescending[idx + 1] == low - 1) {
+                low = toRemoveDescending[++idx]
+            }
+            if (low == high) {
+                player.removeMediaItem(low)
+            } else {
+                player.removeMediaItems(low, high + 1)
+            }
+            idx++
         }
         updatePauseAtEndOfMediaItems()
         playbackManager.ack(this, StateAck.QueueReordered)
@@ -657,6 +707,8 @@ class ExoPlaybackStateHolder(
     }
 
     override fun reset(ack: StateAck.NewPlayback) {
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
         player.setMediaItems(listOf())
         lastMediaItemIndex = C.INDEX_UNSET
         updatePauseAtEndOfMediaItems()
@@ -911,13 +963,18 @@ class ExoPlaybackStateHolder(
     override fun onPlayerError(error: PlaybackException) {
         L.e("Player error occurred")
         L.e(error.stackTraceToString())
+        val failedTitle =
+            player.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
+                ?: "当前曲目"
         consecutiveErrorCount++
         if (consecutiveErrorCount >= MAX_CONSECUTIVE_ERRORS || player.mediaItemCount <= 1) {
             L.w("Halting playback after $consecutiveErrorCount consecutive errors")
             player.pause()
             playbackManager.ack(this, StateAck.ProgressionChanged)
+            playbackManager.emitPlaybackError("播放出错（$failedTitle），已暂停播放")
             return
         }
+        playbackManager.emitPlaybackError("无法播放「$failedTitle」，已自动跳过")
         player.prepare()
         playbackManager.next()
     }
@@ -1044,11 +1101,11 @@ class ExoPlaybackStateHolder(
         if (timeline.isEmpty) {
             return emptyList()
         }
-        val queue = mutableListOf<Int>()
+        val queue = java.util.ArrayDeque<Int>(timeline.windowCount.coerceAtLeast(16))
 
         // Add the active queue item.
         val currentMediaItemIndex = currentMediaItemIndex
-        queue.add(currentMediaItemIndex)
+        queue.addLast(currentMediaItemIndex)
 
         // Fill queue alternating with next and/or previous queue items.
         var firstMediaItemIndex = currentMediaItemIndex
@@ -1065,7 +1122,7 @@ class ExoPlaybackStateHolder(
                         shuffleModeEnabled,
                     )
                 if (lastMediaItemIndex != C.INDEX_UNSET) {
-                    queue.add(lastMediaItemIndex)
+                    queue.addLast(lastMediaItemIndex)
                 }
             }
             if (firstMediaItemIndex != C.INDEX_UNSET) {
@@ -1076,12 +1133,12 @@ class ExoPlaybackStateHolder(
                         shuffleModeEnabled,
                     )
                 if (firstMediaItemIndex != C.INDEX_UNSET) {
-                    queue.add(0, firstMediaItemIndex)
+                    queue.addFirst(firstMediaItemIndex)
                 }
             }
         }
 
-        return queue
+        return queue.toList()
     }
 
     class Factory

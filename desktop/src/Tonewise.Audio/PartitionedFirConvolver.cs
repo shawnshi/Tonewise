@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,13 @@ public sealed class PartitionedFirConvolver
     public const int MaxTaps = 262_144;
     private const int PartitionSize = 256;
     private const int FftSize = PartitionSize * 2;
+    private const int ImpulseCacheLimit = 16;
+
+    private sealed record PreparedChannelSpec(double[] HeadIr, Complex[][] TailIrFfts);
+    private sealed record PreparedImpulsePair(PreparedChannelSpec Left, PreparedChannelSpec Right, int MaxTapCount);
+
+    private static readonly ConcurrentDictionary<(string Path, DateTime WriteUtc, int? SampleRateHz, bool NormalizeEnergy), PreparedImpulsePair> s_preparedImpulseCache = new();
+    private static readonly ConcurrentDictionary<(string Path, DateTime WriteUtc, int? SampleRateHz), (double[] Left, double[] Right)> s_impulseArrayCache = new();
 
     private readonly int _channels;
     private ChannelConvolver[]? _channelConvolvers;
@@ -131,11 +139,67 @@ public sealed class PartitionedFirConvolver
 
     /// <summary>
     /// Loads either a `.wav` impulse file or a `.sofa` (TW-SOFA JSON/binary HRIR or HDF5 BRIR) impulse.
+    /// Reuses cached resampled/FFT-partitioned specs by `(path, mtimeUtc, targetSampleRateHz, normalizeEnergy)`.
     /// </summary>
     public void LoadImpulseFromSofaOrWav(string filePath, bool normalizeEnergy = true, int? targetSampleRateHz = null)
     {
-        var (left, right) = ReadImpulseArraysFromSofaOrWav(filePath, targetSampleRateHz);
-        LoadImpulse(left, right, normalizeEnergy, filePath);
+        if (!File.Exists(filePath))
+            throw new FileNotFoundException("Impulse file not found", filePath);
+
+        string fullPath;
+        DateTime writeUtc;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+            writeUtc = File.GetLastWriteTimeUtc(fullPath);
+        }
+        catch
+        {
+            fullPath = filePath;
+            writeUtc = DateTime.MinValue;
+        }
+
+        var cacheKey = (fullPath, writeUtc, targetSampleRateHz, normalizeEnergy);
+        if (!s_preparedImpulseCache.TryGetValue(cacheKey, out var prepared))
+        {
+            var (left, right) = ReadImpulseArraysFromSofaOrWav(filePath, targetSampleRateHz);
+            if (left.Length == 0 || right.Length == 0)
+            {
+                Clear();
+                return;
+            }
+            double[] lTrimmed = TrimToMaxTaps(left);
+            double[] rTrimmed = TrimToMaxTaps(right);
+            if (normalizeEnergy)
+            {
+                double sharedNorm = Math.Max(ComputeL2Energy(lTrimmed), ComputeL2Energy(rTrimmed));
+                if (sharedNorm > 1e-12 && Math.Abs(sharedNorm - 1.0) > 1e-6)
+                {
+                    ScaleByInverseNorm(lTrimmed, sharedNorm);
+                    ScaleByInverseNorm(rTrimmed, sharedNorm);
+                }
+            }
+            prepared = new PreparedImpulsePair(
+                BuildChannelSpec(lTrimmed),
+                BuildChannelSpec(rTrimmed),
+                Math.Max(lTrimmed.Length, rTrimmed.Length));
+            if (s_preparedImpulseCache.Count >= ImpulseCacheLimit)
+            {
+                s_preparedImpulseCache.Clear();
+            }
+            s_preparedImpulseCache[cacheKey] = prepared;
+        }
+
+        var convolvers = new ChannelConvolver[_channels];
+        for (int ch = 0; ch < _channels; ch++)
+        {
+            var spec = (ch % 2 == 0) ? prepared.Left : prepared.Right;
+            convolvers[ch] = new ChannelConvolver(spec);
+        }
+        Volatile.Write(ref _channelConvolvers, convolvers);
+        LoadedTapCount = prepared.MaxTapCount;
+        LoadedImpulsePath = filePath;
+        _isEnabled = true;
     }
 
     public static (double[] Left, double[] Right) ReadImpulseArraysFromSofaOrWav(string filePath, int? targetSampleRateHz = null)
@@ -143,10 +207,45 @@ public sealed class PartitionedFirConvolver
         if (!File.Exists(filePath))
             throw new FileNotFoundException("Impulse file not found", filePath);
 
+        string fullPath;
+        DateTime writeUtc;
+        try
+        {
+            fullPath = Path.GetFullPath(filePath);
+            writeUtc = File.GetLastWriteTimeUtc(fullPath);
+        }
+        catch
+        {
+            fullPath = filePath;
+            writeUtc = DateTime.MinValue;
+        }
+
+        var arrayKey = (fullPath, writeUtc, targetSampleRateHz);
+        if (s_impulseArrayCache.TryGetValue(arrayKey, out var cached))
+        {
+            return cached;
+        }
+
+        (double[] Left, double[] Right) loaded;
         if (!filePath.EndsWith(".sofa", StringComparison.OrdinalIgnoreCase))
         {
-            return ReadImpulseArraysFromWav(filePath, targetSampleRateHz);
+            loaded = ReadImpulseArraysFromWav(filePath, targetSampleRateHz);
         }
+        else
+        {
+            loaded = ReadSofaImpulseUncached(filePath, targetSampleRateHz);
+        }
+
+        if (s_impulseArrayCache.Count >= ImpulseCacheLimit)
+        {
+            s_impulseArrayCache.Clear();
+        }
+        s_impulseArrayCache[arrayKey] = loaded;
+        return loaded;
+    }
+
+    private static (double[] Left, double[] Right) ReadSofaImpulseUncached(string filePath, int? targetSampleRateHz)
+    {
 
         byte[] raw = File.ReadAllBytes(filePath);
         ReadOnlySpan<byte> jsonSpan = raw;
@@ -283,6 +382,30 @@ public sealed class PartitionedFirConvolver
         }
     }
 
+    private static PreparedChannelSpec BuildChannelSpec(double[] ir)
+    {
+        int headLen = Math.Min(ir.Length, PartitionSize);
+        double[] headIr = new double[headLen];
+        Array.Copy(ir, headIr, headLen);
+
+        int tailRemaining = Math.Max(0, ir.Length - PartitionSize);
+        int tailCount = (tailRemaining + PartitionSize - 1) / PartitionSize;
+        var tailIrFfts = new Complex[tailCount][];
+        for (int p = 0; p < tailCount; p++)
+        {
+            int srcStart = (p + 1) * PartitionSize;
+            int copyLen = Math.Min(PartitionSize, ir.Length - srcStart);
+            var spectrum = new Complex[FftSize];
+            for (int i = 0; i < copyLen; i++)
+            {
+                spectrum[i] = new Complex(ir[srcStart + i], 0.0);
+            }
+            FftInPlace(spectrum, inverse: false);
+            tailIrFfts[p] = spectrum;
+        }
+        return new PreparedChannelSpec(headIr, tailIrFfts);
+    }
+
     private sealed class ChannelConvolver
     {
         private readonly double[] _headIr;
@@ -298,34 +421,24 @@ public sealed class PartitionedFirConvolver
         private int _blockPos;
         private int _fdlCursor;
 
-        public ChannelConvolver(double[] ir)
+        public ChannelConvolver(double[] ir) : this(BuildChannelSpec(ir))
         {
-            int headLen = Math.Min(ir.Length, PartitionSize);
-            _headIr = new double[headLen];
-            Array.Copy(ir, _headIr, headLen);
-            _headRing = new double[headLen];
+        }
 
-            int tailRemaining = Math.Max(0, ir.Length - PartitionSize);
-            int tailCount = (tailRemaining + PartitionSize - 1) / PartitionSize;
+        public ChannelConvolver(PreparedChannelSpec spec)
+        {
+            _headIr = spec.HeadIr;
+            _headRing = new double[_headIr.Length];
+            _tailIrFfts = spec.TailIrFfts;
 
-            _tailIrFfts = new Complex[tailCount][];
+            int tailCount = _tailIrFfts.Length;
             _fdl = new Complex[tailCount][];
             _blockIn = new double[PartitionSize];
             _tailOutReady = new double[PartitionSize];
             _prevUpperHalf = new double[PartitionSize];
             _fftScratch = new Complex[FftSize];
-
             for (int p = 0; p < tailCount; p++)
             {
-                int srcStart = (p + 1) * PartitionSize;
-                int copyLen = Math.Min(PartitionSize, ir.Length - srcStart);
-                var spectrum = new Complex[FftSize];
-                for (int i = 0; i < copyLen; i++)
-                {
-                    spectrum[i] = new Complex(ir[srcStart + i], 0.0);
-                }
-                FftInPlace(spectrum, inverse: false);
-                _tailIrFfts[p] = spectrum;
                 _fdl[p] = new Complex[FftSize];
             }
         }

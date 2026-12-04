@@ -247,11 +247,12 @@ pub fn is_classical_track(
     conductor: Option<&str>,
     title: &str,
 ) -> bool {
-    if is_classical_genre(genre) {
+    let genre_lower = genre.trim().to_lowercase();
+    if !genre_lower.is_empty() && CLASSICAL_GENRE_TOKENS.iter().any(|t| genre_lower.contains(t)) {
         return true;
     }
     let work_clean = work.unwrap_or("").trim();
-    if is_explicit_non_classical_genre(genre) {
+    if !genre_lower.is_empty() && NON_CLASSICAL_GENRE_TOKENS.iter().any(|t| genre_lower.contains(t)) {
         return has_classical_work_signal(work_clean) || has_classical_work_signal(title);
     }
     if !work_clean.is_empty() || !conductor.unwrap_or("").trim().is_empty() {
@@ -534,59 +535,62 @@ pub fn classify_composer_era(composer: &str, raw_genre: &str) -> Option<&'static
 }
 
 pub fn classify_work_form(work_title: &str, raw_genre: &str) -> &'static str {
-    let combined = format!("{} {}", work_title.trim(), raw_genre.trim()).to_lowercase();
-    if combined.contains("symphon") || combined.contains("sinfonia") || combined.contains("交响") {
+    let wt = work_title.trim();
+    let rg = raw_genre.trim();
+    if wt.is_empty() && rg.is_empty() {
+        return "other";
+    }
+    let w_lower = wt.to_lowercase();
+    let g_lower = rg.to_lowercase();
+    let has = |tok: &str| w_lower.contains(tok) || g_lower.contains(tok);
+    if has("symphon") || has("sinfonia") || has("交响") {
         return "symphonies";
     }
-    if combined.contains("concerto")
-        || combined.contains("konzert")
-        || combined.contains("concertino")
-        || combined.contains("协奏")
-    {
+    if has("concerto") || has("konzert") || has("concertino") || has("协奏") {
         return "concertos";
     }
-    if combined.contains("quartet")
-        || combined.contains("quintet")
-        || combined.contains("sextet")
-        || combined.contains("septet")
-        || combined.contains("octet")
-        || combined.contains("string trio")
-        || combined.contains("piano trio")
-        || combined.contains("chamber")
-        || combined.contains("四重奏")
-        || combined.contains("五重奏")
-        || combined.contains("三重奏")
-        || combined.contains("室内乐")
+    if has("quartet")
+        || has("quintet")
+        || has("sextet")
+        || has("septet")
+        || has("octet")
+        || has("string trio")
+        || has("piano trio")
+        || has("chamber")
+        || has("四重奏")
+        || has("五重奏")
+        || has("三重奏")
+        || has("室内乐")
     {
         return "chamber";
     }
-    if combined.contains("sonata")
-        || combined.contains("sonate")
-        || combined.contains("partita")
-        || combined.contains("variation")
-        || combined.contains("nocturne")
-        || combined.contains("etude")
-        || combined.contains("étude")
-        || combined.contains("prelude")
-        || combined.contains("prélude")
-        || combined.contains("fugue")
-        || combined.contains("toccata")
-        || combined.contains("impromptu")
-        || combined.contains("ballade")
-        || combined.contains("scherzo")
-        || combined.contains("mazurka")
-        || combined.contains("polonaise")
-        || combined.contains("waltz")
-        || combined.contains("valse")
-        || combined.contains("chaconne")
-        || combined.contains("solo")
-        || combined.contains("奏鸣")
-        || combined.contains("变奏曲")
-        || combined.contains("夜曲")
-        || combined.contains("练习曲")
-        || combined.contains("前奏曲")
-        || (combined.contains("suite") && !combined.contains("orchestral suite"))
-        || combined.contains("组曲")
+    if has("sonata")
+        || has("sonate")
+        || has("partita")
+        || has("variation")
+        || has("nocturne")
+        || has("etude")
+        || has("étude")
+        || has("prelude")
+        || has("prélude")
+        || has("fugue")
+        || has("toccata")
+        || has("impromptu")
+        || has("ballade")
+        || has("scherzo")
+        || has("mazurka")
+        || has("polonaise")
+        || has("waltz")
+        || has("valse")
+        || has("chaconne")
+        || has("solo")
+        || has("奏鸣")
+        || has("变奏曲")
+        || has("夜曲")
+        || has("练习曲")
+        || has("前奏曲")
+        || (has("suite") && !(w_lower.contains("orchestral suite") || g_lower.contains("orchestral suite")))
+        || has("组曲")
     {
         return "solo";
     }

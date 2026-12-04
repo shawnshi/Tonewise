@@ -19,4 +19,5 @@ tonewise-sync = { path = "../tonewise-sync" }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 lofty.workspace = true
+rayon.workspace = true
 tonewise-dsp-core = { path = "../tonewise-dsp-core" }

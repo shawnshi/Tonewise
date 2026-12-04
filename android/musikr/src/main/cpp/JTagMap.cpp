@@ -18,39 +18,29 @@
  
 #include "JTagMap.h"
 
+#include "JniCache.h"
 #include "JStringRef.h"
 #include "util.h"
 
 JTagMap::JTagMap(JNIEnv *env) : env(env) {
-    auto jTagMapClass = std::make_unique < JClassRef
-            > (env, "org/oxycblt/musikr/metadata/NativeTagMap");
-    auto jTagMapInitMethod = jTagMapClass->method("<init>", "()V");
-    jobject mapObj = env->NewObject(**jTagMapClass, jTagMapInitMethod);
+    const JniCache &cache = getJniCache(env);
+    jobject mapObj = env->NewObject(cache.nativeTagMapClass, cache.nativeTagMapInit);
     throwOnJniException(env, "JTagMap::NativeTagMap.<init>");
     if (mapObj == nullptr) {
         throw std::runtime_error("Failed to instantiate NativeTagMap");
     }
     jTagMap = std::make_unique<JObjectRef>(env, mapObj);
-    jTagMapAddIdSingleMethod = jTagMapClass->method("addID",
-            "(Ljava/lang/String;Ljava/lang/String;)V");
-    jTagMapAddIdListMethod = jTagMapClass->method("addID",
-            "(Ljava/lang/String;Ljava/util/List;)V");
-    jTagMapAddCustomSingleMethod = jTagMapClass->method("addCustom",
-            "(Ljava/lang/String;Ljava/lang/String;)V");
-    jTagMapAddCustomListMethod = jTagMapClass->method("addCustom",
-            "(Ljava/lang/String;Ljava/util/List;)V");
-    jTagMapAddCombinedSingleMethod = jTagMapClass->method("addCombined",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
-    jTagMapAddCombinedListMethod = jTagMapClass->method("addCombined",
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;)V");
-    jTagMapGetObjectMethod = jTagMapClass->method("getObject",
-            "()Ljava/util/Map;");
+    jTagMapAddIdSingleMethod = cache.nativeTagMapAddIdSingle;
+    jTagMapAddIdListMethod = cache.nativeTagMapAddIdList;
+    jTagMapAddCustomSingleMethod = cache.nativeTagMapAddCustomSingle;
+    jTagMapAddCustomListMethod = cache.nativeTagMapAddCustomList;
+    jTagMapAddCombinedSingleMethod = cache.nativeTagMapAddCombinedSingle;
+    jTagMapAddCombinedListMethod = cache.nativeTagMapAddCombinedList;
+    jTagMapGetObjectMethod = cache.nativeTagMapGetObject;
 
-    jArrayListClass = std::make_unique < JClassRef
-            > (env, "java/util/ArrayList");
-    jArrayListInitMethod = jArrayListClass->method("<init>", "()V");
-    jArrayListAddMethod = jArrayListClass->method("add",
-            "(Ljava/lang/Object;)Z");
+    arrayListClass = cache.arrayListClass;
+    jArrayListInitMethod = cache.arrayListInit;
+    jArrayListAddMethod = cache.arrayListAdd;
 }
 
 void JTagMap::add_id(const TagLib::String id, const TagLib::String value) {
@@ -62,7 +52,7 @@ void JTagMap::add_id(const TagLib::String id, const TagLib::String value) {
 
 void JTagMap::add_id(const TagLib::String id, const TagLib::StringList values) {
     JStringRef jId { env, id };
-    jobject listObj = env->NewObject(**jArrayListClass, jArrayListInitMethod);
+    jobject listObj = env->NewObject(arrayListClass, jArrayListInitMethod);
     throwOnJniException(env, "JTagMap::ArrayList.<init>");
     if (listObj == nullptr) {
         throw std::runtime_error("Failed to allocate ArrayList");
@@ -99,7 +89,7 @@ void JTagMap::add_custom(const TagLib::String description,
 void JTagMap::add_custom(const TagLib::String description,
         const TagLib::StringList values) {
     JStringRef jDescription { env, description };
-    jobject listObj = env->NewObject(**jArrayListClass, jArrayListInitMethod);
+    jobject listObj = env->NewObject(arrayListClass, jArrayListInitMethod);
     throwOnJniException(env, "JTagMap::ArrayList.<init>");
     if (listObj == nullptr) {
         throw std::runtime_error("Failed to allocate ArrayList");
@@ -139,7 +129,7 @@ void JTagMap::add_combined(const TagLib::String id,
         const TagLib::String description, const TagLib::StringList values) {
     JStringRef jId { env, id };
     JStringRef jDescription { env, description };
-    jobject listObj = env->NewObject(**jArrayListClass, jArrayListInitMethod);
+    jobject listObj = env->NewObject(arrayListClass, jArrayListInitMethod);
     throwOnJniException(env, "JTagMap::ArrayList.<init>");
     if (listObj == nullptr) {
         throw std::runtime_error("Failed to allocate ArrayList");

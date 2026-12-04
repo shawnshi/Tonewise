@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
@@ -136,9 +137,28 @@ class ClassicalHierarchyFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        if (savedInstanceState != null) {
+            selectedComposerKeyState = savedInstanceState.getString(KEY_SELECTED_COMPOSER)
+            showJumpMatrixState = savedInstanceState.getBoolean(KEY_SHOW_JUMP_MATRIX, false)
+        }
+        backCallback.isEnabled = showJumpMatrixState || selectedComposerKeyState != null
         requireActivity()
             .onBackPressedDispatcher
             .addCallback(viewLifecycleOwner, backCallback)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_SELECTED_COMPOSER, selectedComposerKeyState)
+        outState.putBoolean(KEY_SHOW_JUMP_MATRIX, showJumpMatrixState)
+    }
+
+    private companion object {
+        const val KEY_SELECTED_COMPOSER = "tonewise_classical_selected_composer"
+        const val KEY_SHOW_JUMP_MATRIX = "tonewise_classical_show_jump_matrix"
+
+        fun decodeSampledPortrait(path: String, targetPx: Int): ImageBitmap? =
+            com.shawnshi.tonewise.home.classical.decodeSampledPortrait(path, targetPx)
     }
 
     override fun onCreateView(
@@ -149,7 +169,6 @@ class ClassicalHierarchyFragment : Fragment() {
         ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
-                val indexingState by musicModel.indexingState.collectAsStateWithLifecycle()
                 val libraryRevision by musicRepository.libraryRevision.collectAsStateWithLifecycle()
                 val activeSong by playbackModel.song.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
@@ -165,7 +184,6 @@ class ClassicalHierarchyFragment : Fragment() {
                 val groups by
                     produceState(
                         initialValue = emptyList<ClassicalComposerGroup>(),
-                        indexingState,
                         libraryRevision,
                     ) {
                         value =
@@ -370,13 +388,22 @@ private fun ClassicalHierarchyContent(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 val portraitPath = group.localPortraitPath
-                                val portraitBitmap =
-                                    remember(portraitPath) {
-                                        portraitPath?.let { BitmapFactory.decodeFile(it)?.asImageBitmap() }
+                                val portraitBitmap by
+                                    produceState<ImageBitmap?>(initialValue = null, portraitPath) {
+                                        value =
+                                            if (portraitPath != null) {
+                                                withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        decodeSampledPortrait(portraitPath, 132)
+                                                    }.getOrNull()
+                                                }
+                                            } else {
+                                                null
+                                            }
                                     }
                                 if (portraitBitmap != null) {
                                     Image(
-                                        bitmap = portraitBitmap,
+                                        bitmap = portraitBitmap!!,
                                         contentDescription = group.composerName,
                                         contentScale = ContentScale.Crop,
                                         colorFilter =
@@ -487,6 +514,32 @@ private fun ClassicalHierarchyContent(
                             )
                         }
                     }
+
+                    val precomputedMovements =
+                        remember(visibleWorks, selectedRecordingIdx.toMap(), context) {
+                            buildMap<String, List<Pair<String, String>>>(visibleWorks.size) {
+                                for (work in visibleWorks) {
+                                    val recIndex =
+                                        (selectedRecordingIdx[work.key] ?: 0).coerceIn(
+                                            0,
+                                            maxOf(0, work.recordings.lastIndex),
+                                        )
+                                    val rec = work.recordings.getOrNull(recIndex) ?: continue
+                                    put(
+                                        "${work.key}:${rec.scopeKey}",
+                                        rec.movements.mapIndexed { moveIdx, song ->
+                                            ClassicalHierarchyLogic.formatMovementDisplay(
+                                                rawTitle = song.name.resolve(context),
+                                                explicitWork = song.workName,
+                                                explicitMovement = song.movementName,
+                                                explicitMovementNumber = song.movementNumber,
+                                                index = moveIdx,
+                                            )
+                                        },
+                                    )
+                                }
+                            }
+                        }
 
                     LazyColumn(
                         state = stage2ListState,
@@ -622,16 +675,19 @@ private fun ClassicalHierarchyContent(
 
                             // Borderless 16dp-indented Roman-numeral movement rows
                             if (isExpanded && selectedRec != null) {
+                                val cachedMovements =
+                                    precomputedMovements["${work.key}:${selectedRec.scopeKey}"]
                                 selectedRec.movements.forEachIndexed { moveIdx, song ->
                                     val isPlayingMvt = activeSongUid == song.uid.toString()
                                     val (roman, moveTitle) =
-                                        ClassicalHierarchyLogic.formatMovementDisplay(
-                                            rawTitle = song.name.resolve(context),
-                                            explicitWork = song.workName,
-                                            explicitMovement = song.movementName,
-                                            explicitMovementNumber = song.movementNumber,
-                                            index = moveIdx,
-                                        )
+                                        cachedMovements?.getOrNull(moveIdx)
+                                            ?: ClassicalHierarchyLogic.formatMovementDisplay(
+                                                rawTitle = song.name.resolve(context),
+                                                explicitWork = song.workName,
+                                                explicitMovement = song.movementName,
+                                                explicitMovementNumber = song.movementNumber,
+                                                index = moveIdx,
+                                            )
                                     item(key = "mov_${work.key}_${selectedRec.scopeKey}_${song.uid}_$moveIdx") {
                                         Row(
                                             modifier =
@@ -719,7 +775,7 @@ private fun ClassicalHierarchyContent(
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
-                                        text = era,
+                                        text = eraDisplayLabel(era),
                                         fontSize = 12.sp,
                                         color = if (eraActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
@@ -803,3 +859,17 @@ private fun formDisplayLabel(form: String): String =
         "solo" -> stringResource(R.string.lbl_classical_form_solo)
         else -> form
     }
+
+private fun decodeSampledPortrait(path: String, targetPx: Int): ImageBitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    val w = bounds.outWidth
+    val h = bounds.outHeight
+    if (w <= 0 || h <= 0) return null
+    var sample = 1
+    while ((w / sample) > targetPx * 2 && (h / sample) > targetPx * 2) {
+        sample = sample shl 1
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+}

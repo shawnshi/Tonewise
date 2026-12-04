@@ -640,6 +640,10 @@ public static class ArtistEntitySplitter
     });
 
     public static IReadOnlyList<string> Whitelist => LazyWhitelist.Value;
+    private static readonly Lazy<System.Buffers.SearchValues<string>> LazyWhitelistSearch = new(() =>
+        System.Buffers.SearchValues.Create(LazyWhitelist.Value.ToArray(), StringComparison.OrdinalIgnoreCase));
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Raw, bool ComposerMode), IReadOnlyList<string>> SplitMemoCache = new();
+    private const int SplitMemoCacheMaxEntries = 8192;
     private static AliasTable Aliases => LazyAliases.Value;
 
     public static IReadOnlyList<IReadOnlyList<string>> GetCanonicalAliasGroups()
@@ -789,30 +793,36 @@ public static class ArtistEntitySplitter
         return result;
     }
 
-    private static (string Working, List<(string Token, string Original)> Replacements) ProtectWhitelistAndJrSr(string working)
+    private static (string Working, List<(string Token, string Original)> Replacements) ProtectWhitelistAndJrSr(string working, bool checkJrSr = true)
     {
         var replacements = new List<(string Token, string Original)>();
         int seq = 0;
-        var whitelist = Whitelist;
-        for (int i = 0; i < whitelist.Count; i++)
+        if (working.AsSpan().ContainsAny(LazyWhitelistSearch.Value))
         {
-            string protectedName = whitelist[i];
-            int idx;
-            while ((idx = working.IndexOf(protectedName, StringComparison.OrdinalIgnoreCase)) >= 0)
+            var whitelist = Whitelist;
+            for (int i = 0; i < whitelist.Count; i++)
             {
-                string token = $"__TW_PROTECTED_{i}_{seq++}__";
-                string originalSlice = working.Substring(idx, protectedName.Length);
-                working = string.Concat(working.AsSpan(0, idx), token, working.AsSpan(idx + protectedName.Length));
-                replacements.Add((token, originalSlice));
+                string protectedName = whitelist[i];
+                int idx;
+                while ((idx = working.IndexOf(protectedName, StringComparison.OrdinalIgnoreCase)) >= 0)
+                {
+                    string token = $"__TW_PROTECTED_{i}_{seq++}__";
+                    string originalSlice = working.Substring(idx, protectedName.Length);
+                    working = string.Concat(working.AsSpan(0, idx), token, working.AsSpan(idx + protectedName.Length));
+                    replacements.Add((token, originalSlice));
+                }
             }
         }
 
-        working = JrSrSuffixRegex.Replace(working, m =>
+        if (checkJrSr && working.IndexOf(',') >= 0)
         {
-            string token = $"__TW_JRSR_{seq++}__";
-            replacements.Add((token, m.Value));
-            return token;
-        });
+            working = JrSrSuffixRegex.Replace(working, m =>
+            {
+                string token = $"__TW_JRSR_{seq++}__";
+                replacements.Add((token, m.Value));
+                return token;
+            });
+        }
 
         return (working, replacements);
     }
@@ -885,16 +895,47 @@ public static class ArtistEntitySplitter
     }
 
     public static IReadOnlyList<string> SplitPerformers(string? raw) =>
-        SplitEntitiesInternal(raw, composerMode: false);
+        SplitEntitiesMemoized(raw, composerMode: false);
 
     public static IReadOnlyList<string> SplitComposers(string? raw) =>
-        SplitEntitiesInternal(raw, composerMode: true);
+        SplitEntitiesMemoized(raw, composerMode: true);
+
+    private static IReadOnlyList<string> SplitEntitiesMemoized(string? raw, bool composerMode)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return [];
+        var key = (raw, composerMode);
+        if (SplitMemoCache.TryGetValue(key, out var cached))
+        {
+            return cached;
+        }
+        var computed = SplitEntitiesInternal(raw, composerMode);
+        if (SplitMemoCache.Count >= SplitMemoCacheMaxEntries)
+        {
+            SplitMemoCache.Clear();
+        }
+        SplitMemoCache[key] = computed;
+        return computed;
+    }
 
     private static IReadOnlyList<string> SplitEntitiesInternal(string? raw, bool composerMode)
     {
         if (string.IsNullOrWhiteSpace(raw)) return [];
         string working = NormalizePunctuationAndWhitespace(raw);
         if (working.Length == 0) return [];
+
+        bool hasSplitDelim = working.IndexOfAny(['/', ';', ',']) >= 0
+                             || working.Contains(" & ", StringComparison.Ordinal);
+        if (!hasSplitDelim)
+        {
+            string cleanSingle = NormalizePunctuationAndHygiene(working);
+            if (cleanSingle.Length == 0) return [];
+            if (TryExpandMultiValueAlias(cleanSingle, composerMode, out var singleExpanded))
+            {
+                return singleExpanded;
+            }
+            string singleNorm = composerMode ? NormalizeComposerName(cleanSingle) : NormalizePerformerName(cleanSingle);
+            return singleNorm.Length > 0 ? [singleNorm] : [];
+        }
 
         foreach (string w in Whitelist)
         {
@@ -910,7 +951,7 @@ public static class ArtistEntitySplitter
 
         void AddRestoredSegment(string rawPart)
         {
-            string restored = RestorePlaceholders(rawPart, replacements);
+            string restored = replacements.Count > 0 ? RestorePlaceholders(rawPart, replacements) : rawPart.Trim();
             string cleaned = NormalizePunctuationAndHygiene(restored);
             if (cleaned.Length == 0) return;
 

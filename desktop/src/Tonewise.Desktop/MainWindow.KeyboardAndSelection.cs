@@ -684,91 +684,105 @@ public sealed partial class MainWindow : Window
             clearBtn.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        void RenderRows(string query)
+        var transparentBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        var emptyText = new TextBlock
         {
-            listPanel.Children.Clear();
+            Text = allFacets.Count == 0 ? "当前曲库暂无流派标签" : "未找到匹配的流派",
+            FontSize = 12,
+            Foreground = mutedBrush,
+            Margin = new Thickness(4, 8, 4, 8),
+            Visibility = allFacets.Count == 0 ? Visibility.Visible : Visibility.Collapsed,
+        };
+        listPanel.Children.Add(emptyText);
+
+        var rowEntries = new List<(string CanonicalName, CheckBox Check, Grid Row)>(allFacets.Count);
+        foreach (var facet in allFacets)
+        {
+            var row = new Grid
+            {
+                ColumnSpacing = 4,
+                Padding = new Thickness(2, 1, 2, 1),
+            };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var check = new CheckBox
+            {
+                Content = new TextBlock
+                {
+                    Text = facet.CanonicalName,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                },
+                IsChecked = ViewModel.IsGenreSelected(facet.CanonicalName),
+                FontSize = 12,
+                MinWidth = 0,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            string genreName = facet.CanonicalName;
+            check.Click += (_, _) =>
+            {
+                ViewModel.ToggleGenreFilter(genreName);
+                SyncHeader();
+            };
+            Grid.SetColumn(check, 0);
+
+            var onlyBtn = new Button
+            {
+                Content = "仅选",
+                FontSize = 11,
+                Padding = new Thickness(6, 2, 6, 2),
+                Height = 24,
+                Background = transparentBrush,
+                BorderThickness = new Thickness(0),
+                Foreground = accentBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ToolTipService.SetToolTip(onlyBtn, $"仅按 {genreName} 筛选");
+            onlyBtn.Click += (_, _) =>
+            {
+                ViewModel.SelectSingleGenreFilter(genreName);
+                flyout.Hide();
+            };
+            Grid.SetColumn(onlyBtn, 1);
+
+            var totalText = new TextBlock
+            {
+                Text = facet.TrackCount.ToString("N0"),
+                FontSize = 11,
+                Foreground = mutedBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(4, 0, 2, 0),
+            };
+            Grid.SetColumn(totalText, 2);
+
+            row.Children.Add(check);
+            row.Children.Add(onlyBtn);
+            row.Children.Add(totalText);
+            listPanel.Children.Add(row);
+            rowEntries.Add((genreName, check, row));
+        }
+
+        void FilterRows(string query)
+        {
             string q = query.Trim();
-
-            var matches = allFacets
-                .Where(f => string.IsNullOrEmpty(q) || f.CanonicalName.Contains(q, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
-            if (matches.Count == 0)
+            int visibleCount = 0;
+            for (int i = 0; i < rowEntries.Count; i++)
             {
-                listPanel.Children.Add(new TextBlock
-                {
-                    Text = allFacets.Count == 0 ? "当前曲库暂无流派标签" : $"未找到匹配 \"{q}\" 的流派",
-                    FontSize = 12,
-                    Foreground = mutedBrush,
-                    Margin = new Thickness(4, 8, 4, 8),
-                });
-                return;
+                var entry = rowEntries[i];
+                bool match = string.IsNullOrEmpty(q) || entry.CanonicalName.Contains(q, StringComparison.OrdinalIgnoreCase);
+                entry.Row.Visibility = match ? Visibility.Visible : Visibility.Collapsed;
+                if (match) visibleCount++;
             }
-
-            foreach (var facet in matches)
+            if (visibleCount == 0)
             {
-                var row = new Grid
-                {
-                    ColumnSpacing = 4,
-                    Padding = new Thickness(2, 1, 2, 1),
-                };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-                var check = new CheckBox
-                {
-                    Content = new TextBlock
-                    {
-                        Text = facet.CanonicalName,
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                    },
-                    IsChecked = ViewModel.IsGenreSelected(facet.CanonicalName),
-                    FontSize = 12,
-                    MinWidth = 0,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                check.Click += (_, _) =>
-                {
-                    ViewModel.ToggleGenreFilter(facet.CanonicalName);
-                    SyncHeader();
-                };
-                Grid.SetColumn(check, 0);
-
-                var onlyBtn = new Button
-                {
-                    Content = "仅选",
-                    FontSize = 11,
-                    Padding = new Thickness(6, 2, 6, 2),
-                    Height = 24,
-                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-                    BorderThickness = new Thickness(0),
-                    Foreground = accentBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                ToolTipService.SetToolTip(onlyBtn, $"仅按 {facet.CanonicalName} 筛选");
-                onlyBtn.Click += (_, _) =>
-                {
-                    ViewModel.SelectSingleGenreFilter(facet.CanonicalName);
-                    flyout.Hide();
-                };
-                Grid.SetColumn(onlyBtn, 1);
-
-                var totalText = new TextBlock
-                {
-                    Text = facet.TrackCount.ToString("N0"),
-                    FontSize = 11,
-                    Foreground = mutedBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(4, 0, 2, 0),
-                };
-                Grid.SetColumn(totalText, 2);
-
-                row.Children.Add(check);
-                row.Children.Add(onlyBtn);
-                row.Children.Add(totalText);
-                listPanel.Children.Add(row);
+                emptyText.Text = allFacets.Count == 0 ? "当前曲库暂无流派标签" : $"未找到匹配 \"{q}\" 的流派";
+                emptyText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                emptyText.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -776,13 +790,17 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.ClearGenreFilters();
             SyncHeader();
-            RenderRows(searchBox.Text ?? "");
+            for (int i = 0; i < rowEntries.Count; i++)
+            {
+                rowEntries[i].Check.IsChecked = false;
+            }
+            FilterRows(searchBox.Text ?? "");
         };
 
-        searchBox.TextChanged += (_, _) => RenderRows(searchBox.Text ?? "");
+        searchBox.TextChanged += (_, _) => FilterRows(searchBox.Text ?? "");
 
         SyncHeader();
-        RenderRows("");
+        FilterRows("");
         flyout.Content = root;
     }
 
@@ -858,10 +876,15 @@ public sealed partial class MainWindow : Window
 
         if (args.Phase == 0)
         {
-            rowImage.Source = args.Item is TrackItem track
-                ? GetOrCreateRowCoverBitmap(track.CoverArtPath)
-                : null;
+            rowImage.Source = null;
+            args.RegisterUpdateCallback(OnTrackListContainerContentChanging);
+            args.Handled = true;
+            return;
         }
+
+        rowImage.Source = args.Item is TrackItem track
+            ? GetOrCreateRowCoverBitmap(track.CoverArtPath)
+            : null;
     }
 
     private void OnCreditChipClick(object sender, RoutedEventArgs e)
@@ -999,7 +1022,6 @@ public sealed partial class MainWindow : Window
             ViewModel.ToggleTrackSort(colId);
             if (TrackListView is not null && ViewModel.FilteredTracks.Count > 0)
             {
-                TrackListView.UpdateLayout();
                 TrackListView.ScrollIntoView(ViewModel.FilteredTracks[0]);
             }
         }

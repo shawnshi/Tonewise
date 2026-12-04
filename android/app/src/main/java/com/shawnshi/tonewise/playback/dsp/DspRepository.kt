@@ -58,11 +58,17 @@ internal constructor(
     private val _autoEqPolicy = MutableStateFlow(loadAutoEqPolicy())
     val autoEqPolicy: StateFlow<AutoEqPolicy> = _autoEqPolicy
 
-    private val _activeContentResolution = MutableStateFlow(ResolvedAutoEq())
+    private val _activeContentResolution = MutableStateFlow(DISABLED_AUTO_EQ)
     val activeContentResolution: StateFlow<ResolvedAutoEq> = _activeContentResolution
 
     private var lastTrackInput: TrackAutoEqInput? = null
     private var lastWorkKey: String? = null
+    private val autoEqResolutionCacheLock = Any()
+    private val autoEqResolutionCache =
+        object : LinkedHashMap<String, ResolvedAutoEq>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ResolvedAutoEq>?): Boolean =
+                size > 64
+        }
 
     private val _config =
         MutableStateFlow(
@@ -142,13 +148,41 @@ internal constructor(
                 workKey = workKey,
             )
         val policy = _autoEqPolicy.value
+        if (!policy.enabled) {
+            lastTrackInput = input
+            lastWorkKey = workKey
+            if (_activeContentResolution.value.applied) {
+                _activeContentResolution.value = DISABLED_AUTO_EQ
+                recomputeEffectiveConfig()
+            }
+            return
+        }
+        val cacheKey =
+            buildString {
+                append(policy.updatedAtMs)
+                append('|').append(policy.customRules.size)
+                append('|').append(workKey.orEmpty())
+                append('|').append(workName.orEmpty())
+                append('|').append(djVocals.orEmpty())
+                append('|')
+                genres.joinTo(this, ",")
+            }
+        val cached =
+            synchronized(autoEqResolutionCacheLock) { autoEqResolutionCache[cacheKey] }
         val resolved =
-            AutoEqResolverBridge.resolve(
-                policy = policy,
-                track = input,
-                previousWorkKey = lastWorkKey,
-                previousResolved = _activeContentResolution.value.takeIf { lastWorkKey != null },
-            )
+            cached
+                ?: AutoEqResolverBridge.resolve(
+                    policy = policy,
+                    track = input,
+                    previousWorkKey = lastWorkKey,
+                    previousResolved = _activeContentResolution.value.takeIf { lastWorkKey != null },
+                ).also { res ->
+                    if (lastWorkKey == null || workKey != lastWorkKey) {
+                        synchronized(autoEqResolutionCacheLock) {
+                            autoEqResolutionCache[cacheKey] = res
+                        }
+                    }
+                }
         lastTrackInput = input
         lastWorkKey = workKey
         _activeContentResolution.value = resolved
@@ -223,18 +257,19 @@ internal constructor(
     }
 
     private fun reResolveLastTrackAndCompose() {
+        synchronized(autoEqResolutionCacheLock) { autoEqResolutionCache.clear() }
+        val policy = _autoEqPolicy.value
         val input = lastTrackInput
-        if (input != null) {
+        if (!policy.enabled || input == null) {
+            _activeContentResolution.value = DISABLED_AUTO_EQ
+        } else {
             _activeContentResolution.value =
                 AutoEqResolverBridge.resolve(
-                    policy = _autoEqPolicy.value,
+                    policy = policy,
                     track = input,
                     previousWorkKey = null,
                     previousResolved = null,
                 )
-        } else {
-            _activeContentResolution.value =
-                ResolvedAutoEq(applied = false)
         }
         recomputeEffectiveConfig()
     }
@@ -330,6 +365,7 @@ internal constructor(
     }
 
     private companion object {
+        val DISABLED_AUTO_EQ = ResolvedAutoEq(applied = false)
         const val PREFS_NAME = "tonewise_dsp_profiles"
         const val KEY_PROFILE_PREFIX = "profile_"
         const val KEY_AUTO_EQ_POLICY = "auto_eq_policy_v1"

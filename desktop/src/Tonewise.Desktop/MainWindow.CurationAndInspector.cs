@@ -889,11 +889,11 @@ public sealed partial class MainWindow : Window
     {
         if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
         {
-            ViewModel.UpdateSearchSuggestions(sender.Text);
             _pendingSearchText = sender.Text;
             if (string.IsNullOrWhiteSpace(sender.Text))
             {
                 _searchDebounceTimer.Stop();
+                ViewModel.UpdateSearchSuggestions("");
                 ViewModel.ApplySearchSuggestionOrQuery("");
             }
             else

@@ -200,7 +200,7 @@ constructor(
     private val _pairedHost = MutableStateFlow<PairedHostInfo?>(null)
     val pairedHost: StateFlow<PairedHostInfo?> = _pairedHost
 
-    private val _scenes = MutableStateFlow(loadCachedOrDefaultScenes())
+    private val _scenes = MutableStateFlow<List<SceneBanner>>(emptyList())
     val scenes: StateFlow<List<SceneBanner>> = _scenes
 
     private val _syncStatus = MutableStateFlow("局域网同步就绪（正在发现同一 Wi-Fi 下的电脑…）")
@@ -808,11 +808,28 @@ constructor(
                         syncDb.audioFingerprintDao().getAll().associateBy { it.trackUid }.toMutableMap()
 
                     data class PendingSyncDownload(val track: OutboxTrackDto, val forceOverwrite: Boolean)
+                    data class CandidateFreshnessInput(
+                        val track: OutboxTrackDto,
+                        val outboxJson: String,
+                        val recorded: SyncedTrackEntity?,
+                        val recordedFile: ExistingManagedFile?,
+                        val existingLocalSong: Song?,
+                        val exists: Boolean,
+                        val localDocUri: String?,
+                        val localFileSize: Long,
+                        val localMtimeMs: Long,
+                        val localHeaderHash: String,
+                        val localAudioHash: String,
+                        val needsFingerprintCompute: Boolean,
+                    )
+
                     val pendingDownloads = ArrayList<PendingSyncDownload>()
                     val confirmedTrackUids = HashSet<String>()
                     val overwrittenTrackMtimes = HashMap<String, Long>()
                     var skippedExisting = 0
                     val upToDateEntities = ArrayList<SyncedTrackEntity>()
+                    val candidates = ArrayList<CandidateFreshnessInput>(uniqueOutboxTracks.size)
+                    val fpComputeUris = LinkedHashSet<String>()
 
                     for (track in uniqueOutboxTracks) {
                         cancelToken.throwIfCancelled()
@@ -884,13 +901,55 @@ constructor(
                             }
                         }
 
-                        if (exists &&
-                            localHeaderHash.isBlank() &&
-                            track.headerBlake3.isNotBlank() &&
-                            (track.fileSize <= 0L || localFileSize == track.fileSize) &&
-                            !localDocUri.isNullOrBlank()
-                        ) {
-                            computeLocalAudioFingerprintSafe(localDocUri)?.let { (hdr, aud) ->
+                        val needsFp =
+                            exists &&
+                                localHeaderHash.isBlank() &&
+                                track.headerBlake3.isNotBlank() &&
+                                (track.fileSize <= 0L || localFileSize == track.fileSize) &&
+                                !localDocUri.isNullOrBlank()
+                        if (needsFp && localDocUri != null) {
+                            fpComputeUris.add(localDocUri)
+                        }
+                        candidates.add(
+                            CandidateFreshnessInput(
+                                track = track,
+                                outboxJson = outboxJson,
+                                recorded = recorded,
+                                recordedFile = recordedFile,
+                                existingLocalSong = existingLocalSong,
+                                exists = exists,
+                                localDocUri = localDocUri,
+                                localFileSize = localFileSize,
+                                localMtimeMs = localMtimeMs,
+                                localHeaderHash = localHeaderHash,
+                                localAudioHash = localAudioHash,
+                                needsFingerprintCompute = needsFp,
+                            )
+                        )
+                    }
+
+                    val computedFps = ConcurrentHashMap<String, Pair<String, String>>()
+                    if (fpComputeUris.isNotEmpty()) {
+                        val fpSem = Semaphore(4)
+                        coroutineScope {
+                            for (docUri in fpComputeUris) {
+                                launch(Dispatchers.IO) {
+                                    fpSem.withPermit {
+                                        cancelToken.throwIfCancelled()
+                                        computeLocalAudioFingerprintSafe(docUri)?.let { computedFps[docUri] = it }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (c in candidates) {
+                        cancelToken.throwIfCancelled()
+                        val track = c.track
+                        var localHeaderHash = c.localHeaderHash
+                        var localAudioHash = c.localAudioHash
+                        if (c.needsFingerprintCompute && c.localDocUri != null) {
+                            computedFps[c.localDocUri]?.let { (hdr, aud) ->
                                 localHeaderHash = hdr
                                 localAudioHash = aud
                             }
@@ -899,9 +958,9 @@ constructor(
                         when (
                             LanSyncV2Client.evaluateLocalTrackFreshness(
                                 remote = track,
-                                exists = exists,
-                                localFileSize = localFileSize,
-                                localMtimeMs = localMtimeMs,
+                                exists = c.exists,
+                                localFileSize = c.localFileSize,
+                                localMtimeMs = c.localMtimeMs,
                                 localHeaderBlake3 = localHeaderHash,
                                 localAudioFrameBlake3 = localAudioHash,
                             )
@@ -910,18 +969,18 @@ constructor(
                                 upToDateEntities.add(
                                     SyncedTrackEntity(
                                         trackUid = track.trackUid,
-                                        relativePath = recorded?.relativePath ?: track.targetRelPath,
-                                        documentUri = localDocUri,
-                                        fileSize = if (localFileSize > 0L) localFileSize else track.fileSize,
-                                        mtimeMs = track.mtimeMs.takeIf { it > 0L } ?: localMtimeMs,
-                                        sourceOutboxIdsJson = outboxJson,
-                                        syncedAtMs = recorded?.syncedAtMs?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                                        relativePath = c.recorded?.relativePath ?: track.targetRelPath,
+                                        documentUri = c.localDocUri,
+                                        fileSize = if (c.localFileSize > 0L) c.localFileSize else track.fileSize,
+                                        mtimeMs = track.mtimeMs.takeIf { it > 0L } ?: c.localMtimeMs,
+                                        sourceOutboxIdsJson = c.outboxJson,
+                                        syncedAtMs = c.recorded?.syncedAtMs?.takeIf { it > 0L } ?: System.currentTimeMillis(),
                                         headerBlake3Hex = track.headerBlake3.ifBlank { localHeaderHash },
                                         audioFrameBlake3Hex = track.audioFrameBlake3.ifBlank { localAudioHash },
                                     )
                                 )
-                                if (existingLocalSong != null) {
-                                    cacheFingerprintAlias(existingLocalSong, track.trackUid)
+                                if (c.existingLocalSong != null) {
+                                    cacheFingerprintAlias(c.existingLocalSong, track.trackUid)
                                 }
                                 confirmedTrackUids.add(track.trackUid)
                                 skippedExisting++
@@ -966,7 +1025,13 @@ constructor(
                             (sharedCompletedBytes.get() + fastPushInFlightBytes.get() + inFlightTrackBytes.values.sum())
                                 .coerceAtLeast(0L)
 
-                        fun emitLocalTransferProgress() {
+                        val lastUiProgressEmitMs = AtomicLong(0L)
+                        fun emitLocalTransferProgress(force: Boolean = false) {
+                            val now = System.currentTimeMillis()
+                            val prev = lastUiProgressEmitMs.get()
+                            if (!force && now - prev < 150L) return
+                            if (!force && !lastUiProgressEmitMs.compareAndSet(prev, now)) return
+                            if (force) lastUiProgressEmitMs.set(now)
                             _syncProgress.value =
                                 SyncProgressState(
                                     isRunning = true,
@@ -1377,6 +1442,9 @@ constructor(
                                                 coverSem.withPermit {
                                                     cancelToken.throwIfCancelled()
                                                     try {
+                                                        if (managedSyncStorage.hasAlbumCover(track.targetRelPath)) {
+                                                            return@withPermit
+                                                        }
                                                         val coverUrl = LanSyncV2Client.buildTrackCoverUrl(cleanBase, track.trackUid)
                                                         val bytes = LanSyncV2Client.downloadCoverIfPresent(coverUrl, token, cancelToken)
                                                         if (bytes != null && bytes.isNotEmpty()) {
@@ -2013,13 +2081,18 @@ constructor(
 
     fun countSongsForScenes(scenes: List<SceneBanner>): Map<String, Int> {
         val songs = musicRepository.library?.songs ?: return emptyMap()
+        if (scenes.isEmpty()) return emptyMap()
         if (songs.isEmpty()) return scenes.associate { it.id to 0 }
         val tracksJson = getOrBuildTracksJson(songs)
+        val scenesJson = scenes.joinToString(prefix = "[", postfix = "]", separator = ",") { it.rawSceneJson }
+        val batchMatched =
+            runCatching { TonewiseCore.evaluateScenesBatch(scenesJson, tracksJson) }.getOrNull()
         val counts = HashMap<String, Int>(scenes.size)
         for (scene in scenes) {
             counts[scene.id] =
-                runCatching { TonewiseCore.evaluateScene(scene.rawSceneJson, tracksJson).size }
-                    .getOrDefault(0)
+                batchMatched?.get(scene.id)?.size
+                    ?: runCatching { TonewiseCore.evaluateScene(scene.rawSceneJson, tracksJson).size }
+                        .getOrDefault(0)
         }
         return counts
     }
@@ -2270,6 +2343,34 @@ constructor(
         val handoffMerged: Boolean,
     )
 
+    private fun buildSyncedByRelIndex(
+        syncedAll: List<SyncedTrackEntity>,
+        requireHex64: Boolean = false,
+    ): HashMap<String, SyncedTrackEntity> {
+        val map = HashMap<String, SyncedTrackEntity>(syncedAll.size)
+        for (s in syncedAll) {
+            if (requireHex64 && !isHex64(s.trackUid)) continue
+            val sRel = s.relativePath.replace('\\', '/').lowercase()
+            if (sRel.isNotEmpty()) {
+                map.putIfAbsent(sRel, s)
+            }
+        }
+        return map
+    }
+
+    private fun findSyncedByRelSuffix(
+        songRel: String,
+        syncedByRel: Map<String, SyncedTrackEntity>,
+    ): SyncedTrackEntity? {
+        syncedByRel[songRel]?.let { return it }
+        var slash = songRel.indexOf('/')
+        while (slash >= 0) {
+            syncedByRel[songRel.substring(slash + 1)]?.let { return it }
+            slash = songRel.indexOf('/', slash + 1)
+        }
+        return null
+    }
+
     suspend fun resolveCanonicalTrackUids(songs: List<Song>): List<String> =
         withContext(Dispatchers.IO) {
             if (songs.isEmpty()) return@withContext emptyList()
@@ -2277,6 +2378,7 @@ constructor(
             val fpByLocalUid =
                 syncDb.audioFingerprintDao().getAll().associateBy { it.trackUid }.toMutableMap()
             val syncedAll = syncDb.syncedTrackDao().getAll()
+            val syncedByRel = buildSyncedByRelIndex(syncedAll, requireHex64 = true)
             val localToBlake3 = HashMap<String, String>(songs.size)
             val localUids = ArrayList<String>(songs.size)
             for (song in songs) {
@@ -2294,11 +2396,7 @@ constructor(
                 }
                 val songRel =
                     song.path.components.components.joinToString("/").replace('\\', '/').lowercase()
-                val syncedMatch =
-                    syncedAll.firstOrNull { s ->
-                        val sRel = s.relativePath.replace('\\', '/').lowercase()
-                        isHex64(s.trackUid) && (songRel == sRel || songRel.endsWith("/$sRel"))
-                    }
+                val syncedMatch = findSyncedByRelSuffix(songRel, syncedByRel)
                 if (syncedMatch != null) {
                     cacheFingerprintAlias(song, syncedMatch.trackUid)
                     localToBlake3[localUid] = syncedMatch.trackUid.lowercase()
@@ -2496,6 +2594,7 @@ constructor(
         val fpByLocalUid =
             syncDb.audioFingerprintDao().getAll().associateBy { it.trackUid }.toMutableMap()
         val syncedAll = syncDb.syncedTrackDao().getAll()
+        val syncedByRel = buildSyncedByRelIndex(syncedAll)
         val songByPcUid = buildSongByPcUidMap(songs, songsByUid, fpByLocalUid, syncedAll)
 
         fun resolvePcUid(song: Song): String? {
@@ -2506,12 +2605,7 @@ constructor(
                 ?.takeIf { it.length == 64 }
                 ?.let { return it }
             val songRel = song.path.components.components.joinToString("/").replace('\\', '/').lowercase()
-            for (synced in syncedAll) {
-                val syncedRel = synced.relativePath.replace('\\', '/').lowercase()
-                if (songRel == syncedRel || songRel.endsWith("/$syncedRel")) {
-                    return synced.trackUid
-                }
-            }
+            findSyncedByRelSuffix(songRel, syncedByRel)?.let { return it.trackUid }
             return waveformRepository.getOrComputeAudioFrameBlake3(song)?.also { b3 ->
                 songByPcUid[b3.lowercase()] = song
                 syncDb.audioFingerprintDao().getByUid(localUid)?.let { fpByLocalUid[localUid] = it }

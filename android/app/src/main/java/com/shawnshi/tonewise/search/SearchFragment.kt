@@ -25,6 +25,7 @@ import android.view.inputmethod.InputMethodManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.isInvisible
+import androidx.core.view.isVisible
 import androidx.core.view.postDelayed
 import androidx.core.widget.addTextChangedListener
 import androidx.fragment.app.activityViewModels
@@ -155,6 +156,11 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             }
         }
 
+        binding.searchEmptyResetBtn.setOnClickListener {
+            binding.searchEditText.setText("")
+            showKeyboard(binding.searchEditText)
+        }
+
         val filters = searchModel.filters
         binding.searchFilterSongs.isChecked = MusicType.SONGS in filters
         binding.searchFilterAlbums.isChecked = MusicType.ALBUMS in filters
@@ -238,9 +244,15 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
 
     private fun updateSearchResults(results: List<Item>) {
         val binding = requireBinding()
+        val currentQuery = binding.searchEditText.text?.toString()?.trim()
+        val showEmpty =
+            results.isEmpty() &&
+                !currentQuery.isNullOrEmpty() &&
+                searchModel.lastCompletedQuery.value == currentQuery
         // Don't show the RecyclerView (and it's stray overscroll effects) when there
         // are no results.
         binding.searchRecycler.isInvisible = results.isEmpty()
+        binding.searchEmptyState.isVisible = showEmpty
         searchAdapter.update(results.toMutableList(), null) {
             // I would make it so that the position is only scrolled back to the top when
             // the query actually changes instead of once every re-creation event, but sadly

@@ -439,6 +439,48 @@ public sealed partial class SyncOutboxAndPairingStore
             return true;
         }
 
+        Dictionary<string, List<ManifestTrackRow>>? tracksByGenre = null;
+        Dictionary<string, List<ManifestTrackRow>>? tracksByArtist = null;
+
+        Dictionary<string, List<ManifestTrackRow>> GetGenreIndex()
+        {
+            if (tracksByGenre is not null) return tracksByGenre;
+            var idx = new Dictionary<string, List<ManifestTrackRow>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                string key = string.IsNullOrWhiteSpace(r.Genre) ? "" : r.Genre.Trim();
+                if (!idx.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    idx[key] = list;
+                }
+                list.Add(r);
+            }
+            tracksByGenre = idx;
+            return idx;
+        }
+
+        Dictionary<string, List<ManifestTrackRow>> GetArtistIndex()
+        {
+            if (tracksByArtist is not null) return tracksByArtist;
+            var idx = new Dictionary<string, List<ManifestTrackRow>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                foreach (string artist in r.AllArtists)
+                {
+                    if (string.IsNullOrEmpty(artist)) continue;
+                    if (!idx.TryGetValue(artist, out var list))
+                    {
+                        list = [];
+                        idx[artist] = list;
+                    }
+                    list.Add(r);
+                }
+            }
+            tracksByArtist = idx;
+            return idx;
+        }
+
         foreach (var item in relevantItems)
         {
             switch (item.Kind.ToLowerInvariant())
@@ -478,26 +520,30 @@ public sealed partial class SyncOutboxAndPairingStore
                 case "genre":
                 {
                     bool matchUnlabeled = string.Equals(item.TargetKey, "(未标注流派)", StringComparison.OrdinalIgnoreCase);
-                    foreach (var row in rows)
+                    string genreKey = matchUnlabeled ? "" : item.TargetKey.Trim();
+                    if (GetGenreIndex().TryGetValue(genreKey, out var matchingRows))
                     {
-                        bool match = matchUnlabeled
-                            ? string.IsNullOrWhiteSpace(row.Genre)
-                            : string.Equals(row.Genre.Trim(), item.TargetKey.Trim(), StringComparison.OrdinalIgnoreCase);
-                        if (match && !AttachTrack(row, item.Id))
+                        foreach (var row in matchingRows)
                         {
-                            missingSourceCount++;
+                            if (!AttachTrack(row, item.Id))
+                            {
+                                missingSourceCount++;
+                            }
                         }
                     }
                     break;
                 }
                 case "artist":
                 {
-                    string targetArtist = item.TargetKey.Trim();
-                    foreach (var row in rows)
+                    string normTarget = ArtistEntitySplitter.NormalizePerformerName(item.TargetKey.Trim());
+                    if (!string.IsNullOrEmpty(normTarget) && GetArtistIndex().TryGetValue(normTarget, out var matchingRows))
                     {
-                        if (row.MatchesArtist(targetArtist) && !AttachTrack(row, item.Id))
+                        foreach (var row in matchingRows)
                         {
-                            missingSourceCount++;
+                            if (!AttachTrack(row, item.Id))
+                            {
+                                missingSourceCount++;
+                            }
                         }
                     }
                     break;

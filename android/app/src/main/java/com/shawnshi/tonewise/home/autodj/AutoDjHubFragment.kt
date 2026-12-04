@@ -62,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.home.HomeViewModel
 import com.shawnshi.tonewise.home.focus.FocusTriStateMatrix
+import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.MusicViewModel
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
@@ -92,6 +93,7 @@ import org.oxycblt.musikr.Song
 class AutoDjHubFragment : Fragment() {
     @Inject lateinit var lanSyncRepository: LanSyncRepository
     @Inject lateinit var sessionSlotStore: SessionSlotStore
+    @Inject lateinit var musicRepository: MusicRepository
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
 
@@ -109,7 +111,7 @@ class AutoDjHubFragment : Fragment() {
             setContent {
                 val scenes by lanSyncRepository.scenes.collectAsStateWithLifecycle()
                 val activeSceneLabel by sessionSlotStore.activeSceneLabel.collectAsStateWithLifecycle()
-                val indexingState by musicModel.indexingState.collectAsStateWithLifecycle()
+                val libraryRevision by musicRepository.libraryRevision.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
                 val pendingMutations by lanSyncRepository.pendingMutationCount.collectAsStateWithLifecycle()
                 val focusSpec by homeModel.focusFilterSpec.collectAsStateWithLifecycle()
@@ -118,12 +120,12 @@ class AutoDjHubFragment : Fragment() {
                 var summaryText by remember { mutableStateOf<String?>(null) }
 
                 val timeProfile =
-                    remember(indexingState) { AutoDjEngine.resolveTimeProfile() }
+                    remember(libraryRevision) { AutoDjEngine.resolveTimeProfile() }
                 val sceneCounts by
                     produceState<Map<String, Int>>(
                         initialValue = emptyMap(),
                         scenes,
-                        indexingState,
+                        libraryRevision,
                     ) {
                         value =
                             withContext(Dispatchers.Default) {
@@ -135,7 +137,7 @@ class AutoDjHubFragment : Fragment() {
                     produceState<List<Song>>(
                         initialValue = emptyList(),
                         focusSpec,
-                        indexingState,
+                        libraryRevision,
                         pendingMutations,
                     ) {
                         value =

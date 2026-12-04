@@ -521,6 +521,20 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
         return y
     }
 
+    val isSteadyIdentity: Boolean
+        get() =
+            rampRemaining == 0 &&
+                abs(tb0 - 1.0) < 1e-12 &&
+                abs(tb1) < 1e-12 &&
+                abs(tb2) < 1e-12 &&
+                abs(ta1) < 1e-12 &&
+                abs(ta2) < 1e-12 &&
+                abs(b0 - 1.0) < 1e-12 &&
+                abs(b1) < 1e-12 &&
+                abs(b2) < 1e-12 &&
+                abs(a1) < 1e-12 &&
+                abs(a2) < 1e-12
+
     fun magnitudeAtHz(freqHz: Double, sampleRateHz: Int): Double {
         val w = 2.0 * PI * freqHz / max(sampleRateHz, 8000).toDouble()
         val cw = cos(w)
@@ -562,6 +576,7 @@ class TonewiseDspEngine {
     private var config: DspChainConfig = DspChainConfig()
 
     private var filters: List<BiquadFilter64> = emptyList()
+    private var activeFilters: Array<BiquadFilter64> = emptyArray()
     private var prevFilterSampleRateHz: Int = -1
     private var prevFilterChannels: Int = -1
     private var frameWork = DoubleArray(2)
@@ -588,15 +603,20 @@ class TonewiseDspEngine {
     private var crossDelayBufR = DoubleArray(64)
     private var crossDelayPos = 0
 
-    // Stage 5: 3ms Lookahead Limiter states
+    // Stage 5: 3ms Lookahead Limiter states (O(1) amortized monotonic peak deque)
     private var limiterDelaySamples = 144
     private var prevLimiterDelaySamples = -1
     private var prevLimiterChannels = -1
     private var limiterDelayBuf = Array(2) { DoubleArray(160) }
-    private var limiterPeakRing = DoubleArray(160)
-    private var limiterRunningMax = 0.0
     private var limiterDelayPos = 0
     private var limiterBufferedFrames = 0
+    private var limiterFrameSeq = 0L
+    private var limiterDequeCap = 256
+    private var limiterDequeMask = 255
+    private var limiterDequeSeq = LongArray(256)
+    private var limiterDequePeak = DoubleArray(256)
+    private var limiterDequeHead = 0
+    private var limiterDequeTail = 0
     private var limiterEnvelope = 1.0
     private var limiterAttackCoeff = 0.98
     private var limiterReleaseCoeff = 0.999
@@ -659,7 +679,8 @@ class TonewiseDspEngine {
         val activeInternal =
             config.enabled && !config.externalBridgeMode && !config.gainMatchedBypass
 
-        val runFilters = activeInternal && filters.isNotEmpty()
+        val af = activeFilters
+        val runFilters = activeInternal && af.isNotEmpty()
         val runCrossfeed = activeInternal && config.crossfeedEnabled && chCount == 2
         val leftGain = if (activeInternal) cachedLeftGain else 1.0
         val rightGain = if (activeInternal) cachedRightGain else 1.0
@@ -685,8 +706,8 @@ class TonewiseDspEngine {
             for (c in 0 until chCount) {
                 var x = samples[base + c] * appliedGain
                 if (runFilters) {
-                    for (idx in filters.indices) {
-                        x = filters[idx].processSample(x, c)
+                    for (idx in af.indices) {
+                        x = af[idx].processSample(x, c)
                     }
                 }
                 frameWork[c] = x
@@ -734,27 +755,12 @@ class TonewiseDspEngine {
                     futurePeak = max(futurePeak, abs(sample))
                     frameWork[c] = delayed
                 }
-                val evicted = limiterPeakRing[limiterDelayPos]
-                limiterPeakRing[limiterDelayPos] = futurePeak
                 limiterDelayPos = (limiterDelayPos + 1) % limiterDelaySamples
                 if (limiterBufferedFrames < limiterDelaySamples) {
                     limiterBufferedFrames++
                 }
 
-                val windowPeak =
-                    if (futurePeak >= limiterRunningMax) {
-                        limiterRunningMax = futurePeak
-                        futurePeak
-                    } else if (evicted >= limiterRunningMax - 1e-12) {
-                        var m = 0.0
-                        for (k in 0 until limiterDelaySamples) {
-                            if (limiterPeakRing[k] > m) m = limiterPeakRing[k]
-                        }
-                        limiterRunningMax = m
-                        m
-                    } else {
-                        limiterRunningMax
-                    }
+                val windowPeak = pushLimiterPeak(futurePeak)
 
                 var delayedPeak = 0.0
                 for (c in 0 until chCount) {
@@ -785,6 +791,43 @@ class TonewiseDspEngine {
                 }
             }
         }
+        if (runFilters) {
+            var hasSettledIdentity = false
+            for (idx in af.indices) {
+                if (af[idx].isSteadyIdentity) {
+                    hasSettledIdentity = true
+                    break
+                }
+            }
+            if (hasSettledIdentity) {
+                activeFilters = filters.filter { !it.isSteadyIdentity }.toTypedArray()
+            }
+        }
+    }
+
+    private fun pushLimiterPeak(peak: Double): Double {
+        val seq = limiterFrameSeq++
+        val minValidSeq = seq - limiterDelaySamples + 1L
+        var head = limiterDequeHead
+        val tail = limiterDequeTail
+        val mask = limiterDequeMask
+        while (head != tail && limiterDequeSeq[head] < minValidSeq) {
+            head = (head + 1) and mask
+        }
+        var newTail = tail
+        while (newTail != head) {
+            val prevIdx = (newTail - 1) and mask
+            if (limiterDequePeak[prevIdx] <= peak) {
+                newTail = prevIdx
+            } else {
+                break
+            }
+        }
+        limiterDequeSeq[newTail] = seq
+        limiterDequePeak[newTail] = peak
+        limiterDequeHead = head
+        limiterDequeTail = (newTail + 1) and mask
+        return limiterDequePeak[head]
     }
 
     fun pendingLimiterFrames(): Int = synchronized(stateLock) { limiterBufferedFrames }
@@ -809,13 +852,8 @@ class TonewiseDspEngine {
                 delayedPeak = max(delayedPeak, abs(delayed))
                 frameWork[c] = delayed
             }
-            limiterPeakRing[limiterDelayPos] = 0.0
             limiterDelayPos = (limiterDelayPos + 1) % limiterDelaySamples
-            var windowPeak = 0.0
-            for (k in 0 until limiterDelaySamples) {
-                if (limiterPeakRing[k] > windowPeak) windowPeak = limiterPeakRing[k]
-            }
-            limiterRunningMax = windowPeak
+            val windowPeak = pushLimiterPeak(0.0)
             val maxPeak = max(windowPeak, delayedPeak)
             val targetGain = if (maxPeak > limiterCeiling) limiterCeiling / maxPeak else 1.0
             limiterEnvelope =
@@ -845,10 +883,11 @@ class TonewiseDspEngine {
             crossDelayBufR.fill(0.0)
             crossDelayPos = 0
             for (buf in limiterDelayBuf) buf.fill(0.0)
-            limiterPeakRing.fill(0.0)
-            limiterRunningMax = 0.0
             limiterDelayPos = 0
             limiterBufferedFrames = 0
+            limiterFrameSeq = 0L
+            limiterDequeHead = 0
+            limiterDequeTail = 0
             limiterEnvelope = 1.0
             hasProcessedSamples = false
             lastStage1ReplayGainDb = Double.NaN
@@ -868,6 +907,7 @@ class TonewiseDspEngine {
             prevFilterSampleRateHz = sampleRateHz
             prevFilterChannels = channels
         }
+        activeFilters = filters.filter { !it.isSteadyIdentity }.toTypedArray()
 
         val cutoff = config.crossfeedCutoffHz.coerceIn(450.0, 950.0)
         crossAlphaLp = (1.0 - exp(-2.0 * PI * cutoff / sampleRateHz)).coerceIn(0.001, 0.999)
@@ -900,15 +940,23 @@ class TonewiseDspEngine {
         limiterDelaySamples = newLimiterDelaySamples
         if (limiterDelayBuf.size != channels || limiterDelayBuf[0].size < limiterDelaySamples) {
             limiterDelayBuf = Array(channels) { DoubleArray(limiterDelaySamples) }
-            limiterPeakRing = DoubleArray(limiterDelaySamples)
-            limiterRunningMax = 0.0
+            var cap = 16
+            while (cap <= limiterDelaySamples) cap = cap shl 1
+            limiterDequeCap = cap
+            limiterDequeMask = cap - 1
+            limiterDequeSeq = LongArray(cap)
+            limiterDequePeak = DoubleArray(cap)
+            limiterFrameSeq = 0L
+            limiterDequeHead = 0
+            limiterDequeTail = 0
             limiterDelayPos = 0
             limiterBufferedFrames = 0
             limiterEnvelope = 1.0
         } else if (prevLimiterDelaySamples != newLimiterDelaySamples || prevLimiterChannels != channels) {
             for (buf in limiterDelayBuf) buf.fill(0.0)
-            limiterPeakRing.fill(0.0)
-            limiterRunningMax = 0.0
+            limiterFrameSeq = 0L
+            limiterDequeHead = 0
+            limiterDequeTail = 0
             limiterDelayPos = 0
             limiterBufferedFrames = 0
             limiterEnvelope = 1.0

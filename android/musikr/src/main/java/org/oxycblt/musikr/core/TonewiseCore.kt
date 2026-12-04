@@ -75,6 +75,23 @@ object TonewiseCore {
         return (parsed as List<Any?>).map { it.toString() }
     }
 
+    fun evaluateScenesBatch(scenesJson: String, tracksJson: String): Map<String, List<String>> {
+        TonewiseCoreJNI.ensureLoaded()
+        val json = TonewiseCoreJNI.nativeEvaluateScenesBatchJson(scenesJson, tracksJson)
+        val parsed = MiniJson.parse(json)
+        checkNoError(parsed)
+        @Suppress("UNCHECKED_CAST")
+        val items = parsed as List<Map<String, Any?>>
+        val out = LinkedHashMap<String, List<String>>(items.size)
+        for (item in items) {
+            val id = item["id"]?.toString() ?: continue
+            @Suppress("UNCHECKED_CAST")
+            val uids = (item["track_uids"] as? List<Any?>).orEmpty().map { it.toString() }
+            out[id] = uids
+        }
+        return out
+    }
+
     fun mergeM3u8(
         base: List<String>,
         ours: List<String>,
@@ -120,17 +137,30 @@ object TonewiseCore {
 
     fun lookupWaveform(pfd: ParcelFileDescriptor, blake3Hex: String): FloatArray? {
         TonewiseCoreJNI.ensureLoaded()
+        TonewiseCoreJNI.nativeLookupWaveformFdBytes(pfd.fd, blake3Hex)?.let { raw ->
+            return decodeWaveformBytes(raw)
+        }
         return parseWaveformJson(TonewiseCoreJNI.nativeLookupWaveformFd(pfd.fd, blake3Hex))
     }
 
     fun lookupWaveformPath(archivePath: String, blake3Hex: String): FloatArray? {
         TonewiseCoreJNI.ensureLoaded()
+        TonewiseCoreJNI.nativeLookupWaveformBytes(archivePath, blake3Hex)?.let { raw ->
+            return decodeWaveformBytes(raw)
+        }
         return parseWaveformJson(TonewiseCoreJNI.nativeLookupWaveformPath(archivePath, blake3Hex))
     }
 
     fun applyLwwMutationsJson(requestJson: String): String {
         TonewiseCoreJNI.ensureLoaded()
         val json = TonewiseCoreJNI.nativeApplyLwwMutationsJson(requestJson)
+        checkNoError(MiniJson.parse(json))
+        return json
+    }
+
+    fun applyLwwMutationsBatchJson(requestJson: String): String {
+        TonewiseCoreJNI.ensureLoaded()
+        val json = TonewiseCoreJNI.nativeApplyLwwMutationsBatchJson(requestJson)
         checkNoError(MiniJson.parse(json))
         return json
     }
@@ -185,6 +215,11 @@ object TonewiseCore {
         val json = TonewiseCoreJNI.nativeDefaultAutoEqCatalogJson()
         checkNoError(MiniJson.parse(json))
         return json
+    }
+
+    private fun decodeWaveformBytes(bytes: ByteArray): FloatArray? {
+        if (bytes.isEmpty()) return null
+        return FloatArray(bytes.size) { i -> ((bytes[i].toInt() and 0xFF) / 255f).coerceIn(0f, 1f) }
     }
 
     private fun parseWaveformJson(json: String): FloatArray? {

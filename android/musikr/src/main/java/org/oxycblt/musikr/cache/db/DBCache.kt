@@ -136,6 +136,29 @@ private constructor(
         mappingLock.withLock { mapping = null }
     }
 
+    internal suspend fun put(entry: CachedFileData) {
+        mappingLock.withLock {
+            val cur = mapping ?: return
+            mapping = HashMap<Uri, CachedFileData>(cur.size + 1).apply {
+                putAll(cur)
+                put(entry.uri, entry)
+            }
+        }
+    }
+
+    internal suspend fun putAll(entries: List<CachedFileData>) {
+        if (entries.isEmpty()) return
+        mappingLock.withLock {
+            val cur = mapping ?: return
+            val updated = HashMap<Uri, CachedFileData>(cur.size + entries.size)
+            updated.putAll(cur)
+            for (entry in entries) {
+                updated[entry.uri] = entry
+            }
+            mapping = updated
+        }
+    }
+
     internal suspend fun findEntriesNeedingMetadataBackfill(
         excluding: List<CachedFile>
     ): List<CachedFile> {
@@ -212,16 +235,18 @@ private constructor(private val inner: DBCache, private val writeDao: CacheWrite
     override suspend fun readAll(): List<CachedFile> = inner.readAll()
 
     override suspend fun write(cachedFile: CachedFile) {
-        writeDao.updateSong(cachedFile.toDbData())
-        inner.invalidate()
+        val dbData = cachedFile.toDbData()
+        writeDao.updateSong(dbData)
+        inner.put(dbData)
     }
 
     override suspend fun writeAll(cachedFiles: List<CachedFile>) {
         if (cachedFiles.isEmpty()) return
-        for (chunk in cachedFiles.chunked(BATCH_SIZE)) {
-            writeDao.updateSongs(chunk.map { it.toDbData() })
+        val dbEntries = cachedFiles.map { it.toDbData() }
+        for (chunk in dbEntries.chunked(BATCH_SIZE)) {
+            writeDao.updateSongs(chunk)
         }
-        inner.invalidate()
+        inner.putAll(dbEntries)
     }
 
     override suspend fun cleanup(excluding: List<CachedFile>) {

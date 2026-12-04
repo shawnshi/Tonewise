@@ -132,7 +132,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
 
                     try
                     {
-                        using var raw = SKBitmap.Decode(path);
+                        using var raw = DecodeScaledBitmap(path, TileDecodeSize);
                         if (raw is null || raw.Width <= 0 || raw.Height <= 0) continue;
 
                         using var thumb = new SKBitmap(TileDecodeSize, TileDecodeSize, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -461,6 +461,45 @@ public sealed class ZuneMosaicRenderer : IDisposable
         };
         canvas.DrawRect(step * 2, step, step, step, accentBlock);
         canvas.DrawRect(width - step * 2, height - step * 2, step, step, accentBlock);
+    }
+
+    internal static SKBitmap? DecodeScaledBitmap(string path, int targetSize)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        try
+        {
+            using var stream = File.OpenRead(path);
+            using var codec = SKCodec.Create(stream);
+            if (codec is not null)
+            {
+                var info = codec.Info;
+                if (info.Width > 0 && info.Height > 0)
+                {
+                    int minSide = Math.Min(info.Width, info.Height);
+                    float scale = targetSize > 0 && minSide > targetSize
+                        ? (float)targetSize / minSide
+                        : 1f;
+                    var scaledDim = codec.GetScaledDimensions(scale);
+                    var targetInfo = new SKImageInfo(
+                        Math.Max(1, scaledDim.Width),
+                        Math.Max(1, scaledDim.Height),
+                        SKColorType.Bgra8888,
+                        SKAlphaType.Premul);
+                    var bmp = new SKBitmap(targetInfo);
+                    var result = codec.GetPixels(targetInfo, bmp.GetPixels());
+                    if (result == SKCodecResult.Success || result == SKCodecResult.IncompleteInput)
+                    {
+                        return bmp;
+                    }
+                    bmp.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to standard SKBitmap.Decode
+        }
+        return SKBitmap.Decode(path);
     }
 
     public void Dispose()

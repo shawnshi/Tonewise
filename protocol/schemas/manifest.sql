@@ -1,4 +1,4 @@
--- Tonewise /Music/.tonewise/manifest.db SQLite Schema (v2)
+-- Tonewise /Music/.tonewise/manifest.db SQLite Schema (v3)
 -- Single-Writer Contract: PC desktop / CLI is the canonical writer of manifest.db.
 -- Mobile clients consume manifest.db read-only and emit delta mutations via mutations.<device_id>.jsonl.
 
@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     value TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '2');
+INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+ON CONFLICT(key) DO UPDATE SET value = '3';
 
 CREATE TABLE IF NOT EXISTS tracks (
     track_uid            TEXT PRIMARY KEY,              -- Canonical UID (hex blake3 audio-frame fingerprint or MBID-anchored UID)
@@ -69,14 +70,82 @@ CREATE TABLE IF NOT EXISTS tracks (
     publisher                    TEXT,
     legacy_play_count            INTEGER NOT NULL DEFAULT 0,
     lastfm_pulled_count          INTEGER NOT NULL DEFAULT 0,
-    local_unsynced_expired_count INTEGER NOT NULL DEFAULT 0
+    local_unsynced_expired_count INTEGER NOT NULL DEFAULT 0,
+    dj_scene_mask                INTEGER NOT NULL DEFAULT 0,    -- Bitmask: bit0=focus,1=coding,2=relax,3=energy,4=pop
+    mood_cluster_mask            INTEGER NOT NULL DEFAULT 0     -- Bitmask: bit0=calm_relaxed..bit4=high_tension
 );
 
 CREATE INDEX IF NOT EXISTS idx_tracks_rel_path ON tracks (rel_path);
+CREATE INDEX IF NOT EXISTS idx_tracks_rel_path_stat ON tracks (rel_path, file_size, mtime_ms, waveform_offset);
 CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks (album);
+CREATE INDEX IF NOT EXISTS idx_tracks_album_order ON tracks (album, disc_number, track_number);
 CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks (genre);
 CREATE INDEX IF NOT EXISTS idx_tracks_energy ON tracks (dj_energy);
 CREATE INDEX IF NOT EXISTS idx_tracks_vocals ON tracks (dj_vocals);
+CREATE INDEX IF NOT EXISTS idx_tracks_tempo_bucket ON tracks (tempo_bucket);
+CREATE INDEX IF NOT EXISTS idx_tracks_rating ON tracks (rating);
+CREATE INDEX IF NOT EXISTS idx_tracks_year ON tracks (year);
+CREATE INDEX IF NOT EXISTS idx_tracks_play_count ON tracks (play_count_total);
+CREATE INDEX IF NOT EXISTS idx_tracks_scene_mask ON tracks (dj_scene_mask);
+CREATE INDEX IF NOT EXISTS idx_tracks_mood_mask ON tracks (mood_cluster_mask);
 CREATE INDEX IF NOT EXISTS idx_tracks_work ON tracks (album_artist, work_name);
 CREATE INDEX IF NOT EXISTS idx_tracks_work_name ON tracks (work_name);
 CREATE INDEX IF NOT EXISTS idx_tracks_last_played ON tracks (last_played_ts);
+CREATE INDEX IF NOT EXISTS idx_tracks_pending_wf ON tracks (track_uid) WHERE waveform_offset IS NULL;
+
+-- External-content FTS5 full-text search index over catalog metadata
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    album,
+    album_artist,
+    artists_json,
+    composers_json,
+    conductors_json,
+    work_name,
+    movement_name,
+    genre,
+    publisher,
+    content='tracks',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts(
+        rowid, title, album, album_artist, artists_json, composers_json,
+        conductors_json, work_name, movement_name, genre, publisher
+    ) VALUES (
+        new.rowid, new.title, new.album, new.album_artist, new.artists_json, new.composers_json,
+        new.conductors_json, new.work_name, new.movement_name, new.genre, new.publisher
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts(
+        tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
+        conductors_json, work_name, movement_name, genre, publisher
+    ) VALUES (
+        'delete', old.rowid, old.title, old.album, old.album_artist, old.artists_json, old.composers_json,
+        old.conductors_json, old.work_name, old.movement_name, old.genre, old.publisher
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF
+    title, album, album_artist, artists_json, composers_json,
+    conductors_json, work_name, movement_name, genre, publisher
+ON tracks BEGIN
+    INSERT INTO tracks_fts(
+        tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
+        conductors_json, work_name, movement_name, genre, publisher
+    ) VALUES (
+        'delete', old.rowid, old.title, old.album, old.album_artist, old.artists_json, old.composers_json,
+        old.conductors_json, old.work_name, old.movement_name, old.genre, old.publisher
+    );
+    INSERT INTO tracks_fts(
+        rowid, title, album, album_artist, artists_json, composers_json,
+        conductors_json, work_name, movement_name, genre, publisher
+    ) VALUES (
+        new.rowid, new.title, new.album, new.album_artist, new.artists_json, new.composers_json,
+        new.conductors_json, new.work_name, new.movement_name, new.genre, new.publisher
+    );
+END;

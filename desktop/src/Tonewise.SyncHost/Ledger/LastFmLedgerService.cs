@@ -732,6 +732,60 @@ public static partial class LastFmLedgerService
         return (effectiveCounts, lovedUids);
     }
 
+    public static (Dictionary<string, int> EffectiveCounts, List<string> LovedUids, List<string> UnlovedUids) ReadReportStateSnapshot(string manifestDbPath)
+    {
+        if (!File.Exists(manifestDbPath))
+            return (new Dictionary<string, int>(StringComparer.Ordinal), [], []);
+
+        new StagingDiffStore(manifestDbPath).EnsureSchema();
+        using var conn = TonewiseSqlite.OpenReadOnly(manifestDbPath);
+        var effectiveCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var lovedUids = new List<string>();
+        var lovedSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unlovedUids = new List<string>();
+        var unlovedSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT track_uid, lower(hex(audio_frame_blake3)), play_count_total, rating, rating_ts FROM tracks WHERE play_count_total > 0 OR rating >= 5 OR (rating_ts > 0 AND rating < 5);";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            string uid = reader.GetString(0);
+            string hex = reader.IsDBNull(1) ? "" : reader.GetString(1);
+            int total = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+            int rating = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
+            long ratingTs = reader.IsDBNull(4) ? 0 : reader.GetInt64(4);
+
+            if (total > 0)
+            {
+                effectiveCounts[uid] = total;
+                if (hex.Length == 64 && !string.Equals(uid, hex, StringComparison.OrdinalIgnoreCase))
+                {
+                    effectiveCounts.TryAdd(hex, total);
+                }
+            }
+
+            if (rating >= 5)
+            {
+                if (lovedSeen.Add(uid)) lovedUids.Add(uid);
+                if (hex.Length == 64 && !string.Equals(uid, hex, StringComparison.OrdinalIgnoreCase) && lovedSeen.Add(hex))
+                {
+                    lovedUids.Add(hex);
+                }
+            }
+            else if (ratingTs > 0)
+            {
+                if (unlovedSeen.Add(uid)) unlovedUids.Add(uid);
+                if (hex.Length == 64 && !string.Equals(uid, hex, StringComparison.OrdinalIgnoreCase) && unlovedSeen.Add(hex))
+                {
+                    unlovedUids.Add(hex);
+                }
+            }
+        }
+
+        return (effectiveCounts, lovedUids, unlovedUids);
+    }
+
     public static List<string> ReadUnlovedTrackUids(string manifestDbPath)
     {
         if (!File.Exists(manifestDbPath)) return [];

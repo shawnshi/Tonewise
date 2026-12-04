@@ -69,6 +69,7 @@ public static partial class PlaylistTrackMatcher
         public int LosslessTier { get; }
         public IReadOnlyList<TitleVariantInfo> TitleVariantInfos { get; }
         public StructuralMarkers WorkAndTitleMarkers { get; }
+        internal ClassicalSignature? ClassicalSig { get; }
 
         public IndexedTrack(LocalLibraryTrackRef track, int originalIndex)
         {
@@ -150,6 +151,7 @@ public static partial class PlaylistTrackMatcher
             }
 
             bool hasWorkName = !string.IsNullOrWhiteSpace(track.WorkName);
+            bool hasDistinctMovement = HasDistinctMovement(track);
             var titleVariants = NormalizeClassicalTitleVariants(track.Title);
             if (titleVariants.Count > 0)
             {
@@ -166,16 +168,23 @@ public static partial class PlaylistTrackMatcher
             if (hasWorkName)
             {
                 var workVariants = NormalizeClassicalTitleVariants(track.WorkName);
-                if (workVariants.Count > 0)
+                if (!hasDistinctMovement)
                 {
-                    AddVariant(workVariants[0], 985);
-                    for (int i = 1; i < workVariants.Count; i++)
+                    if (workVariants.Count > 0)
                     {
-                        if (!IsGenericClassicalMovementLabel(workVariants[i]))
+                        AddVariant(workVariants[0], 985);
+                        for (int i = 1; i < workVariants.Count; i++)
                         {
-                            AddVariant(workVariants[i], 965);
+                            if (!IsGenericClassicalMovementLabel(workVariants[i]))
+                            {
+                                AddVariant(workVariants[i], 965);
+                            }
                         }
                     }
+                }
+                else if (workVariants.Count > 0 && titleVariants.Count > 0 && !titleVariants[0].Contains(workVariants[0], StringComparison.Ordinal))
+                {
+                    AddVariant(NormalizeTitle($"{track.WorkName} {track.Title}"), 985);
                 }
 
                 if (!string.IsNullOrWhiteSpace(track.MovementName))
@@ -204,7 +213,43 @@ public static partial class PlaylistTrackMatcher
             if (!string.IsNullOrWhiteSpace(track.WorkName)) workTitleBuilder.Append(NormalizeTitle(track.WorkName)).Append(' ');
             if (!string.IsNullOrWhiteSpace(track.MovementName)) workTitleBuilder.Append(NormalizeTitle(track.MovementName));
             WorkAndTitleMarkers = ExtractStructuralMarkers(workTitleBuilder.ToString().Trim());
+
+            ClassicalSig = AllowComposerOnlyMatch
+                ? ExtractClassicalSignature(
+                    track.Title,
+                    track.WorkName,
+                    track.MovementName,
+                    rawArtist: $"{track.ArtistsDisplay} {track.AlbumArtist} {track.ConductorsDisplay}",
+                    composersDisplay: track.ComposersDisplay)
+                : null;
         }
+    }
+
+    private static bool HasDistinctMovement(LocalLibraryTrackRef track)
+    {
+        if (string.IsNullOrWhiteSpace(track.WorkName) || string.IsNullOrWhiteSpace(track.MovementName))
+        {
+            return false;
+        }
+
+        string workNorm = NormalizeTitle(track.WorkName);
+        string movNorm = NormalizeTitle(track.MovementName);
+        if (string.IsNullOrEmpty(workNorm) || string.IsNullOrEmpty(movNorm))
+        {
+            return false;
+        }
+
+        if (string.Equals(workNorm, movNorm, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (movNorm.Contains(workNorm, StringComparison.Ordinal) || workNorm.Contains(movNorm, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
     }
 
     internal readonly record struct CandidateRank(
@@ -712,7 +757,7 @@ public static partial class PlaylistTrackMatcher
         uint dwMapFlags,
         string lpSrcStr,
         int cchSrc,
-        char[] lpDestStr,
+        [Out] char[] lpDestStr,
         int cchDest,
         IntPtr lpVersionInformation,
         IntPtr lpReserved,
@@ -1057,6 +1102,51 @@ public static partial class PlaylistTrackMatcher
         "alexander glazunov", "glazunov",
         "nikolai medtner", "medtner",
         "aram khachaturian", "khachaturian",
+        "gabriel faure", "faure",
+        "gioachino rossini", "rossini",
+        "pietro mascagni", "mascagni",
+        "fritz kreisler", "kreisler",
+        "bedrich smetana", "smetana",
+        "jules massenet", "massenet",
+        "francois couperin", "couperin",
+        "joaquin rodrigo", "rodrigo",
+        "enrique granados", "granados",
+        "henryk mikolaj gorecki", "gorecki",
+        "ralph vaughan williams", "vaughan williams",
+        "gustav holst", "holst",
+        "samuel barber", "barber",
+        "carl orff", "orff",
+        "giovanni pierluigi da palestrina", "palestrina",
+        "arcangelo corelli", "corelli",
+        "henry purcell", "purcell",
+        "luigi boccherini", "boccherini",
+        "georges enescu", "enescu",
+        "ernest chausson", "chausson",
+        "hector berlioz", "berlioz",
+        "charles gounod", "gounod",
+        "gaetano donizetti", "donizetti",
+        "ruggero leoncavallo", "leoncavallo",
+        "leo delibes", "delibes",
+        "claudio monteverdi", "monteverdi",
+        "henryk wieniawski", "wieniawski",
+        "eugene ysaye", "ysaye",
+        "aaron copland", "copland",
+        "anton bruckner", "bruckner",
+        "cesar franck", "franck",
+        "jacques offenbach", "offenbach",
+        "johann pachelbel", "pachelbel",
+        "georg philipp telemann", "telemann",
+        "jean philippe rameau", "rameau",
+        "tomaso albinoni", "albinoni",
+        "carl nielsen", "nielsen",
+        "leos janacek", "janacek",
+        "isaac albeniz", "albeniz",
+        "ottorino respighi", "respighi",
+        "paul hindemith", "hindemith",
+        "astor piazzolla", "piazzolla",
+        "heitor villa lobos", "villa lobos",
+        "carl maria von weber", "weber",
+        "johann strauss i", "josef strauss",
         "alfred schnittke", "schnittke",
         "myroslav skoryk", "skoryk",
         "arvo part", "part",
@@ -1186,10 +1276,14 @@ public static partial class PlaylistTrackMatcher
         return HasKnownClassicalComposer(composerTokens);
     }
 
-    internal static int ScoreArtistMatch(HashSet<string> seedTokens, string seedFlat, IndexedTrack cand)
+    internal static int ScoreArtistMatch(
+        HashSet<string> seedTokens,
+        string seedFlat,
+        IndexedTrack cand,
+        IReadOnlyList<string>? truncatedPrefixes = null)
     {
         var effectiveSeedTokens = seedTokens.Where(t => !string.IsNullOrEmpty(t) && !PlaceholderArtists.Contains(t)).ToList();
-        if (effectiveSeedTokens.Count == 0) return 0;
+        if (effectiveSeedTokens.Count == 0 && (truncatedPrefixes is null || truncatedPrefixes.Count == 0)) return 0;
 
         var nonPlaceholderCandTokens = cand.AllCreditTokens
             .Where(t => !string.IsNullOrEmpty(t) && !PlaceholderArtists.Contains(t))
@@ -1245,6 +1339,39 @@ public static partial class PlaylistTrackMatcher
                 if (tokenMatchedPerformer)
                 {
                     matchedPerformer = true;
+                }
+            }
+        }
+
+        if (truncatedPrefixes is { Count: > 0 })
+        {
+            foreach (string prefix in truncatedPrefixes)
+            {
+                if (seedMatchedSet.Contains(prefix)) continue;
+
+                bool hit = false;
+                bool hitPerformer = false;
+                foreach (string ct in nonPlaceholderCandTokens)
+                {
+                    if (MatchesTruncatedPrefix(prefix, ct))
+                    {
+                        hit = true;
+                        if (cand.PerformerCreditTokens.Contains(ct))
+                        {
+                            hitPerformer = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (hit)
+                {
+                    score += 3;
+                    seedMatchedSet.Add(prefix);
+                    if (hitPerformer)
+                    {
+                        matchedPerformer = true;
+                    }
                 }
             }
         }
@@ -1945,4 +2072,1434 @@ public static partial class PlaylistTrackMatcher
 
     [GeneratedRegex(@"(?:\s+[-–—]\s+(?:deluxe(?:\s+edition)?|expanded(?:\s+edition)?|special(?:\s+edition)?|remaster(?:ed)?(?:\s+\d{4})?|single|ep|豪华版|精选辑|重制版))+$")]
     private static partial Regex AlbumEditionDashRegex();
+
+    internal static IReadOnlyList<string> ExtractTruncatedArtistPrefixes(string? rawArtist)
+    {
+        if (string.IsNullOrWhiteSpace(rawArtist)
+            || (!rawArtist.Contains("...", StringComparison.Ordinal) && !rawArtist.Contains('…')))
+        {
+            return [];
+        }
+
+        string working = PreNormalizeUnicode(rawArtist);
+        if (string.IsNullOrEmpty(working)) return [];
+
+        string[] parts = ArtistSplitRegex().Split(working);
+        var prefixes = new List<string>();
+        foreach (string part in parts)
+        {
+            string trimmed = part.Trim();
+            if (!trimmed.EndsWith("...", StringComparison.Ordinal) && !trimmed.EndsWith('…'))
+            {
+                continue;
+            }
+
+            string noDots = trimmed.TrimEnd('.', '…', ' ');
+            string norm = NormalizePreNormalizedTokenText(noDots);
+            if (string.IsNullOrEmpty(norm) || PlaceholderArtists.Contains(norm)) continue;
+
+            if (IsAcceptableTruncatedPrefix(norm))
+            {
+                if (!prefixes.Contains(norm, StringComparer.Ordinal))
+                {
+                    prefixes.Add(norm);
+                }
+            }
+
+            if (norm.StartsWith("the ", StringComparison.Ordinal))
+            {
+                string withoutThe = norm[4..].Trim();
+                if (IsAcceptableTruncatedPrefix(withoutThe) && !prefixes.Contains(withoutThe, StringComparer.Ordinal))
+                {
+                    prefixes.Add(withoutThe);
+                }
+            }
+        }
+
+        return prefixes;
+    }
+
+    private static bool IsAcceptableTruncatedPrefix(string norm)
+    {
+        if (string.IsNullOrEmpty(norm) || CreditStopWords.Contains(norm)) return false;
+        if (ContainsEastAsianScript(norm))
+        {
+            return norm.Length >= 2;
+        }
+
+        if (norm.Length >= 8)
+        {
+            string[] words = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            return words.Any(w => w.Length >= 4 && !CreditStopWords.Contains(w));
+        }
+
+        string[] parts = norm.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length >= 2 && parts[0].Length >= 4 && !CreditStopWords.Contains(parts[0]) && parts[^1].Length >= 3;
+    }
+
+    internal static bool MatchesTruncatedPrefix(string prefix, string candToken)
+    {
+        if (string.IsNullOrEmpty(prefix) || string.IsNullOrEmpty(candToken)) return false;
+        if (candToken.StartsWith(prefix, StringComparison.Ordinal)) return true;
+        if (candToken.StartsWith("the ", StringComparison.Ordinal) && candToken.AsSpan(4).StartsWith(prefix, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    internal sealed class ClassicalSignature
+    {
+        public bool IsRecomposedOrAfter { get; init; }
+        public HashSet<string> Composers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> StrongCatalogues { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> OpusNumbers { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, int> OpSubNumbers { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> IconicWorkKeys { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Forms { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Acts { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Seasons { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Sections { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> TonalKeys { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Tempos { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> DistinctiveWords { get; } = new(StringComparer.Ordinal);
+        public int? WorkOrdinal { get; init; }
+        public int? MovementOrdinal { get; init; }
+        public HashSet<string> IndexKeys { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static readonly HashSet<string> DualPerformerComposerKeys = new(StringComparer.Ordinal)
+    {
+        "britten", "bernstein", "boulez", "previn", "barenboim", "ashkenazy", "poulenc"
+    };
+
+    private static readonly Dictionary<string, string> ClassicalComposerCanonicalMap = new(StringComparer.Ordinal)
+    {
+        ["johann sebastian bach"] = "bach_js",
+        ["j s bach"] = "bach_js",
+        ["js bach"] = "bach_js",
+        ["bach"] = "bach",
+        ["carl philipp emanuel bach"] = "bach_cpe",
+        ["c p e bach"] = "bach_cpe",
+        ["cpe bach"] = "bach_cpe",
+        ["johann christian bach"] = "bach_jc",
+        ["j c bach"] = "bach_jc",
+        ["ludwig van beethoven"] = "beethoven",
+        ["beethoven"] = "beethoven",
+        ["wolfgang amadeus mozart"] = "mozart",
+        ["mozart"] = "mozart",
+        ["frederic chopin"] = "chopin",
+        ["chopin"] = "chopin",
+        ["johannes brahms"] = "brahms",
+        ["brahms"] = "brahms",
+        ["joseph haydn"] = "haydn",
+        ["haydn"] = "haydn",
+        ["franz schubert"] = "schubert",
+        ["schubert"] = "schubert",
+        ["robert schumann"] = "schumann",
+        ["schumann"] = "schumann",
+        ["franz liszt"] = "liszt",
+        ["liszt"] = "liszt",
+        ["claude debussy"] = "debussy",
+        ["debussy"] = "debussy",
+        ["maurice ravel"] = "ravel",
+        ["ravel"] = "ravel",
+        ["pyotr ilyich tchaikovsky"] = "tchaikovsky",
+        ["peter iljitsch tschaikowsky"] = "tchaikovsky",
+        ["tchaikovsky"] = "tchaikovsky",
+        ["чайковский"] = "tchaikovsky",
+        ["петр ильич чайковский"] = "tchaikovsky",
+        ["sergei rachmaninoff"] = "rachmaninoff",
+        ["sergei rachmaninov"] = "rachmaninoff",
+        ["rachmaninoff"] = "rachmaninoff",
+        ["rachmaninov"] = "rachmaninoff",
+        ["antonio vivaldi"] = "vivaldi",
+        ["vivaldi"] = "vivaldi",
+        ["gustav mahler"] = "mahler",
+        ["mahler"] = "mahler",
+        ["antonin dvorak"] = "dvorak",
+        ["dvorak"] = "dvorak",
+        ["dmitri shostakovich"] = "shostakovich",
+        ["shostakovich"] = "shostakovich",
+        ["sergei prokofiev"] = "prokofiev",
+        ["sergei prokofieff"] = "prokofiev",
+        ["prokofiev"] = "prokofiev",
+        ["igor stravinsky"] = "stravinsky",
+        ["stravinsky"] = "stravinsky",
+        ["felix mendelssohn"] = "mendelssohn",
+        ["mendelssohn"] = "mendelssohn",
+        ["george frideric handel"] = "handel",
+        ["georg friedrich handel"] = "handel",
+        ["handel"] = "handel",
+        ["richard wagner"] = "wagner",
+        ["wagner"] = "wagner",
+        ["giuseppe verdi"] = "verdi",
+        ["verdi"] = "verdi",
+        ["giacomo puccini"] = "puccini",
+        ["puccini"] = "puccini",
+        ["georges bizet"] = "bizet",
+        ["bizet"] = "bizet",
+        ["edouard lalo"] = "lalo",
+        ["lalo"] = "lalo",
+        ["camille saint saens"] = "saint_saens",
+        ["saint saens"] = "saint_saens",
+        ["jean sibelius"] = "sibelius",
+        ["sibelius"] = "sibelius",
+        ["edward elgar"] = "elgar",
+        ["elgar"] = "elgar",
+        ["edvard grieg"] = "grieg",
+        ["grieg"] = "grieg",
+        ["bela bartok"] = "bartok",
+        ["bartok"] = "bartok",
+        ["erik satie"] = "satie",
+        ["satie"] = "satie",
+        ["alexander scriabin"] = "scriabin",
+        ["scriabin"] = "scriabin",
+        ["nikolai rimsky korsakov"] = "rimsky_korsakov",
+        ["rimsky korsakov"] = "rimsky_korsakov",
+        ["modest mussorgsky"] = "mussorgsky",
+        ["mussorgsky"] = "mussorgsky",
+        ["alexander borodin"] = "borodin",
+        ["borodin"] = "borodin",
+        ["domenico scarlatti"] = "scarlatti",
+        ["scarlatti"] = "scarlatti",
+        ["pablo de sarasate"] = "sarasate",
+        ["sarasate"] = "sarasate",
+        ["niccolo paganini"] = "paganini",
+        ["paganini"] = "paganini",
+        ["richard strauss"] = "strauss_r",
+        ["johann strauss"] = "strauss_j",
+        ["johann strauss ii"] = "strauss_j",
+        ["johann strauss i"] = "strauss_j",
+        ["josef strauss"] = "strauss_j",
+        ["aram khachaturian"] = "khachaturian",
+        ["khachaturian"] = "khachaturian",
+        ["gabriel faure"] = "faure",
+        ["faure"] = "faure",
+        ["gioachino rossini"] = "rossini",
+        ["rossini"] = "rossini",
+        ["pietro mascagni"] = "mascagni",
+        ["mascagni"] = "mascagni",
+        ["fritz kreisler"] = "kreisler",
+        ["kreisler"] = "kreisler",
+        ["bedrich smetana"] = "smetana",
+        ["smetana"] = "smetana",
+        ["jules massenet"] = "massenet",
+        ["massenet"] = "massenet",
+        ["francois couperin"] = "couperin",
+        ["couperin"] = "couperin",
+        ["joaquin rodrigo"] = "rodrigo",
+        ["rodrigo"] = "rodrigo",
+        ["enrique granados"] = "granados",
+        ["granados"] = "granados",
+        ["henryk mikolaj gorecki"] = "gorecki",
+        ["gorecki"] = "gorecki",
+        ["ralph vaughan williams"] = "vaughan_williams",
+        ["vaughan williams"] = "vaughan_williams",
+        ["gustav holst"] = "holst",
+        ["holst"] = "holst",
+        ["samuel barber"] = "barber",
+        ["barber"] = "barber",
+        ["carl orff"] = "orff",
+        ["orff"] = "orff",
+        ["ludovico einaudi"] = "einaudi",
+        ["einaudi"] = "einaudi",
+        ["john williams"] = "john_williams",
+        ["joe hisaishi"] = "hisaishi",
+        ["久石让"] = "hisaishi",
+        ["久石譲"] = "hisaishi",
+        ["giovanni pierluigi da palestrina"] = "palestrina",
+        ["palestrina"] = "palestrina",
+        ["arcangelo corelli"] = "corelli",
+        ["corelli"] = "corelli",
+        ["henry purcell"] = "purcell",
+        ["purcell"] = "purcell",
+        ["luigi boccherini"] = "boccherini",
+        ["boccherini"] = "boccherini",
+        ["georges enescu"] = "enescu",
+        ["enescu"] = "enescu",
+        ["ernest chausson"] = "chausson",
+        ["chausson"] = "chausson",
+        ["hector berlioz"] = "berlioz",
+        ["berlioz"] = "berlioz",
+        ["charles gounod"] = "gounod",
+        ["gounod"] = "gounod",
+        ["gaetano donizetti"] = "donizetti",
+        ["donizetti"] = "donizetti",
+        ["ruggero leoncavallo"] = "leoncavallo",
+        ["leoncavallo"] = "leoncavallo",
+        ["philip glass"] = "philip_glass",
+        ["max richter"] = "max_richter",
+        ["leo delibes"] = "delibes",
+        ["delibes"] = "delibes",
+        ["benjamin britten"] = "britten",
+        ["britten"] = "britten",
+        ["henryk wieniawski"] = "wieniawski",
+        ["wieniawski"] = "wieniawski",
+        ["eugene ysaye"] = "ysaye",
+        ["ysaye"] = "ysaye",
+        ["claudio monteverdi"] = "monteverdi",
+        ["monteverdi"] = "monteverdi",
+        ["aaron copland"] = "copland",
+        ["copland"] = "copland",
+        ["anton bruckner"] = "bruckner",
+        ["bruckner"] = "bruckner",
+        ["cesar franck"] = "franck",
+        ["franck"] = "franck",
+        ["jacques offenbach"] = "offenbach",
+        ["offenbach"] = "offenbach",
+        ["johann pachelbel"] = "pachelbel",
+        ["pachelbel"] = "pachelbel",
+        ["georg philipp telemann"] = "telemann",
+        ["telemann"] = "telemann",
+        ["jean philippe rameau"] = "rameau",
+        ["rameau"] = "rameau",
+        ["tomaso albinoni"] = "albinoni",
+        ["albinoni"] = "albinoni",
+        ["carl nielsen"] = "nielsen",
+        ["nielsen"] = "nielsen",
+        ["leos janacek"] = "janacek",
+        ["janacek"] = "janacek",
+        ["isaac albeniz"] = "albeniz",
+        ["albeniz"] = "albeniz",
+        ["ottorino respighi"] = "respighi",
+        ["respighi"] = "respighi",
+        ["francis poulenc"] = "poulenc",
+        ["poulenc"] = "poulenc",
+        ["paul hindemith"] = "hindemith",
+        ["hindemith"] = "hindemith",
+        ["arvo part"] = "part",
+        ["part"] = "part",
+        ["astor piazzolla"] = "piazzolla",
+        ["piazzolla"] = "piazzolla",
+        ["heitor villa lobos"] = "villa_lobos",
+        ["villa lobos"] = "villa_lobos",
+        ["carl maria von weber"] = "weber",
+        ["weber"] = "weber",
+        ["leonard bernstein"] = "bernstein",
+        ["bernstein"] = "bernstein",
+    };
+
+    private static readonly HashSet<string> ClassicalTitleStopWords = new(StringComparer.Ordinal)
+    {
+        "in", "of", "the", "and", "for", "no", "nr", "op", "major", "minor", "flat", "sharp",
+        "dur", "moll", "en", "de", "la", "le", "les", "du", "des", "di", "da", "il", "et", "a", "e",
+        "symphony", "concerto", "sonata", "piano", "violin", "cello", "string", "strings",
+        "quartet", "quintet", "trio", "suite", "orchestra", "orchestral", "act", "pt", "part",
+        "live", "version", "arr", "transcr", "transc", "remastered", "from", "by", "solo",
+        "allegro", "adagio", "andante", "presto", "largo", "lento", "moderato", "vivace",
+        "allegretto", "sostenuto", "non", "troppo", "molto", "ma", "con", "brio", "moto",
+        "assai", "cantabile", "maestoso", "giocoso", "grazioso", "poco", "quasi", "sehr",
+        "langsam", "espressivo", "fuoco", "spirito", "menuet", "menuetto", "minuet", "rondo",
+        "scherzo", "prelude", "preludio", "praeludium", "finale", "overture", "ouverture",
+        "movement", "satz", "posth", "book", "livre", "keyboard", "unaccompanied", "great",
+        "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"
+    };
+
+    internal static ClassicalSignature ExtractClassicalSignature(
+        string? title,
+        string? workName = null,
+        string? movementName = null,
+        string? rawArtist = null,
+        string? composersDisplay = null)
+    {
+        string rawTitle = title ?? "";
+        string rawWork = workName ?? "";
+        string rawMov = movementName ?? "";
+
+        string preTitle = PreNormalizeUnicode(rawTitle);
+        string preWork = PreNormalizeUnicode(rawWork);
+        string preMov = PreNormalizeUnicode(rawMov);
+        string preCombined = $"{preTitle} {preWork} {preMov}".Trim();
+
+        bool isRecomposed = RecomposedOrInspiredRegex().IsMatch(preTitle);
+
+        // Strip trailing "(After ...)" / "(Inspired by ...)" / "[After ...]" before extracting catalogues
+        // so derivative tributes do not inherit the source composer's catalogue number.
+        string outerPreTitle = AfterOrInspiredParenRegex().Replace(preTitle, " ");
+        string outerCombined = $"{outerPreTitle} {preWork} {preMov}".Trim();
+        bool hasKkCatalogue = KkCatalogueRegex().IsMatch(outerCombined);
+        string canon = CanonicalizeClassicalText(outerCombined);
+        string canonTitle = CanonicalizeClassicalText(outerPreTitle);
+        string canonMov = CanonicalizeClassicalText(preMov);
+
+        var sig = new ClassicalSignature
+        {
+            IsRecomposedOrAfter = isRecomposed,
+            WorkOrdinal = ExtractClassicalWorkOrdinal(canon),
+            MovementOrdinal = ExtractClassicalMovementOrdinal(canonTitle, canonMov, canon),
+        };
+
+        ExtractCanonicalComposers(rawArtist, composersDisplay, outerPreTitle, sig.Composers);
+        ExtractClassicalCatalogues(canon, sig, hasKkCatalogue);
+        ExtractClassicalForms(canon, sig.Forms);
+        ExtractClassicalIconicWorks(canon, sig);
+        ExtractClassicalSections(canonTitle, canonMov, canon, sig);
+        ExtractClassicalTonalKeys(canon, sig.TonalKeys);
+        ExtractClassicalTempos(canonTitle, canonMov, canon, sig.Tempos);
+        InferImpliedComposers(sig, hasKkCatalogue);
+        ExtractDistinctiveClassicalWords(canon, sig.DistinctiveWords);
+
+        foreach (string c in sig.StrongCatalogues) sig.IndexKeys.Add(c);
+        foreach (string op in sig.OpusNumbers) sig.IndexKeys.Add(op);
+        foreach (string ik in sig.IconicWorkKeys) sig.IndexKeys.Add("icon:" + ik);
+
+        return sig;
+    }
+
+    private static string CanonicalizeClassicalText(string preNorm)
+    {
+        if (string.IsNullOrWhiteSpace(preNorm)) return "";
+        string s = preNorm;
+        s = s.Replace("’", "'", StringComparison.Ordinal)
+             .Replace("‘", "'", StringComparison.Ordinal)
+             .Replace("“", "\"", StringComparison.Ordinal)
+             .Replace("”", "\"", StringComparison.Ordinal)
+             .Replace("‐", "-", StringComparison.Ordinal)
+             .Replace("–", "-", StringComparison.Ordinal)
+             .Replace("—", "-", StringComparison.Ordinal)
+             .Replace('_', ' ');
+
+        s = OpPosthRegex().Replace(s, "op ");
+        s = KvCatalogueRegex().Replace(s, " k ");
+        s = KkCatalogueRegex().Replace(s, " k ");
+        s = Jb1CatalogueRegex().Replace(s, "jb1 ");
+
+        // Multilingual work & movement phrases
+        s = s.Replace("an der schonen blauen donau", "beautiful blue danube", StringComparison.Ordinal)
+             .Replace("guillaume tell", "william tell", StringComparison.Ordinal)
+             .Replace("wilhelm tell", "william tell", StringComparison.Ordinal)
+             .Replace("der schwanensee", "swan lake", StringComparison.Ordinal)
+             .Replace("schwanensee", "swan lake", StringComparison.Ordinal)
+             .Replace("le lac des cygnes", "swan lake", StringComparison.Ordinal)
+             .Replace("en la gruta del rey de la montana", "in the hall of the mountain king", StringComparison.Ordinal)
+             .Replace("i dovregubbens hall", "in the hall of the mountain king", StringComparison.Ordinal)
+             .Replace("in der halle des bergkonigs", "in the hall of the mountain king", StringComparison.Ordinal)
+             .Replace("morgenstemning", "morning mood", StringComparison.Ordinal)
+             .Replace("morgenstimmung", "morning mood", StringComparison.Ordinal)
+             .Replace("la manana", "morning mood", StringComparison.Ordinal)
+             .Replace("die moldau", "vltava", StringComparison.Ordinal)
+             .Replace("moldau", "vltava", StringComparison.Ordinal)
+             .Replace("la primavera", "spring", StringComparison.Ordinal)
+             .Replace("l'estate", "summer", StringComparison.Ordinal)
+             .Replace("l estate", "summer", StringComparison.Ordinal)
+             .Replace("l'autunno", "autumn", StringComparison.Ordinal)
+             .Replace("l autunno", "autumn", StringComparison.Ordinal)
+             .Replace("l'inverno", "winter", StringComparison.Ordinal)
+             .Replace("l inverno", "winter", StringComparison.Ordinal)
+             .Replace("le carnaval des animaux", "carnival of the animals", StringComparison.Ordinal)
+             .Replace("le cygne", "the swan", StringComparison.Ordinal)
+             .Replace("radetzky-marsch", "radetzky march", StringComparison.Ordinal)
+             .Replace("radetzky marsch", "radetzky march", StringComparison.Ordinal)
+             .Replace("ciaccona", "chaconne", StringComparison.Ordinal)
+             .Replace("jesus bleibet meine freude", "jesu joy of mans desiring", StringComparison.Ordinal)
+             .Replace("trois melodies", "3 songs", StringComparison.Ordinal)
+             .Replace("trois gymnopedies", "3 gymnopedies", StringComparison.Ordinal)
+             .Replace("trois gnossiennes", "3 gnossiennes", StringComparison.Ordinal)
+             .Replace("intermezzo sinfonico", "intermezzo", StringComparison.Ordinal)
+             .Replace("fantaisie de concert sur des motifs de l opera carmen", "carmen fantasy", StringComparison.Ordinal)
+             .Replace("fantaisie de concert sur des motifs de l'opera", "carmen fantasy", StringComparison.Ordinal);
+
+        s = ClassicalWordCanonRegex().Replace(s, m => m.Value switch
+        {
+            "symphonie" or "sinfonie" => "symphony",
+            "klaviersonate" => "piano sonata",
+            "sonate" => "sonata",
+            "violinkonzert" => "violin concerto",
+            "klavierkonzert" => "piano concerto",
+            "klarinettenkonzert" => "clarinet concerto",
+            "cellosonate" => "cello sonata",
+            "ouverture" => "overture",
+            "praeludium" or "preludio" => "prelude",
+            "menuetto" or "menuet" or "menuett" or "minueto" => "minuet",
+            "corrente" => "courante",
+            "valse" => "waltz",
+            "danse" => "dance",
+            _ => m.Value,
+        });
+
+        return MultiSpaceRegex().Replace(s, " ").Trim();
+    }
+
+    private static void ExtractCanonicalComposers(
+        string? rawArtist,
+        string? composersDisplay,
+        string outerPreTitle,
+        HashSet<string> target)
+    {
+        void ScanSource(string? source, bool allowDualPerformers)
+        {
+            if (string.IsNullOrWhiteSpace(source)) return;
+            foreach (string token in ExtractArtistTokens(source))
+            {
+                if (ClassicalComposerCanonicalMap.TryGetValue(token, out string? canon))
+                {
+                    if (allowDualPerformers || !DualPerformerComposerKeys.Contains(canon))
+                    {
+                        target.Add(canon);
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(composersDisplay))
+        {
+            ScanSource(composersDisplay, allowDualPerformers: true);
+        }
+
+        // Also inspect composer prefix in title (e.g. "Tchaikovsky: Symphony...", "Britten: Cello Sonata...")
+        int colon = outerPreTitle.IndexOf(':');
+        if (colon > 1 && colon <= 40)
+        {
+            string prefix = NormalizePreNormalizedTokenText(outerPreTitle[..colon]);
+            if (ClassicalComposerCanonicalMap.TryGetValue(prefix, out string? titleCanon))
+            {
+                target.Add(titleCanon);
+            }
+        }
+
+        // Scan rawArtist only when neither composersDisplay nor title prefix yielded a composer,
+        // and exclude dual composer-performers (e.g. Britten accompanying Rostropovich on Schubert).
+        if (target.Count == 0 && !string.IsNullOrWhiteSpace(rawArtist))
+        {
+            ScanSource(rawArtist, allowDualPerformers: false);
+        }
+
+        // Handle explicit J.S. Bach / C.P.E. Bach in rawArtist when composersDisplay is empty
+        if (string.IsNullOrWhiteSpace(composersDisplay) && !string.IsNullOrWhiteSpace(rawArtist))
+        {
+            string preArt = PreNormalizeUnicode(rawArtist);
+            if (preArt.Contains("c.p.e. bach", StringComparison.Ordinal) || preArt.Contains("cpe bach", StringComparison.Ordinal))
+            {
+                target.Add("bach_cpe");
+                target.Remove("bach");
+            }
+            else if (preArt.Contains("j.s. bach", StringComparison.Ordinal) || preArt.Contains("johann sebastian bach", StringComparison.Ordinal))
+            {
+                target.Add("bach_js");
+            }
+        }
+    }
+
+    private static void ExtractClassicalCatalogues(string canon, ClassicalSignature sig, bool hasKkCatalogue)
+    {
+        foreach (Match m in BwvMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("bwv:" + m.Groups[1].Value);
+        foreach (Match m in HwvMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("hwv:" + m.Groups[1].Value);
+        foreach (Match m in WwvMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("wwv:" + m.Groups[1].Value);
+        foreach (Match m in TwvMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("twv:" + m.Groups[1].Value);
+        foreach (Match m in WooMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("woo:" + m.Groups[1].Value);
+        foreach (Match m in Jb1MatchRegex().Matches(canon)) sig.StrongCatalogues.Add("jb1:" + m.Groups[1].Value);
+        foreach (Match m in HobMatchRegex().Matches(canon))
+        {
+            string part = m.Groups[1].Value == "1" ? "i" : m.Groups[1].Value;
+            sig.StrongCatalogues.Add($"hob:{part}:{m.Groups[2].Value}");
+        }
+
+        foreach (Match m in OpCatalogueRegex().Matches(canon))
+        {
+            string opNum = m.Groups[1].Value;
+            string opKey = "op:" + opNum;
+            sig.OpusNumbers.Add(opKey);
+            string? subStr = m.Groups[2].Success ? m.Groups[2].Value
+                : m.Groups[3].Success ? m.Groups[3].Value
+                : m.Groups[4].Success ? m.Groups[4].Value
+                : null;
+            if (subStr is not null && int.TryParse(subStr, out int subNum) && subNum > 0)
+            {
+                sig.OpSubNumbers[opKey] = subNum;
+            }
+        }
+
+        if (hasKkCatalogue && sig.Composers.Count == 0)
+        {
+            sig.Composers.Add("scarlatti");
+        }
+
+        foreach (Match m in RvMatchRegex().Matches(canon)) sig.StrongCatalogues.Add("rv:" + m.Groups[1].Value);
+        if (sig.Composers.Contains("vivaldi")
+            || canon.Contains("four seasons", StringComparison.Ordinal)
+            || (sig.OpusNumbers.Contains("op:8")
+                && (canon.Contains("winter", StringComparison.Ordinal)
+                    || canon.Contains("summer", StringComparison.Ordinal)
+                    || canon.Contains("autumn", StringComparison.Ordinal)
+                    || canon.Contains("spring", StringComparison.Ordinal))))
+        {
+            foreach (Match m in ShortRCatalogueRegex().Matches(canon))
+            {
+                sig.StrongCatalogues.Add("rv:" + m.Groups[1].Value);
+            }
+        }
+
+        foreach (Match m in KCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("k:" + m.Groups[1].Value);
+        foreach (Match m in DCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("d:" + m.Groups[1].Value);
+        foreach (Match m in SCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("s:" + m.Groups[1].Value);
+        foreach (Match m in LCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("l:" + m.Groups[1].Value);
+        foreach (Match m in MCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("m:" + m.Groups[1].Value);
+        foreach (Match m in ZCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("z:" + m.Groups[1].Value);
+        foreach (Match m in GCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("g:" + m.Groups[1].Value);
+        foreach (Match m in HCatalogueRegex().Matches(canon)) sig.StrongCatalogues.Add("h:" + m.Groups[1].Value);
+    }
+
+    private static void ExtractClassicalForms(string canon, HashSet<string> forms)
+    {
+        if (canon.Contains("violin concerto", StringComparison.Ordinal) || canon.Contains("concerto for violin", StringComparison.Ordinal)) forms.Add("violin_concerto");
+        else if (canon.Contains("piano concerto", StringComparison.Ordinal) || canon.Contains("concerto for piano", StringComparison.Ordinal)) forms.Add("piano_concerto");
+        else if (canon.Contains("clarinet concerto", StringComparison.Ordinal) || canon.Contains("concerto for clarinet", StringComparison.Ordinal)) forms.Add("clarinet_concerto");
+        else if (canon.Contains("cello concerto", StringComparison.Ordinal) || canon.Contains("concerto for cello", StringComparison.Ordinal)) forms.Add("cello_concerto");
+        else if (canon.Contains("oboe concerto", StringComparison.Ordinal) || canon.Contains("concerto for oboe", StringComparison.Ordinal)) forms.Add("oboe_concerto");
+        else if (canon.Contains("brandenburg concerto", StringComparison.Ordinal)) forms.Add("brandenburg_concerto");
+        else if (canon.Contains("concerto grosso", StringComparison.Ordinal)) forms.Add("concerto_grosso");
+        else if (canon.Contains("concerto", StringComparison.Ordinal)) forms.Add("concerto");
+
+        if (canon.Contains("piano sonata", StringComparison.Ordinal) || canon.Contains("sonata for piano", StringComparison.Ordinal)) forms.Add("piano_sonata");
+        else if (canon.Contains("keyboard sonata", StringComparison.Ordinal)) forms.Add("piano_sonata");
+        else if (canon.Contains("violin sonata", StringComparison.Ordinal)) forms.Add("violin_sonata");
+        else if (canon.Contains("cello sonata", StringComparison.Ordinal)) forms.Add("cello_sonata");
+        else if (canon.Contains("sonata", StringComparison.Ordinal)) forms.Add("sonata");
+
+        if (canon.Contains("string quartet", StringComparison.Ordinal)) forms.Add("string_quartet");
+        if (canon.Contains("string quintet", StringComparison.Ordinal)) forms.Add("string_quintet");
+        if (canon.Contains("piano quartet", StringComparison.Ordinal)) forms.Add("piano_quartet");
+        if (canon.Contains("piano trio", StringComparison.Ordinal)) forms.Add("piano_trio");
+        if (canon.Contains("symphony", StringComparison.Ordinal)) forms.Add("symphony");
+        if (canon.Contains("nocturne", StringComparison.Ordinal)) forms.Add("nocturne");
+        if (canon.Contains("etude", StringComparison.Ordinal)) forms.Add("etude");
+        if (canon.Contains("mazurka", StringComparison.Ordinal)) forms.Add("mazurka");
+        if (canon.Contains("impromptu", StringComparison.Ordinal)) forms.Add("impromptu");
+        if (canon.Contains("partita", StringComparison.Ordinal)) forms.Add("partita");
+        if (canon.Contains("cello suite", StringComparison.Ordinal) || canon.Contains("violoncello", StringComparison.Ordinal)) forms.Add("cello_suite");
+        if (canon.Contains("orchestral suite", StringComparison.Ordinal)) forms.Add("orchestral_suite");
+        if (canon.Contains("english suite", StringComparison.Ordinal)) forms.Add("english_suite");
+        if (canon.Contains("requiem", StringComparison.Ordinal)) forms.Add("requiem");
+        if (canon.Contains("cantata", StringComparison.Ordinal)) forms.Add("cantata");
+        if (canon.Contains("mitridate", StringComparison.Ordinal) || canon.Contains("turandot", StringComparison.Ordinal) || canon.Contains("tosca", StringComparison.Ordinal) || canon.Contains("carmen", StringComparison.Ordinal) || canon.Contains("boheme", StringComparison.Ordinal) || canon.Contains("figaro", StringComparison.Ordinal) || canon.Contains("don giovanni", StringComparison.Ordinal) || canon.Contains("rusalka", StringComparison.Ordinal)) forms.Add("opera");
+    }
+
+    private static void ExtractClassicalIconicWorks(string canon, ClassicalSignature sig)
+    {
+        void AddIf(bool cond, string key) { if (cond) sig.IconicWorkKeys.Add(key); }
+
+        AddIf(canon.Contains("blue danube", StringComparison.Ordinal), "blue_danube");
+        AddIf(canon.Contains("william tell", StringComparison.Ordinal), "william_tell");
+        AddIf(canon.Contains("swan lake", StringComparison.Ordinal), "swan_lake");
+        AddIf(canon.Contains("nutcracker", StringComparison.Ordinal), "nutcracker");
+        AddIf(canon.Contains("cavalleria rusticana", StringComparison.Ordinal), "cavalleria_rusticana");
+        AddIf(canon.Contains("zadok the priest", StringComparison.Ordinal), "zadok_the_priest");
+        AddIf(canon.Contains("liebesfreud", StringComparison.Ordinal), "liebesfreud");
+        AddIf(canon.Contains("concierto de aranjuez", StringComparison.Ordinal), "concierto_de_aranjuez");
+        if (canon.Contains("neue pizzicato", StringComparison.Ordinal) || canon.Contains("new pizzicato", StringComparison.Ordinal) || sig.OpusNumbers.Contains("op:449"))
+        {
+            sig.IconicWorkKeys.Add("neue_pizzicato_polka");
+        }
+        else if (canon.Contains("pizzicato polka", StringComparison.Ordinal) || canon.Contains("pizzicato-polka", StringComparison.Ordinal))
+        {
+            sig.IconicWorkKeys.Add("pizzicato_polka");
+        }
+        AddIf(canon.Contains("radetzky march", StringComparison.Ordinal), "radetzky_march");
+        AddIf(canon.Contains("lark ascending", StringComparison.Ordinal), "lark_ascending");
+        AddIf(canon.Contains("gymnopedie", StringComparison.Ordinal), "gymnopedie");
+        AddIf(canon.Contains("carnival of the animals", StringComparison.Ordinal), "carnival_of_animals");
+        AddIf(canon.Contains("symphonie de psaumes", StringComparison.Ordinal) || canon.Contains("symphony of psalms", StringComparison.Ordinal), "symphony_of_psalms");
+        AddIf(canon.Contains("turandot", StringComparison.Ordinal) || canon.Contains("nessun dorma", StringComparison.Ordinal), "turandot");
+        AddIf(canon.Contains("tosca", StringComparison.Ordinal) || canon.Contains("e lucevan le stelle", StringComparison.Ordinal), "tosca");
+        AddIf(canon.Contains("pecheurs de perles", StringComparison.Ordinal) || canon.Contains("je crois entendre", StringComparison.Ordinal), "pecheurs_perles");
+        AddIf(canon.Contains("thais", StringComparison.Ordinal) && canon.Contains("meditation", StringComparison.Ordinal), "thais_meditation");
+        AddIf(canon.Contains("peer gynt", StringComparison.Ordinal) || canon.Contains("mountain king", StringComparison.Ordinal), "peer_gynt");
+        AddIf(canon.Contains("enigma", StringComparison.Ordinal) && canon.Contains("nimrod", StringComparison.Ordinal), "enigma_nimrod");
+        AddIf(canon.Contains("romeo and juliet", StringComparison.Ordinal), "romeo_juliet");
+        AddIf(canon.Contains("ma vlast", StringComparison.Ordinal) || canon.Contains("vltava", StringComparison.Ordinal), "ma_vlast");
+        AddIf(canon.Contains("carmen fantasy", StringComparison.Ordinal), "carmen_fantasy");
+        AddIf(canon.Contains("sorrowful songs", StringComparison.Ordinal) || (sig.Composers.Contains("gorecki") && Regex.IsMatch(canon, @"\bsymphony\s+no\.?\s*3\b")), "sorrowful_songs");
+        AddIf(canon.Contains("pieces de clavecin", StringComparison.Ordinal) && canon.Contains("tic-toc-choc", StringComparison.Ordinal), "tic_toc_choc");
+        AddIf(canon.Contains("jeux d'eau", StringComparison.Ordinal) || canon.Contains("jeux deau", StringComparison.Ordinal), "jeux_deau");
+        AddIf(canon.Contains("danzas espanolas", StringComparison.Ordinal) || canon.Contains("danza espanola", StringComparison.Ordinal), "danzas_espanolas");
+        AddIf(canon.Contains("messiah", StringComparison.Ordinal), "messiah");
+        AddIf(canon.Contains("scheherazade", StringComparison.Ordinal), "scheherazade");
+        AddIf(canon.Contains("also sprach zarathustra", StringComparison.Ordinal), "zarathustra");
+        AddIf(canon.Contains("the planets", StringComparison.Ordinal), "the_planets");
+        AddIf(canon.Contains("four seasons", StringComparison.Ordinal)
+            || sig.StrongCatalogues.Any(k => k is "rv:269" or "rv:315" or "rv:293" or "rv:297")
+            || (sig.OpusNumbers.Contains("op:8")
+                && (canon.Contains("spring", StringComparison.Ordinal)
+                    || canon.Contains("summer", StringComparison.Ordinal)
+                    || canon.Contains("autumn", StringComparison.Ordinal)
+                    || canon.Contains("winter", StringComparison.Ordinal))), "four_seasons");
+        AddIf(canon.Contains("clair de lune", StringComparison.Ordinal), "clair_de_lune");
+        AddIf(canon.Contains("la campanella", StringComparison.Ordinal), "la_campanella");
+        AddIf(canon.Contains("pavane pour une infante defunte", StringComparison.Ordinal), "pavane_infante");
+        AddIf(canon.Contains("winterreise", StringComparison.Ordinal), "winterreise");
+        AddIf(canon.Contains("goldberg", StringComparison.Ordinal), "goldberg_variations");
+        AddIf(canon.Contains("well-tempered clavier", StringComparison.Ordinal) || canon.Contains("well tempered clavier", StringComparison.Ordinal), "wtc");
+        AddIf(canon.Contains("imperial march", StringComparison.Ordinal), "imperial_march");
+        AddIf(canon.Contains("merry-go-round", StringComparison.Ordinal) || canon.Contains("merry go round", StringComparison.Ordinal), "merry_go_round");
+        AddIf(canon.Contains("le onde", StringComparison.Ordinal), "le_onde");
+        AddIf(canon.Contains("adagio for strings", StringComparison.Ordinal), "adagio_for_strings");
+        AddIf(canon.Contains("bolero", StringComparison.Ordinal) && !canon.Contains("tempo di bolero", StringComparison.Ordinal), "bolero");
+        AddIf(canon.Contains("ave maria", StringComparison.Ordinal) && sig.Composers.Contains("gounod"), "bach_gounod_ave_maria");
+        AddIf(canon.Contains("apres un reve", StringComparison.Ordinal), "apres_un_reve");
+        AddIf(canon.Contains("wiegenlied", StringComparison.Ordinal) || (sig.Composers.Contains("brahms") && canon.Contains("lullaby", StringComparison.Ordinal)), "brahms_wiegenlied");
+        AddIf(canon.Contains("vocalise", StringComparison.Ordinal) && sig.Composers.Contains("rachmaninoff"), "rach_vocalise");
+        AddIf(canon.Contains("caprices", StringComparison.Ordinal) && canon.Contains("24", StringComparison.Ordinal), "paganini_caprice_24");
+        AddIf(Regex.IsMatch(canon, @"\bsymphony\s+no\.?\s*5\b") && canon.Contains("adagietto", StringComparison.Ordinal), "mahler_sym_5_adagietto");
+    }
+
+    private static void ExtractClassicalSections(
+        string canonTitle,
+        string canonMov,
+        string canon,
+        ClassicalSignature sig)
+    {
+        // Terminal segment after last ':' or '-' helps disambiguate "Prelude & Fugue ... : Fugue" vs ": Prelude"
+        string terminalSource = !string.IsNullOrEmpty(canonMov) ? canonMov : canonTitle;
+        int lastColon = terminalSource.LastIndexOf(':');
+        string terminal = lastColon >= 0 && lastColon + 1 < terminalSource.Length
+            ? terminalSource[(lastColon + 1)..]
+            : terminalSource;
+
+        if (terminal.Contains("aria da capo", StringComparison.Ordinal)) sig.Sections.Add("aria_da_capo");
+        else if (Regex.IsMatch(terminal, @"\baria\b")) sig.Sections.Add("aria");
+
+        if (Regex.IsMatch(terminal, @"\bprelude\b")) sig.Sections.Add("prelude");
+        if (Regex.IsMatch(terminal, @"\bfugue\b")) sig.Sections.Add("fugue");
+        if (Regex.IsMatch(terminal, @"\ballemande\b")) sig.Sections.Add("allemande");
+        if (Regex.IsMatch(terminal, @"\bcourante\b")) sig.Sections.Add("courante");
+        if (Regex.IsMatch(terminal, @"\bbourree(?:s)?\b")) sig.Sections.Add("bourree");
+        if (Regex.IsMatch(terminal, @"\bgavotte(?:s)?\b")) sig.Sections.Add("gavotte");
+        if (Regex.IsMatch(terminal, @"\bloure\b")) sig.Sections.Add("loure");
+        if (Regex.IsMatch(terminal, @"\bminuet(?:s)?\b")) sig.Sections.Add("minuet");
+        if (Regex.IsMatch(terminal, @"\bbadinerie\b")) sig.Sections.Add("badinerie");
+        if (Regex.IsMatch(terminal, @"\bpassepied\b")) sig.Sections.Add("passepied");
+        if (Regex.IsMatch(terminal, @"\bpolonaise\b")) sig.Sections.Add("polonaise");
+        if (Regex.IsMatch(terminal, @"\btema\b")) sig.Sections.Add("tema");
+        if (Regex.IsMatch(terminal, @"\bvariatio\b|\bvariation\s+(?:[ivx]+|\d{1,2})\b")) sig.Sections.Add("variatio");
+
+        if (canon.Contains("trio sonata", StringComparison.Ordinal)) sig.Sections.Add("trio_sonata");
+        if (canon.Contains("ricercar", StringComparison.Ordinal)) sig.Sections.Add("ricercar");
+        if (Regex.IsMatch(canon, @"\bcanon(?:s)?\b")) sig.Sections.Add("canon_piece");
+        if (Regex.IsMatch(canon, @"\biii\.?\s+alla turca\b") || terminal.Contains("alla turca", StringComparison.Ordinal)) sig.Sections.Add("alla_turca");
+
+        if (canon.Contains("overture", StringComparison.Ordinal) || canon.Contains("sinfonia", StringComparison.Ordinal)) sig.Sections.Add("overture");
+        if (Regex.IsMatch(canon, @"\b(?:act|atto)\s+(?:i|1)\b")) sig.Acts.Add("act_1");
+        if (Regex.IsMatch(canon, @"\b(?:act|atto)\s+(?:ii|2)\b")) sig.Acts.Add("act_2");
+        if (Regex.IsMatch(canon, @"\b(?:act|atto)\s+(?:iii|3)\b")) sig.Acts.Add("act_3");
+        if (Regex.IsMatch(canon, @"\b(?:act|atto)\s+(?:iv|4)\b")) sig.Acts.Add("act_4");
+
+        if (canon.Contains("lacrimosa", StringComparison.Ordinal)) sig.Sections.Add("lacrimosa");
+        if (canon.Contains("introit", StringComparison.Ordinal) || canon.Contains("introitus", StringComparison.Ordinal) || canon.Contains("requiem / kyrie", StringComparison.Ordinal)) sig.Sections.Add("introitus");
+        if (canon.Contains("dies irae", StringComparison.Ordinal)) sig.Sections.Add("dies_irae");
+        if (canon.Contains("pie jesu", StringComparison.Ordinal)) sig.Sections.Add("pie_jesu");
+        if (canon.Contains("kyrie", StringComparison.Ordinal) && !canon.Contains("requiem / kyrie", StringComparison.Ordinal)) sig.Sections.Add("kyrie");
+        if (canon.Contains("hallelujah", StringComparison.Ordinal)) sig.Sections.Add("hallelujah");
+        if (canon.Contains("nimrod", StringComparison.Ordinal)) sig.Sections.Add("nimrod");
+        if (canon.Contains("jupiter", StringComparison.Ordinal)) sig.Sections.Add("jupiter");
+        if (canon.Contains("mars", StringComparison.Ordinal)) sig.Sections.Add("mars");
+        if (canon.Contains("aquarium", StringComparison.Ordinal)) sig.Sections.Add("aquarium");
+        if (canon.Contains("the swan", StringComparison.Ordinal) || (canon.Contains("swan", StringComparison.Ordinal) && canon.Contains("carnival", StringComparison.Ordinal))) sig.Sections.Add("the_swan");
+        if (canon.Contains("vltava", StringComparison.Ordinal)) sig.Sections.Add("vltava");
+        if (canon.Contains("morning", StringComparison.Ordinal) && canon.Contains("peer gynt", StringComparison.Ordinal)) sig.Sections.Add("morning");
+        if (canon.Contains("anitra", StringComparison.Ordinal)) sig.Sections.Add("anitra");
+        if (canon.Contains("mountain king", StringComparison.Ordinal)) sig.Sections.Add("mountain_king");
+        if (canon.Contains("chaconne", StringComparison.Ordinal)) sig.Sections.Add("chaconne");
+        if (canon.Contains("clair de lune", StringComparison.Ordinal)) sig.Sections.Add("clair_de_lune");
+        if (canon.Contains("campanella", StringComparison.Ordinal)) sig.Sections.Add("campanella");
+        if (canon.Contains("gute nacht", StringComparison.Ordinal)) sig.Sections.Add("gute_nacht");
+        if (canon.Contains("nessun dorma", StringComparison.Ordinal)) sig.Sections.Add("nessun_dorma");
+        if (canon.Contains("lucevan", StringComparison.Ordinal)) sig.Sections.Add("lucevan");
+        if (canon.Contains("dolci mani", StringComparison.Ordinal)) sig.Sections.Add("dolci_mani");
+        if (canon.Contains("vissi d'arte", StringComparison.Ordinal) || canon.Contains("vissi d arte", StringComparison.Ordinal)) sig.Sections.Add("vissi_darte");
+        if (canon.Contains("je crois entendre", StringComparison.Ordinal)) sig.Sections.Add("je_crois_entendre");
+        if (canon.Contains("sonnenaufgang", StringComparison.Ordinal) || canon.Contains("einleitung", StringComparison.Ordinal)) sig.Sections.Add("sonnenaufgang");
+        if (canon.Contains("montagues", StringComparison.Ordinal)) sig.Sections.Add("montagues");
+        if (canon.Contains("dance of the knights", StringComparison.Ordinal)) sig.Sections.Add("dance_of_knights");
+        if (Regex.IsMatch(canon, @"\b(?:masks|masques)\b")) sig.Sections.Add("masks");
+        if (canon.Contains("ondine", StringComparison.Ordinal)) sig.Sections.Add("ondine");
+        if (canon.Contains("le gibet", StringComparison.Ordinal)) sig.Sections.Add("le_gibet");
+        if (canon.Contains("scarbo", StringComparison.Ordinal)) sig.Sections.Add("scarbo");
+        if (canon.Contains("russian dance", StringComparison.Ordinal) || canon.Contains("dance russe", StringComparison.Ordinal) || canon.Contains("trepak", StringComparison.Ordinal)) sig.Sections.Add("trepak");
+        if (canon.Contains("arab dance", StringComparison.Ordinal) || canon.Contains("dance arabe", StringComparison.Ordinal) || canon.Contains("arabian dance", StringComparison.Ordinal)) sig.Sections.Add("arab_dance");
+        if (canon.Contains("chinese dance", StringComparison.Ordinal) || canon.Contains("dance chinoise", StringComparison.Ordinal)) sig.Sections.Add("chinese_dance");
+        if (canon.Contains("sugar plum", StringComparison.Ordinal) || canon.Contains("fee dragee", StringComparison.Ordinal)) sig.Sections.Add("sugar_plum");
+        if (canon.Contains("mirlitons", StringComparison.Ordinal) || canon.Contains("reed flutes", StringComparison.Ordinal)) sig.Sections.Add("mirlitons");
+        if (canon.Contains("little swans", StringComparison.Ordinal) || canon.Contains("dance des cygnes", StringComparison.Ordinal) || canon.Contains("cygnets", StringComparison.Ordinal)) sig.Sections.Add("little_swans");
+        if (canon.Contains("spanish dance", StringComparison.Ordinal) || canon.Contains("dance espagnole", StringComparison.Ordinal)) sig.Sections.Add("spanish_dance");
+        if (canon.Contains("neapolitan dance", StringComparison.Ordinal) || canon.Contains("dance napolitaine", StringComparison.Ordinal)) sig.Sections.Add("neapolitan_dance");
+        if (!canon.Contains("anitra", StringComparison.Ordinal) && Regex.IsMatch(terminal, @"\bscene\b")) sig.Sections.Add("scene");
+        if (canon.Contains("waltz of the flowers", StringComparison.Ordinal)) sig.Sections.Add("waltz_of_flowers");
+        else if (Regex.IsMatch(canon, @"\bwaltz\b")) sig.Sections.Add("waltz");
+        if (canon.Contains("intermezzo", StringComparison.Ordinal)) sig.Sections.Add("intermezzo");
+        if (Regex.IsMatch(canon, @"\bair\b")) sig.Sections.Add("air");
+        if (canon.Contains("sarabande", StringComparison.Ordinal)) sig.Sections.Add("sarabande");
+        if (canon.Contains("gigue", StringComparison.Ordinal)) sig.Sections.Add("gigue");
+        if (canon.Contains("tic-toc-choc", StringComparison.Ordinal)) sig.Sections.Add("tic_toc_choc");
+        if (canon.Contains("apres un reve", StringComparison.Ordinal)) sig.Sections.Add("apres_un_reve");
+        if (canon.Contains("oriental", StringComparison.Ordinal)) sig.Sections.Add("oriental");
+        if (canon.Contains("vocalise", StringComparison.Ordinal)) sig.Sections.Add("vocalise");
+        if (canon.Contains("berceuse", StringComparison.Ordinal)) sig.Sections.Add("berceuse");
+        if (canon.Contains("pavane", StringComparison.Ordinal)) sig.Sections.Add("pavane");
+        if (canon.Contains("jeux d'eau", StringComparison.Ordinal) || canon.Contains("jeux deau", StringComparison.Ordinal)) sig.Sections.Add("jeux_deau");
+        if (canon.Contains("carillon", StringComparison.Ordinal)) sig.Sections.Add("carillon");
+        if (canon.Contains("farandole", StringComparison.Ordinal)) sig.Sections.Add("farandole");
+        if (canon.Contains("jesu joy", StringComparison.Ordinal)) sig.Sections.Add("jesu_joy");
+        if (canon.Contains("sonatine", StringComparison.Ordinal) && canon.Contains("minuet", StringComparison.Ordinal)) sig.Sections.Add("sonatine_menuet");
+        if (canon.Contains("sinbad", StringComparison.Ordinal)) sig.Sections.Add("sinbad");
+        if (canon.Contains("adagietto", StringComparison.Ordinal)) sig.Sections.Add("adagietto");
+        if (canon.Contains("meditation", StringComparison.Ordinal)) sig.Sections.Add("meditation");
+        if (canon.Contains("black mass", StringComparison.Ordinal)) sig.Sections.Add("black_mass");
+
+        if (sig.IconicWorkKeys.Contains("four_seasons") || sig.StrongCatalogues.Any(k => k is "rv:269" or "rv:315" or "rv:293" or "rv:297"))
+        {
+            if (canon.Contains("spring", StringComparison.Ordinal) || sig.StrongCatalogues.Contains("rv:269")) sig.Seasons.Add("season_spring");
+            if (canon.Contains("summer", StringComparison.Ordinal) || sig.StrongCatalogues.Contains("rv:315")) sig.Seasons.Add("season_summer");
+            if (canon.Contains("autumn", StringComparison.Ordinal) || sig.StrongCatalogues.Contains("rv:293")) sig.Seasons.Add("season_autumn");
+            if (canon.Contains("winter", StringComparison.Ordinal) || sig.StrongCatalogues.Contains("rv:297")) sig.Seasons.Add("season_winter");
+        }
+    }
+
+    private static void ExtractClassicalTonalKeys(string canon, HashSet<string> keys)
+    {
+        if (string.IsNullOrWhiteSpace(canon)) return;
+
+        foreach (Match m in EnglishTonalKeyRegex().Matches(canon))
+        {
+            string note = m.Groups[1].Value;
+            string acc = m.Groups[2].Success ? "_" + m.Groups[2].Value : "";
+            string mode = m.Groups[3].Value;
+            keys.Add($"{note}{acc}_{mode}");
+        }
+
+        foreach (Match m in GermanTonalKeyRegex().Matches(canon))
+        {
+            string? note = m.Groups[1].Value switch
+            {
+                "c" => "c", "d" => "d", "e" => "e", "f" => "f", "g" => "g", "a" => "a",
+                "h" => "b",
+                "b" => "b_flat",
+                "cis" => "c_sharp",
+                "des" => "d_flat",
+                "dis" => "d_sharp",
+                "es" => "e_flat",
+                "fis" => "f_sharp",
+                "ges" => "g_flat",
+                "gis" => "g_sharp",
+                "as" => "a_flat",
+                "ais" => "a_sharp",
+                "hes" => "b_flat",
+                _ => null,
+            };
+            if (note is not null)
+            {
+                string mode = m.Groups[2].Value == "dur" ? "major" : "minor";
+                keys.Add($"{note}_{mode}");
+            }
+        }
+
+        foreach (Match m in FrenchTonalKeyRegex().Matches(canon))
+        {
+            string? note = m.Groups[1].Value switch
+            {
+                "ut" or "do" => "c",
+                "re" => "d",
+                "mi" => "e",
+                "fa" => "f",
+                "sol" => "g",
+                "la" => "a",
+                "si" => "b",
+                _ => null,
+            };
+            if (note is not null)
+            {
+                string acc = m.Groups[2].Value switch
+                {
+                    "bemol" => "_flat",
+                    "diese" => "_sharp",
+                    _ => "",
+                };
+                string mode = m.Groups[3].Value == "majeur" ? "major" : "minor";
+                keys.Add($"{note}{acc}_{mode}");
+            }
+        }
+    }
+
+    private static void ExtractClassicalTempos(string canonTitle, string canonMov, string canon, HashSet<string> tempos)
+    {
+        string source = !string.IsNullOrEmpty(canonMov) ? canonMov : canonTitle;
+        if (string.IsNullOrEmpty(source)) source = canon;
+
+        if (Regex.IsMatch(source, @"\ballegro\b")) tempos.Add("allegro");
+        if (Regex.IsMatch(source, @"\badagio\b")) tempos.Add("adagio");
+        if (Regex.IsMatch(source, @"\bandante\b")) tempos.Add("andante");
+        if (Regex.IsMatch(source, @"\bpresto\b")) tempos.Add("presto");
+        if (Regex.IsMatch(source, @"\blargo\b")) tempos.Add("largo");
+        if (Regex.IsMatch(source, @"\blento\b")) tempos.Add("lento");
+        if (Regex.IsMatch(source, @"\bmoderato\b")) tempos.Add("moderato");
+        if (Regex.IsMatch(source, @"\bscherzo\b")) tempos.Add("scherzo");
+        if (Regex.IsMatch(source, @"\bminuet\b")) tempos.Add("minuet");
+        if (Regex.IsMatch(source, @"\brondo\b")) tempos.Add("rondo");
+        if (Regex.IsMatch(source, @"\ballegretto\b")) tempos.Add("allegretto");
+        if (Regex.IsMatch(source, @"\bvivace\b")) tempos.Add("vivace");
+        if (Regex.IsMatch(source, @"\bgrave\b")) tempos.Add("grave");
+        if (Regex.IsMatch(source, @"\bmaestoso\b")) tempos.Add("maestoso");
+    }
+
+    private static int? ExtractClassicalWorkOrdinal(string canon)
+    {
+        var m = WorkTypeOrdinalRegex().Match(canon);
+        if (m.Success && int.TryParse(m.Groups[1].Value, out int n) && n > 0)
+        {
+            return n;
+        }
+        return null;
+    }
+
+    private static int? ExtractClassicalMovementOrdinal(string canonTitle, string canonMov, string canon)
+    {
+        string probe = !string.IsNullOrEmpty(canonMov) ? canonMov : canonTitle;
+        if (string.IsNullOrEmpty(probe)) probe = canon;
+
+        // Remove work-level ordinals and catalogue numbers before reading movement ordinal
+        probe = WorkTypeOrdinalRegex().Replace(probe, " ");
+        probe = OpCatalogueRegex().Replace(probe, " ");
+        probe = AnyCatalogueStripRegex().Replace(probe, " ");
+        probe = BookActPartStripRegex().Replace(probe, " ");
+
+        // Explicit "2nd Movement" / "Variation IX"
+        var mOrd = ExplicitMovementOrdinalRegex().Match(probe);
+        if (mOrd.Success)
+        {
+            string tok = mOrd.Groups[1].Success ? mOrd.Groups[1].Value : mOrd.Groups[2].Value;
+            if (TryParseRomanOrArabicOrdinal(tok, out int parsed)) return parsed;
+        }
+
+        // Roman or Arabic after colon/dash or at start (e.g. ": IV. Jupiter", "- 3. Poco allegretto", "II. Adagio")
+        var matches = MovementMarkerOrdinalRegex().Matches(probe);
+        if (matches.Count > 0)
+        {
+            // Prefer the last movement marker in the string (after work title/colon)
+            for (int i = matches.Count - 1; i >= 0; i--)
+            {
+                if (TryParseRomanOrArabicOrdinal(matches[i].Groups[1].Value, out int parsed))
+                {
+                    return parsed;
+                }
+            }
+        }
+
+        // "No. 4" / "Nr. 12" remaining after Op. X was stripped (e.g. "Op. 142, D. 935: No. 4", "24 Caprices ...: No. 24")
+        var noMatches = RemainingNoOrdinalRegex().Matches(probe);
+        if (noMatches.Count > 0)
+        {
+            if (TryParseRomanOrArabicOrdinal(noMatches[^1].Groups[1].Value, out int parsed))
+            {
+                return parsed;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryParseRomanOrArabicOrdinal(string token, out int value)
+    {
+        value = 0;
+        if (string.IsNullOrWhiteSpace(token)) return false;
+        string t = token.Trim().ToLowerInvariant();
+        if (int.TryParse(t, out int n) && n is >= 1 and <= 48)
+        {
+            value = n;
+            return true;
+        }
+
+        value = t switch
+        {
+            "i" => 1, "ii" => 2, "iii" => 3, "iv" => 4, "v" => 5, "vi" => 6,
+            "vii" => 7, "viii" => 8, "ix" => 9, "x" => 10, "xi" => 11, "xii" => 12,
+            "xiii" => 13, "xiv" => 14, "xv" => 15, "xvi" => 16, "xvii" => 17, "xviii" => 18,
+            _ => 0,
+        };
+        return value > 0;
+    }
+
+    private static void InferImpliedComposers(ClassicalSignature sig, bool hasKkCatalogue)
+    {
+        if (sig.Composers.Count > 0) return;
+
+        foreach (string cat in sig.StrongCatalogues)
+        {
+            if (cat.StartsWith("bwv:", StringComparison.Ordinal)) sig.Composers.Add("bach_js");
+            else if (cat.StartsWith("hob:", StringComparison.Ordinal)) sig.Composers.Add("haydn");
+            else if (cat.StartsWith("hwv:", StringComparison.Ordinal)) sig.Composers.Add("handel");
+            else if (cat.StartsWith("wwv:", StringComparison.Ordinal)) sig.Composers.Add("wagner");
+            else if (cat.StartsWith("jb1:", StringComparison.Ordinal)) sig.Composers.Add("smetana");
+            else if (cat.StartsWith("rv:", StringComparison.Ordinal)) sig.Composers.Add("vivaldi");
+        }
+
+        if (hasKkCatalogue) sig.Composers.Add("scarlatti");
+        if (sig.IconicWorkKeys.Contains("blue_danube") || sig.IconicWorkKeys.Contains("radetzky_march") || sig.IconicWorkKeys.Contains("pizzicato_polka") || sig.IconicWorkKeys.Contains("neue_pizzicato_polka")) sig.Composers.Add("strauss_j");
+        if (sig.IconicWorkKeys.Contains("william_tell")) sig.Composers.Add("rossini");
+        if (sig.IconicWorkKeys.Contains("zadok_the_priest") || sig.IconicWorkKeys.Contains("messiah")) sig.Composers.Add("handel");
+        if (sig.IconicWorkKeys.Contains("cavalleria_rusticana")) sig.Composers.Add("mascagni");
+        if (sig.IconicWorkKeys.Contains("liebesfreud")) sig.Composers.Add("kreisler");
+        if (sig.IconicWorkKeys.Contains("concierto_de_aranjuez")) sig.Composers.Add("rodrigo");
+        if (sig.IconicWorkKeys.Contains("lark_ascending")) sig.Composers.Add("vaughan_williams");
+        if (sig.IconicWorkKeys.Contains("gymnopedie")) sig.Composers.Add("satie");
+        if (sig.IconicWorkKeys.Contains("carnival_of_animals")) sig.Composers.Add("saint_saens");
+        if (sig.IconicWorkKeys.Contains("symphony_of_psalms")) sig.Composers.Add("stravinsky");
+        if (sig.IconicWorkKeys.Contains("turandot") || sig.IconicWorkKeys.Contains("tosca")) sig.Composers.Add("puccini");
+        if (sig.IconicWorkKeys.Contains("pecheurs_perles")) sig.Composers.Add("bizet");
+        if (sig.IconicWorkKeys.Contains("thais_meditation")) sig.Composers.Add("massenet");
+        if (sig.IconicWorkKeys.Contains("peer_gynt")) sig.Composers.Add("grieg");
+        if (sig.IconicWorkKeys.Contains("enigma_nimrod")) sig.Composers.Add("elgar");
+        if (sig.IconicWorkKeys.Contains("ma_vlast")) sig.Composers.Add("smetana");
+        if (sig.IconicWorkKeys.Contains("carmen_fantasy")) sig.Composers.Add("sarasate");
+        if (sig.IconicWorkKeys.Contains("tic_toc_choc")) sig.Composers.Add("couperin");
+        if (sig.IconicWorkKeys.Contains("jeux_deau") || sig.IconicWorkKeys.Contains("pavane_infante") || sig.IconicWorkKeys.Contains("bolero")) sig.Composers.Add("ravel");
+        if (sig.IconicWorkKeys.Contains("scheherazade")) sig.Composers.Add("rimsky_korsakov");
+        if (sig.IconicWorkKeys.Contains("zarathustra")) sig.Composers.Add("strauss_r");
+        if (sig.IconicWorkKeys.Contains("the_planets")) sig.Composers.Add("holst");
+        if (sig.IconicWorkKeys.Contains("four_seasons")) sig.Composers.Add("vivaldi");
+        if (sig.IconicWorkKeys.Contains("clair_de_lune")) sig.Composers.Add("debussy");
+        if (sig.IconicWorkKeys.Contains("la_campanella")) sig.Composers.Add("liszt");
+        if (sig.IconicWorkKeys.Contains("winterreise")) sig.Composers.Add("schubert");
+        if (sig.IconicWorkKeys.Contains("imperial_march")) sig.Composers.Add("john_williams");
+        if (sig.IconicWorkKeys.Contains("le_onde")) sig.Composers.Add("einaudi");
+        if (sig.IconicWorkKeys.Contains("adagio_for_strings")) sig.Composers.Add("barber");
+        if (sig.IconicWorkKeys.Contains("apres_un_reve")) sig.Composers.Add("faure");
+        if (sig.IconicWorkKeys.Contains("swan_lake") || sig.IconicWorkKeys.Contains("nutcracker")) sig.Composers.Add("tchaikovsky");
+        if (sig.IconicWorkKeys.Contains("paganini_caprice_24")) sig.Composers.Add("paganini");
+        if (sig.IconicWorkKeys.Contains("mahler_sym_5_adagietto")) sig.Composers.Add("mahler");
+    }
+
+    private static void ExtractDistinctiveClassicalWords(string canon, HashSet<string> target)
+    {
+        string norm = NormalizePreNormalizedTokenText(canon);
+        foreach (string w in norm.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (w.Length >= 4 && !ClassicalTitleStopWords.Contains(w) && !IsAsciiDigits(w))
+            {
+                target.Add(w);
+            }
+        }
+    }
+
+    private static bool AreComposersCompatible(HashSet<string> seedComposers, HashSet<string> candComposers)
+    {
+        if (seedComposers.Count == 0 || candComposers.Count == 0) return true;
+        foreach (string sc in seedComposers)
+        {
+            if (candComposers.Contains(sc)) return true;
+            if (sc == "bach" && candComposers.Contains("bach_js")) return true;
+            if (sc == "bach_js" && candComposers.Contains("bach")) return true;
+            if (sc == "strauss" && (candComposers.Contains("strauss_j") || candComposers.Contains("strauss_r"))) return true;
+        }
+        return false;
+    }
+
+    private static bool AreClassicalFormsCompatible(HashSet<string> seedForms, HashSet<string> candForms)
+    {
+        if (seedForms.Count == 0 || candForms.Count == 0) return true;
+        foreach (string sf in seedForms)
+        {
+            if (candForms.Contains(sf)) return true;
+            if (sf == "concerto" && candForms.Any(cf => cf.EndsWith("concerto", StringComparison.Ordinal))) return true;
+            if (sf.EndsWith("concerto", StringComparison.Ordinal) && candForms.Contains("concerto")) return true;
+            if (sf == "sonata" && candForms.Any(cf => cf.EndsWith("sonata", StringComparison.Ordinal))) return true;
+            if (sf.EndsWith("sonata", StringComparison.Ordinal) && candForms.Contains("sonata")) return true;
+        }
+        return false;
+    }
+
+    private static bool HasConflictingCatalogueSeries(ClassicalSignature seedSig, ClassicalSignature candSig)
+    {
+        static bool SeriesConflicts(HashSet<string> a, HashSet<string> b, string prefix)
+        {
+            List<string>? aVals = null;
+            List<string>? bVals = null;
+            foreach (string x in a) if (x.StartsWith(prefix, StringComparison.Ordinal)) (aVals ??= []).Add(x);
+            if (aVals is null) return false;
+            foreach (string y in b) if (y.StartsWith(prefix, StringComparison.Ordinal)) (bVals ??= []).Add(y);
+            if (bVals is null) return false;
+            return !aVals.Any(bVals.Contains);
+        }
+
+        string[] prefixes = ["bwv:", "hwv:", "wwv:", "twv:", "woo:", "jb1:", "hob:", "rv:", "k:", "d:", "s:", "l:", "m:", "z:", "g:", "h:"];
+        foreach (string pfx in prefixes)
+        {
+            if (SeriesConflicts(seedSig.StrongCatalogues, candSig.StrongCatalogues, pfx))
+            {
+                return true;
+            }
+        }
+
+        if (SeriesConflicts(seedSig.OpusNumbers, candSig.OpusNumbers, "op:"))
+        {
+            return true;
+        }
+
+        foreach (var (opKey, seedSub) in seedSig.OpSubNumbers)
+        {
+            if (candSig.OpSubNumbers.TryGetValue(opKey, out int candSub) && seedSub != candSub)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static readonly HashSet<string> UniqueNamedSections = new(StringComparer.Ordinal)
+    {
+        "lacrimosa", "introitus", "dies_irae", "pie_jesu", "hallelujah",
+        "nimrod", "jupiter", "mars", "aquarium", "the_swan", "vltava",
+        "morning", "mountain_king", "chaconne", "clair_de_lune", "campanella",
+        "gute_nacht", "nessun_dorma", "lucevan", "je_crois_entendre",
+        "sonnenaufgang", "montagues", "dance_of_knights", "waltz_of_flowers",
+        "air", "tic_toc_choc", "apres_un_reve", "oriental", "vocalise",
+        "jesu_joy", "sinbad", "adagietto", "meditation", "alla_turca", "black_mass"
+    };
+
+    private static readonly HashSet<string> NamedDisjointSections = new(StringComparer.Ordinal)
+    {
+        "allemande", "courante", "sarabande", "minuet", "bourree", "gavotte",
+        "loure", "gigue", "chaconne", "prelude", "fugue", "aria", "aria_da_capo",
+        "variatio", "tema", "trio_sonata", "ricercar", "canon_piece", "ondine",
+        "le_gibet", "scarbo", "anitra", "morning", "masks", "dance_of_knights",
+        "trepak", "arab_dance", "chinese_dance", "sugar_plum", "mirlitons",
+        "little_swans", "spanish_dance", "neapolitan_dance", "lucevan",
+        "dolci_mani", "vissi_darte", "badinerie", "passepied", "polonaise", "alla_turca"
+    };
+
+    internal static LocalLibraryTrackRef? ResolveClassicalWorkFallback(
+        ImportedTrackSeed seed,
+        ClassicalSignature seedSig,
+        VersionQualifiers seedHardQualifiers,
+        VersionQualifiers seedSoftQualifiers,
+        bool seedIsLive,
+        HashSet<string> seedArtistTokens,
+        string seedArtistFlat,
+        IReadOnlyList<string> truncatedPrefixes,
+        string seedAlbumNorm,
+        int seedDurationMs,
+        IReadOnlyDictionary<string, List<IndexedTrack>> byClassicalKey)
+    {
+        if (seedSig.IsRecomposedOrAfter || seedSig.IndexKeys.Count == 0) return null;
+
+        const int maxPool = 500;
+        var seenUids = new HashSet<string>(StringComparer.Ordinal);
+        var pool = new List<IndexedTrack>();
+
+        foreach (string key in seedSig.IndexKeys)
+        {
+            if (!byClassicalKey.TryGetValue(key, out var list)) continue;
+            foreach (var cand in list)
+            {
+                if (pool.Count >= maxPool) break;
+                if (seenUids.Add(cand.Track.TrackUid))
+                {
+                    pool.Add(cand);
+                }
+            }
+            if (pool.Count >= maxPool) break;
+        }
+
+        if (pool.Count == 0) return null;
+
+        IndexedTrack? bestCand = null;
+        CandidateRank bestRank = default;
+
+        foreach (var cand in pool)
+        {
+            if (cand.HardQualifiers != seedHardQualifiers) continue;
+            if (!AreSoftQualifiersCompatible(seedSoftQualifiers, cand, out bool isSoftFallback) || isSoftFallback) continue;
+
+            var candSig = cand.ClassicalSig;
+            if (candSig is null) continue;
+
+            if (!AreComposersCompatible(seedSig.Composers, candSig.Composers)) continue;
+            if (HasConflictingCatalogueSeries(seedSig, candSig)) continue;
+            if (!AreClassicalFormsCompatible(seedSig.Forms, candSig.Forms)) continue;
+
+            if (seedSig.WorkOrdinal.HasValue && candSig.WorkOrdinal.HasValue
+                && seedSig.WorkOrdinal.Value != candSig.WorkOrdinal.Value)
+            {
+                continue;
+            }
+
+            if (seedSig.Acts.Count > 0 && candSig.Acts.Count > 0 && !seedSig.Acts.Any(candSig.Acts.Contains))
+            {
+                continue;
+            }
+
+            if (seedSig.Seasons.Count > 0 && candSig.Seasons.Count > 0 && !seedSig.Seasons.Any(candSig.Seasons.Contains))
+            {
+                continue;
+            }
+
+            // Work identity check: must share either a strong catalogue, an iconic work key,
+            // or opus + (form or distinctive title word).
+            bool sharedStrongCat = seedSig.StrongCatalogues.Any(candSig.StrongCatalogues.Contains);
+            bool sharedIconic = seedSig.IconicWorkKeys.Any(candSig.IconicWorkKeys.Contains);
+            bool sharedOpus = seedSig.OpusNumbers.Any(candSig.OpusNumbers.Contains);
+
+            if ((seedSig.IconicWorkKeys.Contains("wtc") || candSig.IconicWorkKeys.Contains("wtc")) && !sharedStrongCat)
+            {
+                continue;
+            }
+
+            if (!sharedStrongCat && !sharedIconic)
+            {
+                if (!sharedOpus) continue;
+                bool formMatched = seedSig.Forms.Count > 0 && seedSig.Forms.Any(candSig.Forms.Contains);
+                bool wordMatched = seedSig.DistinctiveWords.Any(candSig.DistinctiveWords.Contains);
+                if (!formMatched && !wordMatched) continue;
+            }
+
+            if (!sharedIconic && seedSig.TonalKeys.Count > 0 && candSig.TonalKeys.Count > 0
+                && !seedSig.TonalKeys.Any(candSig.TonalKeys.Contains))
+            {
+                continue;
+            }
+
+            bool sharedOpSub = false;
+            foreach (var (opKey, sSub) in seedSig.OpSubNumbers)
+            {
+                if (candSig.OpSubNumbers.TryGetValue(opKey, out int cSub))
+                {
+                    if (sSub != cSub) { sharedOpSub = false; goto NextCandidate; }
+                    sharedOpSub = true;
+                }
+            }
+
+            // Guard against K. 87 / S. / M. / D. / Op. collisions when composer was missing on seed
+            if (!sharedIconic && seedSig.Composers.Count == 0)
+            {
+                bool formOrWordOk = (seedSig.Forms.Count > 0 && seedSig.Forms.Any(candSig.Forms.Contains))
+                    || seedSig.DistinctiveWords.Any(candSig.DistinctiveWords.Contains);
+                if (!formOrWordOk) continue;
+
+                if (!sharedStrongCat)
+                {
+                    bool hasDisambiguator = (seedSig.TonalKeys.Count > 0 && seedSig.TonalKeys.Any(candSig.TonalKeys.Contains))
+                        || (seedSig.WorkOrdinal.HasValue && candSig.WorkOrdinal == seedSig.WorkOrdinal && seedSig.WorkOrdinal >= 2)
+                        || seedSig.DistinctiveWords.Any(candSig.DistinctiveWords.Contains)
+                        || seedSig.Sections.Any(candSig.Sections.Contains)
+                        || sharedOpSub;
+                    if (!hasDisambiguator) continue;
+                }
+            }
+
+            // Guard distinctive section keywords (e.g. Aria vs Variatio, Prelude vs Fugue, Overture vs Act I, Lacrimosa vs Dies Irae)
+            bool isSingleMovementIconic = seedSig.IconicWorkKeys.Any(k =>
+                candSig.IconicWorkKeys.Contains(k) && k is "blue_danube" or "william_tell" or "zadok_the_priest" or "liebesfreud"
+                    or "pizzicato_polka" or "neue_pizzicato_polka" or "radetzky_march" or "lark_ascending" or "cavalleria_rusticana"
+                    or "pavane_infante" or "jeux_deau" or "bolero" or "adagio_for_strings"
+                    or "imperial_march" or "merry_go_round" or "le_onde" or "clair_de_lune"
+                    or "la_campanella" or "tic_toc_choc" or "apres_un_reve" or "brahms_wiegenlied"
+                    or "rach_vocalise" or "bach_gounod_ave_maria" or "thais_meditation"
+                    or "enigma_nimrod" or "paganini_caprice_24" or "mahler_sym_5_adagietto");
+
+            bool sharedSection = false;
+            if (seedSig.Sections.Count > 0)
+            {
+                if (seedSig.Sections.Contains("overture")
+                    && !candSig.Sections.Contains("overture")
+                    && candSig.Acts.Count > 0)
+                {
+                    continue;
+                }
+
+                sharedSection = seedSig.Sections.Any(candSig.Sections.Contains);
+                if (!sharedSection)
+                {
+                    if (candSig.Sections.Count > 0) continue;
+                    if (!isSingleMovementIconic) continue;
+                }
+
+                // If candidate carries a disjoint named dance/aria/movement-type, require overlap within that set
+                if (candSig.Sections.Any(NamedDisjointSections.Contains)
+                    && seedSig.Sections.Any(NamedDisjointSections.Contains)
+                    && !seedSig.Sections.Any(s => NamedDisjointSections.Contains(s) && candSig.Sections.Contains(s)))
+                {
+                    continue;
+                }
+            }
+            else if (candSig.Sections.Count > 0 && !isSingleMovementIconic)
+            {
+                continue;
+            }
+
+            // Guard movement / piece ordinals strictly (unless WTC or UniqueNamedSection already locks the exact piece)
+            bool isWtcSectionMatch = sharedStrongCat && seedSig.IconicWorkKeys.Contains("wtc") && sharedSection;
+            bool hasUniqueSectionMatch = seedSig.Sections.Any(s => UniqueNamedSections.Contains(s) && candSig.Sections.Contains(s));
+
+            if (!isWtcSectionMatch && !hasUniqueSectionMatch)
+            {
+                if (seedSig.MovementOrdinal.HasValue)
+                {
+                    int seedMov = seedSig.MovementOrdinal.Value;
+                    if (candSig.MovementOrdinal.HasValue)
+                    {
+                        if (candSig.MovementOrdinal.Value != seedMov) continue;
+                    }
+                    else
+                    {
+                        bool matchedSub = candSig.OpSubNumbers.Values.Contains(seedMov);
+                        if (!matchedSub && !sharedSection) continue;
+                    }
+                }
+                else if (candSig.MovementOrdinal.HasValue)
+                {
+                    int candMov = candSig.MovementOrdinal.Value;
+                    if (seedSig.OpSubNumbers.Count > 0)
+                    {
+                        if (!seedSig.OpSubNumbers.Values.Contains(candMov)) continue;
+                    }
+                    else if (!isSingleMovementIconic && !sharedSection)
+                    {
+                        continue;
+                    }
+                }
+
+                if (!isSingleMovementIconic && sharedIconic && !sharedSection
+                    && !(seedSig.MovementOrdinal.HasValue && candSig.MovementOrdinal == seedSig.MovementOrdinal))
+                {
+                    continue;
+                }
+            }
+
+            // Guard tempo compatibility for standard multi-movement works without a shared named section
+            if (!sharedSection && seedSig.Tempos.Count > 0 && candSig.Tempos.Count > 0
+                && !seedSig.Tempos.Any(candSig.Tempos.Contains))
+            {
+                continue;
+            }
+
+            // Rank candidates: prioritize performer overlap + exact section/ordinal/duration/lossless quality
+            int artistScore = ScoreArtistMatch(seedArtistTokens, seedArtistFlat, cand, truncatedPrefixes);
+            int confidenceScore = 700
+                + (sharedStrongCat ? 60 : 0)
+                + (sharedIconic ? 40 : 0)
+                + (sharedSection ? 50 : 0)
+                + (seedSig.MovementOrdinal.HasValue && candSig.MovementOrdinal == seedSig.MovementOrdinal ? 30 : 0)
+                + (seedSig.Sections.Contains("aria") && !seedSig.Sections.Contains("aria_da_capo") && candSig.Sections.Contains("aria_da_capo") ? -100 : 0);
+
+            var rank = ComputeCandidateRank(
+                titleScore: confidenceScore,
+                artistScore: artistScore,
+                seedIsLive: seedIsLive,
+                seedAlbumNorm: seedAlbumNorm,
+                seedDurationMs: seedDurationMs,
+                cand: cand);
+
+            if (bestCand is null || rank.CompareTo(bestRank) > 0)
+            {
+                bestCand = cand;
+                bestRank = rank;
+            }
+
+            NextCandidate: ;
+        }
+
+        return bestCand?.Track;
+    }
+
+    [GeneratedRegex(@"\b(?:recomposed|inspired\s+by)\b|[\(\[【]\s*after\s+[^\)\]】]*[\)\]】]|\bafter\s+adagio\s+from\b")]
+    private static partial Regex RecomposedOrInspiredRegex();
+
+    [GeneratedRegex(@"[\(\[【]\s*(?:inspired\s+by|after)\b[^\)\]】]*[\)\]】]")]
+    private static partial Regex AfterOrInspiredParenRegex();
+
+    [GeneratedRegex(@"\bop\.?\s*posth\.?\s*")]
+    private static partial Regex OpPosthRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])kv\.?\s*")]
+    private static partial Regex KvCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])kk\.?\s*")]
+    private static partial Regex KkCatalogueRegex();
+
+    [GeneratedRegex(@"\bjb\s*1\s*[:\s]\s*")]
+    private static partial Regex Jb1CatalogueRegex();
+
+    [GeneratedRegex(@"\b(?:symphonie|sinfonie|klaviersonate|sonate|violinkonzert|klavierkonzert|klarinettenkonzert|cellosonate|ouverture|praeludium|preludio|menuetto|menuet|valse|danse)\b")]
+    private static partial Regex ClassicalWordCanonRegex();
+
+    [GeneratedRegex(@"\bbwv\.?\s*(\d+[a-z]?)\b(?!\s*[-–—]\s*\d)")]
+    private static partial Regex BwvMatchRegex();
+
+    [GeneratedRegex(@"\bhwv\.?\s*(\d+[a-z]?)\b")]
+    private static partial Regex HwvMatchRegex();
+
+    [GeneratedRegex(@"\bwwv\.?\s*(\d+[a-z]?)\b")]
+    private static partial Regex WwvMatchRegex();
+
+    [GeneratedRegex(@"\btwv\.?\s*(\d+[a-z]?)\b")]
+    private static partial Regex TwvMatchRegex();
+
+    [GeneratedRegex(@"\bwoo\.?\s*(\d+[a-z]?)\b")]
+    private static partial Regex WooMatchRegex();
+
+    [GeneratedRegex(@"\bjb1\.?\s*(\d+)\b")]
+    private static partial Regex Jb1MatchRegex();
+
+    [GeneratedRegex(@"\bhob\.?\s*(i{1,3}|iv|vi{0,3}b?|xvi{0,2}|1)\s*[:./-]?\s*(\d+)\b")]
+    private static partial Regex HobMatchRegex();
+
+    [GeneratedRegex(@"\brv\.?\s*(\d+[a-z]?)\b")]
+    private static partial Regex RvMatchRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])r\.?\s*(\d{2,4}[a-z]?)\b")]
+    private static partial Regex ShortRCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])k\.?\s*(\d{1,4}[a-z]?)\b")]
+    private static partial Regex KCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])d\.?\s*(\d{2,4}[a-z]?)\b")]
+    private static partial Regex DCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])s\.?\s*(\d{2,4}[a-z]?)\b")]
+    private static partial Regex SCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])l\.?\s*(\d{2,3}[a-z]?)\b")]
+    private static partial Regex LCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])m\.?\s*(\d{1,3}[a-z]?)\b")]
+    private static partial Regex MCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])z\.?\s*(\d{2,3}[a-z]?)\b")]
+    private static partial Regex ZCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])g\.?\s*(\d{2,3}[a-z]?)\b")]
+    private static partial Regex GCatalogueRegex();
+
+    [GeneratedRegex(@"(?:^|[\s,(;])h\.?\s*(\d{2,3}[a-z]?)\b")]
+    private static partial Regex HCatalogueRegex();
+
+    [GeneratedRegex(@"\bop\.?\s*(\d{1,3}(?:[a-z]|bis|ter)?)(?:\s*(?:,|:|\s|-|/)\s*(?:no|nr)\.?\s*(\d{1,2})\b|\s*/\s*(\d{1,2})\b|\s+([1-9]\d?)\b(?!\s*\.\s*[a-z]))?")]
+    private static partial Regex OpCatalogueRegex();
+
+    [GeneratedRegex(@"\b(?:(?:symphony|violin concerto|piano concerto|clarinet concerto|cello concerto|oboe concerto|brandenburg concerto|concerto grosso|piano sonata|keyboard sonata|violin sonata|cello sonata|string quartet|string quintet|piano quartet|piano trio|partita|(?:orchestral |english |french |cello )?suite|serenade|divertimento)\s*(?:no\.?|nr\.?)?|(?:nocturne|etude|mazurka|waltz|impromptu|moment musical|ballade|polonaise|rhapsody|caprice)\s+(?:no\.?|nr\.?))\s*(\d{1,3})\b")]
+    private static partial Regex WorkTypeOrdinalRegex();
+
+    [GeneratedRegex(@"\b(?:op|bwv|hwv|wwv|twv|woo|jb1|rv|ms|kk|kv|k|d|s|l|m|z|g|h|r)(?:\.\s*|\s+)(?=\d)[a-z0-9/-]+|\bhob\.?\s*(?:[ivx]+|\d+)[:./-]\d+\b")]
+    private static partial Regex AnyCatalogueStripRegex();
+
+    [GeneratedRegex(@"\b(?:act|atto|pt|part|book|livre)\s*(?:[ivx]+|\d+)\b|\b\d+e\s+ordre\b")]
+    private static partial Regex BookActPartStripRegex();
+
+    [GeneratedRegex(@"\b(?:(\d{1,2})(?:st|nd|rd|th)\s+movement|variatio(?:n)?\s+([ivx]+|\d{1,2}))\b")]
+    private static partial Regex ExplicitMovementOrdinalRegex();
+
+    [GeneratedRegex(@"(?:^|[:\-–—]\s*|\s+)([ivx]+|\d{1,2})(?:\.|\s+-)\s*(?=[a-z(""])")]
+    private static partial Regex MovementMarkerOrdinalRegex();
+
+    [GeneratedRegex(@"\b(?:no|nr)\.?\s*(\d{1,2})\b")]
+    private static partial Regex RemainingNoOrdinalRegex();
+
+    [GeneratedRegex(@"\bin\s+([a-g])(?:[- ]?(flat|sharp))?\s+(major|minor)\b")]
+    private static partial Regex EnglishTonalKeyRegex();
+
+    [GeneratedRegex(@"\b(c|d|e|f|g|a|h|b|cis|des|dis|es|fis|ges|gis|as|ais|hes)\s*-\s*(dur|moll)\b")]
+    private static partial Regex GermanTonalKeyRegex();
+
+    [GeneratedRegex(@"\ben\s+(ut|do|re|mi|fa|sol|la|si)(?:\s+(bemol|diese))?\s+(majeur|mineur)\b")]
+    private static partial Regex FrenchTonalKeyRegex();
 }

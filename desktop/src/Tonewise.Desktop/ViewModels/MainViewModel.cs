@@ -30,6 +30,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string? _customAdbPath;
     private System.Threading.Timer? _pairingCodeRefreshTimer;
     private System.Threading.Timer? _endpointDebounceTimer;
+    private readonly object _settingsSaveLock = new();
+    private System.Threading.Timer? _settingsDebounceTimer;
+    private DesktopUserSettings? _pendingSettingsSnapshot;
     private int _disposed;
     private LibraryFileWatcherService? _libraryWatcher;
     private List<TrackItem> _allTracks = [];
@@ -1000,6 +1003,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _trackSortAscending = true;
 
     [ObservableProperty]
+    private string _albumSortMode = "count";
+
+    partial void OnAlbumSortModeChanged(string value)
+    {
+        if (PrimaryNavId == "collection" && SecondarySubTab == "albums")
+        {
+            RebuildEntityGroups();
+        }
+    }
+
+    [ObservableProperty]
+    private bool _hasZeroFilteredTracks;
+
+    [ObservableProperty]
+    private bool _hasZeroEntityGroups;
+
+    [ObservableProperty]
     private string _headerTitleText = "曲目 / 专辑";
 
     [ObservableProperty]
@@ -1417,6 +1437,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             VinylFinishStyle: VinylFinishStyle,
             VinylUseAmbientBackdrop: VinylUseAmbientBackdrop);
 
+        lock (_settingsSaveLock)
+        {
+            _pendingSettingsSnapshot = snapshot;
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                try
+                {
+                    DesktopSettingsStore.Save(snapshot, _settingsFilePath);
+                    _pendingSettingsSnapshot = null;
+                }
+                catch
+                {
+                    // Non-fatal if settings directory is temporarily read-only
+                }
+                return;
+            }
+            _settingsDebounceTimer ??= new System.Threading.Timer(
+                _ => FlushPendingUserSettings(),
+                null,
+                Timeout.Infinite,
+                Timeout.Infinite);
+            _settingsDebounceTimer.Change(400, Timeout.Infinite);
+        }
+    }
+
+    private void FlushPendingUserSettings()
+    {
+        DesktopUserSettings? snapshot;
+        lock (_settingsSaveLock)
+        {
+            snapshot = _pendingSettingsSnapshot;
+            _pendingSettingsSnapshot = null;
+        }
+        if (snapshot is null) return;
         try
         {
             DesktopSettingsStore.Save(snapshot, _settingsFilePath);
@@ -2119,6 +2173,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             hydrationCts.Dispose();
         }
         Interlocked.Exchange(ref _endpointDebounceTimer, null)?.Dispose();
+        lock (_settingsSaveLock)
+        {
+            _settingsDebounceTimer?.Dispose();
+            _settingsDebounceTimer = null;
+        }
+        lock (_inspectDebounceLock)
+        {
+            _inspectDebounceTimer?.Dispose();
+            _inspectDebounceTimer = null;
+        }
+        lock (_dspPushLock)
+        {
+            _dspPushDebounceTimer?.Dispose();
+            _dspPushDebounceTimer = null;
+        }
+        var wfCts = Interlocked.Exchange(ref _waveformLoadCts, null);
+        if (wfCts is not null)
+        {
+            try { wfCts.Cancel(); } catch { }
+            wfCts.Dispose();
+        }
+        FlushPendingUserSettings();
         _deviceChangeWatcher.EndpointsChanged -= ScheduleEndpointRefresh;
         _deviceChangeWatcher.Dispose();
         AccumulateListeningTime();

@@ -17,9 +17,17 @@
  */
  
 #include <jni.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstring>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "JniCache.h"
 #include "JInputStream.h"
 #include "JClassRef.h"
+#include "JStringRef.h"
 #include "JMetadataBuilder.h"
 #include "JObjectRef.h"
 #include "util.h"
@@ -341,54 +349,149 @@ bool dispatchAndParse(const std::string &name, TagLib::File *file,
 }
 
 static jobject metadataResultSuccess(JNIEnv *env, jobject metadata) {
-    JClassRef jSuccessClass { env,
-            "org/oxycblt/musikr/metadata/MetadataResult$Success" };
-    jmethodID jInitMethod = jSuccessClass.method("<init>",
-            "(Lorg/oxycblt/musikr/metadata/Metadata;)V");
-    return env->NewObject(*jSuccessClass, jInitMethod, metadata);
-}
-
-static jobject metadataResultObject(JNIEnv *env, const char *classpath) {
-    JClassRef jObjectClass { env, classpath };
-    std::string signature = std::string("L") + classpath + ";";
-    jfieldID jInstanceField = env->GetStaticFieldID(*jObjectClass, "INSTANCE",
-            signature.c_str());
-    return env->GetStaticObjectField(*jObjectClass, jInstanceField);
+    const JniCache &cache = getJniCache(env);
+    return env->NewObject(cache.resultSuccessClass, cache.resultSuccessInit, metadata);
 }
 
 static jobject metadataResultNoMetadata(JNIEnv *env) {
-    return metadataResultObject(env,
-            "org/oxycblt/musikr/metadata/MetadataResult$NoMetadata");
+    return env->NewLocalRef(getJniCache(env).resultNoMetadataInstance);
 }
 
 static jobject metadataResultNotAudio(JNIEnv *env) {
-    return metadataResultObject(env,
-            "org/oxycblt/musikr/metadata/MetadataResult$NotAudio");
+    return env->NewLocalRef(getJniCache(env).resultNotAudioInstance);
 }
 
 static jobject metadataResultProviderFailed(JNIEnv *env) {
-    return metadataResultObject(env,
-            "org/oxycblt/musikr/metadata/MetadataResult$ProviderFailed");
+    return env->NewLocalRef(getJniCache(env).resultProviderFailedInstance);
 }
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_org_oxycblt_musikr_metadata_TagLibJNI_openNative(JNIEnv *env,
-        jobject /* this */,
-        jobject inputStream) {
-    std::string name = "unknown file";
+class NativeFdStream final : public TagLib::IOStream {
+public:
+    NativeFdStream(std::string name, int fd)
+        : name_(std::move(name)), fd_(fd) {
+        if (fd_ < 0) return;
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+            return;
+        }
+        length_ = static_cast<TagLib::offset_t>(st.st_size);
+        if (length_ > 0) {
+            ssize_t probe = ::pread(fd_, buf_.data(), std::min<size_t>(buf_.size(), static_cast<size_t>(length_)), 0);
+            if (probe < 0) {
+                return;
+            }
+            bufStart_ = 0;
+            bufValid_ = static_cast<size_t>(probe);
+        }
+        open_ = true;
+    }
+
+    TagLib::FileName name() const override {
+        return name_.c_str();
+    }
+
+    TagLib::ByteVector readBlock(size_t length) override {
+        if (!open_ || length == 0 || pos_ >= length_) {
+            return {};
+        }
+        const size_t avail = static_cast<size_t>(length_ - pos_);
+        const size_t toRead = std::min(length, avail);
+        TagLib::ByteVector out(static_cast<unsigned int>(toRead), 0);
+        char *dst = out.data();
+        size_t copied = 0;
+
+        while (copied < toRead) {
+            const TagLib::offset_t curPos = pos_ + static_cast<TagLib::offset_t>(copied);
+            if (curPos >= bufStart_ && curPos < bufStart_ + static_cast<TagLib::offset_t>(bufValid_)) {
+                const size_t bufOff = static_cast<size_t>(curPos - bufStart_);
+                const size_t chunk = std::min(toRead - copied, bufValid_ - bufOff);
+                std::memcpy(dst + copied, buf_.data() + bufOff, chunk);
+                copied += chunk;
+                continue;
+            }
+            const size_t rem = toRead - copied;
+            if (rem >= buf_.size()) {
+                ssize_t n;
+                do {
+                    n = ::pread(fd_, dst + copied, rem, static_cast<off_t>(curPos));
+                } while (n < 0 && errno == EINTR);
+                if (n <= 0) break;
+                copied += static_cast<size_t>(n);
+            } else {
+                ssize_t n;
+                do {
+                    n = ::pread(fd_, buf_.data(), buf_.size(), static_cast<off_t>(curPos));
+                } while (n < 0 && errno == EINTR);
+                if (n <= 0) break;
+                bufStart_ = curPos;
+                bufValid_ = static_cast<size_t>(n);
+            }
+        }
+
+        if (copied < toRead) {
+            out.resize(static_cast<unsigned int>(copied));
+        }
+        pos_ += static_cast<TagLib::offset_t>(copied);
+        return out;
+    }
+
+    void writeBlock(const TagLib::ByteVector &) override {
+        throw std::runtime_error("Not implemented");
+    }
+
+    void insert(const TagLib::ByteVector &, TagLib::offset_t, size_t) override {
+        throw std::runtime_error("Not implemented");
+    }
+
+    void removeBlock(TagLib::offset_t, size_t) override {
+        throw std::runtime_error("Not implemented");
+    }
+
+    bool readOnly() const override { return true; }
+    bool isOpen() const override { return open_; }
+
+    void seek(TagLib::offset_t offset, Position p) override {
+        if (!open_) return;
+        TagLib::offset_t next = pos_;
+        switch (p) {
+            case Beginning: next = offset; break;
+            case Current: next = pos_ + offset; break;
+            case End: next = length_ + offset; break;
+        }
+        pos_ = std::clamp<TagLib::offset_t>(next, 0, length_);
+    }
+
+    void clear() override {}
+    TagLib::offset_t tell() const override { return pos_; }
+    TagLib::offset_t length() override { return length_; }
+
+    void truncate(TagLib::offset_t) override {
+        throw std::runtime_error("Not implemented");
+    }
+
+private:
+    std::string name_;
+    int fd_ = -1;
+    bool open_ = false;
+    TagLib::offset_t length_ = 0;
+    TagLib::offset_t pos_ = 0;
+    TagLib::offset_t bufStart_ = -1;
+    size_t bufValid_ = 0;
+    std::array<unsigned char, 32 * 1024> buf_{};
+};
+
+static jobject parseStream(JNIEnv *env, const std::string &name, TagLib::IOStream &stream) {
     TagLib::File *overriddenFile = nullptr;
     try {
-        JInputStream jStream {env, inputStream};
-        name = jStream.name();
-        TagLib::FileRef fileRef {&jStream, true, TagLib::AudioProperties::Average};
+        TagLib::FileRef fileRef {&stream, true, TagLib::AudioProperties::Average};
         TagLib::File *fileToUse = fileRef.file();
         bool needsOverride = (fileToUse == nullptr ||
                 fileToUse->audioProperties() == nullptr ||
                 fileToUse->audioProperties()->lengthInSeconds() == 0);
         if (needsOverride) {
             LOGD("FileRef result for %s is null or suspicious (duration=0). Forcing content scan.", name.c_str());
-            jStream.seek(0, TagLib::IOStream::Beginning);
-            overriddenFile = createFileFromContent(&jStream, true, TagLib::AudioProperties::Average);
+            stream.seek(0, TagLib::IOStream::Beginning);
+            overriddenFile = createFileFromContent(&stream, true, TagLib::AudioProperties::Average);
             if (overriddenFile != nullptr &&
                     overriddenFile->audioProperties() != nullptr &&
                     (fileToUse == nullptr ||
@@ -422,14 +525,51 @@ Java_org_oxycblt_musikr_metadata_TagLibJNI_openNative(JNIEnv *env,
         delete overriddenFile;
         return metadataResultSuccess(env, *jMetadata);
     } catch (std::exception &e) {
-        checkAndClearJniException(env, "openNative(std::exception)");
+        checkAndClearJniException(env, "parseStream(std::exception)");
         LOGE("Unable to parse metadata in %s: %s", name.c_str(), e.what());
         delete overriddenFile;
         return metadataResultProviderFailed(env);
     } catch (...) {
-        checkAndClearJniException(env, "openNative(unknown)");
+        checkAndClearJniException(env, "parseStream(unknown)");
         LOGE("Unable to parse metadata in %s: unknown native exception", name.c_str());
         delete overriddenFile;
         return metadataResultProviderFailed(env);
     }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_oxycblt_musikr_metadata_TagLibJNI_openNative(JNIEnv *env,
+        jobject /* this */,
+        jobject inputStream) {
+    std::string name = "unknown file";
+    try {
+        JInputStream jStream {env, inputStream};
+        name = jStream.name();
+        return parseStream(env, name, jStream);
+    } catch (std::exception &e) {
+        checkAndClearJniException(env, "openNative(std::exception)");
+        LOGE("Unable to open stream in %s: %s", name.c_str(), e.what());
+        return metadataResultProviderFailed(env);
+    } catch (...) {
+        checkAndClearJniException(env, "openNative(unknown)");
+        LOGE("Unable to open stream in %s: unknown native exception", name.c_str());
+        return metadataResultProviderFailed(env);
+    }
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_oxycblt_musikr_metadata_TagLibJNI_openNativeFd(JNIEnv *env,
+        jobject /* this */,
+        jstring jName,
+        jint fd) {
+    std::string name = "unknown file";
+    if (jName != nullptr) {
+        JStringRef nameRef { env, jName };
+        name = nameRef.copy().toCString(true);
+    }
+    NativeFdStream fdStream { name, static_cast<int>(fd) };
+    if (!fdStream.isOpen()) {
+        return nullptr;
+    }
+    return parseStream(env, name, fdStream);
 }

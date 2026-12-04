@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
@@ -36,12 +37,26 @@ public sealed record EntityBiographyEntry(
 /// </summary>
 public sealed partial class EncyclopediaService
 {
+    private static readonly ConcurrentDictionary<string, byte> InitializedSchemaPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(string Type, string NormName), EntityBiographyEntry?> _bioCache = new();
+    private const int BioCacheMaxEntries = 512;
+
     public string DbPath { get; }
 
     public EncyclopediaService(string encyclopediaDbPath)
     {
         DbPath = encyclopediaDbPath;
-        EnsureSchema();
+        EnsureSchemaOnce();
+    }
+
+    private void EnsureSchemaOnce()
+    {
+        string full = Path.GetFullPath(DbPath);
+        if (!File.Exists(full) || !InitializedSchemaPaths.ContainsKey(full))
+        {
+            EnsureSchema();
+            InitializedSchemaPaths.TryAdd(full, 0);
+        }
     }
 
     public static string NormalizeEntityName(string rawName) =>
@@ -162,14 +177,26 @@ public sealed partial class EncyclopediaService
         cmd.Parameters.AddWithValue("$url", (object?)entry.SourceUrl ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$ts", ts);
         cmd.ExecuteNonQuery();
+        _bioCache[(normType, normName)] = entry with { NormalizedName = normName, UpdatedAtMs = ts };
     }
 
     public EntityBiographyEntry? GetBiography(string entityType, string name)
     {
+        if (string.IsNullOrWhiteSpace(name)) return null;
         string normType = entityType.Trim().ToLowerInvariant();
         string normName = NormalizeEntityName(name, normType);
+        var cacheKey = (normType, normName);
+        if (_bioCache.TryGetValue(cacheKey, out var cached))
+        {
+            return cached;
+        }
 
-        using var conn = OpenConnection();
+        if (!File.Exists(DbPath))
+        {
+            return null;
+        }
+
+        using var conn = OpenReadConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT entity_type, normalized_name, display_name, mbid, wikidata_qid,
@@ -181,12 +208,19 @@ public sealed partial class EncyclopediaService
         cmd.Parameters.AddWithValue("$norm", normName);
 
         using var reader = cmd.ExecuteReader();
-        return reader.Read() ? ReadRow(reader) : null;
+        var row = reader.Read() ? ReadRow(reader) : null;
+        if (_bioCache.Count >= BioCacheMaxEntries)
+        {
+            _bioCache.Clear();
+        }
+        _bioCache[cacheKey] = row;
+        return row;
     }
 
     public IReadOnlyList<EntityBiographyEntry> GetAllBiographies(string? entityType = null, string? query = null)
     {
-        using var conn = OpenConnection();
+        if (!File.Exists(DbPath)) return [];
+        using var conn = OpenReadConnection();
         using var cmd = conn.CreateCommand();
 
         var clauses = new List<string>();
@@ -413,6 +447,7 @@ public sealed partial class EncyclopediaService
         );
 
     private SqliteConnection OpenConnection() => TonewiseSqlite.OpenReadWrite(DbPath);
+    private SqliteConnection OpenReadConnection() => TonewiseSqlite.OpenReadOnly(DbPath);
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex MultiSpaceRegex();
