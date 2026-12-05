@@ -623,4 +623,15 @@
     <string name="lbl_queue_clear_upcoming">清空待播</string>
     <string name="lbl_queue_cleared_upcoming">已清空 %d 首待播曲目</string>
     <string name="lbl_undo">撤销</string>
+    <string name="desc_stage_cover_mode">专辑封面模式</string>
+    <string name="desc_stage_vinyl_dark">曜石黑胶模式</string>
+    <string name="desc_stage_vinyl_amber">琥珀黑胶模式</string>
+    <string name="desc_stage_vinyl_pearl">珍珠白胶模式</string>
+    <string name="lbl_queue_long_press_more">播放队列（长按更多）</string>
+    <string name="lbl_dsp_tab_peq">参量均衡</string>
+    <string name="lbl_dsp_tab_stage">声场与动态</string>
+    <string name="lbl_dsp_tab_autoeq">智能匹配</string>
+    <string name="lbl_search_empty_title">未找到匹配的音乐</string>
+    <string name="lbl_search_empty_subtitle">尝试更换关键词，或调整上方的分类筛选条件。</string>
+    <string name="lbl_search_clear">清空搜索</string>
 </resources>

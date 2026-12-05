@@ -108,6 +108,29 @@ public sealed partial class MainViewModel
         PlayTrack(track);
     }
 
+    public void PlaySelectedTracksImmediate(IReadOnlyList<TrackItem> tracks)
+    {
+        if (tracks is null || tracks.Count == 0) return;
+        var playable = tracks.Where(item => !string.IsNullOrWhiteSpace(item.FullPath)).ToList();
+        if (playable.Count == 0) return;
+
+        _playbackHistory.Clear();
+        _djFreezeBackup = null;
+        _currentFreezeToken = "";
+        IsDjFreezeActive = false;
+        RestoreGlobalShuffleIfLocked();
+
+        PlaybackQueue.ReplaceAll(playable);
+        _unshuffledQueueSnapshot = [.. playable];
+        if (IsShuffleEnabled && PlaybackQueue.Count > 1)
+        {
+            ApplyWorkAwareShuffleToQueue(playable[0]);
+        }
+        PlaybackQueueTitle = $"已选 {playable.Count} 首曲目";
+        UpdatePlaybackQueueSummary();
+        PlayTrack(PlaybackQueue[0]);
+    }
+
     public void PlayQueueItem(TrackItem track)
     {
         if (track is null) return;

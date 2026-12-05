@@ -342,9 +342,10 @@ public sealed partial class MainWindow : Window
             {
                 SyncCurrentTrackVisuals();
             }
-            else if (args.PropertyName == nameof(MainViewModel.IsNowPlayingViewVisible))
+            else if (args.PropertyName is nameof(MainViewModel.IsNowPlayingViewVisible))
             {
                 if (ViewModel.IsNowPlayingViewVisible && !_mosaicRenderer.HasCovers) RefreshNowPlayingMosaic();
+                SyncNowPlayingHeaderBackdrop();
                 UpdateMainWindowTimers();
             }
             else if (args.PropertyName == nameof(MainViewModel.EnableDynamicCoverAccent))
@@ -356,6 +357,14 @@ public sealed partial class MainWindow : Window
                 or nameof(MainViewModel.VinylUseAmbientBackdrop)
                 or nameof(MainViewModel.IsNowPlayingQueueOpen))
             {
+                if (args.PropertyName == nameof(MainViewModel.NowPlayingStageMode))
+                {
+                    ZuneMotionHelper.PlayCrossfadeSwap(ViewModel.IsNowPlayingVinylMode ? NowPlayingVinylHost : NowPlayingCoverHost);
+                }
+                else if (args.PropertyName == nameof(MainViewModel.IsNowPlayingQueueOpen) && ViewModel.IsNowPlayingQueueOpen)
+                {
+                    ZuneMotionHelper.PlayDrawerSlide(NowPlayingQueuePanel, offsetX: 22f, durationMs: 180);
+                }
                 SyncNowPlayingVinylHostSize();
                 if (ViewModel.IsNowPlayingVinylMode && _latestRawCoverSeedRgb is null && !string.IsNullOrWhiteSpace(ViewModel.CurrentTrack?.CoverArtPath))
                 {
@@ -364,6 +373,10 @@ public sealed partial class MainWindow : Window
                 NowPlayingMosaicCanvas?.Invalidate();
                 NowPlayingVinylCanvas?.Invalidate();
                 UpdateMainWindowTimers();
+            }
+            else if (args.PropertyName == nameof(MainViewModel.IsFilterStripExpanded) && ViewModel.IsFilterStripExpanded)
+            {
+                ZuneMotionHelper.PlayToastEntrance(FilterDrawerPanel, durationMs: 140);
             }
             else if (args.PropertyName == nameof(MainViewModel.InspectedTrack))
             {
@@ -387,6 +400,14 @@ public sealed partial class MainWindow : Window
                 {
                     AlbumsCoverGridView.SelectionMode = targetSelectionMode;
                 }
+                UpdateMultiSelectBarState();
+            }
+            else if (args.PropertyName is nameof(MainViewModel.IsCollectionOrStudioMainVisible)
+                or nameof(MainViewModel.IsAlbumsWallExpanded)
+                or nameof(MainViewModel.IsSettingsViewVisible)
+                or nameof(MainViewModel.IsSyncScrobbleViewVisible))
+            {
+                UpdateMultiSelectBarState();
             }
             else if (args.PropertyName == nameof(MainViewModel.SelectedPlaylist) && PlaylistsListView is not null)
             {
@@ -409,6 +430,10 @@ public sealed partial class MainWindow : Window
                     {
                         GlobalNotificationUndoButton.Visibility = Visibility.Collapsed;
                     }
+                }
+                if (ViewModel.IsNotificationOpen)
+                {
+                    ZuneMotionHelper.PlayToastEntrance(GlobalNotificationBar);
                 }
                 ScheduleNotificationAutoClose();
             }
@@ -467,7 +492,7 @@ public sealed partial class MainWindow : Window
         ViewModel.LibraryLoaded += () =>
         {
             UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
+            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
             UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);
             _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
                 DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
@@ -715,19 +740,7 @@ public sealed partial class MainWindow : Window
     private void UpdateTransportAndCaptionForWidth(double width)
     {
         UpdateTitleBarLayoutInsets();
-        bool compact = width > 0 && width < 1220;
-        if (TransportInfoColumn is not null)
-        {
-            TransportInfoColumn.Width = new GridLength(compact ? 240 : 320);
-        }
-        if (TransportInfoGrid is not null)
-        {
-            TransportInfoGrid.Width = compact ? 232 : 312;
-        }
-        if (TransportVolumeSlider is not null)
-        {
-            TransportVolumeSlider.Width = compact ? 80 : 104;
-        }
+        UpdateCompactTransportLayout(width);
     }
 
     private void RestoreMainWindowPlacementIfSaved()
@@ -1004,46 +1017,7 @@ public sealed partial class MainWindow : Window
         var onAccentColor = Color.FromArgb(0xFF, onAccentRgb.R, onAccentRgb.G, onAccentRgb.B);
         _activeBarPaint.Color = new SKColor(rgb.R, rgb.G, rgb.B);
 
-        var subtleDarkColor = Color.FromArgb(0x26, rgb.R, rgb.G, rgb.B);
-        var subtleLightColor = Color.FromArgb(0x1C, rgb.R, rgb.G, rgb.B);
-
-        foreach (var dict in Application.Current.Resources.MergedDictionaries)
-        {
-            if (dict.ThemeDictionaries.TryGetValue("Default", out object? darkObj) && darkObj is ResourceDictionary darkDict)
-            {
-                if (darkDict.TryGetValue("ZuneAccentBrush", out object? darkBrush) && darkBrush is SolidColorBrush b)
-                    b.Color = winColor;
-                if (darkDict.TryGetValue("ZuneAccentInkBrush", out object? darkInkBrush) && darkInkBrush is SolidColorBrush ib)
-                    ib.Color = winInkColor;
-                if (darkDict.TryGetValue("ZuneInkOnAccentBrush", out object? darkOnBrush) && darkOnBrush is SolidColorBrush ob)
-                    ob.Color = onAccentColor;
-                if (darkDict.TryGetValue("ZuneAccentSubtleBrush", out object? darkSub) && darkSub is SolidColorBrush sb)
-                    sb.Color = subtleDarkColor;
-            }
-            if (dict.ThemeDictionaries.TryGetValue("Light", out object? lightObj) && lightObj is ResourceDictionary lightDict)
-            {
-                if (lightDict.TryGetValue("ZuneAccentBrush", out object? lightBrush) && lightBrush is SolidColorBrush b)
-                    b.Color = winColor;
-                if (lightDict.TryGetValue("ZuneAccentInkBrush", out object? lightInkBrush) && lightInkBrush is SolidColorBrush ib)
-                    ib.Color = winInkColor;
-                if (lightDict.TryGetValue("ZuneInkOnAccentBrush", out object? lightOnBrush) && lightOnBrush is SolidColorBrush ob)
-                    ob.Color = onAccentColor;
-                if (lightDict.TryGetValue("ZuneAccentSubtleBrush", out object? lightSub) && lightSub is SolidColorBrush sb)
-                    sb.Color = subtleLightColor;
-            }
-        }
-        if (Application.Current.Resources.TryGetValue("ZuneAccentBrush", out object? appRes) && appRes is SolidColorBrush appAccent)
-        {
-            appAccent.Color = winColor;
-        }
-        if (Application.Current.Resources.TryGetValue("ZuneAccentInkBrush", out object? appInkRes) && appInkRes is SolidColorBrush appAccentInk)
-        {
-            appAccentInk.Color = winInkColor;
-        }
-        if (Application.Current.Resources.TryGetValue("ZuneInkOnAccentBrush", out object? appOnRes) && appOnRes is SolidColorBrush appOnAccent)
-        {
-            appOnAccent.Color = onAccentColor;
-        }
+        ApplyIndependentDynamicAccentDictionaries(rgb, _latestRawCoverSeedRgb, isDark);
 
         ClassicalUiPalette.ApplyTheme(!isDark, _accessibilitySettings.HighContrast, rgb, inkRgb, onAccentRgb);
 
@@ -1276,16 +1250,20 @@ public sealed partial class MainWindow : Window
             return;
         }
         double x = Math.Clamp(e.GetCurrentPoint(SeekSlider).Position.X, 0.0, w);
-        double sec = Math.Clamp((x / w) * dur, 0.0, dur);
+        _seekHoverFraction = x / w;
+        WaveformCanvas?.Invalidate();
+        double sec = Math.Clamp(_seekHoverFraction * dur, 0.0, dur);
         var span = TimeSpan.FromSeconds(sec);
         SeekHoverTimeText.Text = span.TotalHours >= 1.0 ? span.ToString(@"h\:mm\:ss") : span.ToString(@"mm\:ss");
-        double leftMargin = Math.Clamp(x - 18.0, 0.0, Math.Max(0.0, w - 48.0));
-        SeekHoverTimePill.Margin = new Thickness(leftMargin, -24, 0, 0);
+        double leftMargin = Math.Clamp(x - 22.0, 0.0, Math.Max(0.0, w - 48.0));
+        SeekHoverTimePill.Margin = new Thickness(leftMargin, 2, 0, 0);
         SeekHoverTimePill.Visibility = Visibility.Visible;
     }
 
     private void OnSeekSliderPointerExited(object sender, PointerRoutedEventArgs e)
     {
+        _seekHoverFraction = -1.0;
+        WaveformCanvas?.Invalidate();
         if (SeekHoverTimePill is not null)
         {
             SeekHoverTimePill.Visibility = Visibility.Collapsed;
@@ -1375,12 +1353,9 @@ public sealed partial class MainWindow : Window
         if (selected.Count > 0)
         {
             UpdateCoverArtImage(InspectedCoverImage, selected[0].CoverArtPath);
-            if (selected.Count > 1 && InspectorSplitView is not null && !InspectorSplitView.IsPaneOpen)
-            {
-                SetInspectorOpen(true);
-            }
         }
         SyncInlineInspectorTargets(selected);
+        UpdateMultiSelectBarState();
     }
 
     private void OnClassicalWorkHeaderClick(object sender, RoutedEventArgs e)

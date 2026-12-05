@@ -23,16 +23,22 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -47,8 +53,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -69,6 +77,7 @@ import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.formatDurationMs
 import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import kotlin.math.roundToLong
@@ -264,6 +273,8 @@ private fun WorkRecordingsSheet(
     onOpenBooklet: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {
         Column(
             modifier =
@@ -280,7 +291,8 @@ private fun WorkRecordingsSheet(
                 )
                 OutlinedButton(
                     onClick = onOpenBooklet,
-                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
                 ) {
                     Text(stringResource(R.string.lbl_booklet_pdf))
                 }
@@ -295,10 +307,17 @@ private fun WorkRecordingsSheet(
                 Text(
                     text = work.composerName,
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f).clickable { onSelectComposer(work.composerName) },
+                    color = accentInk,
+                    modifier =
+                        Modifier.weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { onSelectComposer(work.composerName) },
                 )
-                OutlinedButton(onClick = onOpenBooklet) {
+                OutlinedButton(
+                    onClick = onOpenBooklet,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                ) {
                     Text(stringResource(R.string.lbl_booklet_pdf))
                 }
             }
@@ -310,7 +329,7 @@ private fun WorkRecordingsSheet(
             )
             Text(
                 text = stringResource(R.string.fmt_work_recordings_count, work.recordings.size),
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
@@ -323,57 +342,72 @@ private fun WorkRecordingsSheet(
                     } ?: ""
                 val codecLabel = leadSong?.format?.resolve(context) ?: ""
                 ElevatedCard(
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectRecording(recording) },
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSelectRecording(recording)
+                            },
                     shape = MaterialTheme.shapes.medium,
                 ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = recording.album.name.resolve(context),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color =
-                                    if (isCurrent) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f),
+                    Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                        if (isCurrent) {
+                            Box(
+                                modifier =
+                                    Modifier.width(3.dp)
+                                        .fillMaxHeight()
+                                        .background(accentInk)
                             )
-                            if (isCurrent) {
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f).padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Text(
-                                    text = stringResource(R.string.lbl_work_now_playing),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    text = recording.album.name.resolve(context),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color =
+                                        if (isCurrent) accentInk
+                                        else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (isCurrent) {
+                                    Text(
+                                        text = stringResource(R.string.lbl_work_now_playing),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = accentInk,
+                                    )
+                                }
+                            }
+
+                            val performerLine =
+                                listOfNotNull(
+                                        recording.conductorLabel.takeIf { it.isNotEmpty() },
+                                        recording.ensembleLabel.takeIf { it.isNotEmpty() },
+                                        recording.year?.toString(),
+                                    )
+                                    .joinToString(" · ")
+                            if (performerLine.isNotEmpty()) {
+                                Text(
+                                    text = performerLine,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                        }
-
-                        val performerLine =
-                            listOfNotNull(
-                                    recording.conductorLabel.takeIf { it.isNotEmpty() },
-                                    recording.ensembleLabel.takeIf { it.isNotEmpty() },
-                                    recording.year?.toString(),
-                                )
-                                .joinToString(" · ")
-                        if (performerLine.isNotEmpty()) {
                             Text(
-                                text = performerLine,
-                                style = MaterialTheme.typography.bodySmall,
+                                text =
+                                    "$codecLabel · $rateLabel · ${recording.movements.size} mvt · ${recording.totalDurationMs.formatDurationMs(false)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Text(
-                            text =
-                                "$codecLabel · $rateLabel · ${recording.movements.size} mvt · ${recording.totalDurationMs.formatDurationMs(false)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }

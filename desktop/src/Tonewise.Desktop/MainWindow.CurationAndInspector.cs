@@ -401,12 +401,12 @@ public sealed partial class MainWindow : Window
         {
             var nameBox = new TextBox
             {
-                Header = "Playlist Name",
-                PlaceholderText = "e.g. Night Coding / Classical Favorites",
+                Header = "歌单名称",
+                PlaceholderText = "例如：深夜编码 / 古典精选",
             };
             var seedBox = new CheckBox
             {
-                Content = $"Seed with current track list ({ViewModel.FilteredTracks.Count} tracks)",
+                Content = $"同时加入当前列表曲目（共 {ViewModel.FilteredTracks.Count} 首）",
                 IsChecked = false,
             };
             var panel = new StackPanel { Spacing = 10 };
@@ -415,10 +415,10 @@ public sealed partial class MainWindow : Window
 
             var dialog = new ContentDialog
             {
-                Title = "New Playlist · 新建歌单",
+                Title = "新建歌单",
                 Content = panel,
-                PrimaryButtonText = "Create",
-                CloseButtonText = "Cancel",
+                PrimaryButtonText = "创建",
+                CloseButtonText = "取消",
                 RequestedTheme = RootWorkbench.ActualTheme,
                 XamlRoot = RootWorkbench.XamlRoot,
             };
@@ -533,7 +533,7 @@ public sealed partial class MainWindow : Window
         presetRow2.Children.Add(fileBtn);
 
         var panel = new StackPanel { Spacing = 8, MinWidth = 460 };
-        panel.Children.Add(new TextBlock { Text = "Quick Sources · 快速导入来源", FontSize = 12, Opacity = 0.8 });
+        panel.Children.Add(new TextBlock { Text = "快速导入来源", FontSize = 12, Opacity = 0.8 });
         panel.Children.Add(presetRow1);
         panel.Children.Add(presetRow2);
         panel.Children.Add(urlBox);
@@ -543,10 +543,10 @@ public sealed partial class MainWindow : Window
 
         var dialog = new ContentDialog
         {
-            Title = "Import Playlist · 导入歌单",
+            Title = "导入歌单",
             Content = new ScrollViewer { Content = panel, MaxHeight = 520 },
-            PrimaryButtonText = "Import",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = "导入",
+            CloseButtonText = "取消",
             RequestedTheme = RootWorkbench.ActualTheme,
             XamlRoot = RootWorkbench.XamlRoot,
         };
@@ -600,7 +600,7 @@ public sealed partial class MainWindow : Window
 
         var nameBox = new TextBox
         {
-            Header = "Playlist Name",
+            Header = "歌单名称",
             Text = doc.Name,
         };
 
@@ -610,7 +610,7 @@ public sealed partial class MainWindow : Window
 
         void RebuildEntriesPanel()
         {
-            entriesHeader.Text = $"Tracks in Playlist ({workingEntries.Count})";
+            entriesHeader.Text = $"歌单内曲目 ({workingEntries.Count} 首)";
             entriesPanel.Children.Clear();
             for (int i = 0; i < workingEntries.Count; i++)
             {
@@ -698,8 +698,8 @@ public sealed partial class MainWindow : Window
 
         var searchBox = new TextBox
         {
-            Header = "Add from Local Library · 从本地曲库添加",
-            PlaceholderText = "Search by title, artist, album...",
+            Header = "从本地曲库添加",
+            PlaceholderText = "搜索标题、艺人、专辑...",
         };
         var searchPanel = new StackPanel { Spacing = 4 };
         var searchScroll = new ScrollViewer { Content = searchPanel, MaxHeight = 130 };
@@ -725,7 +725,7 @@ public sealed partial class MainWindow : Window
 
                 var addBtn = new Button
                 {
-                    Content = "+ Add",
+                    Content = "+ 添加",
                     Padding = new Thickness(8, 2, 8, 2),
                     FontSize = 11,
                 };
@@ -745,11 +745,11 @@ public sealed partial class MainWindow : Window
 
         var manualBox = new TextBox
         {
-            PlaceholderText = "Artist - Title (manual entry)",
+            PlaceholderText = "艺人 - 曲目（手动录入）",
         };
         var manualAddBtn = new Button
         {
-            Content = "+ Add Line",
+            Content = "+ 添加一行",
             Padding = new Thickness(8, 4, 8, 4),
             FontSize = 11,
         };
@@ -783,10 +783,10 @@ public sealed partial class MainWindow : Window
 
         var dialog = new ContentDialog
         {
-            Title = $"Edit Playlist · {doc.Name}",
+            Title = $"编辑歌单 · {doc.Name}",
             Content = new ScrollViewer { Content = panel, MaxHeight = 560 },
-            PrimaryButtonText = "Save",
-            CloseButtonText = "Cancel",
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
             RequestedTheme = RootWorkbench.ActualTheme,
             XamlRoot = RootWorkbench.XamlRoot,
         };
@@ -821,10 +821,10 @@ public sealed partial class MainWindow : Window
 
         var dialog = new ContentDialog
         {
-            Title = "Delete Playlist · 删除歌单",
-            Content = $"Delete playlist '{target.Name}' ({target.TotalCount} tracks)?\nFile: {target.FilePath}\n(Audio files on disk will NOT be deleted.)",
-            PrimaryButtonText = "Delete",
-            CloseButtonText = "Cancel",
+            Title = "删除歌单",
+            Content = $"确定删除歌单「{target.Name}」（共 {target.TotalCount} 首）？\n文件：{target.FilePath}\n（磁盘上的音频文件不会被删除。）",
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
             RequestedTheme = RootWorkbench.ActualTheme,
             XamlRoot = RootWorkbench.XamlRoot,
         };
@@ -1244,10 +1244,6 @@ public sealed partial class MainWindow : Window
     {
         if (!_syncingInlineEditor)
         {
-            if (ReferenceEquals(sender, InlineGenreBox) && InlineClassicalExpander is not null)
-            {
-                InlineClassicalExpander.IsExpanded = TrackItem.IsClassicalGenre(InlineGenreBox.Text);
-            }
             UpdateInlineDirtyState();
         }
     }

@@ -53,6 +53,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private var panAnimator: ValueAnimator? = null
     private var ambientEnabled: Boolean = false
     private var ambientSeedArgb: Int? = null
+    private var transitionFromSeed: Int? = null
+    private var transitionFraction: Float = 1f
+    private var ambientCrossfadeAnimator: ValueAnimator? = null
 
     private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val scrimPaint = Paint()
@@ -151,6 +154,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     override fun onDetachedFromWindow() {
         panAnimator?.cancel()
         panAnimator = null
+        ambientCrossfadeAnimator?.cancel()
+        ambientCrossfadeAnimator = null
         loadJob?.cancel()
         loadJob = null
         mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -170,11 +175,32 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
      */
     fun setAmbientBackdrop(enabled: Boolean, seedArgb: Int?) {
         if (ambientEnabled == enabled && ambientSeedArgb == seedArgb) return
+        val prevSeed = ambientSeedArgb
         ambientEnabled = enabled
         ambientSeedArgb = seedArgb
         lastAmbW = -1
         maybeStartPanAnimator()
-        invalidate()
+        ambientCrossfadeAnimator?.cancel()
+        ambientCrossfadeAnimator = null
+        if (enabled && prevSeed != null && seedArgb != null && prevSeed != seedArgb && isAttachedToWindow && ValueAnimator.areAnimatorsEnabled()) {
+            transitionFromSeed = prevSeed
+            transitionFraction = 0f
+            ambientCrossfadeAnimator =
+                ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 320L
+                    interpolator = android.view.animation.DecelerateInterpolator()
+                    addUpdateListener { anim ->
+                        transitionFraction = anim.animatedValue as Float
+                        lastAmbW = -1
+                        invalidate()
+                    }
+                    start()
+                }
+        } else {
+            transitionFromSeed = null
+            transitionFraction = 1f
+            invalidate()
+        }
     }
 
     private fun maybeStartPanAnimator() {
@@ -222,9 +248,16 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         canvas.drawColor(baseColor)
 
         if (ambientEnabled) {
-            val seed =
+            val targetSeed =
                 ambientSeedArgb
                     ?: if (isDarkSurface) Color.parseColor("#8A6D3B") else Color.parseColor("#3B6E8C")
+            val fromSeed = transitionFromSeed
+            val seed =
+                if (fromSeed != null && transitionFraction < 1f) {
+                    ColorUtils.blendARGB(fromSeed, targetSeed, transitionFraction)
+                } else {
+                    targetSeed
+                }
             if (w != lastAmbW || h != lastAmbH || baseColor != lastAmbBaseColor || seed != lastAmbSeed || isDarkSurface != lastAmbDark) {
                 lastAmbW = w
                 lastAmbH = h

@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.annotation.ColorInt
 import com.google.android.material.R as MR
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.util.getAttrColorCompat
@@ -72,6 +73,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
         val activeColor = context.getAttrColorCompat(MR.attr.colorOnSurface).defaultColor
         val lightTypeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+        val rippleAttr = TypedValue()
+        val hasRipple =
+            context.theme.resolveAttribute(android.R.attr.selectableItemBackground, rippleAttr, true)
 
         for ((index, label) in hubTitles.withIndex()) {
             val tv =
@@ -89,6 +93,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     setTextColor(activeColor)
                     alpha = if (index == 0) 1f else 0.58f
                     isSelected = index == 0
+                    if (hasRipple && rippleAttr.resourceId != 0) {
+                        setBackgroundResource(rippleAttr.resourceId)
+                    }
                     setPaddingRelative(0, 0, if (index < hubTitles.lastIndex) gap else 0, 0)
                     isClickable = true
                     isFocusable = true
@@ -111,6 +118,12 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         strip.layout(0, 0, strip.measuredWidth, strip.measuredHeight)
         applyParallaxAndAlpha()
+    }
+
+    fun setAccentColor(@ColorInt color: Int) {
+        if (indicatorPaint.color == color) return
+        indicatorPaint.color = color
+        invalidate()
     }
 
     fun updateScroll(position: Int, positionOffset: Float) {

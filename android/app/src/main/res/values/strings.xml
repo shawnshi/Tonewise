@@ -777,4 +777,15 @@
     <string name="lbl_queue_clear_upcoming">Clear upcoming</string>
     <string name="lbl_queue_cleared_upcoming">Cleared %d upcoming tracks</string>
     <string name="lbl_undo">Undo</string>
+    <string name="desc_stage_cover_mode">Album cover mode</string>
+    <string name="desc_stage_vinyl_dark">Obsidian vinyl mode</string>
+    <string name="desc_stage_vinyl_amber">Amber vinyl mode</string>
+    <string name="desc_stage_vinyl_pearl">Pearl vinyl mode</string>
+    <string name="lbl_queue_long_press_more">Queue (long-press for more)</string>
+    <string name="lbl_dsp_tab_peq">PEQ</string>
+    <string name="lbl_dsp_tab_stage">Stage</string>
+    <string name="lbl_dsp_tab_autoeq">Auto-EQ</string>
+    <string name="lbl_search_empty_title">No matching music</string>
+    <string name="lbl_search_empty_subtitle">Try a different keyword or adjust the filter chips above.</string>
+    <string name="lbl_search_clear">Clear search</string>
 </resources>

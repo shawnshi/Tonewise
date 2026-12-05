@@ -38,6 +38,8 @@ import com.shawnshi.tonewise.R
 val LocalTonewiseAccentInk =
     staticCompositionLocalOf { Color(ZuneColorMath.DEFAULT_DARK_ACCENT_INK) }
 
+private val TonewiseDisplayFontFamily = FontFamily.SansSerif
+
 private val TonewiseInterFontFamily =
     FontFamily(
         Font(R.font.inter_regular, FontWeight.Light),
@@ -53,36 +55,37 @@ private val TonewiseComposeTypography =
     Typography(
         displayLarge =
             BaseMaterialTypography.displayLarge.copy(
-                fontFamily = TonewiseInterFontFamily,
+                fontFamily = TonewiseDisplayFontFamily,
                 fontSize = 46.sp,
-                lineHeight = 50.sp,
+                lineHeight = 54.sp,
                 fontWeight = FontWeight.Light,
-                letterSpacing = (-1.5).sp,
+                letterSpacing = (-0.016).em,
             ),
         displayMedium =
             BaseMaterialTypography.displayMedium.copy(
-                fontFamily = TonewiseInterFontFamily,
+                fontFamily = TonewiseDisplayFontFamily,
                 fontSize = 36.sp,
-                lineHeight = 40.sp,
+                lineHeight = 44.sp,
                 fontWeight = FontWeight.Light,
-                letterSpacing = (-1.0).sp,
+                letterSpacing = (-0.014).em,
             ),
         displaySmall =
             BaseMaterialTypography.displaySmall.copy(fontFamily = TonewiseInterFontFamily),
         headlineLarge =
             BaseMaterialTypography.headlineLarge.copy(
-                fontFamily = TonewiseInterFontFamily,
+                fontFamily = TonewiseDisplayFontFamily,
                 fontSize = 30.sp,
-                lineHeight = 34.sp,
+                lineHeight = 38.sp,
                 fontWeight = FontWeight.Light,
-                letterSpacing = (-0.5).sp,
+                letterSpacing = (-0.012).em,
             ),
         headlineMedium =
             BaseMaterialTypography.headlineMedium.copy(
-                fontFamily = TonewiseInterFontFamily,
+                fontFamily = TonewiseDisplayFontFamily,
                 fontSize = 24.sp,
-                lineHeight = 28.sp,
+                lineHeight = 32.sp,
                 fontWeight = FontWeight.Light,
+                letterSpacing = (-0.008).em,
             ),
         headlineSmall =
             BaseMaterialTypography.headlineSmall.copy(fontFamily = TonewiseInterFontFamily),
@@ -159,9 +162,10 @@ private val FallbackLightColorScheme =
         surfaceVariant = Color(0xFFF2F2F2),
         onSurfaceVariant = Color(0xFF525252),
         surfaceContainerLowest = Color(0xFFFFFFFF),
-        surfaceContainerLow = Color(0xFFFAFAFA),
-        surfaceContainer = Color(0xFFF4F4F4),
-        surfaceContainerHigh = Color(0xFFEEEEEE),
+        surfaceContainerLow = Color(0xFFF7F7F7),
+        surfaceContainer = Color(0xFFF0F0F0),
+        surfaceContainerHigh = Color(0xFFE6E6E6),
+        surfaceContainerHighest = Color(0xFFDCDCDC),
         outline = Color(0xFFD4D4D4),
         outlineVariant = Color(0xFFE5E5E5),
     )
@@ -182,12 +186,13 @@ private val FallbackDarkColorScheme =
         onSurface = Color(0xFFFFFFFF),
         surfaceVariant = Color(0xFF242424),
         onSurfaceVariant = Color(0xFFA6A6A6),
-        surfaceContainerLowest = Color(0xFF050505),
-        surfaceContainerLow = Color(0xFF101010),
+        surfaceContainerLowest = Color(0xFF000000),
+        surfaceContainerLow = Color(0xFF0A0A0A),
         surfaceContainer = Color(0xFF141414),
         surfaceContainerHigh = Color(0xFF1C1C1C),
+        surfaceContainerHighest = Color(0xFF242424),
         outline = Color(0xFF737373),
-        outlineVariant = Color(0xFF292929),
+        outlineVariant = Color(0xFF2B2B2B),
     )
 
 private fun resolveAttrColor(
@@ -199,7 +204,11 @@ private fun resolveAttrColor(
 private fun resolveColorSchemeFromTheme(
     context: Context,
     systemDarkFallback: Boolean,
+    forceDark: Boolean = false,
 ): ColorScheme {
+    if (forceDark) {
+        return FallbackDarkColorScheme
+    }
     val defaultSurface =
         if (systemDarkFallback) FallbackDarkColorScheme.surface else FallbackLightColorScheme.surface
     val surfaceColor = resolveAttrColor(context, MaterialR.attr.colorSurface, defaultSurface)
@@ -249,7 +258,7 @@ private fun resolveColorSchemeFromTheme(
         resolveAttrColor(
             context,
             MaterialR.attr.colorSurfaceContainerHighest,
-            base.surfaceContainerHigh,
+            base.surfaceContainerHighest,
         )
     val outline = resolveAttrColor(context, MaterialR.attr.colorOutline, base.outline)
     val outlineVariant =
@@ -333,16 +342,17 @@ private val RoundedTonewiseShapes =
 fun TonewiseComposeTheme(
     roundMode: Boolean = false,
     dynamicAccentArgb: Int? = null,
+    forceDark: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val systemDark = isSystemInDarkTheme()
     val scheme =
-        remember(context, configuration, systemDark, dynamicAccentArgb) {
-            val baseScheme = resolveColorSchemeFromTheme(context, systemDark)
+        remember(context, configuration, systemDark, dynamicAccentArgb, forceDark) {
+            val baseScheme = resolveColorSchemeFromTheme(context, systemDark, forceDark = forceDark)
             if (dynamicAccentArgb != null) {
-                val isDark = ColorUtils.calculateLuminance(baseScheme.surface.toArgb()) < 0.5
+                val isDark = forceDark || ColorUtils.calculateLuminance(baseScheme.surface.toArgb()) < 0.5
                 val clamped = ZuneColorMath.clampAccentForContrast(dynamicAccentArgb, isDark)
                 val onClamped = ZuneColorMath.contrastingOnColor(clamped)
                 baseScheme.copy(
@@ -353,7 +363,7 @@ fun TonewiseComposeTheme(
                 baseScheme
             }
         }
-    val isDark = ColorUtils.calculateLuminance(scheme.surface.toArgb()) < 0.5
+    val isDark = forceDark || ColorUtils.calculateLuminance(scheme.surface.toArgb()) < 0.5
     val accentInk =
         remember(scheme.primary, dynamicAccentArgb, isDark) {
             val seedArgb = dynamicAccentArgb ?: scheme.primary.toArgb()

@@ -1034,4 +1034,54 @@ public sealed class ZuneUiUpgradeTests
         Assert.DoesNotContain("HighContrastChanged +=", mainCs, StringComparison.Ordinal);
         Assert.Contains("ActualThemeChanged +=", mainCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Wave1_ZuneMetro2Polish_TokensFloatingToastStickyInspectorAndMotionContractsHold()
+    {
+        string repoRoot = FindRepoRoot();
+        string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string tokensXaml = File.ReadAllText(Path.Combine(desktopRoot, "Themes", "ZuneTokens.xaml"));
+        Assert.Contains("ZuneAccentHoverBrush", tokensXaml, StringComparison.Ordinal);
+        Assert.Contains("ZuneOverlaySurfaceBrush", tokensXaml, StringComparison.Ordinal);
+        Assert.Contains("ZuneDangerSurfaceBrush", tokensXaml, StringComparison.Ordinal);
+        Assert.Contains("VisualState x:Name=\"PointerOver\"", tokensXaml, StringComparison.Ordinal);
+
+        string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        Assert.Contains("x:Name=\"MultiSelectActionBar\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"BatchSelectToggleButton\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"RowPlayingBar\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Background=\"{ThemeResource ZuneOverlaySurfaceBrush}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("IsThumbToolTipEnabled=\"False\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("ZuneDangerSurfaceBrush", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("Opacity=\"0.90\"", mainXaml, StringComparison.Ordinal);
+
+        string motionCs = File.ReadAllText(Path.Combine(desktopRoot, "Motion", "ZuneMotionHelper.cs"));
+        Assert.Contains("PlayCrossfadeSwap", motionCs, StringComparison.Ordinal);
+        Assert.Contains("PlayDrawerSlide", motionCs, StringComparison.Ordinal);
+        Assert.Contains("PlayToastEntrance", motionCs, StringComparison.Ordinal);
+
+        Assert.True(File.Exists(Path.Combine(desktopRoot, "MainWindow.PolishAndMotion.cs")));
+    }
+
+    [Fact]
+    public void Wave2_ZuneMetro2Craft_HoverQuickPlayAnalyzerShortcutsAndQueueContractsHold()
+    {
+        string repoRoot = FindRepoRoot();
+        string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string playbackCs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.PlaybackAndMedia.cs"));
+        string polishCs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.PolishAndMotion.cs"));
+
+        Assert.Contains("x:Name=\"EntityQuickPlayButton\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("OnOpenKeyboardShortcutsShortcut", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"QueuePlayingBar\"", mainXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("<FontIcon x:Name=\"QueuePlayingGlyph\" Grid.Column=\"0\" Glyph=\"&#xE768;\" FontSize=\"11\" Foreground=\"{ThemeResource ZuneAccentBrush}\"", mainXaml, StringComparison.Ordinal);
+
+        Assert.Contains("PlayCrossfadeSwap(NowPlayingCoverImage", playbackCs, StringComparison.Ordinal);
+        Assert.Contains("16k", playbackCs, StringComparison.Ordinal);
+        Assert.Contains("QueuePlayingBar", playbackCs, StringComparison.Ordinal);
+
+        Assert.Contains("OnEntityQuickPlayClick", polishCs, StringComparison.Ordinal);
+        Assert.Contains("ShowKeyboardShortcutsDialogAsync", polishCs, StringComparison.Ordinal);
+    }
 }

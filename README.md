@@ -19,8 +19,8 @@
 
 * **双端同源浮点 DSP（`tonewise-dsp-core`）**：内置可热更新的 64-bit Biquad 参数均衡器（`15 ms` 系数平滑过渡，保留 IIR 滤波器状态，Android 端压缩平直 0 dB / 禁用频段至紧凑活动数组）、循环单调双端队列均摊 O(1) 的 `3 ms` 前瞻滑动峰值 `C¹` 软限幅（`onQueueEndOfStream` 尾帧排空），以及 EqualizerAPO `Filter <n>:` 编号行跨端解析。
 * **双层串联 Auto-EQ（`auto_eq.rs`）**：将“Layer A 设备校准”与“Layer B 流派 / 人声内容自适应”自动叠加并执行防削波合成（支持禁用短路与 64 槽 LRU 档位缓存）；古典纯器乐默认保持 Flat `0 dB` 并支持可选自动联动 Bauer Crossfeed。
-* **Windows 11 母带直通（`Tonewise.Audio`）**：支持 Event-Driven WASAPI Exclusive（192 kHz 零分配 PCM 适配器消除爆音）与 ASIO 输出、`.dsf` / `.dff` 原生 DSD→`352.8 kHz / 64-bit DXD`（127-tap FIR 抽取）、ISO 226 动态等响度、缓存级分区零延迟 FFT FIR / `.sofa` 双耳卷积，以及 Modern Standby 锁屏 / 息屏保活与设备热插拔自愈重连；默认启用双层音量安全护栏（`Bit-Perfect 0 dB` 锁定开关与按输出端点记忆音量 / `> -12 dB` 安全钳位及一键恢复条），并在桌面调音台提供 Skia 实时 DSP 频响曲线画布。
-* **Android 无损直通与实时调音**：通过 `media-float-dsp-processors.patch` 打通 Media3 32-bit 浮点处理链并集成 FFmpeg FLAC / ALAC 软解，支持音频线程参数引用快路径、USB DAC `BIT_PERFECT` 硬件直通、Mixer 位深一致性校验、等响度 A/B 盲听对比与真实信号链路面板；DSP 控制台集成实时频响曲线、10 段垂直推子与 `BIT_PERFECT` 硬件直通硬锁提示。
+* **Windows 11 母带直通（`Tonewise.Audio`）**：支持 Event-Driven WASAPI Exclusive（192 kHz 零分配 PCM 适配器消除爆音）与 ASIO 输出、`.dsf` / `.dff` 原生 DSD→`352.8 kHz / 64-bit DXD`（127-tap FIR 抽取）、ISO 226 动态等响度、缓存级分区零延迟 FFT FIR / `.sofa` 双耳卷积，以及 Modern Standby 锁屏 / 息屏保活与设备热插拔自愈重连；默认启用双层音量安全护栏（`Bit-Perfect 0 dB` 锁定开关与按输出端点记忆音量 / `> -12 dB` 安全钳位及一键恢复条），并在桌面调音台提供 Skia 实时对数频率（`60 Hz–16 kHz`）与 dB 刻度 DSP 频响分析画布、Layer A 渐变填充及机架参数面板直达跳转。
+* **Android 无损直通与实时调音**：通过 `media-float-dsp-processors.patch` 打通 Media3 32-bit 浮点处理链并集成 FFmpeg FLAC / ALAC 软解，支持音频线程参数引用快路径、USB DAC `BIT_PERFECT` 硬件直通、Mixer 位深一致性校验、等响度 A/B 盲听对比与真实信号链路面板；三分页 DSP 控制台（`PEQ / Stage / Auto-EQ`）集成实时频响曲线、44 dp 大触控 10 段垂直推子（支持防误触垂直滑动锁、`0.0 dB` 归零触觉反馈）与 `BIT_PERFECT` 硬件直通硬锁提示。
 
 ### 2. 古典与专辑一等公民索引
 
@@ -30,10 +30,10 @@
 
 ### 3. 双端 Zune / Metro 界面体系（`v1.0.13`）
 
-* **Windows 11 桌面端**：基于 WinUI 3（`.NET 11`）无边框壳层构建纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台（支持启动首帧持久化主题预载、DWM 标题栏与 Win32 任务栏图标双重绑定、暗色高对比强调色 `#FF5C9E`），顶部设 **`quickplay · collection · now playing · studio`** 四大枢纽与 9 维馆藏子视图（`playlists · scenes · genres · albums · tracks · artists · classical · conductors · folder`，默认曲目列表按`艺人 → 作品/专辑 → 乐章/曲目序`聚合排序，支持专辑多维排序、零结果一键清空筛选、`Ctrl+M` 多选、`Ctrl+A` 全选、`Ctrl+Shift+P` 异步添加到歌单、`Delete / Shift+Delete` 回收站/永久删除与 `Ctrl+Shift+Backspace` 清空筛选等全键盘工作流），集成歌单/百科缓存索引与后台预物化 `quickplay` 切换、三行自适应古典 / 流行播放舞台、两段式 `Composer → Work → Recording → Movement` 树、`up next | booklet | recordings` 默认收起的可展开队列面板、黑胶唱盘 / 半抽出封套双态播放舞台（`SKCodec` 降采样、支持`经典纯黑 / 封面同色 / 透明彩胶`三质感切换与可交互唱针 / 唱片控制）、五维场景兜底推理矩阵、SMTC 古典元数据时间线与 Windows 11 壳层应用身份自注册（`AUMID` + 开始菜单快捷方式），以及 `F11` 纯黑 OLED 黑胶壁挂钟。
+* **Windows 11 桌面端**：基于 WinUI 3（`.NET 11`）无边框壳层与 `ZuneTokens` / `ZuneMotionHelper` 动效体系构建纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台（支持启动首帧持久化主题预载、DWM 标题栏与 Win32 任务栏图标双重绑定、双场语义令牌与暗色高对比强调色 `#FF5C9E`、枢纽切换连续位移动效与黑胶唱盘弹簧物理转场），顶部设 **`quickplay · collection · now playing · studio`** 四大枢纽与 9 维馆藏子视图（`playlists · scenes · genres · albums · tracks · artists · classical · conductors · folder`，默认曲目列表按`艺人 → 作品/专辑 → 乐章/曲目序`聚合排序，支持专辑多维排序、零结果一键清空筛选、`Ctrl+M` 多选、`Ctrl+A` 全选、`Ctrl+Shift+P` 异步添加到歌单、`Delete / Shift+Delete` 回收站/永久删除与 `Ctrl+Shift+Backspace` 清空筛选等全键盘工作流），集成歌单/百科缓存索引与后台预物化 `quickplay` 切换、三行自适应古典 / 流行播放舞台、两段式 `Composer → Work → Recording → Movement` 树、`up next | booklet | recordings` 默认收起的可展开队列面板、黑胶唱盘 / 半抽出封套双态播放舞台（`SKCodec` 降采样、支持`经典纯黑 / 封面同色 / 透明彩胶`三质感切换与可交互唱针 / 唱片控制）、五维场景兜底推理矩阵、SMTC 古典元数据时间线与 Windows 11 壳层应用身份自注册（`AUMID` + 开始菜单快捷方式），以及 `F11` 纯黑 OLED 黑胶壁挂钟。
 * **Android 移动端**：
-  * **双端 L1/L2 归一与冷启瞬显**：顶部 **`quickplay · collection · autodj`** 三大枢纽；`quickplay` 启用 `sync_kv` 快照首帧直出与 O(N) 堆顶 Top-K 预热，内置 5 槽位预设场景接力条（`Relay Slots`，点击未填充槽位按预设场景生成并起播，长按手动覆盖）；`autodj` 集成内联五维 Focus 漏斗与实时预览队列；`collection` 收敛为 **`albums · tracks · artists · genres · classical · conductors · playlists`** 七维常驻二级视图（`classical` 保留两段式结构、后台生成大队列作品洗牌并保存选中作曲家状态），搜索页采用预归一化 NFKD 索引、120 ms 输入防抖与空结果“清空搜索”引导，支持古典 `Composers` / `Conductors` 与 `workName` 检索维度。
-  * **Option B 播放控制台与同步抽屉**：支持三质感黑胶唱盘（静态纹理与马赛克画廊离屏烘焙复用 `Bitmap`，去除每帧 `clipPath` 重绘）与封套一键切换及三行自适应固定高度信息区；异常切曲或解码失败通过底部 `Snackbar` 明确提示；默认收起播放队列抽屉，底部采用单排工具胶囊栏（`Booklet · DSP · Queue (N)` + `BIT_PERFECT` / `SHUFFLE LOCK` / 多版本徽标）与垂直 `>48dp` 的 `0.25×` 精细进度拖拽气泡；精简 `Sync & Last.fm` 抽屉（修复 Last.fm `POST` 表单授权 / 格式校验并支持自动继承已配对 PC 端的 Last.fm 会话），并提供大批量镜像清理应用内确认交互。
+  * **双端 L1/L2 归一、Zune 视觉令牌与冷启瞬显**：统一 Material 3 / Jetpack Compose 与 XML 视图体系的 `TonewiseComposeTheme`、`ZuneColorMath` 色彩对比引擎与规范化排版层级；顶部 **`quickplay · collection · autodj`** 三大枢纽集成 `ZunePanoramaHeaderView` 视差渐变头部与触觉反馈（`quickplay` 启用 `sync_kv` 快照首帧直出与 O(N) 堆顶 Top-K 预热，内置 5 槽位预设场景接力条 `Relay Slots`，点击未填充槽位按预设场景生成并起播，长按手动覆盖）；`autodj` 集成内联五维 Focus 漏斗与实时预览队列；`collection` 收敛为 **`albums · tracks · artists · genres · classical · conductors · playlists`** 七维常驻二级视图（`classical` 保留两段式结构、后台生成大队列作品洗牌并保存选中作曲家状态），搜索页采用预归一化 NFKD 索引、120 ms 输入防抖与空结果“清空搜索”引导，支持古典 `Composers` / `Conductors` 与 `workName` 检索维度。
+  * **Option B 播放控制台与同步抽屉**：支持三质感黑胶唱盘（静态纹理与 `ZuneMosaicBackdropView` 马赛克画廊离屏烘焙复用 `Bitmap`，去除每帧 `clipPath` 重绘）与封套一键切换及三行自适应固定高度信息区；集成自定义 `WavySlider` 波形进度条、队列拖拽微调触觉反馈及 `DeskClockDialog` 纯黑 OLED 时钟；异常切曲或解码失败通过底部 `Snackbar` 明确提示；默认收起播放队列抽屉，底部采用单排工具胶囊栏（`Booklet · DSP · Queue (N)` + `BIT_PERFECT` / `SHUFFLE LOCK` / 多版本徽标）与垂直 `>48dp` 的 `0.25×` 精细进度拖拽气泡；精简 `Sync & Last.fm` 抽屉（修复 Last.fm `POST` 表单授权 / 格式校验并支持自动继承已配对 PC 端的 Last.fm 会话），并提供大批量镜像清理应用内确认交互。
 
 ### 4. 无云双端同步（LAN Sync v2 & USB ADB）
 
@@ -62,8 +62,8 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `16,974,007` bytes（~16.19 MiB） | `cb06e017622d17af682c78c358663c862a5e45e0a42bb1c9b0a1cb35dd50cbcd` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `49,368,609` bytes（~47.08 MiB） | `5177ad2834be6e7fbe78f52f8728fcb4404442a9b9dfcd8bb67d4a53705a9090` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `16,996,835` bytes（~16.21 MiB） | `7e95e91c9fafc414a058fe5a0d48af58f999691ad4449a550abf8ab149030877` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `49,378,520` bytes（~47.09 MiB） | `e46c1585670db59b30c60fa42a5dcf14c87578495d8ee969103e00e631648f4c` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 4 字节对齐与 `apksigner` 校验（覆盖 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`）；当前仓库发行包使用调试签名密钥封装以保持本地覆盖升级一致，正式构建可通过 `TONEWISE_RELEASE_*` 环境变量与 `-PrequireReleaseSigning` 启用独立发布签名。
 * **Windows x64 运行说明**：解压 `tonewise-windows-x64-release.zip` 后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已自包含打包；USB 自动同步支持自动探测 `adb.exe`）。
@@ -72,7 +72,7 @@
 
 ## 界面预览
 
-> 以下预览图展示 Zune / Metro 视觉基线与桌面 / 移动核心布局；`v1.0.13` 已完成双端 L1/L2 信息架构归一、双端三质感彩胶唱盘与 `Now Playing` / OLED 黑胶时钟重排、古典作品双端归并一致、Windows 11 SMTC 身份修复，以及镜像清理双端护栏与 Last.fm 同步升级。
+> 以下预览图展示 Zune / Metro 视觉基线与桌面 / 移动核心布局；`v1.0.13` 已完成 Wave 1 & Wave 2 Zune / Metro 2.0 双端体验与交互细节打磨（`ZuneTokens` / `ZuneMotionHelper` / `TonewiseComposeTheme` / 实时频响与三分页 DSP 控制台 / `WavySlider` 与触觉微交互）、双端 L1/L2 信息架构归一、双端三质感彩胶唱盘与 `Now Playing` / OLED 黑胶时钟重排、古典作品双端归并一致、Windows 11 SMTC 身份修复，以及镜像清理双端护栏与 Last.fm 同步升级。
 
 ### Android 移动端
 

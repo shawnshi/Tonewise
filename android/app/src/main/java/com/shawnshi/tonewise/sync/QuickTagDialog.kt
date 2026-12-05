@@ -33,7 +33,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -139,6 +141,7 @@ private fun QuickTagSheet(
     onMutate: (Song, String, String) -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val haptic = LocalHapticFeedback.current
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {
         Column(
             modifier =
@@ -208,6 +211,7 @@ private fun QuickTagSheet(
                     Switch(
                         checked = loved,
                         onCheckedChange = { checked ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             loved = checked
                             onMutate(song, "rating", if (checked) "5" else "0")
                         },
@@ -226,6 +230,7 @@ private fun QuickTagSheet(
                         FilterChip(
                             selected = selected,
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val next = if (selected) scenes - sc else scenes + sc
                                 scenes = next
                                 onMutate(song, "dj_scene", next.joinToString("; "))
@@ -246,6 +251,7 @@ private fun QuickTagSheet(
                         FilterChip(
                             selected = vocals == vc,
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 vocals = vc
                                 onMutate(song, "dj_vocals", vc)
                             },
@@ -265,6 +271,7 @@ private fun QuickTagSheet(
                         FilterChip(
                             selected = energy == en,
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 energy = en
                                 onMutate(song, "dj_energy", en)
                             },
@@ -285,6 +292,7 @@ private fun QuickTagSheet(
                         FilterChip(
                             selected = selected,
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val next = if (selected) "" else tp
                                 tempo = next
                                 onMutate(song, "tempo_bucket", next)
@@ -313,6 +321,7 @@ private fun QuickTagSheet(
                         FilterChip(
                             selected = selected,
                             onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 val next = if (selected) moods - cluster else moods + cluster
                                 moods = next
                                 onMutate(song, "mood", next.joinToString("; "))

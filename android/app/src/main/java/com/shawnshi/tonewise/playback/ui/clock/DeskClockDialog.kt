@@ -59,7 +59,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -76,10 +75,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -111,6 +112,8 @@ import com.shawnshi.tonewise.playback.formatDurationMs
 import com.shawnshi.tonewise.playback.sleep.SleepTimerMode
 import com.shawnshi.tonewise.playback.sleep.SleepTimerState
 import com.shawnshi.tonewise.playback.state.RepeatMode
+import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import dagger.hilt.android.AndroidEntryPoint
 import java.text.SimpleDateFormat
@@ -128,6 +131,7 @@ import org.oxycblt.musikr.Song
 class DeskClockDialog : DialogFragment() {
     private val playbackModel: PlaybackViewModel by activityViewModels()
     @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -201,9 +205,12 @@ class DeskClockDialog : DialogFragment() {
                 val sleepTimerState by playbackModel.sleepTimerState.collectAsStateWithLifecycle()
                 val repeatMode by playbackModel.repeatMode.collectAsStateWithLifecycle()
                 val isShuffled by playbackModel.isShuffled.collectAsStateWithLifecycle()
+                val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
 
-                MaterialTheme(
-                    colorScheme = darkColorScheme(background = Color.Black, surface = Color.Black)
+                TonewiseComposeTheme(
+                    roundMode = uiSettings.roundMode,
+                    dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
+                    forceDark = true,
                 ) {
                     DeskClockScreen(
                         song = song,
@@ -736,6 +743,7 @@ private fun ClockTopBar(
 ) {
     val pillCorner = if (roundMode) 999.dp else 0.dp
     val badgeCorner = if (roundMode) 4.dp else 0.dp
+    val topBarHaptic = LocalHapticFeedback.current
     val tierLabel =
         when (signalPath.qualityTier) {
             SignalQualityTier.BIT_PERFECT -> "BIT-PERFECT"
@@ -805,7 +813,7 @@ private fun ClockTopBar(
         ) {
             Row(
                 modifier =
-                    Modifier.defaultMinSize(minHeight = 44.dp)
+                    Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                         .clip(RoundedCornerShape(pillCorner))
                         .background(OledDeckSurface)
                         .border(
@@ -813,7 +821,10 @@ private fun ClockTopBar(
                             if (sleepBadgeText != null) OledBrass.copy(alpha = 0.55f) else OledDeckBorder,
                             RoundedCornerShape(pillCorner),
                         )
-                        .clickable(onClick = onOpenSleepMenu)
+                        .clickable {
+                            topBarHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onOpenSleepMenu()
+                        }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -836,11 +847,16 @@ private fun ClockTopBar(
 
             Box(
                 modifier =
-                    Modifier.clip(RoundedCornerShape(pillCorner))
+                    Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clip(RoundedCornerShape(pillCorner))
                         .background(OledDeckSurface)
                         .border(1.dp, OledDeckBorder, RoundedCornerShape(pillCorner))
-                        .clickable(onClick = onCycleBrightness)
-                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .clickable {
+                            topBarHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCycleBrightness()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = brightnessLabel,
@@ -855,10 +871,10 @@ private fun ClockTopBar(
             IconButton(
                 onClick = onDismiss,
                 modifier =
-                    Modifier.size(36.dp)
-                        .clip(CircleShape)
+                    Modifier.size(48.dp)
+                        .clip(RoundedCornerShape(pillCorner))
                         .background(OledDeckSurface)
-                        .border(1.dp, OledDeckBorder, CircleShape),
+                        .border(1.dp, OledDeckBorder, RoundedCornerShape(pillCorner)),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_close_24),
@@ -881,7 +897,7 @@ private fun PersistentSleepBadge(
     val corner = if (roundMode) 999.dp else 0.dp
     Row(
         modifier =
-            Modifier.defaultMinSize(minHeight = 36.dp)
+            Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                 .graphicsLayer { alpha = if (chromeVisible) 1f else 0.72f }
                 .clip(RoundedCornerShape(corner))
                 .background(Color(0xFF12100B))
@@ -1161,6 +1177,7 @@ private fun ClockStudioDeckCard(
             onSeekTo = onSeekTo,
         )
 
+        val transportHaptic = LocalHapticFeedback.current
         // Balanced 5-button studio console transport row
         Row(
             modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = transportAlpha },
@@ -1174,13 +1191,19 @@ private fun ClockStudioDeckCard(
                 active = isShuffled,
                 accent = accent,
                 enabled = controlsEnabled,
-                onClick = onToggleShuffle,
+                onClick = {
+                    transportHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleShuffle()
+                },
             )
 
             IconButton(
-                onClick = onPrev,
+                onClick = {
+                    transportHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onPrev()
+                },
                 enabled = controlsEnabled,
-                modifier = Modifier.size(46.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_skip_prev_24),
@@ -1191,7 +1214,10 @@ private fun ClockStudioDeckCard(
             }
 
             IconButton(
-                onClick = onPlayPause,
+                onClick = {
+                    transportHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onPlayPause()
+                },
                 enabled = controlsEnabled,
                 modifier =
                     Modifier.size(58.dp)
@@ -1215,9 +1241,12 @@ private fun ClockStudioDeckCard(
             }
 
             IconButton(
-                onClick = onNext,
+                onClick = {
+                    transportHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onNext()
+                },
                 enabled = controlsEnabled,
-                modifier = Modifier.size(46.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_skip_next_24),
@@ -1233,7 +1262,10 @@ private fun ClockStudioDeckCard(
                 active = repeatMode != RepeatMode.NONE,
                 accent = accent,
                 enabled = controlsEnabled,
-                onClick = onToggleRepeat,
+                onClick = {
+                    transportHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleRepeat()
+                },
             )
         }
     }

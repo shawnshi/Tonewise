@@ -181,24 +181,49 @@ object ZuneColorMath {
      * Selects the most vibrant chromatic pixel from a downsampled cover pixel array, ignoring
      * near-black, near-white, and desaturated pixels.
      */
+    /**
+     * Picks the dominant chromatic seed color using 24-hue-bucket quantization so a tiny bright
+     * sticker cannot hijack the cover palette while preserving single-pixel test fidelity.
+     */
     fun selectVibrantSeed(argbSamples: IntArray): Int? {
-        var bestArgb: Int? = null
-        var bestScore = -1f
+        val bucketCount = 24
+        val counts = IntArray(bucketCount)
+        val scoreSums = FloatArray(bucketCount)
+        val bestScores = FloatArray(bucketCount) { -1f }
+        val bestArgb = IntArray(bucketCount)
+
         for (argb in argbSamples) {
             val alpha = (argb ushr 24) and 0xFF
             if (alpha < 128) continue
             val hsl = rgbToHsl(argb)
+            val h = hsl[0]
             val s = hsl[1]
             val l = hsl[2]
             if (s < 0.22f || l < 0.12f || l > 0.88f) continue
-            // Prefer vibrant chromatic midtones
             val midtoneBias = 1f - abs(l - 0.52f)
-            val score = s * 1.8f + midtoneBias * 0.6f
-            if (score > bestScore) {
-                bestScore = score
-                bestArgb = argb or 0xFF000000.toInt()
+            val pixelScore = s * 1.8f + midtoneBias * 0.6f
+            val bucket = ((h / 360f) * bucketCount).toInt().coerceIn(0, bucketCount - 1)
+            counts[bucket]++
+            scoreSums[bucket] += pixelScore
+            if (pixelScore > bestScores[bucket]) {
+                bestScores[bucket] = pixelScore
+                bestArgb[bucket] = argb or 0xFF000000.toInt()
             }
         }
-        return bestArgb
+
+        var winningArgb: Int? = null
+        var winningBucketScore = -1f
+        for (bucket in 0 until bucketCount) {
+            val count = counts[bucket]
+            if (count == 0) continue
+            val meanScore = scoreSums[bucket] / count.toFloat()
+            val dominance = count.toDouble().pow(0.65).toFloat()
+            val combinedScore = meanScore * dominance
+            if (combinedScore > winningBucketScore) {
+                winningBucketScore = combinedScore
+                winningArgb = bestArgb[bucket]
+            }
+        }
+        return winningArgb
     }
 }

@@ -6,7 +6,13 @@
 package com.shawnshi.tonewise.home.collection
 
 import android.annotation.SuppressLint
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -33,10 +39,15 @@ import com.shawnshi.tonewise.home.list.ConductorListFragment
 import com.shawnshi.tonewise.home.list.GenreListFragment
 import com.shawnshi.tonewise.home.list.PlaylistListFragment
 import com.shawnshi.tonewise.home.list.SongListFragment
+import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.ui.ViewBindingFragment
+import com.shawnshi.tonewise.ui.ZuneColorMath
 import com.shawnshi.tonewise.util.collectImmediately
 import com.shawnshi.tonewise.util.getAttrColorCompat
+import com.shawnshi.tonewise.util.isNight
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 /**
  * Zune Level-1 `collection` hub containing the tap-switched Level-2 lowercase sub-pivot strip
@@ -45,6 +56,8 @@ import dagger.hilt.android.AndroidEntryPoint
  */
 @AndroidEntryPoint
 class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>() {
+    @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
     private val homeModel: HomeViewModel by activityViewModels()
     private val pivotViews = LinkedHashMap<CollectionPivot, TextView>()
     private var renderedPivot: CollectionPivot? = null
@@ -75,6 +88,9 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             applyActivePivot(homeModel.collectionPivot.value)
         }
         collectImmediately(homeModel.collectionPivot, ::applyActivePivot)
+        collectImmediately(dynamicAccentController.activeAccentArgb) { _ ->
+            refreshPivotStyling(homeModel.collectionPivot.value)
+        }
     }
 
     override fun onDestroyBinding(binding: FragmentCollectionHubBinding) {
@@ -139,18 +155,58 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         }
     }
 
-    private fun applyActivePivot(pivot: CollectionPivot) {
-        val binding = requireBinding()
+    private fun resolveActiveAccentColor(): Int {
         val context = requireContext()
-        val activeColor = context.getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary).defaultColor
+        val raw =
+            if (uiSettings.enableDynamicCoverAccent) {
+                dynamicAccentController.activeAccentArgb.value
+            } else {
+                null
+            }
+        return if (raw != null) {
+            ZuneColorMath.clampAccentInkForTheme(raw, context.isNight)
+        } else {
+            context.getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary).defaultColor
+        }
+    }
+
+    private fun refreshPivotStyling(pivot: CollectionPivot) {
+        val context = requireContext()
+        val activeColor = resolveActiveAccentColor()
         val mutedColor = context.getAttrColorCompat(MR.attr.colorOnSurfaceVariant).defaultColor
+        val rippleColor =
+            context
+                .getAttrColorCompat(androidx.appcompat.R.attr.colorControlHighlight)
+                .defaultColor
+        val underlinePx = (2f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
 
         for ((item, tv) in pivotViews) {
             val selected = item == pivot
             tv.setTextColor(if (selected) activeColor else mutedColor)
             tv.alpha = if (selected) 1f else 0.85f
             tv.isSelected = selected
+            val content =
+                if (selected) {
+                    val bar =
+                        GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            setColor(activeColor)
+                        }
+                    LayerDrawable(arrayOf(ColorDrawable(Color.TRANSPARENT), bar)).apply {
+                        setLayerGravity(1, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                        setLayerHeight(1, underlinePx)
+                    }
+                } else {
+                    ColorDrawable(Color.TRANSPARENT)
+                }
+            val mask = ColorDrawable(Color.WHITE)
+            tv.background = RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
         }
+    }
+
+    private fun applyActivePivot(pivot: CollectionPivot) {
+        val binding = requireBinding()
+        refreshPivotStyling(pivot)
 
         val sortable = pivot.musicType != null
         binding.collectionSortButton.isVisible = sortable
@@ -170,6 +226,9 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         }
         renderedPivot = pivot
         val tx = childFragmentManager.beginTransaction()
+        if (!childFragmentManager.isStateSaved) {
+            tx.setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
         for (existing in childFragmentManager.fragments) {
             if (existing.tag != targetTag && existing.isVisible) {
                 tx.hide(existing)

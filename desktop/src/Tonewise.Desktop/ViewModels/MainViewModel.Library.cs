@@ -1733,6 +1733,7 @@ public sealed partial class MainViewModel
     private void UpdateClassicalAdaptiveState()
     {
         int total = _allTracks.Count;
+        HasNoLibraryTracks = total == 0;
         int classicalCount = total == 0 ? 0 : _allTracks.Count(t => t.IsClassical);
         double ratio = total > 0 ? (double)classicalCount / total : 0.0;
         ClassicalTrackRatio = ratio;
@@ -2089,6 +2090,7 @@ public sealed partial class MainViewModel
             working = ApplyColumnSort(working);
         }
         FilteredTracks.ReplaceAll(working);
+        HasNoLibraryTracks = _allTracks.Count == 0;
         HasZeroFilteredTracks = _allTracks.Count > 0 && FilteredTracks.Count == 0;
 
         string navLabel = LibraryNavMode switch

@@ -32,6 +32,7 @@ import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import androidx.annotation.Px
@@ -43,6 +44,7 @@ import androidx.core.view.isVisible
 import androidx.dynamicanimation.animation.FloatValueHolder
 import androidx.dynamicanimation.animation.SpringAnimation
 import com.google.android.material.R as MR
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.motion.MotionUtils
 import kotlin.math.abs
 import kotlin.math.max
@@ -255,6 +257,7 @@ constructor(
                 if (!fineScrubActive && dy > fineThresholdPx) {
                     fineScrubActive = true
                     lastTouchX = event.x
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 if (fineScrubActive && trackWidth > 0 && valueTo > valueFrom) {
                     val dx = event.x - lastTouchX
@@ -907,8 +910,10 @@ constructor(
         val density = resources.displayMetrics.density
         val textSizePx = 11f * density
         dragTooltipTextPaint.textSize = textSizePx
-        dragTooltipTextPaint.color = Color.WHITE
-        dragTooltipBgPaint.color = Color.argb(235, 20, 20, 20)
+        dragTooltipTextPaint.color =
+            MaterialColors.getColor(this, MR.attr.colorOnSurfaceInverse, Color.WHITE)
+        dragTooltipBgPaint.color =
+            MaterialColors.getColor(this, MR.attr.colorSurfaceInverse, Color.argb(235, 24, 24, 24))
         val textW = dragTooltipTextPaint.measureText(label)
         val pillW = textW + 12f * density
         val pillH = 18f * density

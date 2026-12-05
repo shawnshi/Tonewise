@@ -623,4 +623,15 @@
     <string name="lbl_queue_clear_upcoming">清除待播</string>
     <string name="lbl_queue_cleared_upcoming">已清除 %d 首待播曲目</string>
     <string name="lbl_undo">復原</string>
+    <string name="desc_stage_cover_mode">專輯封面模式</string>
+    <string name="desc_stage_vinyl_dark">曜石黑膠模式</string>
+    <string name="desc_stage_vinyl_amber">琥珀黑膠模式</string>
+    <string name="desc_stage_vinyl_pearl">珍珠白膠模式</string>
+    <string name="lbl_queue_long_press_more">播放佇列（長按更多）</string>
+    <string name="lbl_dsp_tab_peq">參數等化</string>
+    <string name="lbl_dsp_tab_stage">音場與動態</string>
+    <string name="lbl_dsp_tab_autoeq">智慧匹配</string>
+    <string name="lbl_search_empty_title">找不到相符的音樂</string>
+    <string name="lbl_search_empty_subtitle">嘗試更換關鍵字，或調整上方的分類篩選條件。</string>
+    <string name="lbl_search_clear">清除搜尋</string>
 </resources>

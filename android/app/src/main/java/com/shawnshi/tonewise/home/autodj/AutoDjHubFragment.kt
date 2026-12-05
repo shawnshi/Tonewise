@@ -45,7 +45,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
@@ -200,7 +199,6 @@ class AutoDjHubFragment : Fragment() {
                                     modifier =
                                         Modifier.fillMaxWidth()
                                             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
                                             .padding(16.dp)
                                 ) {
                                     Text(
@@ -219,7 +217,7 @@ class AutoDjHubFragment : Fragment() {
                                     Button(
                                         onClick = { launchMix(null) },
                                         enabled = generatingKey == null,
-                                        shape = RectangleShape,
+                                        shape = MaterialTheme.shapes.small,
                                         colors =
                                             ButtonDefaults.buttonColors(
                                                 containerColor = MaterialTheme.colorScheme.primary,
@@ -265,16 +263,18 @@ class AutoDjHubFragment : Fragment() {
                                                                 if (isActive) {
                                                                     MaterialTheme.colorScheme.primary
                                                                 } else {
-                                                                    MaterialTheme.colorScheme.surfaceContainer
+                                                                    MaterialTheme.colorScheme.surfaceContainerLow
                                                                 }
                                                             )
-                                                            .border(
-                                                                1.dp,
+                                                            .then(
                                                                 if (isActive) {
-                                                                    MaterialTheme.colorScheme.primary
+                                                                    Modifier.border(
+                                                                        1.dp,
+                                                                        MaterialTheme.colorScheme.primary,
+                                                                    )
                                                                 } else {
-                                                                    MaterialTheme.colorScheme.outlineVariant
-                                                                },
+                                                                    Modifier
+                                                                }
                                                             )
                                                             .clickable(enabled = generatingKey == null) {
                                                                 launchMix(scene)
@@ -303,7 +303,10 @@ class AutoDjHubFragment : Fragment() {
                                                                     count,
                                                                     count,
                                                                 ),
-                                                            style = MaterialTheme.typography.labelSmall,
+                                                            style =
+                                                                MaterialTheme.typography.labelSmall.copy(
+                                                                    fontFeatureSettings = "tnum"
+                                                                ),
                                                             color =
                                                                 if (isActive) {
                                                                     MaterialTheme.colorScheme.onPrimary
@@ -338,7 +341,6 @@ class AutoDjHubFragment : Fragment() {
                                     modifier =
                                         Modifier.fillMaxWidth()
                                             .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
                                             .padding(14.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
@@ -360,6 +362,12 @@ class AutoDjHubFragment : Fragment() {
                                             Text(stringResource(R.string.lbl_focus_reset))
                                         }
                                     }
+
+                                    Text(
+                                        text = stringResource(R.string.lbl_focus_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
 
                                     FocusTriStateMatrix(
                                         spec = focusSpec,
@@ -406,7 +414,10 @@ class AutoDjHubFragment : Fragment() {
                                             }
                                             Text(
                                                 text = song.durationMs.formatDurationMs(true),
-                                                style = MaterialTheme.typography.labelSmall,
+                                                style =
+                                                    MaterialTheme.typography.labelSmall.copy(
+                                                        fontFeatureSettings = "tnum"
+                                                    ),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
                                         }
@@ -426,7 +437,7 @@ class AutoDjHubFragment : Fragment() {
                                                 }
                                             },
                                             enabled = orderedMatches.isNotEmpty(),
-                                            shape = RectangleShape,
+                                            shape = MaterialTheme.shapes.small,
                                             modifier = Modifier.weight(1f),
                                         ) {
                                             Text(stringResource(R.string.lbl_focus_queue_add, orderedMatches.size))
@@ -443,7 +454,7 @@ class AutoDjHubFragment : Fragment() {
                                                 }
                                             },
                                             enabled = orderedMatches.isNotEmpty(),
-                                            shape = RectangleShape,
+                                            shape = MaterialTheme.shapes.small,
                                             modifier = Modifier.weight(1f),
                                         ) {
                                             Text(stringResource(R.string.fmt_dj_play_matches, orderedMatches.size))

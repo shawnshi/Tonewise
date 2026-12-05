@@ -117,6 +117,7 @@ public sealed partial class MainWindow : Window
     {
         if (AlbumsCoverGridView is null) return;
         ViewModel.SelectedAlbumCount = AlbumsCoverGridView.SelectedItems.Count;
+        UpdateMultiSelectBarState();
     }
 
     private void OnAlbumsCoverGridItemClick(object sender, ItemClickEventArgs e)
@@ -876,6 +877,10 @@ public sealed partial class MainWindow : Window
 
         if (args.Phase == 0)
         {
+            if (args.ItemContainer is ListViewItem container)
+            {
+                ApplyTrackRowPlayingHighlight(container, args.Item as TrackItem);
+            }
             rowImage.Source = null;
             args.RegisterUpdateCallback(OnTrackListContainerContentChanging);
             args.Handled = true;
@@ -1077,16 +1082,9 @@ public sealed partial class MainWindow : Window
         else if (selected.Count > 1)
         {
             UpdateCoverArtImage(InspectedCoverImage, selected[0].CoverArtPath);
-            if (InspectorSplitView is not null && !InspectorSplitView.IsPaneOpen)
-            {
-                SetInspectorOpen(true);
-                if (wasListFocused && !_suppressInspectorFocusSteal)
-                {
-                    TrackListView?.Focus(FocusState.Programmatic);
-                }
-            }
         }
         SyncInlineInspectorTargets(selected);
+        UpdateMultiSelectBarState();
     }
 
     private void OnTrackListRightTapped(object sender, RightTappedRoutedEventArgs e)

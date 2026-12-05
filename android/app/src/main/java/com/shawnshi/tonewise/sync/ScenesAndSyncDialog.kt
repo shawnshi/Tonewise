@@ -80,6 +80,7 @@ import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
@@ -337,7 +338,7 @@ private fun SyncHubSheet(
                             stringResource(R.string.lbl_lastfm_title)
                         },
                     style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = LocalTonewiseAccentInk.current,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(onClick = { showAdvancedLastFm = !showAdvancedLastFm }) {
@@ -357,17 +358,22 @@ private fun SyncHubSheet(
                 ) {
                     Button(
                         onClick = { scope.launch { onSyncLastFmHistory() } },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_sync_now))
                     }
-                    OutlinedButton(onClick = onDisconnectLastFm) {
+                    OutlinedButton(
+                        onClick = onDisconnectLastFm,
+                        shape = MaterialTheme.shapes.small,
+                    ) {
                         Text(stringResource(R.string.lbl_lastfm_disconnect))
                     }
                 }
             } else {
                 Button(
                     onClick = { scope.launch { onStartLastFmBrowserAuth(apiKey, sharedSecret) } },
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(stringResource(R.string.lbl_lastfm_connect))
@@ -375,6 +381,7 @@ private fun SyncHubSheet(
                 if (pairedHost != null) {
                     OutlinedButton(
                         onClick = { scope.launch { onImportLastFmFromPc() } },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_sync_from_pc))
@@ -472,6 +479,7 @@ private fun SyncHubSheet(
                                 onAuthLastFm(apiKey, sharedSecret, username, password)
                             }
                         },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_auth))
@@ -480,6 +488,7 @@ private fun SyncHubSheet(
                         onClick = {
                             onSaveLastFm(apiEnabled, broadcastEnabled, apiKey, sharedSecret, username, sessionKey)
                         },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_save))
@@ -491,12 +500,14 @@ private fun SyncHubSheet(
                 ) {
                     OutlinedButton(
                         onClick = { scope.launch { onStartFallbackTokenBrowserAuth(apiKey, sharedSecret) } },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_browser_auth))
                     }
                     OutlinedButton(
                         onClick = { scope.launch { onCompleteLastFmBrowserAuth(apiKey, sharedSecret) } },
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(stringResource(R.string.lbl_lastfm_complete_auth))
@@ -510,7 +521,7 @@ private fun SyncHubSheet(
                     } else {
                         "${stringResource(R.string.fmt_lastfm_stats, lastFmState.pendingCount, lastFmState.syncedPlayCountTotal)} · ${lastFmState.statusMessage}"
                     },
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
 
@@ -520,7 +531,7 @@ private fun SyncHubSheet(
             Text(
                 text = stringResource(R.string.lbl_lan_sync),
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.primary,
+                color = LocalTonewiseAccentInk.current,
             )
 
             if (pairedHost != null) {
@@ -548,6 +559,7 @@ private fun SyncHubSheet(
                             }
                             Button(
                                 enabled = !syncProgress.isRunning,
+                                shape = MaterialTheme.shapes.small,
                                 onClick = { onSyncUrl(pairedHost.baseUrl) },
                             ) {
                                 Text(stringResource(R.string.lbl_sync_now))
@@ -587,6 +599,7 @@ private fun SyncHubSheet(
                         }
                         Button(
                             enabled = !syncProgress.isRunning,
+                            shape = MaterialTheme.shapes.small,
                             onClick = {
                                 if (isPairedToThis) {
                                     onSyncUrl(host.baseUrl)
@@ -637,6 +650,7 @@ private fun SyncHubSheet(
                             !syncProgress.isRunning &&
                                 manualUrl.isNotBlank() &&
                                 pairingCode.length == 6,
+                        shape = MaterialTheme.shapes.small,
                         onClick = {
                             scope.launch {
                                 val ok = onPairHost(manualUrl, pairingCode)
@@ -678,8 +692,8 @@ private fun SyncHubSheet(
                     }
                 Text(
                     text = progressDetail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = LocalTonewiseAccentInk.current,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -707,7 +721,10 @@ private fun SyncHubSheet(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Button(onClick = onConfirmLargePrune) {
+                            Button(
+                                shape = MaterialTheme.shapes.small,
+                                onClick = onConfirmLargePrune,
+                            ) {
                                 Text("确认执行删除")
                             }
                             TextButton(onClick = onDismissLargePrune) {

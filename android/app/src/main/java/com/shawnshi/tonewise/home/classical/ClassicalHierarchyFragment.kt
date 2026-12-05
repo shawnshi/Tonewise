@@ -58,10 +58,12 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
 import androidx.compose.ui.res.painterResource
@@ -754,6 +756,7 @@ private fun ClassicalHierarchyContent(
                             modifier = Modifier.padding(bottom = 8.dp),
                         )
 
+                        val jumpHaptic = LocalHapticFeedback.current
                         // Era tiles
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
@@ -765,9 +768,13 @@ private fun ClassicalHierarchyContent(
                                     modifier =
                                         Modifier.weight(1f)
                                             .defaultMinSize(minHeight = 48.dp)
-                                            .background(if (eraActive) accentFill else MaterialTheme.colorScheme.surfaceContainer)
-                                            .border(1.dp, if (eraActive) accentFill else MaterialTheme.colorScheme.outline)
+                                            .background(if (eraActive) accentFill else MaterialTheme.colorScheme.surfaceContainerLow)
+                                            .then(
+                                                if (eraActive) Modifier.border(1.dp, accentFill)
+                                                else Modifier
+                                            )
                                             .clickable {
+                                                jumpHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 selectedEraFilter = if (selectedEraFilter == era) null else era
                                                 onSelectComposer(null)
                                                 onShowJumpMatrixChange(false)
@@ -804,6 +811,7 @@ private fun ClassicalHierarchyContent(
                                                     if (available) accentFill else MaterialTheme.colorScheme.outlineVariant,
                                                 )
                                                 .clickable(enabled = available) {
+                                                    jumpHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     onSelectComposer(null)
                                                     onShowJumpMatrixChange(false)
                                                     val idx =

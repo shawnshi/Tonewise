@@ -980,4 +980,73 @@ class ZuneMobileUiUpgradeTest {
         assertTrue(panelSrc.contains("onLongPress = { cycleVinylStyle() }"))
         assertTrue(panelSrc.contains("uiSettings.playbackVinylStyle != VinylStyle.COVER_PEARL"))
     }
+
+    @Test
+    fun wave1ZuneMetro2UxUpgradeContractsHold() {
+        // Quantized selectVibrantSeed resists small bright outlier pixels when dominant chromatic cluster exists
+        val terracotta = 0xFFC25A32.toInt()
+        val neonGreenSticker = 0xFF00FF44.toInt()
+        val samples = IntArray(40) { idx -> if (idx < 38) terracotta else neonGreenSticker }
+        assertEquals(terracotta, ZuneColorMath.selectVibrantSeed(samples))
+
+        // Single-pixel vibrant selection and neutral arrays retain expected compatibility
+        assertEquals(
+            0xFFE11D74.toInt(),
+            ZuneColorMath.selectVibrantSeed(intArrayOf(0xFFFFFFFF.toInt(), 0xFF000000.toInt(), 0xFF808080.toInt(), 0xFFE11D74.toInt(), 0xFFD0D0D0.toInt())),
+        )
+        assertEquals(null, ZuneColorMath.selectVibrantSeed(intArrayOf(0xFFFFFFFF.toInt(), 0xFF000000.toInt(), 0xFF808080.toInt())))
+
+        val repoRoot = findRepoRoot()
+        val themeSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/ui/TonewiseComposeTheme.kt").readText(Charsets.UTF_8)
+        assertTrue(themeSrc.contains("TonewiseDisplayFontFamily"))
+        assertTrue(themeSrc.contains("forceDark: Boolean = false"))
+
+        val signalRectFile = File(repoRoot, "android/app/src/main/res/drawable/bg_signal_rect.xml")
+        assertTrue(signalRectFile.exists())
+        assertTrue(signalRectFile.readText(Charsets.UTF_8).contains("<ripple"))
+
+        val dspSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/playback/dsp/DspControlDialog.kt").readText(Charsets.UTF_8)
+        assertTrue(dspSrc.contains("lbl_dsp_tab_peq"))
+        assertTrue(dspSrc.contains("isFaderDragging"))
+        assertTrue(dspSrc.contains("HapticFeedbackType.TextHandleMove"))
+
+        val autoDjSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/home/autodj/AutoDjHubFragment.kt").readText(Charsets.UTF_8)
+        assertTrue(autoDjSrc.contains("lbl_focus_hint"))
+        assertFalse(autoDjSrc.contains("RectangleShape"))
+
+        val mainSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/MainFragment.kt").readText(Charsets.UTF_8)
+        assertTrue(mainSrc.contains("pendingOpenQueueAfterPlaybackExpand"))
+    }
+
+    @Test
+    fun wave2ZuneMetro2SecondarySurfacesAndHapticsContractsHold() {
+        val repoRoot = findRepoRoot()
+
+        val searchXml = File(repoRoot, "android/app/src/main/res/layout/fragment_search.xml").readText(Charsets.UTF_8)
+        assertTrue(searchXml.contains("@string/lbl_search_empty_title"))
+        assertTrue(searchXml.contains("@string/lbl_search_clear"))
+        assertFalse(searchXml.contains("未找到匹配的音乐"))
+        assertFalse(searchXml.contains("清空搜索"))
+
+        val songItemXml = File(repoRoot, "android/app/src/main/res/layout/item_song.xml").readText(Charsets.UTF_8)
+        assertTrue(songItemXml.contains("fontFeatureSettings=\"tnum\""))
+        assertFalse(songItemXml.contains("android:alpha=\"0.8\""))
+
+        val dragSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/playback/queue/QueueDragCallback.kt").readText(Charsets.UTF_8)
+        assertTrue(dragSrc.contains("HapticFeedbackConstants.CLOCK_TICK"))
+        assertTrue(dragSrc.contains("HapticFeedbackConstants.CONFIRM"))
+
+        val drawerSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/ui/ZuneAppBarDrawerSheet.kt").readText(Charsets.UTF_8)
+        assertTrue(drawerSrc.contains("LocalTonewiseAccentInk"))
+        assertTrue(drawerSrc.contains("painterResource("))
+
+        for (relPath in listOf(
+            "android/app/src/main/java/com/shawnshi/tonewise/detail/WorkRecordingsDialog.kt",
+            "android/app/src/main/java/com/shawnshi/tonewise/detail/BookletPdfDialog.kt",
+            "android/app/src/main/java/com/shawnshi/tonewise/home/focus/FocusFilterDialog.kt",
+        )) {
+            val src = File(repoRoot, relPath).readText(Charsets.UTF_8)
+            assertTrue("$relPath must use MaterialTheme.shapes.small on action buttons", src.contains("shape = MaterialTheme.shapes.small"))
+        }
+    }
 }

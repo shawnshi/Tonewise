@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -60,6 +61,7 @@ import com.shawnshi.tonewise.sync.FocusPillState
 import com.shawnshi.tonewise.sync.LanSyncRepository
 import com.shawnshi.tonewise.sync.SessionSlotStore
 import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
@@ -215,7 +217,7 @@ private fun FocusFilterSheet(
                         Text(
                             text = scopeTitle,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = LocalTonewiseAccentInk.current,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -242,17 +244,25 @@ private fun FocusFilterSheet(
             if (matchedCount > 0) {
                 OutlinedButton(
                     onClick = onAddToQueue,
-                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
                 ) {
-                    Text(stringResource(R.string.lbl_focus_queue_add, matchedCount))
+                    Text(
+                        text = stringResource(R.string.lbl_focus_queue_add, matchedCount),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                    )
                 }
             }
             Button(
                 onClick = onPlayMatched,
                 enabled = matchedCount > 0,
-                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 48.dp),
             ) {
-                Text(stringResource(R.string.fmt_dj_play_matches, matchedCount))
+                Text(
+                    text = stringResource(R.string.fmt_dj_play_matches, matchedCount),
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                )
             }
         }
     }

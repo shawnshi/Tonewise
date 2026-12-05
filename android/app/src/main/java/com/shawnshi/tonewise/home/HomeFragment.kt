@@ -38,6 +38,7 @@ import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.transition.MaterialSharedAxis
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentHomeBinding
 import com.shawnshi.tonewise.detail.DetailViewModel
@@ -55,11 +56,16 @@ import com.shawnshi.tonewise.music.PlaylistDecision
 import com.shawnshi.tonewise.music.PlaylistMessage
 import com.shawnshi.tonewise.playback.PlaybackDecision
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.FadingToolbarOffsetListener
+import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.ui.ZuneAppBarDrawerSheet
+import com.shawnshi.tonewise.ui.ZuneColorMath
 import com.shawnshi.tonewise.util.collect
 import com.shawnshi.tonewise.util.collectImmediately
 import com.shawnshi.tonewise.util.dampen
+import com.shawnshi.tonewise.util.getAttrColorCompat
+import com.shawnshi.tonewise.util.isNight
 import com.shawnshi.tonewise.util.navigateSafe
 import com.shawnshi.tonewise.util.showToast
 import org.oxycblt.musikr.IndexingProgress
@@ -79,6 +85,8 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
     override val listModel: ListViewModel by activityViewModels()
     override val musicModel: MusicViewModel by activityViewModels()
     override val playbackModel: PlaybackViewModel by activityViewModels()
+    @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
     private val homeModel: HomeViewModel by activityViewModels()
     private val detailModel: DetailViewModel by activityViewModels()
     private var storagePermissionLauncher: ActivityResultLauncher<String>? = null
@@ -185,6 +193,17 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
         collect(musicModel.playlistDecision.flow, ::handlePlaylistDecision)
         collectImmediately(musicModel.playlistMessage.flow, ::handlePlaylistMessage)
         collect(playbackModel.playbackDecision.flow, ::handlePlaybackDecision)
+        collectImmediately(dynamicAccentController.activeAccentArgb) { activeArgb ->
+            val tint =
+                if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
+                    ZuneColorMath.clampAccentInkForTheme(activeArgb, requireContext().isNight)
+                } else {
+                    requireContext()
+                        .getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary)
+                        .defaultColor
+                }
+            binding.homePanoramaHeader.setAccentColor(tint)
+        }
     }
 
     override fun onDestroyBinding(binding: FragmentHomeBinding) {

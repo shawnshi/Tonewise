@@ -484,7 +484,7 @@ private fun QuickplayContent(
                         Box(
                             modifier =
                                 Modifier.fillMaxWidth()
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                     .padding(14.dp)
                         ) {
                             Text(
@@ -571,15 +571,16 @@ private fun QuickplayContent(
                             Column(
                                 modifier =
                                     Modifier.width(124.dp)
-                                        .border(
-                                            width = 1.dp,
-                                            color =
-                                                if (isActive) accentInk
-                                                else MaterialTheme.colorScheme.outlineVariant,
+                                        .then(
+                                            if (isActive) {
+                                                Modifier.border(width = 1.dp, color = accentInk)
+                                            } else {
+                                                Modifier
+                                            }
                                         )
                                         .background(
                                             if (isActive) accentInk.copy(alpha = 0.14f)
-                                            else MaterialTheme.colorScheme.surfaceContainer
+                                            else MaterialTheme.colorScheme.surfaceContainerLow
                                         )
                                         .combinedClickable(
                                             onClick = { onTapSlot(slotIdx, existing, presetScene) },
@@ -613,7 +614,7 @@ private fun QuickplayContent(
                                         } else {
                                             stringResource(R.string.lbl_save_current_slot)
                                         },
-                                    style = MaterialTheme.typography.labelSmall,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                 )
@@ -661,8 +662,7 @@ private fun QuickplayContent(
                     Box(
                         modifier =
                             Modifier.fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceContainer)
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                 .clickable(onClick = onLaunchRediscovery)
                                 .padding(14.dp)
                     ) {

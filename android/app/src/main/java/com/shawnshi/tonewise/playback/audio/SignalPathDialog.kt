@@ -227,7 +227,11 @@ private fun SignalPathSheet(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.tertiary,
                         )
-                        Button(onClick = onConfirmUsbVolume, modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = onConfirmUsbVolume,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
                             Text(stringResource(R.string.lbl_usb_ear_confirm))
                         }
                     }
@@ -245,7 +249,11 @@ private fun SignalPathSheet(
                 }
             }
 
-            OutlinedButton(onClick = onOpenDsp, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onOpenDsp,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Text(stringResource(R.string.lbl_dsp_open_console))
             }
 

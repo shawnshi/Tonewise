@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -73,10 +74,12 @@ import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -577,6 +580,7 @@ private fun BookletPdfSheet(
                         }
                     }
 
+                val haptic = LocalHapticFeedback.current
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -584,14 +588,17 @@ private fun BookletPdfSheet(
                 ) {
                     Text(
                         text = "${resolved?.displayName ?: "booklet.pdf"} · ${stringResource(R.string.fmt_booklet_page, pageIndex + 1, pageCount)}",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         fontFamily = FontFamily.Monospace,
                         color = com.shawnshi.tonewise.ui.LocalTonewiseAccentInk.current,
                         modifier = Modifier.weight(1f),
                     )
                     FilterChip(
                         selected = warmPaperMode,
-                        onClick = { warmPaperMode = !warmPaperMode },
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            warmPaperMode = !warmPaperMode
+                        },
                         label = { Text(stringResource(R.string.lbl_booklet_warm_paper)) },
                     )
                 }
@@ -674,14 +681,21 @@ private fun BookletPdfSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     OutlinedButton(
-                        onClick = { if (pageIndex > 0) pageIndex-- },
+                        onClick = {
+                            if (pageIndex > 0) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                pageIndex--
+                            }
+                        },
                         enabled = pageIndex > 0,
-                        modifier = Modifier.weight(1f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                     ) {
                         Text(stringResource(R.string.lbl_booklet_prev))
                     }
                     OutlinedButton(
                         onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (zoom > 1.05f) {
                                 zoom = 1f
                                 panX = 0f
@@ -690,14 +704,25 @@ private fun BookletPdfSheet(
                                 zoom = 2.2f
                             }
                         },
-                        modifier = Modifier.weight(0.6f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(0.6f).defaultMinSize(minHeight = 48.dp),
                     ) {
-                        Text(String.format(java.util.Locale.US, "%.1fx", zoom))
+                        Text(
+                            text = String.format(java.util.Locale.US, "%.1fx", zoom),
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            fontFamily = FontFamily.Monospace,
+                        )
                     }
                     OutlinedButton(
-                        onClick = { if (pageIndex + 1 < pageCount) pageIndex++ },
+                        onClick = {
+                            if (pageIndex + 1 < pageCount) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                pageIndex++
+                            }
+                        },
                         enabled = pageIndex + 1 < pageCount,
-                        modifier = Modifier.weight(1f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
                     ) {
                         Text(stringResource(R.string.lbl_booklet_next))
                     }

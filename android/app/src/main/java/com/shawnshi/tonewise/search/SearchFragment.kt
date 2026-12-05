@@ -35,6 +35,7 @@ import androidx.navigation.fragment.navArgs
 import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.transition.MaterialSharedAxis
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentSearchBinding
 import com.shawnshi.tonewise.detail.DetailViewModel
@@ -52,6 +53,7 @@ import com.shawnshi.tonewise.music.PlaylistMessage
 import com.shawnshi.tonewise.playback.PlaybackDecision
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.ui.FadingToolbarOffsetListener
+import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.collect
 import com.shawnshi.tonewise.util.collectImmediately
 import com.shawnshi.tonewise.util.context
@@ -78,6 +80,7 @@ import timber.log.Timber as L
  */
 @AndroidEntryPoint
 class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
+    @Inject lateinit var uiSettings: UISettings
     private val searchModel: SearchViewModel by viewModels()
     private val detailModel: DetailViewModel by activityViewModels()
     override val listModel: ListViewModel by activityViewModels()
@@ -156,9 +159,13 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             }
         }
 
-        binding.searchEmptyResetBtn.setOnClickListener {
-            binding.searchEditText.setText("")
-            showKeyboard(binding.searchEditText)
+        binding.searchEmptyResetBtn.apply {
+            cornerRadius =
+                if (uiSettings.roundMode) (6f * resources.displayMetrics.density).toInt() else 0
+            setOnClickListener {
+                binding.searchEditText.setText("")
+                showKeyboard(binding.searchEditText)
+            }
         }
 
         val filters = searchModel.filters

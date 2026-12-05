@@ -82,10 +82,11 @@
                                 <MenuFlyoutItem Text="本古典作品结束后暂停" Command="{x:Bind ViewModel.SetSleepTimerCommand}" CommandParameter="work" />
                             </MenuFlyout>
                         </Button.Flyout>
-                        <StackPanel Orientation="Horizontal" Spacing="4">
-                            <TextBlock Text="🌙" FontSize="12" />
+                        <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                            <FontIcon Glyph="&#xE708;" FontSize="12" Foreground="#FF5C9E" />
                             <TextBlock Text="{x:Bind ViewModel.SleepTimerBadge, Mode=OneWay}"
                                        FontSize="12"
+                                       FontFamily="Cascadia Mono, Consolas"
                                        Visibility="{x:Bind ViewModel.IsSleepTimerActive, Mode=OneWay}" />
                         </StackPanel>
                     </Button>
@@ -125,15 +126,15 @@
                         AutomationProperties.Name="切换 CompactOverlay 置顶画中画模式" />
                     <Button
                         Grid.Column="6"
-                        Content="×"
                         MinWidth="28"
                         MinHeight="28"
                         Padding="8,2"
-                        FontSize="12"
                         Background="Transparent"
-                        Foreground="#A3A3A3"
+                        Foreground="#B5B5B5"
                         Click="OnCloseWidgetClick"
-                        AutomationProperties.Name="关闭 OLED 挂钟" />
+                        AutomationProperties.Name="关闭 OLED 挂钟">
+                        <FontIcon Glyph="&#xE8BB;" FontSize="11" />
+                    </Button>
                 </Grid>
 
                 <!-- Row 1: Responsive Wall Clock + Cover + Classical 3-Tier Track Info + Signal Badge -->
@@ -152,13 +153,15 @@
                                        Foreground="#F2F0EC"
                                        FontSize="36"
                                        FontWeight="Light"
-                                       FontFamily="Consolas"
+                                       FontFamily="Cascadia Mono, Consolas"
+                                       Typography.NumeralAlignment="Tabular"
                                        VerticalAlignment="Bottom" />
                             <TextBlock x:Name="SecondsTextBlock"
                                        Text="00"
-                                       Foreground="#E5006B"
+                                       Foreground="#FF5C9E"
                                        FontSize="13"
                                        FontFamily="Cascadia Mono, Consolas"
+                                       Typography.NumeralAlignment="Tabular"
                                        Margin="0,0,0,5"
                                        VerticalAlignment="Bottom" />
                         </StackPanel>
@@ -213,10 +216,10 @@
                         <Border Background="#18E5006B" BorderBrush="#44E5006B" BorderThickness="1"
                                 CornerRadius="0" Padding="7,2">
                             <TextBlock Text="{x:Bind ViewModel.SignalPathBadge, Mode=OneWay}"
-                                       Foreground="#E5006B" FontSize="12" FontFamily="Consolas" MaxWidth="160" TextTrimming="CharacterEllipsis" />
+                                       Foreground="#FF5C9E" FontSize="12" FontFamily="Cascadia Mono, Consolas" MaxWidth="160" TextTrimming="CharacterEllipsis" />
                         </Border>
                         <TextBlock Text="{x:Bind ViewModel.TimeDisplay, Mode=OneWay}"
-                                   Foreground="#A3A3A3" FontSize="12" FontFamily="Consolas" HorizontalAlignment="Right" />
+                                   Foreground="#B5B5B5" FontSize="12" FontFamily="Cascadia Mono, Consolas" Typography.NumeralAlignment="Tabular" HorizontalAlignment="Right" />
                     </StackPanel>
                 </Grid>
 
@@ -241,33 +244,45 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <Button x:Name="ShuffleButton" Grid.Column="0" Content="⇄" MinWidth="28" MinHeight="28" Padding="7,4" FontSize="12"
-                            Background="#141414" Foreground="#A3A3A3"
+                    <Button x:Name="ShuffleButton" Grid.Column="0" MinWidth="28" MinHeight="28" Padding="7,4"
+                            Background="#0D0D0D" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ToggleShuffleCommand}"
-                            AutomationProperties.Name="切换随机播放" />
-                    <Button Grid.Column="1" Content="⏮" MinWidth="28" MinHeight="28" Padding="7,4" FontSize="12"
-                            Background="#141414" Foreground="#FFFFFF"
+                            AutomationProperties.Name="切换随机播放">
+                        <FontIcon Glyph="&#xE8B1;" FontSize="12" />
+                    </Button>
+                    <Button Grid.Column="1" MinWidth="28" MinHeight="28" Padding="7,4"
+                            Background="#0D0D0D" Foreground="#FFFFFF"
                             Command="{x:Bind ViewModel.PreviousTrackCommand}"
-                            AutomationProperties.Name="上一曲" />
-                    <Button x:Name="PlayPauseButton" Grid.Column="2" Content="▶" MinWidth="32" MinHeight="28" Padding="11,4" FontSize="12"
-                            Background="#E5006B" Foreground="#FFFFFF" FontWeight="Bold"
+                            AutomationProperties.Name="上一曲">
+                        <FontIcon Glyph="&#xE892;" FontSize="12" />
+                    </Button>
+                    <Button x:Name="PlayPauseButton" Grid.Column="2" MinWidth="32" MinHeight="28" Padding="11,4"
+                            Background="#E5006B" Foreground="#FFFFFF"
                             Command="{x:Bind ViewModel.TogglePlayPauseCommand}"
-                            AutomationProperties.Name="播放或暂停" />
-                    <Button Grid.Column="3" Content="⏭" MinWidth="28" MinHeight="28" Padding="7,4" FontSize="12"
+                            AutomationProperties.Name="播放或暂停">
+                        <FontIcon x:Name="PlayPauseIcon" Glyph="&#xE768;" FontSize="12" />
+                    </Button>
+                    <Button Grid.Column="3" MinWidth="28" MinHeight="28" Padding="7,4"
                             Background="#0D0D0D" Foreground="#FFFFFF"
                             Command="{x:Bind ViewModel.NextTrackCommand}"
-                            AutomationProperties.Name="下一曲" />
-                    <Button x:Name="RepeatButton" Grid.Column="4" Content="↻" MinWidth="28" MinHeight="28" Padding="7,4" FontSize="12"
-                            Background="#0D0D0D" Foreground="#A3A3A3"
+                            AutomationProperties.Name="下一曲">
+                        <FontIcon Glyph="&#xE893;" FontSize="12" />
+                    </Button>
+                    <Button x:Name="RepeatButton" Grid.Column="4" MinWidth="28" MinHeight="28" Padding="7,4"
+                            Background="#0D0D0D" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.CycleRepeatModeCommand}"
-                            AutomationProperties.Name="切换循环模式" />
-                    <Button x:Name="LoveButton" Grid.Column="5" Content="♡" MinWidth="28" MinHeight="28" Padding="7,4" FontSize="12"
-                            Background="#0D0D0D" Foreground="#A3A3A3"
+                            AutomationProperties.Name="切换循环模式">
+                        <FontIcon x:Name="RepeatIcon" Glyph="&#xE8EE;" FontSize="12" />
+                    </Button>
+                    <Button x:Name="LoveButton" Grid.Column="5" MinWidth="28" MinHeight="28" Padding="7,4"
+                            Background="#0D0D0D" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ToggleCurrentTrackLovedCommand}"
-                            AutomationProperties.Name="收藏曲目" />
+                            AutomationProperties.Name="收藏曲目">
+                        <FontIcon x:Name="LoveIcon" Glyph="&#xEB51;" FontSize="12" />
+                    </Button>
 
                     <Button Grid.Column="7" Content="专注" MinHeight="28" Padding="8,4" FontSize="12"
-                            Background="#0D0D0D" BorderBrush="#E5006B" BorderThickness="1" Foreground="#E5006B"
+                            Background="#0D0D0D" BorderBrush="#E5006B" BorderThickness="1" Foreground="#FF5C9E"
                             Command="{x:Bind ViewModel.ActivateClockQuickSceneCommand}" CommandParameter="focus"
                             AutomationProperties.Name="快速切换至深度专注场景" />
                     <Button Grid.Column="8" Content="编码" MinHeight="28" Padding="8,4" FontSize="12"

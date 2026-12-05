@@ -19,8 +19,11 @@
 package com.shawnshi.tonewise
 
 import android.annotation.SuppressLint
+import android.graphics.Outline
 import android.os.Bundle
 import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import androidx.activity.BackEventCompat
@@ -67,6 +70,7 @@ import com.shawnshi.tonewise.util.context
 import com.shawnshi.tonewise.util.coordinatorLayoutBehavior
 import com.shawnshi.tonewise.util.getAttrColorCompat
 import com.shawnshi.tonewise.util.getDimen
+import com.shawnshi.tonewise.util.isNight
 import com.shawnshi.tonewise.util.lazyReflectedMethod
 import com.shawnshi.tonewise.util.navigateSafe
 import com.shawnshi.tonewise.util.unlikelyToBeNull
@@ -94,7 +98,19 @@ class MainFragment :
     private var selectionBackCallback: SelectionBackPressedCallback? = null
     private var speedDialBackCallback: SpeedDialBackPressedCallback? = null
     private var navigationListener: DialogAwareNavigationListener? = null
+    private var playbackSheetCallback: BackportBottomSheetBehavior.BottomSheetCallback? = null
     private var queueSheetCallback: BackportBottomSheetBehavior.BottomSheetCallback? = null
+    private var pendingOpenQueueAfterPlaybackExpand = false
+    private var sheetCornerRadiusForOutline = 0f
+    private val playbackSheetOutlineProvider =
+        object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val radius = sheetCornerRadiusForOutline
+                if (radius > 0f) {
+                    outline.setRoundRect(0, 0, view.width, view.height + radius.toInt(), radius)
+                }
+            }
+        }
     private var lastInsets: WindowInsets? = null
     private var elevationNormal = 0f
     private var normalCornerSize = 0f
@@ -162,6 +178,31 @@ class MainFragment :
         if (queueSheetBehavior != null) {
             // Keep Queue hidden until opened via Now Playing utility pill (no bottom duplicate peek bar).
             L.d("Configuring stacked bottom sheets")
+            val playbackCb =
+                object : BackportBottomSheetBehavior.BottomSheetCallback() {
+                    override fun onStateChanged(bottomSheet: View, newState: Int) {
+                        if (newState == BackportBottomSheetBehavior.STATE_EXPANDED &&
+                            pendingOpenQueueAfterPlaybackExpand
+                        ) {
+                            pendingOpenQueueAfterPlaybackExpand = false
+                            if (queueSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_EXPANDED) {
+                                binding.queueSheet.isInvisible = false
+                                queueSheetBehavior.isDraggable = true
+                                queueSheetBehavior.state = BackportBottomSheetBehavior.STATE_EXPANDED
+                                binding.playbackSheet.postInvalidateOnAnimation()
+                            }
+                        } else if (
+                            newState == BackportBottomSheetBehavior.STATE_COLLAPSED ||
+                                newState == BackportBottomSheetBehavior.STATE_HIDDEN
+                        ) {
+                            pendingOpenQueueAfterPlaybackExpand = false
+                        }
+                    }
+
+                    override fun onSlide(bottomSheet: View, slideOffset: Float) {}
+                }
+            playbackSheetBehavior.addBottomSheetCallback(playbackCb)
+            playbackSheetCallback = playbackCb
             queueSheetBehavior.apply {
                 isDraggable = false
                 state = BackportBottomSheetBehavior.STATE_HIDDEN
@@ -292,6 +333,12 @@ class MainFragment :
 
     override fun onDestroyBinding(binding: FragmentMainBinding) {
         super.onDestroyBinding(binding)
+        playbackSheetCallback?.let { cb ->
+            (binding.playbackSheet.coordinatorLayoutBehavior as? PlaybackBottomSheetBehavior)
+                ?.removeBottomSheetCallback(cb)
+        }
+        playbackSheetCallback = null
+        pendingOpenQueueAfterPlaybackExpand = false
         queueSheetCallback?.let { cb ->
             (binding.queueSheet.coordinatorLayoutBehavior as? QueueBottomSheetBehavior)
                 ?.removeBottomSheetCallback(cb)
@@ -336,38 +383,30 @@ class MainFragment :
             )
         }
 
-        val playbackOutRatio = 1 - min(playbackRatio * 2, 1f)
-        val playbackInRatio = max(playbackRatio - 0.5f, 0f) * 2
+        val playbackOutRatio = (1f - playbackRatio / 0.38f).coerceIn(0f, 1f)
+        val playbackInRatio = ((playbackRatio - 0.22f) / 0.56f).coerceIn(0f, 1f)
 
         val playbackMaxXScaleDelta = maxScaleXDistance / binding.playbackSheet.width
         val playbackEdgeRatio = max(playbackRatio - 0.9f, 0f) / 0.1f
         val playbackBackRatio =
             max(1 - ((1 - binding.playbackSheet.scaleX) / playbackMaxXScaleDelta), 0f)
         val playbackLastStretchRatio = min(playbackEdgeRatio * playbackBackRatio, 1f)
-        binding.mainSheetScrim.alpha = playbackLastStretchRatio
+        val scrimMaxAlpha = if (requireContext().isNight) 0.55f else 0.38f
+        binding.mainSheetScrim.alpha = playbackLastStretchRatio * scrimMaxAlpha
 
         val sheetCornerSize = normalCornerSize * (1 - playbackLastStretchRatio)
         // MaterialShapeDrawable rebuilds its shape and invalidates even for an unchanged size.
         // Keep reading sheet and back-gesture progress every frame, but only apply new shapes.
         if (sheetCornerSize != lastCornerSize) {
             playbackSheetBehavior.sheetBackgroundDrawable.setCornerSize(sheetCornerSize)
+            sheetCornerRadiusForOutline = sheetCornerSize
             if (uiSettings.roundMode && sheetCornerSize > 0f) {
                 binding.playbackSheet.clipToOutline = true
-                binding.playbackSheet.outlineProvider =
-                    object : android.view.ViewOutlineProvider() {
-                        override fun getOutline(
-                            view: android.view.View,
-                            outline: android.graphics.Outline,
-                        ) {
-                            outline.setRoundRect(
-                                0,
-                                0,
-                                view.width,
-                                view.height + sheetCornerSize.toInt(),
-                                sheetCornerSize,
-                            )
-                        }
-                    }
+                if (binding.playbackSheet.outlineProvider !== playbackSheetOutlineProvider) {
+                    binding.playbackSheet.outlineProvider = playbackSheetOutlineProvider
+                } else {
+                    binding.playbackSheet.invalidateOutline()
+                }
             } else {
                 binding.playbackSheet.clipToOutline = false
             }
@@ -380,6 +419,8 @@ class MainFragment :
             }
             lastCornerSize = sheetCornerSize
         }
+        binding.playbackPanelFragment.translationY =
+            (1f - playbackInRatio) * (18f * resources.displayMetrics.density)
         binding.exploreNavHost.isInvisible = playbackLastStretchRatio == 1f
         binding.playbackSheet.translationZ = (1 - playbackLastStretchRatio) * elevationNormal
 
@@ -722,6 +763,7 @@ class MainFragment :
         if (playbackSheetBehavior.targetState == BackportBottomSheetBehavior.STATE_EXPANDED) {
             // Playback sheet (and possibly queue) needs to be collapsed.
             L.d("Collapsing playback and hiding queue sheets")
+            pendingOpenQueueAfterPlaybackExpand = false
             val queueSheetBehavior =
                 binding.queueSheet.coordinatorLayoutBehavior as QueueBottomSheetBehavior?
             playbackSheetBehavior.state = BackportBottomSheetBehavior.STATE_COLLAPSED
@@ -741,10 +783,18 @@ class MainFragment :
                 queueSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_EXPANDED
         ) {
             // Playback sheet is expanded and queue sheet is hidden/collapsed, make it visible before expanding.
+            pendingOpenQueueAfterPlaybackExpand = false
             binding.queueSheet.isInvisible = false
             queueSheetBehavior.isDraggable = true
             queueSheetBehavior.state = BackportBottomSheetBehavior.STATE_EXPANDED
             binding.playbackSheet.postInvalidateOnAnimation()
+        } else if (
+            playbackSheetBehavior.state != BackportBottomSheetBehavior.STATE_EXPANDED &&
+                playbackSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_HIDDEN
+        ) {
+            // Invoked from collapsed mini-player bar: expand playback sheet first, then open queue.
+            pendingOpenQueueAfterPlaybackExpand = true
+            playbackSheetBehavior.state = BackportBottomSheetBehavior.STATE_EXPANDED
         }
     }
 

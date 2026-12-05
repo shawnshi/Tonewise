@@ -16,13 +16,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,8 +34,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -174,6 +181,7 @@ private fun ZuneDrawerContent(
             ZuneDrawerItem(
                 label = "now playing",
                 subtitle = stringResource(R.string.lbl_playback),
+                iconRes = R.drawable.ic_play_24,
                 enabled = hasActiveSong,
                 accented = hasActiveSong,
                 onClick = onOpenNowPlaying,
@@ -181,21 +189,25 @@ private fun ZuneDrawerContent(
             ZuneDrawerItem(
                 label = "5d filter",
                 subtitle = stringResource(R.string.lbl_focus_filter_drawer),
+                iconRes = R.drawable.ic_filter_24,
                 onClick = onOpenFocusFilter,
             )
             ZuneDrawerItem(
                 label = "sync & last.fm",
                 subtitle = stringResource(R.string.lbl_sync_lastfm_drawer),
+                iconRes = R.drawable.ic_share_24,
                 onClick = onOpenSyncAndLastFm,
             )
             ZuneDrawerItem(
                 label = "64-bit dsp",
                 subtitle = stringResource(R.string.lbl_now_playing_dsp),
+                iconRes = R.drawable.ic_accent_24,
                 onClick = onOpenDspConsole,
             )
             ZuneDrawerItem(
                 label = "oled clock",
                 subtitle = stringResource(R.string.lbl_desk_clock),
+                iconRes = R.drawable.ic_time_24,
                 onClick = onOpenDeskClock,
             )
 
@@ -207,16 +219,19 @@ private fun ZuneDrawerContent(
             ZuneDrawerItem(
                 label = "rescan library",
                 subtitle = stringResource(R.string.lbl_rescan_library),
+                iconRes = R.drawable.ic_indexer_24,
                 onClick = onRescanLibrary,
             )
             ZuneDrawerItem(
                 label = "settings",
                 subtitle = stringResource(R.string.set_root_title),
+                iconRes = R.drawable.ic_config_24,
                 onClick = onOpenSettings,
             )
             ZuneDrawerItem(
                 label = "about",
                 subtitle = stringResource(R.string.lbl_about),
+                iconRes = R.drawable.ic_about_24,
                 onClick = onOpenAbout,
             )
         }
@@ -227,31 +242,49 @@ private fun ZuneDrawerContent(
 private fun ZuneDrawerItem(
     label: String,
     subtitle: String,
+    iconRes: Int,
     enabled: Boolean = true,
     accented: Boolean = false,
     onClick: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
     val primaryColor =
         when {
             !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
-            accented -> MaterialTheme.colorScheme.primary
+            accented -> accentInk
             else -> MaterialTheme.colorScheme.onSurface
         }
     Row(
         modifier =
             Modifier.fillMaxWidth()
-                .clickable(enabled = enabled, onClick = onClick)
+                .defaultMinSize(minHeight = 52.dp)
+                .clickable(enabled = enabled) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                }
                 .padding(horizontal = 24.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = label,
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Light,
-            letterSpacing = (-0.5).sp,
-            color = primaryColor,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = if (accented && enabled) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+            Text(
+                text = label,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Light,
+                letterSpacing = (-0.5).sp,
+                color = primaryColor,
+            )
+        }
         Text(
             text = subtitle,
             style = MaterialTheme.typography.labelMedium,

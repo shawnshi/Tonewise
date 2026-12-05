@@ -37,8 +37,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.view.isInvisible
 import androidx.fragment.app.activityViewModels
@@ -386,6 +389,7 @@ private fun QueuePersistentSlotBar(
     onSaveCurrent: () -> Unit,
     onClearUpcoming: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = androidx.compose.ui.graphics.Color.Transparent,
@@ -421,17 +425,31 @@ private fun QueuePersistentSlotBar(
                         }
                     FilterChip(
                         selected = selected,
-                        onClick = { onSelectSlot(slotIdx, existing, presetScene) },
-                        label = { Text(label) },
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSelectSlot(slotIdx, existing, presetScene)
+                        },
+                        label = {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            )
+                        },
                     )
                 }
                 AssistChip(
-                    onClick = onSaveCurrent,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSaveCurrent()
+                    },
                     label = { Text(stringResource(R.string.lbl_save_current_slot)) },
                 )
                 if (hasUpcoming) {
                     AssistChip(
-                        onClick = onClearUpcoming,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onClearUpcoming()
+                        },
                         label = { Text(stringResource(R.string.lbl_queue_clear_upcoming)) },
                     )
                 }

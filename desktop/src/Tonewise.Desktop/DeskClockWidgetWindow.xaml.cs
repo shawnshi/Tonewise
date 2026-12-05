@@ -176,11 +176,11 @@ public sealed partial class DeskClockWidgetWindow : Window
 
     private void SyncTransportControlAppearance()
     {
-        PlayPauseButton.Content = ViewModel.IsPlaying ? "⏸" : "▶";
+        PlayPauseIcon.Glyph = ViewModel.IsPlaying ? "\uE769" : "\uE768";
         ShuffleButton.Foreground = ViewModel.IsShuffleEnabled ? ActiveAccentBrush : MutedInkBrush;
-        RepeatButton.Content = ViewModel.RepeatMode == "one" ? "↺" : "↻";
+        RepeatIcon.Glyph = ViewModel.RepeatMode == "one" ? "\uE8ED" : "\uE8EE";
         RepeatButton.Foreground = ViewModel.RepeatMode != "off" ? ActiveAccentBrush : MutedInkBrush;
-        LoveButton.Content = ViewModel.CurrentTrackLoved ? "♥" : "♡";
+        LoveIcon.Glyph = ViewModel.CurrentTrackLoved ? "\uEB52" : "\uEB51";
         LoveButton.Foreground = ViewModel.CurrentTrackLoved ? LovedHeartBrush : MutedInkBrush;
         PinToggleButton.Foreground = _alwaysOnTop ? ActiveAccentBrush : MutedInkBrush;
         PinToggleButton.Content = _alwaysOnTop ? "置顶 ✓" : "置顶";

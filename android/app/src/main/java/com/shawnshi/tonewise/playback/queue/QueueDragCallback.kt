@@ -18,6 +18,7 @@
  
 package com.shawnshi.tonewise.playback.queue
 
+import android.view.HapticFeedbackConstants
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.RecyclerView
 import com.shawnshi.tonewise.list.recycler.MaterialDragCallback
@@ -29,17 +30,31 @@ import com.shawnshi.tonewise.list.recycler.MaterialDragCallback
  * @author Alexander Capehart (OxygenCobalt)
  */
 class QueueDragCallback(private val queueModel: QueueViewModel) : MaterialDragCallback() {
+    override fun onSelectedChanged(viewHolder: RecyclerView.ViewHolder?, actionState: Int) {
+        super.onSelectedChanged(viewHolder, actionState)
+        if (actionState == ItemTouchHelper.ACTION_STATE_DRAG) {
+            viewHolder?.itemView?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
+
     override fun onMove(
         recyclerView: RecyclerView,
         viewHolder: RecyclerView.ViewHolder,
         target: RecyclerView.ViewHolder,
-    ) =
-        queueModel.moveQueueDataItems(
-            viewHolder.bindingAdapterPosition,
-            target.bindingAdapterPosition,
-        )
+    ): Boolean {
+        val moved =
+            queueModel.moveQueueDataItems(
+                viewHolder.bindingAdapterPosition,
+                target.bindingAdapterPosition,
+            )
+        if (moved) {
+            recyclerView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        return moved
+    }
 
     override fun onSwiped(viewHolder: RecyclerView.ViewHolder, direction: Int) {
+        viewHolder.itemView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         queueModel.removeQueueDataItem(viewHolder.bindingAdapterPosition)
     }
 }

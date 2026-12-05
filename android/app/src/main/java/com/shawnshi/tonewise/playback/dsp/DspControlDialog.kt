@@ -31,6 +31,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
@@ -39,6 +40,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -78,9 +80,11 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -238,12 +242,15 @@ private fun DspControlSheet(
     var ruleApoDraft by remember {
         mutableStateOf("Preamp: 0.0 dB\nFilter: ON PK Fc 2000 Hz Gain 1.5 dB Q 1.41")
     }
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var isFaderDragging by remember { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
 
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {
         Column(
             modifier =
                 Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scrollState, enabled = !isFaderDragging)
                     .navigationBarsPadding()
                     .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -273,6 +280,7 @@ private fun DspControlSheet(
                         )
                         OutlinedButton(
                             onClick = onDisableBitPerfect,
+                            shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(stringResource(R.string.lbl_dsp_disable_bit_perfect))
@@ -320,6 +328,7 @@ private fun DspControlSheet(
                 Button(
                     onClick = { if (controlsEnabled) onLaunchExternalEq() },
                     enabled = controlsEnabled,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(stringResource(R.string.lbl_dsp_open_external_eq))
@@ -362,294 +371,338 @@ private fun DspControlSheet(
                 )
             }
 
-            // Built-in Acoustic Presets
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val presets =
-                    listOf(
-                        DspPresetId.FLAT to stringResource(R.string.lbl_dsp_preset_flat),
-                        DspPresetId.OPEN_EAR_BLUETOOTH to stringResource(R.string.lbl_dsp_preset_open_ear),
-                        DspPresetId.FOCUS_NIGHT to stringResource(R.string.lbl_dsp_preset_focus),
-                        DspPresetId.CLASSICAL_CROSSFEED to stringResource(R.string.lbl_dsp_preset_crossfeed),
-                    )
-                for ((id, label) in presets) {
-                    FilterChip(
-                        selected = config.presetId == id,
-                        enabled = controlsEnabled,
-                        onClick = { if (controlsEnabled) onApplyPreset(id) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-
-            // Stage 1: Preamp
-            Text(
-                text =
-                    String.format(
-                        Locale.US,
-                        "%s: %+.1f dB",
-                        stringResource(R.string.lbl_dsp_preamp),
-                        config.preampDb,
-                    ),
-                style = MaterialTheme.typography.labelLarge,
-                fontFamily = FontFamily.Monospace,
-            )
-            Slider(
-                value = config.preampDb.toFloat(),
-                enabled = controlsEnabled,
-                onValueChange = { v ->
-                    if (controlsEnabled) {
-                        onUpdateConfig {
-                            it.copy(
-                                presetId = DspPresetId.CUSTOM,
-                                preampDb = ((v * 2f).roundToInt() / 2.0),
-                            )
-                        }
-                    }
-                },
-                valueRange = -15f..6f,
-            )
-
-            HorizontalDivider()
-
-            // Stage 2: 64-bit Biquad PEQ Console (Option B: Composite Curve + 10 Vertical Faders)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.lbl_dsp_peq_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = accentInk,
-                    )
-                    Text(
-                        text = stringResource(R.string.lbl_dsp_double_tap_reset),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                OutlinedButton(
-                    onClick = { if (controlsEnabled) showApoBox = !showApoBox },
-                    enabled = controlsEnabled,
-                ) {
-                    Text(stringResource(R.string.lbl_dsp_import_apo))
-                }
-            }
-
-            FrequencyResponseCanvas(
-                layerAConfig = config,
-                effectiveConfig = effectiveConfig,
-                accentInk = accentInk,
-                active = controlsEnabled && config.enabled && !config.gainMatchedBypass,
-                modifier = Modifier.fillMaxWidth().height(132.dp),
-            )
-
-            if (showApoBox) {
-                OutlinedTextField(
-                    value = apoDraft,
-                    onValueChange = { if (controlsEnabled) apoDraft = it },
-                    enabled = controlsEnabled,
-                    label = { Text("EqualizerAPO .txt") },
-                    minLines = 3,
-                    maxLines = 6,
-                    modifier = Modifier.fillMaxWidth(),
+            val tabLabels =
+                listOf(
+                    stringResource(R.string.lbl_dsp_tab_peq),
+                    stringResource(R.string.lbl_dsp_tab_stage),
+                    stringResource(R.string.lbl_dsp_tab_autoeq),
                 )
-                Button(
-                    onClick = {
-                        if (controlsEnabled) {
-                            onImportApo(apoDraft)
-                            showApoBox = false
-                        }
-                    },
-                    enabled = controlsEnabled,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(stringResource(R.string.lbl_dsp_apply_apo))
-                }
-            }
-
-            // 10-band vertical console
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
-                        .height(188.dp)
-                        .alpha(if (controlsEnabled) 1f else 0.42f),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
-                config.bands.take(10).forEachIndexed { idx, band ->
-                    VerticalEqFader(
-                        band = band,
+                tabLabels.forEachIndexed { idx, label ->
+                    val isSelected = selectedTab == idx
+                    Box(
+                        modifier =
+                            Modifier.weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primary
+                                    else Color.Transparent
+                                )
+                                .clickable { selectedTab = idx }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color =
+                                if (isSelected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            when (selectedTab) {
+                0 -> {
+                    // Built-in Acoustic Presets
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val presets =
+                            listOf(
+                                DspPresetId.FLAT to stringResource(R.string.lbl_dsp_preset_flat),
+                                DspPresetId.OPEN_EAR_BLUETOOTH to stringResource(R.string.lbl_dsp_preset_open_ear),
+                                DspPresetId.FOCUS_NIGHT to stringResource(R.string.lbl_dsp_preset_focus),
+                                DspPresetId.CLASSICAL_CROSSFEED to stringResource(R.string.lbl_dsp_preset_crossfeed),
+                            )
+                        for ((id, label) in presets) {
+                            FilterChip(
+                                selected = config.presetId == id,
+                                enabled = controlsEnabled,
+                                onClick = { if (controlsEnabled) onApplyPreset(id) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    // Stage 1: Preamp
+                    Text(
+                        text =
+                            String.format(
+                                Locale.US,
+                                "%s: %+.1f dB",
+                                stringResource(R.string.lbl_dsp_preamp),
+                                config.preampDb,
+                            ),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Slider(
+                        value = config.preampDb.toFloat(),
                         enabled = controlsEnabled,
-                        accentInk = accentInk,
-                        onGainChange = { snapped ->
+                        onValueChange = { v ->
                             if (controlsEnabled) {
-                                onUpdateConfig { cur ->
-                                    val mutable = cur.bands.toMutableList()
-                                    if (idx in mutable.indices) {
-                                        mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
-                                    }
-                                    cur.copy(
+                                onUpdateConfig {
+                                    it.copy(
                                         presetId = DspPresetId.CUSTOM,
-                                        enabled = true,
-                                        bands = mutable,
+                                        preampDb = ((v * 2f).roundToInt() / 2.0),
                                     )
                                 }
                             }
                         },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        valueRange = -15f..6f,
                     )
-                }
-            }
 
-            HorizontalDivider()
+                    HorizontalDivider()
 
-            // Stage 3: Bauer Crossfeed
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.lbl_dsp_crossfeed), style = MaterialTheme.typography.bodyMedium)
-                Switch(
-                    checked = config.crossfeedEnabled,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { checked ->
-                        if (controlsEnabled) {
-                            onUpdateConfig {
-                                it.copy(
-                                    presetId = DspPresetId.CUSTOM,
-                                    enabled = it.enabled || checked,
-                                    crossfeedEnabled = checked,
-                                )
-                            }
+                    // Stage 2: 64-bit Biquad PEQ Console (Option B: Composite Curve + 10 Vertical Faders)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_peq_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = accentInk,
+                            )
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_double_tap_reset),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                    },
-                )
-            }
-            if (config.crossfeedEnabled) {
-                Text(
-                    text =
-                        String.format(
-                            Locale.US,
-                            "fc = %.0f Hz · feed = %.1f dB",
-                            config.crossfeedCutoffHz,
-                            config.crossfeedFeedDb,
-                        ),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                )
-                Slider(
-                    value = config.crossfeedCutoffHz.toFloat(),
-                    enabled = controlsEnabled,
-                    onValueChange = { v ->
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
+                        OutlinedButton(
+                            onClick = { if (controlsEnabled) showApoBox = !showApoBox },
+                            enabled = controlsEnabled,
+                            shape = MaterialTheme.shapes.small,
+                        ) {
+                            Text(stringResource(R.string.lbl_dsp_import_apo))
                         }
-                    },
-                    valueRange = 500f..900f,
-                )
-                Slider(
-                    value = config.crossfeedFeedDb.toFloat(),
-                    enabled = controlsEnabled,
-                    onValueChange = { v ->
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
-                        }
-                    },
-                    valueRange = 1.5f..9.5f,
-                )
-            }
+                    }
 
-            // Stage 4: Balance, Polarity & Mono Fold
-            Text(
-                text =
-                    String.format(
-                        Locale.US,
-                        "%s: %+.1f dB",
-                        stringResource(R.string.lbl_dsp_balance),
-                        config.balanceDb,
-                    ),
-                style = MaterialTheme.typography.labelLarge,
-                fontFamily = FontFamily.Monospace,
-            )
-            Slider(
-                value = config.balanceDb.toFloat(),
-                enabled = controlsEnabled,
-                onValueChange = { v ->
-                    if (controlsEnabled) {
-                        onUpdateConfig {
-                            it.copy(
-                                enabled = it.enabled || abs(v) > 0.05f,
-                                balanceDb = (v * 10f).roundToInt() / 10.0,
+                    FrequencyResponseCanvas(
+                        layerAConfig = config,
+                        effectiveConfig = effectiveConfig,
+                        accentInk = accentInk,
+                        active = controlsEnabled && config.enabled && !config.gainMatchedBypass,
+                        modifier = Modifier.fillMaxWidth().height(132.dp),
+                    )
+
+                    if (showApoBox) {
+                        OutlinedTextField(
+                            value = apoDraft,
+                            onValueChange = { if (controlsEnabled) apoDraft = it },
+                            enabled = controlsEnabled,
+                            label = { Text("EqualizerAPO .txt") },
+                            minLines = 3,
+                            maxLines = 6,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Button(
+                            onClick = {
+                                if (controlsEnabled) {
+                                    onImportApo(apoDraft)
+                                    showApoBox = false
+                                }
+                            },
+                            enabled = controlsEnabled,
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.lbl_dsp_apply_apo))
+                        }
+                    }
+
+                    // 10-band vertical console (44dp wide faders inside horizontalScroll, locked vertical parent scroll)
+                    Row(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .height(192.dp)
+                                .horizontalScroll(rememberScrollState())
+                                .alpha(if (controlsEnabled) 1f else 0.42f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        config.bands.take(10).forEachIndexed { idx, band ->
+                            VerticalEqFader(
+                                band = band,
+                                enabled = controlsEnabled,
+                                accentInk = accentInk,
+                                onDragStateChange = { dragging -> isFaderDragging = dragging },
+                                onGainChange = { snapped ->
+                                    if (controlsEnabled) {
+                                        onUpdateConfig { cur ->
+                                            val mutable = cur.bands.toMutableList()
+                                            if (idx in mutable.indices) {
+                                                mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
+                                            }
+                                            cur.copy(
+                                                presetId = DspPresetId.CUSTOM,
+                                                enabled = true,
+                                                bands = mutable,
+                                            )
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.width(44.dp).fillMaxHeight(),
                             )
                         }
                     }
-                },
-                valueRange = -6f..6f,
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = config.invertLeftPhase,
-                    enabled = controlsEnabled,
-                    onClick = {
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(enabled = true, invertLeftPhase = !it.invertLeftPhase) }
-                        }
-                    },
-                    label = { Text("L 180°") },
-                )
-                FilterChip(
-                    selected = config.invertRightPhase,
-                    enabled = controlsEnabled,
-                    onClick = {
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(enabled = true, invertRightPhase = !it.invertRightPhase) }
-                        }
-                    },
-                    label = { Text("R 180°") },
-                )
-                FilterChip(
-                    selected = config.monoFold,
-                    enabled = controlsEnabled,
-                    onClick = {
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(enabled = true, monoFold = !it.monoFold) }
-                        }
-                    },
-                    label = { Text("Mono Fold") },
-                )
-            }
+                }
 
-            // Stage 5: Lookahead Limiter
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.lbl_dsp_limiter), style = MaterialTheme.typography.bodyMedium)
-                Switch(
-                    checked = config.limiterEnabled,
-                    enabled = controlsEnabled,
-                    onCheckedChange = { checked ->
-                        if (controlsEnabled) {
-                            onUpdateConfig { it.copy(limiterEnabled = checked) }
-                        }
-                    },
-                )
-            }
+                1 -> {
+                    // Stage 3: Bauer Crossfeed
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.lbl_dsp_crossfeed), style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = config.crossfeedEnabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                if (controlsEnabled) {
+                                    onUpdateConfig {
+                                        it.copy(
+                                            presetId = DspPresetId.CUSTOM,
+                                            enabled = it.enabled || checked,
+                                            crossfeedEnabled = checked,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    if (config.crossfeedEnabled) {
+                        Text(
+                            text =
+                                String.format(
+                                    Locale.US,
+                                    "fc = %.0f Hz · feed = %.1f dB",
+                                    config.crossfeedCutoffHz,
+                                    config.crossfeedFeedDb,
+                                ),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Slider(
+                            value = config.crossfeedCutoffHz.toFloat(),
+                            enabled = controlsEnabled,
+                            onValueChange = { v ->
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
+                                }
+                            },
+                            valueRange = 500f..900f,
+                        )
+                        Slider(
+                            value = config.crossfeedFeedDb.toFloat(),
+                            enabled = controlsEnabled,
+                            onValueChange = { v ->
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
+                                }
+                            },
+                            valueRange = 1.5f..9.5f,
+                        )
+                    }
 
-            HorizontalDivider()
+                    // Stage 4: Balance, Polarity & Mono Fold
+                    Text(
+                        text =
+                            String.format(
+                                Locale.US,
+                                "%s: %+.1f dB",
+                                stringResource(R.string.lbl_dsp_balance),
+                                config.balanceDb,
+                            ),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Slider(
+                        value = config.balanceDb.toFloat(),
+                        enabled = controlsEnabled,
+                        onValueChange = { v ->
+                            if (controlsEnabled) {
+                                onUpdateConfig {
+                                    it.copy(
+                                        enabled = it.enabled || abs(v) > 0.05f,
+                                        balanceDb = (v * 10f).roundToInt() / 10.0,
+                                    )
+                                }
+                            }
+                        },
+                        valueRange = -6f..6f,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = config.invertLeftPhase,
+                            enabled = controlsEnabled,
+                            onClick = {
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(enabled = true, invertLeftPhase = !it.invertLeftPhase) }
+                                }
+                            },
+                            label = { Text("L 180°") },
+                        )
+                        FilterChip(
+                            selected = config.invertRightPhase,
+                            enabled = controlsEnabled,
+                            onClick = {
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(enabled = true, invertRightPhase = !it.invertRightPhase) }
+                                }
+                            },
+                            label = { Text("R 180°") },
+                        )
+                        FilterChip(
+                            selected = config.monoFold,
+                            enabled = controlsEnabled,
+                            onClick = {
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(enabled = true, monoFold = !it.monoFold) }
+                                }
+                            },
+                            label = { Text("Mono Fold") },
+                        )
+                    }
 
-            // Layer B: Genre + Vocal Auto-EQ (Cascade Overlay)
-            ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                    // Stage 5: Lookahead Limiter
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(stringResource(R.string.lbl_dsp_limiter), style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = config.limiterEnabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                if (controlsEnabled) {
+                                    onUpdateConfig { it.copy(limiterEnabled = checked) }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                else -> {
+                    // Layer B: Genre + Vocal Auto-EQ (Cascade Overlay)
+                    ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -741,6 +794,7 @@ private fun DspControlSheet(
                     OutlinedButton(
                         onClick = { if (controlsEnabled) showRuleEditor = !showRuleEditor },
                         enabled = controlsEnabled,
+                        shape = MaterialTheme.shapes.small,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(stringResource(R.string.lbl_auto_eq_customize_rules))
@@ -908,6 +962,7 @@ private fun DspControlSheet(
                             OutlinedButton(
                                 onClick = { if (controlsEnabled) showRuleApoBox = !showRuleApoBox },
                                 enabled = controlsEnabled,
+                                shape = MaterialTheme.shapes.small,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text(stringResource(R.string.lbl_dsp_import_apo))
@@ -915,6 +970,7 @@ private fun DspControlSheet(
                             OutlinedButton(
                                 onClick = { if (controlsEnabled) onResetAutoEqRule(slotKey) },
                                 enabled = controlsEnabled,
+                                shape = MaterialTheme.shapes.small,
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Text(stringResource(R.string.lbl_auto_eq_reset_slot))
@@ -939,12 +995,15 @@ private fun DspControlSheet(
                                     }
                                 },
                                 enabled = controlsEnabled,
+                                shape = MaterialTheme.shapes.small,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(stringResource(R.string.lbl_dsp_apply_apo))
                             }
                         }
                     }
+                }
+            }
                 }
             }
 
@@ -965,11 +1024,14 @@ private fun VerticalEqFader(
     band: BiquadBand,
     enabled: Boolean,
     accentInk: Color,
+    onDragStateChange: (Boolean) -> Unit,
     onGainChange: (Double) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var trackHeightPx by remember { mutableIntStateOf(1) }
     var currentGain by remember(band.gainDb) { mutableFloatStateOf(band.gainDb.toFloat()) }
+    var lastSnappedGain by remember(band.gainDb) { mutableFloatStateOf(band.gainDb.toFloat()) }
+    val haptic = LocalHapticFeedback.current
     val freqShort = remember(band.freqHz) { formatEqBandFreq(band.freqHz) }
     val gainLabel = String.format(Locale.US, "%+.0f", band.gainDb)
     val trackBg = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -1003,18 +1065,31 @@ private fun VerticalEqFader(
                     .pointerInput(enabled, band.freqHz) {
                         if (!enabled) return@pointerInput
                         detectTapGestures(
-                            onDoubleTap = { onGainChange(0.0) },
+                            onDoubleTap = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onGainChange(0.0)
+                            },
                         )
                     }
                     .pointerInput(enabled, band.freqHz) {
                         if (!enabled) return@pointerInput
                         detectVerticalDragGestures(
-                            onDragStart = { currentGain = band.gainDb.toFloat() },
+                            onDragStart = {
+                                currentGain = band.gainDb.toFloat()
+                                lastSnappedGain = band.gainDb.toFloat()
+                                onDragStateChange(true)
+                            },
+                            onDragEnd = { onDragStateChange(false) },
+                            onDragCancel = { onDragStateChange(false) },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
                                 val deltaDb = (-dragAmount / trackHeightPx.toFloat()) * 24f
                                 currentGain = (currentGain + deltaDb).coerceIn(-12f, 12f)
                                 val snapped = ((currentGain * 2f).roundToInt() / 2.0).coerceIn(-12.0, 12.0)
+                                if (lastSnappedGain != 0f && snapped == 0.0) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                lastSnappedGain = snapped.toFloat()
                                 onGainChange(snapped)
                             },
                         )

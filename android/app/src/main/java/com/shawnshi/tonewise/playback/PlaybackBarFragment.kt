@@ -20,6 +20,7 @@ package com.shawnshi.tonewise.playback
 
 import android.os.Bundle
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -42,10 +43,14 @@ import com.shawnshi.tonewise.music.resolveNames
 import com.shawnshi.tonewise.playback.state.RepeatMode
 import com.shawnshi.tonewise.sync.LanSyncRepository
 import com.shawnshi.tonewise.sync.SessionSlotStore
+import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.ui.ViewBindingFragment
 import com.shawnshi.tonewise.ui.ZuneAppBarDrawerSheet
+import com.shawnshi.tonewise.ui.ZuneColorMath
 import com.shawnshi.tonewise.util.collectImmediately
+import com.shawnshi.tonewise.util.getAttrColorCompat
+import com.shawnshi.tonewise.util.isNight
 import com.shawnshi.tonewise.util.showToast
 import org.oxycblt.musikr.Song
 import timber.log.Timber as L
@@ -61,6 +66,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
     @Inject lateinit var musicRepository: MusicRepository
     @Inject lateinit var lanSyncRepository: LanSyncRepository
     @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
     private val playbackModel: PlaybackViewModel by activityViewModels()
     private val detailModel: DetailViewModel by activityViewModels()
     private var latestSong: Song? = null
@@ -76,6 +82,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         super.onBindingCreated(binding, savedInstanceState)
 
         // --- UI SETUP ---
+        var suppressNextClick = false
         val swipeDetector =
             GestureDetector(
                 requireContext(),
@@ -90,6 +97,8 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                         val dx = e2.x - startX
                         val dy = e2.y - (e1.y)
                         if (abs(dx) > 96f && abs(dx) > abs(dy) * 1.4f && abs(velocityX) > 220f) {
+                            suppressNextClick = true
+                            binding.root.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                             if (dx < 0f) playbackModel.next() else playbackModel.prev()
                             return true
                         }
@@ -98,12 +107,21 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                 },
             )
         binding.root.apply {
-            setOnClickListener { playbackModel.openPlayback() }
+            setOnClickListener {
+                if (suppressNextClick) {
+                    suppressNextClick = false
+                    return@setOnClickListener
+                }
+                playbackModel.openPlayback()
+            }
             setOnLongClickListener {
                 playbackModel.song.value?.let(detailModel::showAlbum)
                 true
             }
             setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    suppressNextClick = false
+                }
                 swipeDetector.onTouchEvent(event)
                 false
             }
@@ -119,9 +137,8 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         binding.playbackPlayPause.setOnClickListener { playbackModel.togglePlaying() }
         binding.playbackAppbarMore.apply {
             contentDescription = getString(R.string.lbl_queue)
-            TooltipCompat.setTooltipText(this, "播放队列（长按更多）")
+            TooltipCompat.setTooltipText(this, getString(R.string.lbl_queue_long_press_more))
             setOnClickListener {
-                playbackModel.openPlayback()
                 playbackModel.openQueue()
             }
             setOnLongClickListener {
@@ -151,6 +168,17 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
             playbackModel.isShuffled,
             ::updateBarAction,
         )
+        collectImmediately(dynamicAccentController.activeAccentArgb) { activeArgb ->
+            val tint =
+                if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
+                    ZuneColorMath.clampAccentForContrast(activeArgb, requireContext().isNight)
+                } else {
+                    requireContext()
+                        .getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary)
+                        .defaultColor
+                }
+            binding.playbackProgressBar.setIndicatorColor(tint)
+        }
     }
 
     override fun onDestroyBinding(binding: FragmentPlaybackBarBinding) {
@@ -181,7 +209,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         val baseArtist = song.artists.resolveNames(requireContext())
         val prefix = latestScenePrefix
         b.playbackInfo.text =
-            if (!prefix.isNullOrBlank()) "$prefix · $baseArtist" else baseArtist
+            if (!prefix.isNullOrBlank()) "$baseArtist · $prefix" else baseArtist
     }
 
     private fun updateSong(song: Song?) {

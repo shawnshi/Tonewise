@@ -18,22 +18,27 @@
  
 package com.shawnshi.tonewise.playback
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MenuItem
+import android.view.TouchDelegate
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.Toolbar
+import androidx.core.content.res.ResourcesCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.dynamicanimation.animation.SpringForce
@@ -133,6 +138,12 @@ class PlaybackPanelFragment :
     private var isCurrentSongClassical: Boolean = false
     private var isMovementTitleExpanded: Boolean = false
     private var lastBoundSongUid: String? = null
+    private val interRegularTypeface: Typeface by lazy(LazyThreadSafetyMode.NONE) {
+        ResourcesCompat.getFont(requireContext(), R.font.inter_regular) ?: Typeface.DEFAULT
+    }
+    private val interSemiboldTypeface: Typeface by lazy(LazyThreadSafetyMode.NONE) {
+        ResourcesCompat.getFont(requireContext(), R.font.inter_semibold) ?: Typeface.DEFAULT_BOLD
+    }
 
     override fun onCreateBinding(inflater: LayoutInflater) =
         FragmentPlaybackPanelBinding.inflate(inflater)
@@ -231,6 +242,7 @@ class PlaybackPanelFragment :
             listener = this@PlaybackPanelFragment
             setRectilinearMode(!uiSettings.roundMode)
         }
+        applySignalBadgesGeometry()
         defaultPlayPauseBgTint = binding.playbackPlayPause.backgroundTintList
         defaultPlayPauseIconTint = binding.playbackPlayPause.iconTint
         uiSettings.registerListener(this)
@@ -243,6 +255,7 @@ class PlaybackPanelFragment :
         }
         binding.playbackStageToggle.apply {
             setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 uiSettings.playbackVinylMode = !uiSettings.playbackVinylMode
                 applyStageVisualMode()
             }
@@ -251,7 +264,7 @@ class PlaybackPanelFragment :
                 true
             }
         }
-        applyStageVisualMode()
+        applyStageVisualMode(animate = false)
         applyVinylStyle()
 
         // Set up actions
@@ -266,11 +279,15 @@ class PlaybackPanelFragment :
                     dampingRatio = 0.9f
                 }
             )
-            setOnClickListener { playbackModel.togglePlaying() }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                playbackModel.togglePlaying()
+            }
         }
         binding.playbackSkipNext.setOnClickListener { playbackModel.next() }
         binding.playbackShuffle.setOnClickListener { playbackModel.toggleShuffled() }
-        binding.playbackLove?.setOnClickListener {
+        binding.playbackLove?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             playbackModel.song.value?.let { current ->
                 val nextLoved = !lanSyncRepository.isLoved(current)
                 lanSyncRepository.enqueueTagMutation(
@@ -354,7 +371,39 @@ class PlaybackPanelFragment :
         binding.playbackPager.adapter = null
     }
 
-    override fun onRoundModeChanged() {}
+    override fun onRoundModeChanged() {
+        applySignalBadgesGeometry()
+        binding?.playbackSeekBar?.setRectilinearMode(!uiSettings.roundMode)
+    }
+
+    private fun applySignalBadgesGeometry() {
+        val b = binding ?: return
+        val bgRes = if (uiSettings.roundMode) R.drawable.bg_signal_pill else R.drawable.bg_signal_rect
+        b.playbackBitPerfectBadge?.setBackgroundResource(bgRes)
+        b.playbackShuffleLockBadge?.setBackgroundResource(bgRes)
+        b.playbackActionRecordings?.setBackgroundResource(bgRes)
+        b.playbackStatusBadges?.let { container ->
+            container.post {
+                val minTouchPx = (48f * resources.displayMetrics.density).toInt()
+                val target =
+                    when {
+                        b.playbackActionRecordings?.isVisible == true -> b.playbackActionRecordings
+                        b.playbackBitPerfectBadge?.isVisible == true -> b.playbackBitPerfectBadge
+                        else -> null
+                    }
+                if (target != null && target.height < minTouchPx) {
+                    val rect = Rect()
+                    target.getHitRect(rect)
+                    val extraY = ((minTouchPx - rect.height()) / 2).coerceAtLeast(0)
+                    rect.top -= extraY
+                    rect.bottom += extraY
+                    container.touchDelegate = TouchDelegate(rect, target)
+                } else {
+                    container.touchDelegate = null
+                }
+            }
+        }
+    }
 
     override fun onVinylStyleChanged() {
         applyVinylStyle()
@@ -448,7 +497,7 @@ class PlaybackPanelFragment :
             pendingCreditTiers = tiers
 
             binding.playbackSong.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interSemiboldTypeface
                 textSize = 17.5f
                 isSingleLine = false
                 maxLines = 2
@@ -457,7 +506,7 @@ class PlaybackPanelFragment :
                 text = formatted.line1
             }
             binding.playbackArtist.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interRegularTypeface
                 textSize = 14f
                 setTextColor(binding.playbackSong.textColors)
                 isSingleLine = false
@@ -467,7 +516,7 @@ class PlaybackPanelFragment :
                 text = formatted.line2
             }
             binding.playbackMeta.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interRegularTypeface
                 textSize = 12.5f
                 visibility = View.VISIBLE
                 isSingleLine = true
@@ -490,7 +539,7 @@ class PlaybackPanelFragment :
             val albumYearLine = listOfNotNull(albumPart, yearPart).joinToString(" · ")
 
             binding.playbackSong.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interSemiboldTypeface
                 textSize = 19f
                 isSingleLine = true
                 maxLines = 1
@@ -499,7 +548,7 @@ class PlaybackPanelFragment :
                 text = rawTitle
             }
             binding.playbackArtist.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interRegularTypeface
                 textSize = 14f
                 defaultArtistTextColors?.let(::setTextColor)
                 isSingleLine = true
@@ -509,7 +558,7 @@ class PlaybackPanelFragment :
                 text = artistPart
             }
             binding.playbackMeta.apply {
-                typeface = Typeface.DEFAULT
+                typeface = interRegularTypeface
                 textSize = 12.5f
                 isSingleLine = true
                 maxLines = 1
@@ -535,11 +584,64 @@ class PlaybackPanelFragment :
         updateDynamicCoverAccent(song)
     }
 
-    private fun applyStageVisualMode() {
+    private fun applyStageVisualMode(animate: Boolean = true) {
         val b = binding ?: return
         val vinylMode = uiSettings.playbackVinylMode
-        b.playbackVinylView.isVisible = vinylMode
-        b.playbackPager.visibility = if (vinylMode) View.INVISIBLE else View.VISIBLE
+        val shouldAnimate =
+            animate &&
+                b.root.isAttachedToWindow &&
+                b.root.isShown &&
+                ValueAnimator.areAnimatorsEnabled()
+        b.playbackVinylView.animate().cancel()
+        b.playbackPager.animate().cancel()
+        if (shouldAnimate) {
+            if (vinylMode) {
+                b.playbackVinylView.apply {
+                    alpha = 0f
+                    scaleX = 0.96f
+                    scaleY = 0.96f
+                    isVisible = true
+                    animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).start()
+                }
+                b.playbackPager.animate()
+                    .alpha(0f)
+                    .setDuration(180L)
+                    .withEndAction {
+                        if (binding === b && uiSettings.playbackVinylMode) {
+                            b.playbackPager.visibility = View.INVISIBLE
+                            b.playbackPager.alpha = 1f
+                        }
+                    }
+                    .start()
+            } else {
+                b.playbackPager.apply {
+                    alpha = 0f
+                    scaleX = 0.96f
+                    scaleY = 0.96f
+                    visibility = View.VISIBLE
+                    animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180L).start()
+                }
+                b.playbackVinylView.animate()
+                    .alpha(0f)
+                    .setDuration(180L)
+                    .withEndAction {
+                        if (binding === b && !uiSettings.playbackVinylMode) {
+                            b.playbackVinylView.isVisible = false
+                            b.playbackVinylView.alpha = 1f
+                        }
+                    }
+                    .start()
+            }
+        } else {
+            b.playbackVinylView.alpha = 1f
+            b.playbackVinylView.scaleX = 1f
+            b.playbackVinylView.scaleY = 1f
+            b.playbackVinylView.isVisible = vinylMode
+            b.playbackPager.alpha = 1f
+            b.playbackPager.scaleX = 1f
+            b.playbackPager.scaleY = 1f
+            b.playbackPager.visibility = if (vinylMode) View.INVISIBLE else View.VISIBLE
+        }
         b.playbackPager.isUserInputEnabled = !vinylMode
         val rawAccent =
             if (uiSettings.enableDynamicCoverAccent) {
@@ -562,15 +664,12 @@ class PlaybackPanelFragment :
             if (vinylMode) R.drawable.ic_song_24 else R.drawable.ic_album_24
         )
         b.playbackStageToggle.contentDescription =
-            getString(if (vinylMode) R.string.desc_toggle_cover_mode else R.string.desc_toggle_vinyl_mode)
+            getString(
+                if (vinylMode) stageVinylDescRes(uiSettings.playbackVinylStyle)
+                else R.string.desc_stage_cover_mode
+            )
         b.playbackStageToggle.iconTint =
             ColorStateList.valueOf(if (vinylMode) activeInk else inactiveColor)
-        b.playbackStageToggle.contentDescription =
-            if (vinylMode) {
-                "黑胶唱盘 · ${getString(vinylStyleLabelRes(uiSettings.playbackVinylStyle))}"
-            } else {
-                "专辑封面视图"
-            }
         b.playbackStageToggle.alpha = if (vinylMode) 1.0f else 0.85f
     }
 
@@ -580,12 +679,19 @@ class PlaybackPanelFragment :
         b.playbackVinylView.setVinylStyle(style)
         b.playbackVinylView.setCoverSeedColor(latestCoverSeedArgb)
         if (uiSettings.playbackVinylMode) {
-            b.playbackStageToggle.contentDescription = "黑胶唱盘 · ${getString(vinylStyleLabelRes(style))}"
+            b.playbackStageToggle.contentDescription = getString(stageVinylDescRes(style))
         }
         if (style == VinylStyle.COVER_PEARL && latestCoverSeedArgb == null) {
             playbackModel.song.value?.let(::updateDynamicCoverAccent)
         }
     }
+
+    private fun stageVinylDescRes(style: VinylStyle): Int =
+        when (style) {
+            VinylStyle.CLASSIC_BLACK -> R.string.desc_stage_vinyl_dark
+            VinylStyle.COVER_PEARL -> R.string.desc_stage_vinyl_pearl
+            VinylStyle.GROOVE_DIFFRACTION -> R.string.desc_stage_vinyl_amber
+        }
 
     private fun cycleVinylStyle() {
         val next = uiSettings.playbackVinylStyle.next()
@@ -747,7 +853,9 @@ class PlaybackPanelFragment :
         btn.setIconResource(if (loved) R.drawable.ic_heart_filled_24 else R.drawable.ic_heart_outline_24)
         btn.iconTint =
             if (loved) {
-                ColorStateList.valueOf(Color.parseColor("#D96B52"))
+                val loveArgb =
+                    Color.parseColor(if (requireContext().isNight) "#E8684A" else "#B8361E")
+                ColorStateList.valueOf(loveArgb)
             } else {
                 ColorStateList.valueOf(
                     MaterialColors.getColor(
@@ -765,7 +873,7 @@ class PlaybackPanelFragment :
         val icon = clockItem.icon?.mutate() ?: return
         val tintColor =
             if (state.mode != SleepTimerMode.OFF) {
-                Color.parseColor("#D9B372")
+                Color.parseColor(if (requireContext().isNight) "#D9B372" else "#8A6112")
             } else {
                 MaterialColors.getColor(
                     b.playbackToolbar,
@@ -835,6 +943,11 @@ class PlaybackPanelFragment :
                 (b.playbackShuffleLockBadge?.isVisible == true) ||
                 (b.playbackActionRecordings?.isVisible == true)
         b.playbackStatusBadges?.isVisible = anyVisible
+        if (anyVisible) {
+            applySignalBadgesGeometry()
+        } else {
+            b.playbackStatusBadges?.touchDelegate = null
+        }
     }
 
     private fun updatePager(queue: PagerQueue) {

@@ -800,6 +800,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _hasInboxAuditBadge;
 
     [ObservableProperty]
+    private bool _hasNoLibraryTracks = true;
+
+    [ObservableProperty]
     private string _searchBoxText = "";
 
     [ObservableProperty]

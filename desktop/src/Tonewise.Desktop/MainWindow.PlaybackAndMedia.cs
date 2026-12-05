@@ -243,7 +243,7 @@ public sealed partial class MainWindow : Window
         {
             _bookletDoc = null;
             _loadedBookletPath = null;
-            BookletPageStatusText.Text = "Booklet PDF unavailable";
+            BookletPageStatusText.Text = "数字册页暂不可用";
         }
     }
 
@@ -277,7 +277,7 @@ public sealed partial class MainWindow : Window
         {
             _playingBookletDoc = null;
             _loadedPlayingBookletPath = null;
-            if (NowPlayingBookletStatusText is not null) NowPlayingBookletStatusText.Text = "Booklet PDF unavailable";
+            if (NowPlayingBookletStatusText is not null) NowPlayingBookletStatusText.Text = "数字册页暂不可用";
         }
     }
 
@@ -289,7 +289,7 @@ public sealed partial class MainWindow : Window
 
         var bmp = await RenderPdfPageToBitmapAsync(_bookletDoc, (uint)_bookletPageIndex, 1080);
         BookletPageImage.Source = bmp;
-        BookletPageStatusText.Text = $"Booklet PDF · Page {_bookletPageIndex + 1} / {pageCount}";
+        BookletPageStatusText.Text = $"数字册页 · 第 {_bookletPageIndex + 1} / {pageCount} 页";
     }
 
     private async Task RenderCurrentPlayingBookletPageAsync()
@@ -300,7 +300,7 @@ public sealed partial class MainWindow : Window
 
         var bmp = await RenderPdfPageToBitmapAsync(_playingBookletDoc, (uint)_playingBookletPageIndex, 1400);
         if (NowPlayingBookletImage is not null) NowPlayingBookletImage.Source = bmp;
-        if (NowPlayingBookletStatusText is not null) NowPlayingBookletStatusText.Text = $"Page {_playingBookletPageIndex + 1} / {pageCount}";
+        if (NowPlayingBookletStatusText is not null) NowPlayingBookletStatusText.Text = $"第 {_playingBookletPageIndex + 1} / {pageCount} 页";
     }
 
     private static async Task<BitmapImage> RenderPdfPageToBitmapAsync(PdfDocument doc, uint pageIndex, uint destinationWidth)
@@ -938,7 +938,7 @@ public sealed partial class MainWindow : Window
         if (args.Phase == 0)
         {
             img.Source = args.Item is EntityGroupItem group
-                ? GetOrCreateRowCoverBitmap(group.CoverArtPath, decodeWidth: 180)
+                ? GetOrCreateRowCoverBitmap(group.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(148, 180, 360))
                 : null;
         }
     }
@@ -1385,6 +1385,10 @@ public sealed partial class MainWindow : Window
         {
             glyph.Visibility = isPlayingRow ? Visibility.Visible : Visibility.Collapsed;
         }
+        if (root.FindName("QueuePlayingBar") is FrameworkElement bar)
+        {
+            bar.Visibility = isPlayingRow ? Visibility.Visible : Visibility.Collapsed;
+        }
         if (root.FindName("QueueTitleText") is TextBlock titleText)
         {
             if (_accessibilitySettings.HighContrast)
@@ -1426,7 +1430,8 @@ public sealed partial class MainWindow : Window
         {
             _lastUiCurrentTrackUid = uid;
             UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
+            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+            RefreshTrackListPlayingHighlights();
             _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
             _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
         }
@@ -1464,10 +1469,15 @@ public sealed partial class MainWindow : Window
             {
                 _lastUiCurrentTrackUid = curUid;
                 UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-                UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: 360);
+                UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+                if (ViewModel.IsNowPlayingViewVisible && NowPlayingCoverImage is not null)
+                {
+                    ZuneMotionHelper.PlayCrossfadeSwap(NowPlayingCoverImage, durationMs: 180);
+                }
                 _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
                     DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
                 RefreshQueuePlayingHighlights();
+                RefreshTrackListPlayingHighlights();
                 await ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
                 await UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
                 await LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
@@ -1865,9 +1875,24 @@ public sealed partial class MainWindow : Window
                 canvas.DrawRect(rect, cx <= progressX ? activePaint : (hcInactivePaint ?? InactiveBarPaint));
             }
 
+            if (_seekHoverFraction >= 0.0 && _seekHoverFraction <= 1.0)
+            {
+                bool isLightHover = RootWorkbench?.ActualTheme == ElementTheme.Light;
+                float hoverX = (float)(_seekHoverFraction * w);
+                using var hoverPaint = new SKPaint
+                {
+                    Color = isLightHover ? new SKColor(0x00, 0x00, 0x00, 0x78) : new SKColor(0xFF, 0xFF, 0xFF, 0x88),
+                    Style = SKPaintStyle.Fill,
+                    IsAntialias = false,
+                };
+                canvas.DrawRect(new SKRect(hoverX - 0.75f, 2f, hoverX + 0.75f, h - 2f), hoverPaint);
+            }
+
             if (progressX > 0 && progressX < w)
             {
+                canvas.DrawRect(new SKRect(0, h - 2f, progressX, h), activePaint);
                 canvas.DrawRect(new SKRect(progressX - 1f, 0, progressX + 1f, h), activePaint);
+                canvas.DrawRect(new SKRect(progressX - 2.5f, 0, progressX + 2.5f, 2.5f), activePaint);
             }
         }
         finally
@@ -1917,7 +1942,56 @@ public sealed partial class MainWindow : Window
         float zeroY = dbToY(0.0);
         canvas.DrawLine(0, zeroY, w, zeroY, zeroPaint);
 
+        double minLog = Math.Log10(20.0);
+        double maxLog = Math.Log10(20000.0);
+        var freqMarkers = new (double Hz, string Label)[]
+        {
+            (60.0, "60"),
+            (250.0, "250"),
+            (1000.0, "1k"),
+            (4000.0, "4k"),
+            (16000.0, "16k"),
+        };
+
+        using var labelTypeface = SKTypeface.FromFamilyName("Cascadia Mono");
+        using var labelFont = new SKFont(labelTypeface, 9.5f);
+        using var labelPaint = new SKPaint
+        {
+            Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x88) : new SKColor(0xFF, 0xFF, 0xFF, 0x88),
+            IsAntialias = true,
+        };
+
+        foreach (var (hz, label) in freqMarkers)
+        {
+            float fx = (float)((Math.Log10(hz) - minLog) / (maxLog - minLog) * (w - 1));
+            canvas.DrawLine(fx, 0, fx, h, gridPaint);
+            canvas.DrawText(label, fx + 3f, h - 3f, SKTextAlign.Left, labelFont, labelPaint);
+        }
+        canvas.DrawText("+12", 4f, dbToY(12.0) + 9f, SKTextAlign.Left, labelFont, labelPaint);
+        canvas.DrawText("0", 4f, zeroY - 3f, SKTextAlign.Left, labelFont, labelPaint);
+        canvas.DrawText("-12", 4f, dbToY(-12.0) - 3f, SKTextAlign.Left, labelFont, labelPaint);
+
         var accent = _currentAccentInkRgb;
+        using var areaFillPaint = new SKPaint
+        {
+            Color = new SKColor(accent.R, accent.G, accent.B, isLight ? (byte)36 : (byte)48),
+            Style = SKPaintStyle.Fill,
+            IsAntialias = true,
+        };
+        if (layerADb.Length >= 2)
+        {
+            using var areaPath = new SKPath();
+            areaPath.MoveTo(0f, zeroY);
+            for (int i = 0; i < layerADb.Length; i++)
+            {
+                float x = (float)i / (layerADb.Length - 1) * (w - 1);
+                areaPath.LineTo(x, dbToY(layerADb[i]));
+            }
+            areaPath.LineTo(w - 1f, zeroY);
+            areaPath.Close();
+            canvas.DrawPath(areaPath, areaFillPaint);
+        }
+
         using var layerAPaint = new SKPaint
         {
             Color = new SKColor(accent.R, accent.G, accent.B, 0xFF),
