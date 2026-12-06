@@ -25,6 +25,7 @@ public sealed class Iso226LoudnessNode
     public double VolumeAttenuationDb => _volumeAttenuationDb;
     public double ActiveLowBoostDb { get; private set; }
     public double ActiveHighBoostDb { get; private set; }
+    internal bool HasActiveOrSettlingFilters => _lowShelf is not null || _highShelf is not null;
 
     public void Configure(bool isEnabled, double referenceSplDb, double volumeAttenuationDb)
     {
@@ -41,12 +42,24 @@ public sealed class Iso226LoudnessNode
 
         if (!changed) return;
 
-        if (!_isEnabled || _volumeAttenuationDb >= -0.5)
+        if (!_isEnabled)
         {
             ActiveLowBoostDb = 0.0;
             ActiveHighBoostDb = 0.0;
             _lowShelf = null;
             _highShelf = null;
+            return;
+        }
+
+        if (_volumeAttenuationDb >= -0.5)
+        {
+            ActiveLowBoostDb = 0.0;
+            ActiveHighBoostDb = 0.0;
+            if (_lowShelf is not null && _highShelf is not null)
+            {
+                _lowShelf.UpdateCoefficients(new BiquadSpec(BiquadKind.LowShelf, 60.0, 0.0, 0.707), _sampleRateHz);
+                _highShelf.UpdateCoefficients(new BiquadSpec(BiquadKind.HighShelf, 8000.0, 0.0, 0.707), _sampleRateHz);
+            }
             return;
         }
 
@@ -64,8 +77,10 @@ public sealed class Iso226LoudnessNode
         }
         else
         {
-            _lowShelf = new BiquadFilter64(lowSpec, _sampleRateHz, _channels);
-            _highShelf = new BiquadFilter64(highSpec, _sampleRateHz, _channels);
+            _lowShelf = BiquadFilter64.CreateIdentity(BiquadChannelScope.All, _channels);
+            _highShelf = BiquadFilter64.CreateIdentity(BiquadChannelScope.All, _channels);
+            _lowShelf.UpdateCoefficients(lowSpec, _sampleRateHz);
+            _highShelf.UpdateCoefficients(highSpec, _sampleRateHz);
         }
     }
 
@@ -79,7 +94,13 @@ public sealed class Iso226LoudnessNode
         }
         int safeCh = Math.Clamp(channel, 0, _channels - 1);
         double s = ls.ProcessSample(sample, safeCh);
-        return hs.ProcessSample(s, safeCh);
+        double outSample = hs.ProcessSample(s, safeCh);
+        if (_volumeAttenuationDb >= -0.5 && ls.IsSteadyIdentity && hs.IsSteadyIdentity)
+        {
+            _lowShelf = null;
+            _highShelf = null;
+        }
+        return outSample;
     }
 
     public void Reset()

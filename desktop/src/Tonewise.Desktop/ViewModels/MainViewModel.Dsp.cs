@@ -580,7 +580,7 @@ public sealed partial class MainViewModel
             ReplayGainPreAmpWithoutTagDb);
     }
 
-    private void PushEnginePreferences()
+    private void PushEnginePreferences(bool applyToActiveStream = true)
     {
         var extDsp = BuildCurrentExtendedDspConfig();
         var layerAProfile = _usingExternalEqFile
@@ -592,20 +592,25 @@ public sealed partial class MainViewModel
             layerAProfile,
             _activeAutoEqResolution);
 
-        _engine.SetExtendedDsp(extDsp with
-        {
-            Enabled = extDsp.Enabled || _usingExternalEqFile,
-            CrossfeedEnabled = effectiveCrossfeed,
-        });
         _appliedEngineEndpointId = SelectedEndpoint?.Id;
-        _engine.SetPreferences(
-            PreferWasapiExclusive,
-            SelectedEndpoint?.Id,
-            composedProfile,
-            ResolveReplayGainForTrack(CurrentTrack)
+        _engine.SetPreferencesBatch(
+            preferExclusive: PreferWasapiExclusive,
+            deviceId: SelectedEndpoint?.Id,
+            profile: composedProfile,
+            replayGainDb: ResolveReplayGainForTrack(CurrentTrack),
+            extendedDsp: extDsp with
+            {
+                Enabled = extDsp.Enabled || _usingExternalEqFile,
+                CrossfeedEnabled = effectiveCrossfeed,
+            },
+            iso226Enabled: IsIso226Enabled,
+            referenceSplDb: _eqProfile?.ReferenceSplDb ?? 80.0,
+            volumeAttenuationDb: VolumeAttenuationDb,
+            tpdfDitherEnabled: IsTpdfDitherEnabled,
+            firDryWetMix: FirDryWetMix,
+            applyToActiveStream: applyToActiveStream
         );
         UpdateAutoEqBadge();
-        PushAcousticPipeline();
         DspCurveChanged?.Invoke();
     }
 

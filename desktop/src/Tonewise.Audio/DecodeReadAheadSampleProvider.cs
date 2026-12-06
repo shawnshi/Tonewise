@@ -43,7 +43,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         WaveStream? waveStream,
         ISampleProvider samples,
         IDisposable? disposable,
-        int bufferDurationMs = 600)
+        int bufferDurationMs = 800)
     {
         _waveStream = waveStream;
         _samples = samples ?? throw new ArgumentNullException(nameof(samples));
@@ -53,16 +53,17 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         _channels = Math.Max(WaveFormat.Channels, 1);
         _lastFrame = new float[_channels];
         _sampleRate = Math.Max(WaveFormat.SampleRate, 1);
-        int effectiveMs = _sampleRate >= 88_200 ? Math.Max(bufferDurationMs, 1000) : bufferDurationMs;
+        int effectiveMs = _sampleRate >= 88_200 ? Math.Max(bufferDurationMs, 1500) : bufferDurationMs;
         int clampedMs = Math.Clamp(effectiveMs, 200, 2000);
         long desiredFloats = (long)_sampleRate * _channels * clampedMs / 1000L;
         int minFloats = 8192 * _channels;
-        int maxFloats = (1_048_576 / _channels) * _channels;
+        int maxFloats = (2_097_152 / _channels) * _channels;
         int rawCap = (int)Math.Clamp(desiredFloats, minFloats, Math.Max(minFloats, maxFloats));
         _capacity = Math.Max(_channels, (rawCap / _channels) * _channels);
         _ringBuffer = new float[_capacity];
 
-        int chunkFloats = Math.Min(4096 * _channels, Math.Max(_channels, _capacity / 4));
+        int maxChunkFrames = _sampleRate >= 88_200 ? 8192 : 4096;
+        int chunkFloats = Math.Min(maxChunkFrames * _channels, Math.Max(_channels, _capacity / 4));
         chunkFloats = Math.Max(_channels, (chunkFloats / _channels) * _channels);
         _decodeChunk = new float[chunkFloats];
 
@@ -212,15 +213,15 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                 if (_seekInProgress)
                 {
                     int remaining = count - totalRead;
-                    ClearFloatSamples(buffer, offset + totalRead, remaining);
+                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, remaining);
                     totalRead += remaining;
                     break;
                 }
 
                 int waitAttempts = 0;
-                while (_bufferedCount == 0 && !_eof && !_disposed && !_seekInProgress && waitAttempts < 5)
+                while (_bufferedCount == 0 && !_eof && !_disposed && !_seekInProgress && waitAttempts < 2)
                 {
-                    Monitor.Wait(_ringLock, 15);
+                    Monitor.Wait(_ringLock, 2);
                     waitAttempts++;
                     waited = true;
                 }
@@ -230,7 +231,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                 if (_seekInProgress)
                 {
                     int remaining = count - totalRead;
-                    ClearFloatSamples(buffer, offset + totalRead, remaining);
+                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, remaining);
                     totalRead += remaining;
                     break;
                 }
@@ -300,46 +301,53 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                 }
 
                 // Ring temporarily empty while decoder thread is still running: emit clickless
-                // 64-frame cosine fade-out from last sample to silence (instead of hard zero jump)
-                // so downstream WASAPI/Gapless never pops or mistakes a transient stall for EOF.
-                if (totalRead == 0 && waited)
+                // 64-frame cosine fade-out from last sample to silence (even after a partial read)
+                // so downstream WASAPI/Gapless never receives an unconcealed short read or pops.
+                if (waited || totalRead > 0)
                 {
                     Interlocked.Increment(ref _underrunCount);
-                    int silence = Math.Min(count, _channels * 256);
-                    int frames = silence / _channels;
-                    if (!_inUnderrun && frames > 0)
-                    {
-                        int fadeFrames = Math.Min(frames, ConcealFadeFrames);
-                        for (int f = 0; f < fadeFrames; f++)
-                        {
-                            double t = (f + 1) / (double)fadeFrames;
-                            float gain = (float)(0.5 * (1.0 + Math.Cos(Math.PI * t)));
-                            int frameBase = offset + f * _channels;
-                            for (int c = 0; c < _channels; c++)
-                            {
-                                buffer[frameBase + c] = _lastFrame[c] * gain;
-                            }
-                        }
-                        int fadedSamples = fadeFrames * _channels;
-                        if (silence > fadedSamples)
-                        {
-                            ClearFloatSamples(buffer, offset + fadedSamples, silence - fadedSamples);
-                        }
-                        Array.Clear(_lastFrame);
-                        _inUnderrun = true;
-                        _recoveryFadeFramesRemaining = ConcealFadeFrames;
-                    }
-                    else
-                    {
-                        ClearFloatSamples(buffer, offset, silence);
-                    }
-                    totalRead = silence;
+                    int remaining = count - totalRead;
+                    int silence = totalRead == 0 ? Math.Min(remaining, _channels * 256) : remaining;
+                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, silence);
+                    totalRead += silence;
                 }
                 break;
             }
         }
 
         return totalRead;
+    }
+
+    private void EmitConcealmentFadeOutLocked(float[] buffer, int dstOffset, int sampleCount)
+    {
+        if (sampleCount <= 0) return;
+        int frames = sampleCount / _channels;
+        if (!_inUnderrun && frames > 0)
+        {
+            int fadeFrames = Math.Min(frames, ConcealFadeFrames);
+            for (int f = 0; f < fadeFrames; f++)
+            {
+                double t = (f + 1) / (double)fadeFrames;
+                float gain = (float)(0.5 * (1.0 + Math.Cos(Math.PI * t)));
+                int frameBase = dstOffset + f * _channels;
+                for (int c = 0; c < _channels; c++)
+                {
+                    buffer[frameBase + c] = _lastFrame[c] * gain;
+                }
+            }
+            int fadedSamples = fadeFrames * _channels;
+            if (sampleCount > fadedSamples)
+            {
+                ClearFloatSamples(buffer, dstOffset + fadedSamples, sampleCount - fadedSamples);
+            }
+            Array.Clear(_lastFrame);
+            _inUnderrun = true;
+            _recoveryFadeFramesRemaining = ConcealFadeFrames;
+        }
+        else
+        {
+            ClearFloatSamples(buffer, dstOffset, sampleCount);
+        }
     }
 
     private static void CopyFloatSamples(float[] src, int srcOffset, float[] dst, int dstOffset, int count)

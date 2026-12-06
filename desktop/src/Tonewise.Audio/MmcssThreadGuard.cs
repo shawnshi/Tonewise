@@ -78,3 +78,70 @@ public sealed class MmcssThreadGuard : IDisposable
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
 }
+
+/// <summary>
+/// Ref-counted 1 ms Windows multimedia timer period guard (<c>timeBeginPeriod(1)</c> / <c>timeEndPeriod(1)</c>)
+/// preventing Windows 10/11 15.6 ms OS timer coalescing from delaying WASAPI polling wakeups and thread sleeps.
+/// </summary>
+internal sealed class HighResolutionTimerGuard : IDisposable
+{
+    private static int s_activeCount;
+    private static readonly object s_lock = new();
+    private int _disposed;
+    private readonly bool _acquired;
+
+    public HighResolutionTimerGuard()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            _acquired = false;
+            return;
+        }
+
+        lock (s_lock)
+        {
+            if (s_activeCount == 0)
+            {
+                try
+                {
+                    if (timeBeginPeriod(1) == 0)
+                    {
+                        s_activeCount = 1;
+                        _acquired = true;
+                    }
+                }
+                catch
+                {
+                    _acquired = false;
+                }
+            }
+            else
+            {
+                s_activeCount++;
+                _acquired = true;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0 || !_acquired) return;
+        lock (s_lock)
+        {
+            if (s_activeCount > 0)
+            {
+                s_activeCount--;
+                if (s_activeCount == 0)
+                {
+                    try { _ = timeEndPeriod(1); } catch { }
+                }
+            }
+        }
+    }
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
+}

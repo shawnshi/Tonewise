@@ -25,10 +25,26 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private double _currentMasterLinear = 1.0;
     private double _gainRampCoeff = 0.002;
     private bool _hasProcessedSamples;
+    private bool _hasAnyAudioStreamed;
     private EqualizerApoProfile? _lastProfile;
     private double _lastReplayGainDb;
     private volatile bool _bypass;
+    private volatile bool _effectiveBypass;
     private volatile bool _reachedEndOfStream;
+
+    private double _targetBypassDryMix;
+    private double _currentBypassDryMix;
+    private double _targetAbBypassMix;
+    private double _currentAbBypassMix;
+    private double _targetMonoMix;
+    private double _currentMonoMix;
+    private bool _iso226Requested;
+    private double _iso226LastRefSplDb = 80.0;
+    private double _iso226LastVolDb;
+    private double _targetIsoMix;
+    private double _currentIsoMix;
+    private double _targetFirMix = 1.0;
+    private double _currentFirMix = 1.0;
 
     private enum TransportFadeState
     {
@@ -86,10 +102,17 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private int _limiterDequeTail;
     private long _limiterSampleClock;
     private int _limiterDelayPos;
-    private double _limiterEnvelope = 1.0;
+    private int _limiterBufferedFrames;
+    private double[] _limiterAvgBuf = [];
+    private int _limiterAvgPos;
+    private double _limiterAvgSum;
+    private double _limiterReleaseEnv = 1.0;
     private double _limiterAttackCoeff = 0.98;
     private double _limiterReleaseCoeff = 0.999;
+    private double _currentLimiterMix;
     private double[] _frameWork = new double[8];
+    private double[] _dryFrameWork = new double[8];
+    private double[] _abFrameWork = new double[8];
 
     // 4x oversampled True Peak estimator (ITU-R BS.1770-4 style 12-tap x 3 fractional polyphase FIR)
     private const int TruePeakTaps = 12;
@@ -167,10 +190,20 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         _limiterDequeTail = 0;
         _limiterSampleClock = 0;
         _limiterDelayPos = 0;
-        _limiterEnvelope = 1.0;
+        _limiterBufferedFrames = 0;
+        if (_limiterAvgBuf.Length < _limiterDelaySamples)
+        {
+            _limiterAvgBuf = new double[_limiterDelaySamples];
+        }
+        Array.Fill(_limiterAvgBuf, 1.0, 0, _limiterDelaySamples);
+        _limiterAvgPos = 0;
+        _limiterAvgSum = _limiterDelaySamples;
+        _limiterReleaseEnv = 1.0;
         _limiterAttackCoeff = Math.Exp(-Math.Log(20.0) / Math.Max(_limiterDelaySamples, 1));
         _limiterReleaseCoeff = Math.Exp(-1.0 / (0.08 * sampleRateHz));
         _limiterCeilingLinear = Math.Pow(10.0, Math.Clamp(limiterCeilingDb, -3.0, -0.05) / 20.0);
+        if (_dryFrameWork.Length < channels) _dryFrameWork = new double[channels];
+        if (_abFrameWork.Length < channels) _abFrameWork = new double[channels];
 
         if (_tpHistory.Length != channels)
         {
@@ -283,7 +316,34 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     public bool IsBypassed
     {
         get => _bypass;
-        set => _bypass = value;
+        set
+        {
+            lock (_dspLock)
+            {
+                if (_bypass == value && _effectiveBypass == value) return;
+                _bypass = value;
+                if (!_hasAnyAudioStreamed)
+                {
+                    _effectiveBypass = value;
+                    _targetBypassDryMix = value ? 1.0 : 0.0;
+                    _currentBypassDryMix = _targetBypassDryMix;
+                }
+                else
+                {
+                    _targetBypassDryMix = value ? 1.0 : 0.0;
+                    if (!value)
+                    {
+                        if (_effectiveBypass)
+                        {
+                            ResetFilterStatesUnlocked();
+                            _currentBypassDryMix = 1.0;
+                            _currentLimiterMix = 0.0;
+                        }
+                        _effectiveBypass = false;
+                    }
+                }
+            }
+        }
     }
 
     public double EffectivePreampDb { get; private set; }
@@ -397,7 +457,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             }
             _rmsShiftDb = rmsShift;
             UpdateGainMatchedBypassLinearUnlocked();
-            _biquadNode.Configure(profile, WaveFormat.SampleRate, WaveFormat.Channels);
+            _biquadNode.Configure(profile, WaveFormat.SampleRate, WaveFormat.Channels, smoothTransition: _hasAnyAudioStreamed);
         }
     }
 
@@ -445,6 +505,11 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         lock (_dspLock)
         {
             _gainMatchedBypass = gainMatchedBypass;
+            _targetAbBypassMix = gainMatchedBypass ? 1.0 : 0.0;
+            if (!_hasAnyAudioStreamed)
+            {
+                _currentAbBypassMix = _targetAbBypassMix;
+            }
             if (rmsShiftDbOverride.HasValue && double.IsFinite(rmsShiftDbOverride.Value))
             {
                 _rmsShiftDb = Math.Clamp(rmsShiftDbOverride.Value, -24.0, 12.0);
@@ -453,23 +518,27 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             bool formatChanged = _configuredSampleRateHz != sr || _configuredChannels != ch || _limiterDelayBuf.Length != ch;
             bool crossDelayChanged = Math.Abs(_lastCrossfeedDelayMs - safeDelay) > 1e-4;
             bool crossTurnedOn = !_crossfeedEnabled && crossfeedEnabled;
-            bool crossTurnedOff = _crossfeedEnabled && !crossfeedEnabled;
 
             _crossfeedEnabled = crossfeedEnabled;
             _targetCrossfeedMix = crossfeedEnabled ? 1.0 : 0.0;
-            if (!_hasProcessedSamples)
+            if (!_hasAnyAudioStreamed)
             {
                 _currentCrossfeedMix = _targetCrossfeedMix;
             }
             _balanceDb = Math.Clamp(safeBalance, -6.0, 6.0);
             _leftBalanceGain = _balanceDb > 0.0 ? Math.Pow(10.0, -_balanceDb / 20.0) : 1.0;
             _rightBalanceGain = _balanceDb < 0.0 ? Math.Pow(10.0, _balanceDb / 20.0) : 1.0;
-            if (!_hasProcessedSamples)
+            if (!_hasAnyAudioStreamed)
             {
                 _currentLeftBalanceGain = _leftBalanceGain;
                 _currentRightBalanceGain = _rightBalanceGain;
             }
             _monoFold = monoFold;
+            _targetMonoMix = monoFold ? 1.0 : 0.0;
+            if (!_hasAnyAudioStreamed)
+            {
+                _currentMonoMix = _targetMonoMix;
+            }
             _limiterEnabled = limiterEnabled;
             _limiterCeilingDb = safeCeiling;
 
@@ -515,7 +584,23 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     {
         lock (_dspLock)
         {
-            _iso226.Configure(isEnabled, referenceSplDb, volumeAttenuationDb);
+            _iso226Requested = isEnabled;
+            _iso226LastRefSplDb = referenceSplDb;
+            _iso226LastVolDb = volumeAttenuationDb;
+            _targetIsoMix = isEnabled ? 1.0 : 0.0;
+            if (!_hasAnyAudioStreamed)
+            {
+                _currentIsoMix = _targetIsoMix;
+                _iso226.Configure(isEnabled, referenceSplDb, volumeAttenuationDb);
+            }
+            else if (isEnabled)
+            {
+                _iso226.Configure(true, referenceSplDb, volumeAttenuationDb);
+            }
+            else if (!_iso226.IsEnabled)
+            {
+                _currentIsoMix = 0.0;
+            }
         }
     }
 
@@ -532,7 +617,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         {
             _userMasterLinear = linear;
             _targetMasterLinear = _userMasterLinear * _sleepFadeLinear;
-            if (!_hasProcessedSamples)
+            if (!_hasAnyAudioStreamed)
             {
                 _currentMasterLinear = _targetMasterLinear;
             }
@@ -546,7 +631,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         {
             _sleepFadeLinear = clamped;
             _targetMasterLinear = _userMasterLinear * _sleepFadeLinear;
-            if (!_hasProcessedSamples)
+            if (!_hasAnyAudioStreamed)
             {
                 _currentMasterLinear = _targetMasterLinear;
             }
@@ -568,9 +653,15 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     public void SetFirDryWetMix(double dryWetMix)
     {
+        double clamped = double.IsFinite(dryWetMix) ? Math.Clamp(dryWetMix, 0.0, 1.0) : 0.0;
         lock (_dspLock)
         {
-            _firConvolver.DryWetMix = dryWetMix;
+            _targetFirMix = clamped;
+            if (!_hasProcessedSamples)
+            {
+                _currentFirMix = clamped;
+                _firConvolver.DryWetMix = clamped;
+            }
         }
     }
 
@@ -593,6 +684,31 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         }
     }
 
+    private void ResetLimiterStateUnlocked()
+    {
+        for (int c = 0; c < _limiterDelayBuf.Length; c++)
+        {
+            Array.Clear(_limiterDelayBuf[c]);
+        }
+        _limiterDequeHead = 0;
+        _limiterDequeTail = 0;
+        _limiterSampleClock = 0;
+        _limiterDelayPos = 0;
+        _limiterBufferedFrames = 0;
+        if (_limiterAvgBuf.Length >= _limiterDelaySamples)
+        {
+            Array.Fill(_limiterAvgBuf, 1.0, 0, _limiterDelaySamples);
+        }
+        _limiterAvgPos = 0;
+        _limiterAvgSum = _limiterDelaySamples;
+        _limiterReleaseEnv = 1.0;
+        for (int c = 0; c < _tpHistory.Length; c++)
+        {
+            Array.Clear(_tpHistory[c]);
+        }
+        _tpPos = 0;
+    }
+
     private void ResetFilterStatesUnlocked()
     {
         _biquadNode.Reset();
@@ -603,30 +719,29 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         _crossDelayPos = 0;
         _crossLpL = 0.0;
         _crossLpR = 0.0;
-        for (int c = 0; c < _limiterDelayBuf.Length; c++)
-        {
-            Array.Clear(_limiterDelayBuf[c]);
-        }
-        _limiterDequeHead = 0;
-        _limiterDequeTail = 0;
-        _limiterSampleClock = 0;
-        _limiterDelayPos = 0;
-        _limiterEnvelope = 1.0;
-        for (int c = 0; c < _tpHistory.Length; c++)
-        {
-            Array.Clear(_tpHistory[c]);
-        }
-        _tpPos = 0;
+        ResetLimiterStateUnlocked();
         _dither.Reset();
         _currentPreampLinear = _targetPreampLinear;
         _currentMasterLinear = _targetMasterLinear;
         _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;
         _currentLeftBalanceGain = _leftBalanceGain;
         _currentRightBalanceGain = _rightBalanceGain;
+        _currentAbBypassMix = _targetAbBypassMix;
+        _currentMonoMix = _targetMonoMix;
+        _currentIsoMix = _targetIsoMix;
+        _currentFirMix = _targetFirMix;
+        _firConvolver.DryWetMix = _targetFirMix;
+        _currentBypassDryMix = _targetBypassDryMix;
+        _effectiveBypass = _bypass;
+        if (!_iso226Requested)
+        {
+            _iso226.Configure(false, _iso226LastRefSplDb, _iso226LastVolDb);
+        }
     }
 
     public void ConfigureFirImpulse(double[]? leftIr, double[]? rightIr, double dryWetMix = 1.0, string? sourceLabel = null)
     {
+        double clamped = double.IsFinite(dryWetMix) ? Math.Clamp(dryWetMix, 0.0, 1.0) : 0.0;
         lock (_dspLock)
         {
             if (leftIr is null || rightIr is null || leftIr.Length == 0 || rightIr.Length == 0)
@@ -635,7 +750,9 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             }
             else
             {
-                _firConvolver.DryWetMix = dryWetMix;
+                _targetFirMix = clamped;
+                _currentFirMix = clamped;
+                _firConvolver.DryWetMix = clamped;
                 _firConvolver.LoadImpulse(leftIr, rightIr, normalizeEnergy: true, sourceLabel: sourceLabel);
             }
         }
@@ -652,9 +769,12 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             return;
         }
 
+        double clamped = double.IsFinite(dryWetMix) ? Math.Clamp(dryWetMix, 0.0, 1.0) : 0.0;
         lock (_dspLock)
         {
-            _firConvolver.DryWetMix = dryWetMix;
+            _targetFirMix = clamped;
+            _currentFirMix = clamped;
+            _firConvolver.DryWetMix = clamped;
             _firConvolver.LoadImpulseFromSofaOrWav(wavPath, normalizeEnergy: true, targetSampleRateHz: WaveFormat.SampleRate);
         }
     }
@@ -670,6 +790,12 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     private bool IsIdentityLocked(int channels)
     {
+        if (_bypass != _effectiveBypass || _currentBypassDryMix > 1e-6) return false;
+        if (_currentLimiterMix > 1e-6) return false;
+        if (_biquadNode.HasSettlingFilters) return false;
+        if (_currentIsoMix > 1e-6 || _iso226.HasActiveOrSettlingFilters) return false;
+        if (_currentAbBypassMix > 1e-6) return false;
+
         bool abBypass = _gainMatchedBypass;
         bool anyEq = !abBypass && _biquadNode.HasActiveNonZeroFilter;
         bool anyIso = !abBypass && _iso226.IsEnabled && _iso226.VolumeAttenuationDb < -0.5;
@@ -679,7 +805,8 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4
             || Math.Abs(_currentLeftBalanceGain - 1.0) > 1e-6
             || Math.Abs(_currentRightBalanceGain - 1.0) > 1e-6
-            || _monoFold);
+            || _monoFold
+            || _currentMonoMix > 1e-6);
 
         double targetGain = abBypass ? _targetGainMatchedBypassLinear : _targetPreampLinear;
         double currentGain = abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear;
@@ -694,9 +821,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     {
         get
         {
-            if (_bypass) return true;
+            if (_effectiveBypass) return true;
             lock (_dspLock)
             {
+                if (_bypass != _effectiveBypass || _currentBypassDryMix > 1e-6) return false;
                 return IsIdentityLocked(Math.Max(WaveFormat.Channels, 1));
             }
         }
@@ -729,9 +857,13 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     }
                     break;
                 }
-                if (!_bypass)
+                if (!_effectiveBypass)
                 {
                     ProcessSegment(buffer, offset + totalRead, seg);
+                }
+                else
+                {
+                    lock (_dspLock) { _hasAnyAudioStreamed = true; }
                 }
                 ApplyTransportFade(buffer, offset + totalRead, seg, channels);
                 totalRead += seg;
@@ -745,9 +877,13 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             _reachedEndOfStream = true;
             return read;
         }
-        if (!_bypass)
+        if (!_effectiveBypass)
         {
             ProcessSegment(buffer, offset, read);
+        }
+        else
+        {
+            lock (_dspLock) { _hasAnyAudioStreamed = true; }
         }
         ApplyTransportFade(buffer, offset, read, channels);
         return read;
@@ -870,43 +1006,66 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         int channels = Math.Max(WaveFormat.Channels, 1);
         lock (_dspLock)
         {
+            bool isFirstAudio = !_hasAnyAudioStreamed;
+            _hasAnyAudioStreamed = true;
             if (IsIdentityLocked(channels))
             {
                 return;
             }
+            _hasProcessedSamples = true;
+
             bool abBypass = _gainMatchedBypass;
-            bool anyEq = !abBypass && _biquadNode.TotalSpecCount > 0;
-            bool anyIso = !abBypass && _iso226.IsEnabled && _iso226.VolumeAttenuationDb < -0.5;
-            bool anyFir = !abBypass && _firConvolver.IsEnabled && _firConvolver.LoadedTapCount > 0;
-            bool anyVst3 = !abBypass && _vst3Bridge.ActiveSlotCount > 0 && _vst3Bridge.IsWorkerConnected;
-            bool anyCrossfeed = !abBypass && channels == 2 && (_crossfeedEnabled || _currentCrossfeedMix > 1e-6);
-            bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4
+            bool abActiveOrSettling = abBypass || _currentAbBypassMix > 1e-6;
+            bool runWetBranch = !abBypass || _currentAbBypassMix < 1.0 - 1e-6;
+            bool rampingBypass = _bypass != _effectiveBypass || _currentBypassDryMix > 1e-6;
+
+            bool anyEq = runWetBranch && (_biquadNode.TotalSpecCount > 0 || _biquadNode.HasSettlingFilters);
+            bool anyIso = runWetBranch && (_iso226Requested || _currentIsoMix > 1e-6 || _iso226.HasActiveOrSettlingFilters);
+            bool anyFir = runWetBranch && _firConvolver.IsEnabled && _firConvolver.LoadedTapCount > 0;
+            bool anyVst3 = runWetBranch && _vst3Bridge.ActiveSlotCount > 0 && _vst3Bridge.IsWorkerConnected;
+            bool anyCrossfeed = runWetBranch && channels == 2 && (_crossfeedEnabled || _currentCrossfeedMix > 1e-6);
+            bool anyBalanceMono = runWetBranch && (Math.Abs(_balanceDb) > 1e-4
                 || Math.Abs(_currentLeftBalanceGain - 1.0) > 1e-6
                 || Math.Abs(_currentRightBalanceGain - 1.0) > 1e-6
-                || _monoFold);
+                || _monoFold
+                || _currentMonoMix > 1e-6);
 
             double targetGain = abBypass ? _targetGainMatchedBypassLinear : _targetPreampLinear;
             double targetMaster = _targetMasterLinear;
             bool anyGain = Math.Abs(targetGain * targetMaster - 1.0) >= 1e-9
                 || Math.Abs((abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear) * _currentMasterLinear - 1.0) >= 1e-9;
-            bool runLimiter = _limiterEnabled && (anyEq || anyGain || anyIso || anyFir || anyVst3 || anyCrossfeed || abBypass);
-            _hasProcessedSamples = true;
+            bool runLimiter = !_bypass && _limiterEnabled
+                && (_biquadNode.HasActiveNonZeroFilter || anyGain || (_iso226.IsEnabled && _iso226.VolumeAttenuationDb < -0.5)
+                    || anyFir || anyVst3 || _crossfeedEnabled || abBypass);
 
-            if (!anyCrossfeed && !anyBalanceMono && !runLimiter)
+            if (isFirstAudio)
+            {
+                _currentLimiterMix = runLimiter ? 1.0 : 0.0;
+                _currentAbBypassMix = _targetAbBypassMix;
+                _currentMonoMix = _targetMonoMix;
+                _currentIsoMix = _targetIsoMix;
+                _currentFirMix = _targetFirMix;
+                _currentBypassDryMix = _targetBypassDryMix;
+                _firConvolver.DryWetMix = _currentFirMix;
+            }
+
+            bool needLimiterLoop = runLimiter || _currentLimiterMix > 1e-6;
+            bool firMixRamping = Math.Abs(_targetFirMix - _currentFirMix) > 1e-6;
+            bool isoMixRamping = Math.Abs(_targetIsoMix - _currentIsoMix) > 1e-6 || (_currentIsoMix > 1e-6 && _currentIsoMix < 1.0 - 1e-6);
+
+            if (!needLimiterLoop && !anyCrossfeed && !anyBalanceMono && !abActiveOrSettling && !rampingBypass && !firMixRamping && !isoMixRamping)
             {
                 for (int i = 0; i < read; i++)
                 {
                     int ch = i % channels;
                     if (ch == 0)
                     {
-                        if (abBypass)
-                            _currentGainMatchedBypassLinear += (_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) * _gainRampCoeff;
-                        else
-                            _currentPreampLinear += (_targetPreampLinear - _currentPreampLinear) * _gainRampCoeff;
+                        _currentPreampLinear += (_targetPreampLinear - _currentPreampLinear) * _gainRampCoeff;
+                        if (Math.Abs(_targetPreampLinear - _currentPreampLinear) < 1e-6) _currentPreampLinear = _targetPreampLinear;
                         _currentMasterLinear += (targetMaster - _currentMasterLinear) * _gainRampCoeff;
+                        if (Math.Abs(targetMaster - _currentMasterLinear) < 1e-6) _currentMasterLinear = targetMaster;
                     }
-                    double g = abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear;
-                    double sample = buffer[offset + i] * g;
+                    double sample = (double.IsFinite(buffer[offset + i]) ? buffer[offset + i] : 0.0) * _currentPreampLinear;
                     if (anyIso) sample = _iso226.ProcessSample(sample, ch);
                     if (anyEq) sample = _biquadNode.ProcessSample(sample, ch);
                     if (anyFir) sample = _firConvolver.ProcessSample(sample, ch);
@@ -914,39 +1073,90 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     sample *= _currentMasterLinear;
                     double absS = Math.Abs(sample);
                     if (absS > _peakTruePeakLinear) _peakTruePeakLinear = absS;
+                    if (absS > 0.965) sample = SoftLimitSample(sample, 0.995);
                     sample = _dither.ProcessSample(sample, ch);
                     buffer[offset + i] = (float)sample;
                 }
+                _biquadNode.PruneSettledSurplusFilters();
                 return;
             }
 
-            if (_frameWork.Length < channels)
-            {
-                _frameWork = new double[channels];
-            }
+            if (_frameWork.Length < channels) _frameWork = new double[channels];
+            if (_dryFrameWork.Length < channels) _dryFrameWork = new double[channels];
+            if (_abFrameWork.Length < channels) _abFrameWork = new double[channels];
+
             int frameCount = read / channels;
             double[] frameWork = _frameWork;
+            double[] dryWork = _dryFrameWork;
+            double[] abWork = _abFrameWork;
+
             for (int frame = 0; frame < frameCount; frame++)
             {
-                if (abBypass)
-                    _currentGainMatchedBypassLinear += (_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) * _gainRampCoeff;
-                else
-                    _currentPreampLinear += (_targetPreampLinear - _currentPreampLinear) * _gainRampCoeff;
+                _currentPreampLinear += (_targetPreampLinear - _currentPreampLinear) * _gainRampCoeff;
+                if (Math.Abs(_targetPreampLinear - _currentPreampLinear) < 1e-6) _currentPreampLinear = _targetPreampLinear;
+                _currentGainMatchedBypassLinear += (_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) * _gainRampCoeff;
+                if (Math.Abs(_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) < 1e-6) _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;
                 _currentMasterLinear += (targetMaster - _currentMasterLinear) * _gainRampCoeff;
+                if (Math.Abs(targetMaster - _currentMasterLinear) < 1e-6) _currentMasterLinear = targetMaster;
 
-                double g = abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear;
+                if (abActiveOrSettling)
+                {
+                    _currentAbBypassMix += (_targetAbBypassMix - _currentAbBypassMix) * _gainRampCoeff;
+                    if (Math.Abs(_currentAbBypassMix - _targetAbBypassMix) < 1e-6) _currentAbBypassMix = _targetAbBypassMix;
+                }
+
+                if (isoMixRamping || Math.Abs(_targetIsoMix - _currentIsoMix) > 1e-6)
+                {
+                    _currentIsoMix += (_targetIsoMix - _currentIsoMix) * _gainRampCoeff;
+                    if (Math.Abs(_currentIsoMix - _targetIsoMix) < 1e-6) _currentIsoMix = _targetIsoMix;
+                }
+
+                if (firMixRamping || Math.Abs(_targetFirMix - _currentFirMix) > 1e-6)
+                {
+                    _currentFirMix += (_targetFirMix - _currentFirMix) * _gainRampCoeff;
+                    if (Math.Abs(_currentFirMix - _targetFirMix) < 1e-6) _currentFirMix = _targetFirMix;
+                    _firConvolver.DryWetMix = _currentFirMix;
+                }
+
+                if (rampingBypass)
+                {
+                    _currentBypassDryMix += (_targetBypassDryMix - _currentBypassDryMix) * _gainRampCoeff;
+                    if (Math.Abs(_currentBypassDryMix - _targetBypassDryMix) < 1e-6) _currentBypassDryMix = _targetBypassDryMix;
+                }
+
                 int baseIdx = offset + frame * channels;
                 for (int c = 0; c < channels; c++)
                 {
-                    double sample = buffer[baseIdx + c] * g;
-                    if (anyIso) sample = _iso226.ProcessSample(sample, c);
-                    if (anyEq) sample = _biquadNode.ProcessSample(sample, c);
-                    if (anyFir) sample = _firConvolver.ProcessSample(sample, c);
-                    if (anyVst3) sample = _vst3Bridge.ProcessSample(sample, c);
-                    frameWork[c] = sample;
+                    double raw = double.IsFinite(buffer[baseIdx + c]) ? buffer[baseIdx + c] : 0.0;
+                    dryWork[c] = raw;
+
+                    if (_currentAbBypassMix > 1e-6)
+                    {
+                        abWork[c] = raw * _currentGainMatchedBypassLinear;
+                    }
+
+                    if (runWetBranch)
+                    {
+                        double sample = raw * _currentPreampLinear;
+                        if (anyIso)
+                        {
+                            double isoOut = _iso226.ProcessSample(sample, c);
+                            sample = _currentIsoMix >= 1.0 - 1e-6
+                                ? isoOut
+                                : sample + (isoOut - sample) * _currentIsoMix;
+                        }
+                        if (anyEq) sample = _biquadNode.ProcessSample(sample, c);
+                        if (anyFir) sample = _firConvolver.ProcessSample(sample, c);
+                        if (anyVst3) sample = _vst3Bridge.ProcessSample(sample, c);
+                        frameWork[c] = sample;
+                    }
+                    else
+                    {
+                        frameWork[c] = abWork[c];
+                    }
                 }
 
-                if (anyCrossfeed)
+                if (runWetBranch && anyCrossfeed)
                 {
                     _currentCrossfeedMix += (_targetCrossfeedMix - _currentCrossfeedMix) * _gainRampCoeff;
                     if (_currentCrossfeedMix < 1e-6 && _targetCrossfeedMix == 0.0) _currentCrossfeedMix = 0.0;
@@ -968,22 +1178,25 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     frameWork[1] = inR + (wetR - inR) * mix;
                 }
 
-                if (anyBalanceMono)
+                if (runWetBranch && anyBalanceMono)
                 {
                     _currentLeftBalanceGain += (_leftBalanceGain - _currentLeftBalanceGain) * _gainRampCoeff;
                     _currentRightBalanceGain += (_rightBalanceGain - _currentRightBalanceGain) * _gainRampCoeff;
                     if (Math.Abs(_currentLeftBalanceGain - _leftBalanceGain) < 1e-7) _currentLeftBalanceGain = _leftBalanceGain;
                     if (Math.Abs(_currentRightBalanceGain - _rightBalanceGain) < 1e-7) _currentRightBalanceGain = _rightBalanceGain;
 
+                    _currentMonoMix += (_targetMonoMix - _currentMonoMix) * _gainRampCoeff;
+                    if (Math.Abs(_currentMonoMix - _targetMonoMix) < 1e-7) _currentMonoMix = _targetMonoMix;
+
                     if (channels >= 2)
                     {
                         double l = frameWork[0] * _currentLeftBalanceGain;
                         double r = frameWork[1] * _currentRightBalanceGain;
-                        if (_monoFold)
+                        if (_currentMonoMix > 1e-7)
                         {
                             double m = 0.5 * (l + r);
-                            l = m;
-                            r = m;
+                            l += (m - l) * _currentMonoMix;
+                            r += (m - r) * _currentMonoMix;
                         }
                         frameWork[0] = l;
                         frameWork[1] = r;
@@ -994,18 +1207,28 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     }
                 }
 
+                if (runWetBranch && _currentAbBypassMix > 1e-6)
+                {
+                    double abMix = _currentAbBypassMix;
+                    for (int c = 0; c < channels; c++)
+                    {
+                        frameWork[c] = frameWork[c] + (abWork[c] - frameWork[c]) * abMix;
+                    }
+                }
+
                 for (int c = 0; c < channels; c++)
                 {
                     frameWork[c] *= _currentMasterLinear;
                 }
 
-                if (runLimiter)
+                if (needLimiterLoop)
                 {
                     double futurePeak = 0.0;
                     int tpIdx = _tpPos;
                     for (int c = 0; c < channels; c++)
                     {
                         double s = frameWork[c];
+                        abWork[c] = s; // hold dry pre-delay sample in abWork while limiter primes/ramps
                         double delayed = _limiterDelayBuf[c][_limiterDelayPos];
                         _limiterDelayBuf[c][_limiterDelayPos] = s;
                         double absS = Math.Abs(s);
@@ -1016,6 +1239,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     }
                     _tpPos = (tpIdx + 1) % TruePeakTaps;
                     _limiterDelayPos = (_limiterDelayPos + 1) % _limiterDelaySamples;
+                    if (_limiterBufferedFrames < _limiterDelaySamples)
+                    {
+                        _limiterBufferedFrames++;
+                    }
 
                     long clock = _limiterSampleClock++;
                     long minValidClock = clock - _limiterDelaySamples + 1;
@@ -1048,38 +1275,116 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                         if (absD > delayedPeak) delayedPeak = absD;
                     }
                     double maxPeak = Math.Max(windowPeak, delayedPeak);
-                    double limiterTargetGain = maxPeak > _limiterCeilingLinear
+                    double rawGain = maxPeak > _limiterCeilingLinear
                         ? _limiterCeilingLinear / maxPeak
                         : 1.0;
-                    _limiterEnvelope = limiterTargetGain < _limiterEnvelope
-                        ? _limiterEnvelope * _limiterAttackCoeff + limiterTargetGain * (1.0 - _limiterAttackCoeff)
-                        : _limiterEnvelope * _limiterReleaseCoeff + limiterTargetGain * (1.0 - _limiterReleaseCoeff);
-                    if (delayedPeak > _limiterCeilingLinear)
+                    _limiterReleaseEnv = rawGain < _limiterReleaseEnv
+                        ? rawGain
+                        : _limiterReleaseEnv * _limiterReleaseCoeff + rawGain * (1.0 - _limiterReleaseCoeff);
+
+                    _limiterAvgSum -= _limiterAvgBuf[_limiterAvgPos];
+                    _limiterAvgBuf[_limiterAvgPos] = _limiterReleaseEnv;
+                    _limiterAvgSum += _limiterReleaseEnv;
+                    _limiterAvgPos = (_limiterAvgPos + 1) % _limiterDelaySamples;
+                    if (_limiterAvgPos == 0)
                     {
-                        double safeGain = _limiterCeilingLinear / delayedPeak;
-                        if (_limiterEnvelope > safeGain) _limiterEnvelope = safeGain;
+                        double exactSum = 0.0;
+                        for (int k = 0; k < _limiterDelaySamples; k++) exactSum += _limiterAvgBuf[k];
+                        _limiterAvgSum = exactSum;
+                    }
+                    double smoothGain = Math.Clamp(_limiterAvgSum / _limiterDelaySamples, 0.0, 1.0);
+
+                    if (runLimiter)
+                    {
+                        if (_limiterBufferedFrames >= _limiterDelaySamples && _currentLimiterMix < 1.0)
+                        {
+                            _currentLimiterMix += (1.0 - _currentLimiterMix) * _gainRampCoeff;
+                            if (1.0 - _currentLimiterMix < 1e-6) _currentLimiterMix = 1.0;
+                        }
+                    }
+                    else
+                    {
+                        _currentLimiterMix += (0.0 - _currentLimiterMix) * _gainRampCoeff;
+                        if (_currentLimiterMix <= 1e-6) _currentLimiterMix = 0.0;
                     }
 
-                    double postLimiterTp = maxPeak * _limiterEnvelope;
+                    double postLimiterTp = maxPeak * smoothGain;
                     if (postLimiterTp > _limiterCeilingLinear) postLimiterTp = _limiterCeilingLinear;
-                    if (postLimiterTp > _peakTruePeakLinear) _peakTruePeakLinear = postLimiterTp;
+                    if (postLimiterTp > _peakTruePeakLinear && _currentLimiterMix > 1e-6) _peakTruePeakLinear = postLimiterTp;
 
                     for (int c = 0; c < channels; c++)
                     {
-                        double limited = SoftLimitSample(frameWork[c] * _limiterEnvelope, _limiterCeilingLinear);
-                        buffer[baseIdx + c] = (float)_dither.ProcessSample(limited, c);
+                        double limited = SoftLimitSample(frameWork[c] * smoothGain, _limiterCeilingLinear);
+                        double outSample;
+                        if (_currentLimiterMix >= 1.0 - 1e-7)
+                        {
+                            outSample = limited;
+                        }
+                        else if (_currentLimiterMix <= 1e-7)
+                        {
+                            double dryVal = abWork[c];
+                            outSample = Math.Abs(dryVal) > 0.965 ? SoftLimitSample(dryVal, _limiterCeilingLinear) : dryVal;
+                        }
+                        else
+                        {
+                            double dryVal = abWork[c];
+                            double safeDry = Math.Abs(dryVal) > 0.965 ? SoftLimitSample(dryVal, _limiterCeilingLinear) : dryVal;
+                            outSample = safeDry + (limited - safeDry) * _currentLimiterMix;
+                        }
+
+                        if (_currentBypassDryMix > 1e-7)
+                        {
+                            outSample = outSample + (dryWork[c] - outSample) * _currentBypassDryMix;
+                            buffer[baseIdx + c] = _currentBypassDryMix >= 1.0 - 1e-6
+                                ? (float)dryWork[c]
+                                : (float)_dither.ProcessSample(outSample, c);
+                        }
+                        else
+                        {
+                            buffer[baseIdx + c] = (float)_dither.ProcessSample(outSample, c);
+                        }
                     }
                 }
                 else
                 {
                     for (int c = 0; c < channels; c++)
                     {
-                        double absS = Math.Abs(frameWork[c]);
+                        double outSample = frameWork[c];
+                        double absS = Math.Abs(outSample);
                         if (absS > _peakTruePeakLinear) _peakTruePeakLinear = absS;
-                        buffer[baseIdx + c] = (float)_dither.ProcessSample(frameWork[c], c);
+                        if (absS > 0.965) outSample = SoftLimitSample(outSample, 0.995);
+
+                        if (_currentBypassDryMix > 1e-7)
+                        {
+                            outSample = outSample + (dryWork[c] - outSample) * _currentBypassDryMix;
+                            buffer[baseIdx + c] = _currentBypassDryMix >= 1.0 - 1e-6
+                                ? (float)dryWork[c]
+                                : (float)_dither.ProcessSample(outSample, c);
+                        }
+                        else
+                        {
+                            buffer[baseIdx + c] = (float)_dither.ProcessSample(outSample, c);
+                        }
                     }
                 }
             }
+
+            if (!_iso226Requested && _currentIsoMix <= 1e-6 && _iso226.IsEnabled)
+            {
+                _currentIsoMix = 0.0;
+                _iso226.Configure(false, _iso226LastRefSplDb, _iso226LastVolDb);
+            }
+            if (!runLimiter && _currentLimiterMix <= 1e-6 && _limiterBufferedFrames > 0)
+            {
+                _currentLimiterMix = 0.0;
+                ResetLimiterStateUnlocked();
+            }
+            if (_bypass && _currentBypassDryMix >= 1.0 - 1e-6)
+            {
+                _currentBypassDryMix = 1.0;
+                _effectiveBypass = true;
+            }
+            _biquadNode.PruneSettledSurplusFilters();
 
             int remStart = frameCount * channels;
             for (int i = remStart; i < read; i++)
@@ -1095,6 +1400,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                 if (runLimiter)
                 {
                     sample = SoftLimitSample(sample, _limiterCeilingLinear);
+                }
+                else if (Math.Abs(sample) > 0.965)
+                {
+                    sample = SoftLimitSample(sample, 0.995);
                 }
                 buffer[offset + i] = (float)_dither.ProcessSample(sample, c);
             }

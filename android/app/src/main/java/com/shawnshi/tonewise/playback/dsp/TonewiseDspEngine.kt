@@ -610,6 +610,22 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
         z1.fill(0.0)
         z2.fill(0.0)
     }
+
+    fun rampToIdentity(sampleRateHz: Int) {
+        updateCoefficients(
+            BiquadBand(BiquadType.PEAKING, 1000.0, 0.0, 1.0, true, channelMask),
+            sampleRateHz,
+        )
+    }
+
+    companion object {
+        fun createIdentity(channelMask: Int, channels: Int): BiquadFilter64 =
+            BiquadFilter64(
+                BiquadBand(BiquadType.PEAKING, 1000.0, 0.0, 1.0, true, channelMask),
+                48000,
+                channels,
+            )
+    }
 }
 
 /**
@@ -631,6 +647,7 @@ class TonewiseDspEngine {
     private var prevFilterSampleRateHz: Int = -1
     private var prevFilterChannels: Int = -1
     private var frameWork = DoubleArray(2)
+    private var dryWork = DoubleArray(2)
     private var cachedRmsShiftDb: Double = 0.0
     private var cachedMaxPositiveBoostDb: Double = 0.0
     private var cachedLeftGain: Double = 1.0
@@ -658,6 +675,8 @@ class TonewiseDspEngine {
     private var crossDelayBufR = DoubleArray(64)
     private var crossDelayPos = 0
     private var currentCrossfeedMix = 0.0
+    private var currentMonoMix = 0.0
+    private var currentLimiterMix = 0.0
 
     // Stage 5: 3ms Lookahead True Peak Limiter states (O(1) amortized monotonic peak deque)
     private var limiterDelaySamples = 144
@@ -673,7 +692,10 @@ class TonewiseDspEngine {
     private var limiterDequePeak = DoubleArray(256)
     private var limiterDequeHead = 0
     private var limiterDequeTail = 0
-    private var limiterEnvelope = 1.0
+    private var limiterAvgBuf = DoubleArray(160) { 1.0 }
+    private var limiterAvgPos = 0
+    private var limiterAvgSum = 144.0
+    private var limiterReleaseEnv = 1.0
     private var limiterAttackCoeff = 0.98
     private var limiterReleaseCoeff = 0.999
     private var limiterCeiling = 10.0.pow(-0.2 / 20.0)
@@ -690,6 +712,9 @@ class TonewiseDspEngine {
             if (frameWork.size < this.channels) {
                 frameWork = DoubleArray(this.channels)
             }
+            if (dryWork.size < this.channels) {
+                dryWork = DoubleArray(this.channels)
+            }
             rebuildStages()
             resetState()
         }
@@ -703,8 +728,23 @@ class TonewiseDspEngine {
                 rebuildStages()
                 if (eqTurnedOff || limiterTurnedOff) {
                     resetLimiterStateLocked()
+                    currentLimiterMix = 0.0
                 }
             }
+        }
+
+    fun hasSettlingState(): Boolean =
+        synchronized(stateLock) {
+            if (!hasProcessedSamples) return@synchronized false
+            val activeInternal = config.enabled && !config.externalBridgeMode && !config.gainMatchedBypass
+            val filtersSettling = activeInternal && activeFilters.any { !it.isSteadyIdentity }
+            val limiterSettling = !config.limiterEnabled && currentLimiterMix > 1e-6
+            filtersSettling ||
+                currentCrossfeedMix > 1e-6 ||
+                abs(currentLeftGain - 1.0) > 1e-6 ||
+                abs(currentRightGain - 1.0) > 1e-6 ||
+                currentMonoMix > 1e-6 ||
+                limiterSettling
         }
 
     private fun resetLimiterStateLocked() {
@@ -714,7 +754,12 @@ class TonewiseDspEngine {
         limiterDequeTail = 0
         limiterDelayPos = 0
         limiterBufferedFrames = 0
-        limiterEnvelope = 1.0
+        if (limiterAvgBuf.size >= limiterDelaySamples) {
+            limiterAvgBuf.fill(1.0, 0, limiterDelaySamples)
+        }
+        limiterAvgPos = 0
+        limiterAvgSum = limiterDelaySamples.toDouble()
+        limiterReleaseEnv = 1.0
     }
 
     fun shouldProcessStages(replayGainLinear: Double): Boolean =
@@ -760,28 +805,35 @@ class TonewiseDspEngine {
         val targetCrossMix = if (runCrossfeed) 1.0 else 0.0
         val leftGain = if (activeInternal) cachedLeftGain else 1.0
         val rightGain = if (activeInternal) cachedRightGain else 1.0
+        val targetMonoMix = if (activeInternal && config.monoFold) 1.0 else 0.0
         val balanceSettling =
             abs(currentLeftGain - leftGain) > 1e-6 ||
-                abs(currentRightGain - rightGain) > 1e-6
+                abs(currentRightGain - rightGain) > 1e-6 ||
+                abs(currentMonoMix - targetMonoMix) > 1e-6 ||
+                currentMonoMix > 1e-6
         val runBalancePhase = (activeInternal && cachedRunBalancePhase) || balanceSettling
         val runLimiter =
             config.limiterEnabled && (!config.externalBridgeMode || config.enabled || abs(replayGainDb) > 1e-4)
-        if (!runLimiter && limiterBufferedFrames > 0) {
-            resetLimiterStateLocked()
-        }
 
         if (frameWork.size < chCount) {
             frameWork = DoubleArray(chCount)
         }
+        if (dryWork.size < chCount) {
+            dryWork = DoubleArray(chCount)
+        }
         val frameWork = this.frameWork
+        val dryWork = this.dryWork
         val snapGain = !hasProcessedSamples
         if (snapGain) {
             currentStage1LinearGain = stage1Gain
             currentLeftGain = leftGain
             currentRightGain = rightGain
             currentCrossfeedMix = targetCrossMix
+            currentMonoMix = targetMonoMix
+            currentLimiterMix = if (runLimiter) 1.0 else 0.0
             hasProcessedSamples = frameCount > 0
         }
+        val needLimiterLoop = runLimiter || currentLimiterMix > 1e-6
         val ramp = stage1RampCoeff
         for (frame in 0 until frameCount) {
             val base = frame * chCount
@@ -830,13 +882,16 @@ class TonewiseDspEngine {
                 if (abs(currentLeftGain - leftGain) < 1e-7) currentLeftGain = leftGain
                 if (abs(currentRightGain - rightGain) < 1e-7) currentRightGain = rightGain
 
+                currentMonoMix += (targetMonoMix - currentMonoMix) * ramp
+                if (abs(currentMonoMix - targetMonoMix) < 1e-7) currentMonoMix = targetMonoMix
+
                 if (chCount >= 2) {
                     var l = frameWork[0] * currentLeftGain
                     var r = frameWork[1] * currentRightGain
-                    if (activeInternal && config.monoFold) {
+                    if (currentMonoMix > 1e-7) {
                         val m = 0.5 * (l + r)
-                        l = m
-                        r = m
+                        l += (m - l) * currentMonoMix
+                        r += (m - r) * currentMonoMix
                     }
                     frameWork[0] = l
                     frameWork[1] = r
@@ -846,11 +901,12 @@ class TonewiseDspEngine {
             }
 
             // Stage 5: 3ms Sliding-Window 4x Oversampled True Peak Lookahead Soft-Knee Limiter
-            if (runLimiter) {
+            if (needLimiterLoop) {
                 var futurePeak = 0.0
                 val writePos = tpPos
                 for (c in 0 until chCount) {
                     val sample = frameWork[c]
+                    dryWork[c] = sample
                     val delayed = limiterDelayBuf[c][limiterDelayPos]
                     limiterDelayBuf[c][limiterDelayPos] = sample
                     val tp = estimateTruePeak(sample, c, writePos)
@@ -870,28 +926,57 @@ class TonewiseDspEngine {
                     delayedPeak = max(delayedPeak, abs(frameWork[c]))
                 }
                 val maxPeak = max(windowPeak, delayedPeak)
-                val targetGain =
-                    if (maxPeak > limiterCeiling) limiterCeiling / maxPeak else 1.0
-                limiterEnvelope =
-                    if (targetGain < limiterEnvelope) {
-                        limiterEnvelope * limiterAttackCoeff +
-                            targetGain * (1.0 - limiterAttackCoeff)
+                val rawGain = if (maxPeak > limiterCeiling) limiterCeiling / maxPeak else 1.0
+                limiterReleaseEnv =
+                    if (rawGain < limiterReleaseEnv) {
+                        rawGain
                     } else {
-                        limiterEnvelope * limiterReleaseCoeff +
-                            targetGain * (1.0 - limiterReleaseCoeff)
+                        limiterReleaseEnv * limiterReleaseCoeff + rawGain * (1.0 - limiterReleaseCoeff)
                     }
-                if (delayedPeak > limiterCeiling) {
-                    val safeGain = limiterCeiling / delayedPeak
-                    if (limiterEnvelope > safeGain) limiterEnvelope = safeGain
+
+                limiterAvgSum -= limiterAvgBuf[limiterAvgPos]
+                limiterAvgBuf[limiterAvgPos] = limiterReleaseEnv
+                limiterAvgSum += limiterReleaseEnv
+                limiterAvgPos = (limiterAvgPos + 1) % limiterDelaySamples
+                if (limiterAvgPos == 0) {
+                    var exact = 0.0
+                    for (k in 0 until limiterDelaySamples) exact += limiterAvgBuf[k]
+                    limiterAvgSum = exact
                 }
-                if (limiterEnvelope < 1.0) {
-                    recordMinLimiterGain(limiterEnvelope)
+                val smoothGain = (limiterAvgSum / limiterDelaySamples).coerceIn(0.0, 1.0)
+
+                if (runLimiter) {
+                    if (limiterBufferedFrames >= limiterDelaySamples && currentLimiterMix < 1.0) {
+                        currentLimiterMix += (1.0 - currentLimiterMix) * ramp
+                        if (1.0 - currentLimiterMix < 1e-6) currentLimiterMix = 1.0
+                    }
+                } else {
+                    currentLimiterMix += (0.0 - currentLimiterMix) * ramp
+                    if (currentLimiterMix <= 1e-6) currentLimiterMix = 0.0
                 }
-                val postTp = min(maxPeak * limiterEnvelope, limiterCeiling)
-                recordTruePeak(postTp)
+
+                if (smoothGain < 1.0 && currentLimiterMix > 1e-6) {
+                    recordMinLimiterGain(smoothGain)
+                }
+                val postTp = min(maxPeak * smoothGain, limiterCeiling)
+                if (currentLimiterMix > 1e-6) {
+                    recordTruePeak(postTp)
+                }
                 for (c in 0 until chCount) {
-                    val limited = frameWork[c] * limiterEnvelope
-                    samples[base + c] = softLimitSample(limited, limiterCeiling)
+                    val limited = softLimitSample(frameWork[c] * smoothGain, limiterCeiling)
+                    samples[base + c] =
+                        when {
+                            currentLimiterMix >= 1.0 - 1e-7 -> limited
+                            currentLimiterMix <= 1e-7 -> {
+                                val d = dryWork[c]
+                                if (abs(d) > 0.965) softLimitSample(d, limiterCeiling) else d
+                            }
+                            else -> {
+                                val d = dryWork[c]
+                                val safeDry = if (abs(d) > 0.965) softLimitSample(d, limiterCeiling) else d
+                                safeDry + (limited - safeDry) * currentLimiterMix
+                            }
+                        }
                 }
             } else {
                 var frameAbsPeak = 0.0
@@ -902,6 +987,22 @@ class TonewiseDspEngine {
                     samples[base + c] = v
                 }
                 recordTruePeak(frameAbsPeak)
+            }
+        }
+        if (!runLimiter && currentLimiterMix <= 1e-6 && limiterBufferedFrames > 0) {
+            resetLimiterStateLocked()
+            currentLimiterMix = 0.0
+        }
+        val targetCap = config.bands.take(64).size
+        if (filters.size > targetCap) {
+            val trimmed = filters.toMutableList()
+            for (i in trimmed.lastIndex downTo targetCap) {
+                if (trimmed[i].isSteadyIdentity) {
+                    trimmed.removeAt(i)
+                }
+            }
+            if (trimmed.size != filters.size) {
+                filters = trimmed
             }
         }
         if (runFilters) {
@@ -968,19 +1069,25 @@ class TonewiseDspEngine {
             limiterDelayPos = (limiterDelayPos + 1) % limiterDelaySamples
             val windowPeak = pushLimiterPeak(0.0)
             val maxPeak = max(windowPeak, delayedPeak)
-            val targetGain = if (maxPeak > limiterCeiling) limiterCeiling / maxPeak else 1.0
-            limiterEnvelope =
-                if (targetGain < limiterEnvelope) {
-                    limiterEnvelope * limiterAttackCoeff + targetGain * (1.0 - limiterAttackCoeff)
+            val rawGain = if (maxPeak > limiterCeiling) limiterCeiling / maxPeak else 1.0
+            limiterReleaseEnv =
+                if (rawGain < limiterReleaseEnv) {
+                    rawGain
                 } else {
-                    limiterEnvelope * limiterReleaseCoeff + targetGain * (1.0 - limiterReleaseCoeff)
+                    limiterReleaseEnv * limiterReleaseCoeff + rawGain * (1.0 - limiterReleaseCoeff)
                 }
-            if (delayedPeak > limiterCeiling) {
-                val safeGain = limiterCeiling / delayedPeak
-                if (limiterEnvelope > safeGain) limiterEnvelope = safeGain
+            limiterAvgSum -= limiterAvgBuf[limiterAvgPos]
+            limiterAvgBuf[limiterAvgPos] = limiterReleaseEnv
+            limiterAvgSum += limiterReleaseEnv
+            limiterAvgPos = (limiterAvgPos + 1) % limiterDelaySamples
+            if (limiterAvgPos == 0) {
+                var exact = 0.0
+                for (k in 0 until limiterDelaySamples) exact += limiterAvgBuf[k]
+                limiterAvgSum = exact
             }
+            val smoothGain = (limiterAvgSum / limiterDelaySamples).coerceIn(0.0, 1.0)
             for (c in 0 until chCount) {
-                outSamples[base + c] = softLimitSample(frameWork[c] * limiterEnvelope, limiterCeiling)
+                outSamples[base + c] = softLimitSample(frameWork[c] * smoothGain, limiterCeiling)
             }
         }
         limiterBufferedFrames -= count
@@ -1002,13 +1109,20 @@ class TonewiseDspEngine {
             limiterFrameSeq = 0L
             limiterDequeHead = 0
             limiterDequeTail = 0
-            limiterEnvelope = 1.0
+            if (limiterAvgBuf.size >= limiterDelaySamples) {
+                limiterAvgBuf.fill(1.0, 0, limiterDelaySamples)
+            }
+            limiterAvgPos = 0
+            limiterAvgSum = limiterDelaySamples.toDouble()
+            limiterReleaseEnv = 1.0
             for (buf in tpHistory) buf.fill(0.0)
             tpPos = 0
             peakTruePeakBits.set(0L)
             minLimiterGainBits.set(ONE_DOUBLE_BITS)
             currentLeftGain = cachedLeftGain
             currentRightGain = cachedRightGain
+            currentMonoMix = if (config.enabled && !config.externalBridgeMode && !config.gainMatchedBypass && config.monoFold) 1.0 else 0.0
+            currentLimiterMix = if (config.limiterEnabled && (!config.externalBridgeMode || config.enabled)) 1.0 else 0.0
             hasProcessedSamples = false
             lastStage1ReplayGainDb = Double.NaN
         }
@@ -1070,6 +1184,26 @@ class TonewiseDspEngine {
             for (i in targetBands.indices) {
                 filters[i].updateCoefficients(targetBands[i], sampleRateHz)
             }
+        } else if (hasProcessedSamples &&
+            prevFilterSampleRateHz == sampleRateHz &&
+            prevFilterChannels == channels
+        ) {
+            val common = min(filters.size, targetBands.size)
+            val reconciled = ArrayList<BiquadFilter64>(max(filters.size, targetBands.size))
+            for (i in 0 until common) {
+                filters[i].updateCoefficients(targetBands[i], sampleRateHz)
+                reconciled.add(filters[i])
+            }
+            for (i in common until targetBands.size) {
+                val added = BiquadFilter64.createIdentity(targetBands[i].channelMask, channels)
+                added.updateCoefficients(targetBands[i], sampleRateHz)
+                reconciled.add(added)
+            }
+            for (i in common until filters.size) {
+                filters[i].rampToIdentity(sampleRateHz)
+                reconciled.add(filters[i])
+            }
+            filters = reconciled
         } else {
             filters = targetBands.map { BiquadFilter64(it, sampleRateHz, channels) }
             prevFilterSampleRateHz = sampleRateHz
@@ -1108,6 +1242,10 @@ class TonewiseDspEngine {
         limiterDelaySamples = newLimiterDelaySamples
         if (limiterDelayBuf.size != channels || limiterDelayBuf[0].size < limiterDelaySamples) {
             limiterDelayBuf = Array(channels) { DoubleArray(limiterDelaySamples) }
+            limiterAvgBuf = DoubleArray(limiterDelaySamples) { 1.0 }
+            limiterAvgPos = 0
+            limiterAvgSum = limiterDelaySamples.toDouble()
+            limiterReleaseEnv = 1.0
             var cap = 16
             while (cap <= limiterDelaySamples) cap = cap shl 1
             limiterDequeCap = cap
@@ -1119,15 +1257,21 @@ class TonewiseDspEngine {
             limiterDequeTail = 0
             limiterDelayPos = 0
             limiterBufferedFrames = 0
-            limiterEnvelope = 1.0
         } else if (prevLimiterDelaySamples != newLimiterDelaySamples || prevLimiterChannels != channels) {
             for (buf in limiterDelayBuf) buf.fill(0.0)
+            if (limiterAvgBuf.size < limiterDelaySamples) {
+                limiterAvgBuf = DoubleArray(limiterDelaySamples) { 1.0 }
+            } else {
+                limiterAvgBuf.fill(1.0, 0, limiterDelaySamples)
+            }
+            limiterAvgPos = 0
+            limiterAvgSum = limiterDelaySamples.toDouble()
+            limiterReleaseEnv = 1.0
             limiterFrameSeq = 0L
             limiterDequeHead = 0
             limiterDequeTail = 0
             limiterDelayPos = 0
             limiterBufferedFrames = 0
-            limiterEnvelope = 1.0
         }
         if (tpHistory.size != channels) {
             tpHistory = Array(channels) { DoubleArray(TRUE_PEAK_TAPS) }

@@ -309,12 +309,22 @@ constructor(
             val gs = gainState
             val volume = gs.volume
             val adjustmentDb = gs.adjustmentDb
-            if (isBypassed || (!nonIdentityDsp && volume == 1f)) {
+            val fastGainSettling = hasFastGainInitialized && abs(currentFastGain - volume.toDouble()) > 1e-6
+            val dspSettling = dspEngine.hasSettlingState()
+            val fadeActive = pendingSmoothFadeIn.get() || fadeInTotalFrames > 0
+            val canBypassDirectly =
+                isBypassed ||
+                    (!nonIdentityDsp &&
+                        volume == 1f &&
+                        !fastGainSettling &&
+                        !dspSettling &&
+                        !fadeActive)
+            if (canBypassDirectly) {
                 pendingSmoothFadeIn.set(false)
                 fadeInTotalFrames = 0
                 fadeInPosFrames = 0
                 buffer.put(inputBuffer.slice())
-            } else if (!nonIdentityDsp) {
+            } else if (!nonIdentityDsp && !dspSettling) {
                 hasProcessedAnyFrames = true
                 if (pendingSmoothFadeIn.getAndSet(false)) {
                     fadeInTotalFrames = (0.010 * sr).roundToInt().coerceAtLeast(16)
@@ -390,6 +400,7 @@ constructor(
                             val raw = Float.fromBits(bits).toDouble()
                             var norm = (if (raw.isFinite()) raw else 0.0) * g
                             if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            else if (abs(norm) > 0.965) norm = softLimit(norm, 0.995)
                             buffer.putInt(norm.toFloat().toRawBits())
                             sampleIdx++
                         }
@@ -398,6 +409,8 @@ constructor(
                 }
             } else {
                 hasProcessedAnyFrames = true
+                currentFastGain = volume.toDouble()
+                hasFastGainInitialized = true
                 if (pendingSmoothFadeIn.getAndSet(false)) {
                     fadeInTotalFrames = (0.010 * sr).roundToInt().coerceAtLeast(16)
                     fadeInPosFrames = 0
@@ -567,7 +580,8 @@ constructor(
             }
             C.ENCODING_PCM_FLOAT -> {
                 for (s in 0 until usedSamples) {
-                    val v = if (src[s].isFinite()) src[s] else 0.0
+                    var v = if (src[s].isFinite()) src[s] else 0.0
+                    if (abs(v) > 0.965) v = softLimit(v, 0.995)
                     buffer.putInt(v.toFloat().toRawBits())
                 }
             }

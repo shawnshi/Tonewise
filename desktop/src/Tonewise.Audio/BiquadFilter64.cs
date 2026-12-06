@@ -486,6 +486,23 @@ public sealed class BiquadFilter64
         Array.Clear(_z1);
         Array.Clear(_z2);
     }
+
+    public bool IsSteadyIdentity =>
+        _rampRemaining == 0
+        && Math.Abs(_b0 - _tb0) < 1e-12
+        && Math.Abs(_b1 - _tb1) < 1e-12
+        && Math.Abs(_b2 - _tb2) < 1e-12
+        && Math.Abs(_a1 - _ta1) < 1e-12
+        && Math.Abs(_a2 - _ta2) < 1e-12
+        && Math.Abs(_tb0 - 1.0) < 1e-12
+        && Math.Abs(_tb1 - _ta1) < 1e-12
+        && Math.Abs(_tb2 - _ta2) < 1e-12;
+
+    public static BiquadFilter64 CreateIdentity(BiquadChannelScope scope, int channels) =>
+        new(new BiquadSpec(BiquadKind.Peaking, 1000.0, 0.0, 1.0, scope), 48000, channels);
+
+    public void RampToIdentity(int sampleRateHz) =>
+        UpdateCoefficients(new BiquadSpec(BiquadKind.Peaking, 1000.0, 0.0, 1.0, ChannelScope), sampleRateHz);
 }
 
 /// <summary>
@@ -498,21 +515,64 @@ public sealed class DualChannelBiquadNode
     private List<BiquadFilter64>[] _extraChains = [];
     private int _configuredSampleRateHz;
     private int _configuredChannels;
+    private int _logicalLeftCount;
+    private int _logicalRightCount;
+    private int _logicalExtraCount;
 
     public int TotalSpecCount { get; private set; }
     public bool HasActiveNonZeroFilter { get; private set; }
     public int LeftBandCount => _leftChain.Count;
     public int RightBandCount => _rightChain.Count;
 
-    public void Configure(EqualizerApoProfile? profile, int sampleRateHz, int channels)
+    public bool HasSettlingFilters
     {
+        get
+        {
+            for (int i = 0; i < _leftChain.Count; i++)
+            {
+                if (!_leftChain[i].IsSteadyIdentity) return true;
+            }
+            for (int i = 0; i < _rightChain.Count; i++)
+            {
+                if (!_rightChain[i].IsSteadyIdentity) return true;
+            }
+            for (int ec = 0; ec < _extraChains.Length; ec++)
+            {
+                var chain = _extraChains[ec];
+                for (int i = 0; i < chain.Count; i++)
+                {
+                    if (!chain[i].IsSteadyIdentity) return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public void Configure(EqualizerApoProfile? profile, int sampleRateHz, int channels, bool smoothTransition = false)
+    {
+        bool sameFormat = _configuredSampleRateHz == sampleRateHz && _configuredChannels == channels;
+
         if (profile is null)
         {
+            TotalSpecCount = 0;
+            HasActiveNonZeroFilter = false;
+            _logicalLeftCount = 0;
+            _logicalRightCount = 0;
+            _logicalExtraCount = 0;
+            if (smoothTransition && sameFormat)
+            {
+                foreach (var f in _leftChain) f.RampToIdentity(sampleRateHz);
+                foreach (var f in _rightChain) f.RampToIdentity(sampleRateHz);
+                foreach (var ch in _extraChains)
+                {
+                    foreach (var f in ch) f.RampToIdentity(sampleRateHz);
+                }
+                return;
+            }
+
             _leftChain.Clear();
             _rightChain.Clear();
             _extraChains = [];
-            TotalSpecCount = 0;
-            HasActiveNonZeroFilter = false;
             _configuredSampleRateHz = sampleRateHz;
             _configuredChannels = channels;
             return;
@@ -536,9 +596,11 @@ public sealed class DualChannelBiquadNode
 
         TotalSpecCount = profile.Filters.Count;
         HasActiveNonZeroFilter = anyActive;
+        _logicalLeftCount = leftSpecs.Count;
+        _logicalRightCount = rightSpecs.Count;
+        _logicalExtraCount = extraSpecs.Count;
         int extraChCount = Math.Max(0, channels - 2);
-        bool canHotUpdate = _configuredSampleRateHz == sampleRateHz
-            && _configuredChannels == channels
+        bool canHotUpdate = sameFormat
             && _leftChain.Count == leftSpecs.Count
             && _rightChain.Count == rightSpecs.Count
             && _extraChains.Length == extraChCount
@@ -556,6 +618,17 @@ public sealed class DualChannelBiquadNode
             return;
         }
 
+        if (smoothTransition && sameFormat && _extraChains.Length == extraChCount)
+        {
+            ReconcileChainSmooth(_leftChain, leftSpecs, sampleRateHz);
+            ReconcileChainSmooth(_rightChain, rightSpecs, sampleRateHz);
+            for (int ec = 0; ec < _extraChains.Length; ec++)
+            {
+                ReconcileChainSmooth(_extraChains[ec], extraSpecs, sampleRateHz);
+            }
+            return;
+        }
+
         _configuredSampleRateHz = sampleRateHz;
         _configuredChannels = channels;
         _leftChain.Clear();
@@ -569,6 +642,45 @@ public sealed class DualChannelBiquadNode
             var chain = new List<BiquadFilter64>(extraSpecs.Count);
             foreach (var s in extraSpecs) chain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
             _extraChains[ec] = chain;
+        }
+    }
+
+    private static void ReconcileChainSmooth(List<BiquadFilter64> chain, List<BiquadSpec> specs, int sampleRateHz)
+    {
+        int common = Math.Min(chain.Count, specs.Count);
+        for (int i = 0; i < common; i++)
+        {
+            chain[i].UpdateCoefficients(specs[i], sampleRateHz);
+        }
+        for (int i = common; i < specs.Count; i++)
+        {
+            var filter = BiquadFilter64.CreateIdentity(specs[i].Channel, channels: 1);
+            filter.UpdateCoefficients(specs[i], sampleRateHz);
+            chain.Add(filter);
+        }
+        for (int i = common; i < chain.Count; i++)
+        {
+            chain[i].RampToIdentity(sampleRateHz);
+        }
+    }
+
+    public void PruneSettledSurplusFilters()
+    {
+        for (int i = _leftChain.Count - 1; i >= _logicalLeftCount; i--)
+        {
+            if (_leftChain[i].IsSteadyIdentity) _leftChain.RemoveAt(i);
+        }
+        for (int i = _rightChain.Count - 1; i >= _logicalRightCount; i--)
+        {
+            if (_rightChain[i].IsSteadyIdentity) _rightChain.RemoveAt(i);
+        }
+        for (int ec = 0; ec < _extraChains.Length; ec++)
+        {
+            var chain = _extraChains[ec];
+            for (int i = chain.Count - 1; i >= _logicalExtraCount; i--)
+            {
+                if (chain[i].IsSteadyIdentity) chain.RemoveAt(i);
+            }
         }
     }
 

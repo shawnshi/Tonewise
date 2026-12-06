@@ -442,7 +442,7 @@ public sealed partial class MainViewModel
         WaveformUpdated?.Invoke();
 
         ResolveAndUpdateCurrentAutoEq(track, keepWorkLockFromPrevious: true, previousWorkKeyOverride: BuildTrackWorkKey(previousTrack));
-        PushEnginePreferences();
+        PushEnginePreferences(applyToActiveStream: false);
         if (!LongPathHelper.FileExists(track.FullPath))
         {
             _openCoordinator.CancelPending();
@@ -638,6 +638,7 @@ public sealed partial class MainViewModel
 
         _ = Task.Run(async () =>
         {
+            await Task.Delay(350, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
             await _waveformLoadLock.WaitAsync(ct).ConfigureAwait(false);
             try

@@ -375,6 +375,10 @@ class ExoPlaybackStateHolder(
         if (playing) {
             consecutiveErrorCount = 0
             sessionOngoing = true
+            if (!player.isPlaying) {
+                ffmpegReplayGainProcessor.requestSmoothFadeIn()
+                mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+            }
         }
         player.playWhenReady = playing
         if (!playing) {
@@ -429,6 +433,10 @@ class ExoPlaybackStateHolder(
         }
         val target = startIndex ?: player.currentTimeline.getFirstWindowIndex(effectiveShuffled)
         sessionOngoing = true
+        if (player.isPlaying) {
+            ffmpegReplayGainProcessor.requestSmoothFadeIn()
+            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        }
         player.seekTo(target, C.TIME_UNSET)
         lastMediaItemIndex = target
         updatePauseAtEndOfMediaItems()
@@ -493,6 +501,10 @@ class ExoPlaybackStateHolder(
     override fun next() {
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
+        if (player.isPlaying) {
+            ffmpegReplayGainProcessor.requestSmoothFadeIn()
+            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        }
         // Replicate the old pseudo-circular queue behavior when no repeat option is implemented.
         // Basically, you can't skip back and wrap around the queue, but you can skip forward and
         // wrap around the queue, albeit playback will be paused.
@@ -517,6 +529,10 @@ class ExoPlaybackStateHolder(
     }
 
     override fun prev() {
+        if (player.isPlaying) {
+            ffmpegReplayGainProcessor.requestSmoothFadeIn()
+            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        }
         if (playbackSettings.rewindWithPrev) {
             player.seekToPrevious()
         } else if (player.hasPreviousMediaItem()) {
@@ -540,6 +556,10 @@ class ExoPlaybackStateHolder(
         shuffleGen.incrementAndGet()
 
         consecutiveErrorCount = 0
+        if (player.isPlaying) {
+            ffmpegReplayGainProcessor.requestSmoothFadeIn()
+            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        }
         val trueIndex = indices[index]
         player.seekTo(trueIndex, C.TIME_UNSET) // Handles remaining custom logic
         if (!playbackSettings.rememberPause) {

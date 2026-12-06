@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.StateFlow
 import com.shawnshi.tonewise.playback.ActionMode
 import com.shawnshi.tonewise.playback.PlaySong
 import com.shawnshi.tonewise.playback.PlaybackSettings
+import com.shawnshi.tonewise.playback.dsp.BiquadBand
 import com.shawnshi.tonewise.playback.dsp.BiquadType
 import com.shawnshi.tonewise.playback.dsp.DspChainConfig
 import com.shawnshi.tonewise.playback.dsp.DspConfigSource
@@ -414,6 +415,149 @@ class ReplayGainAudioProcessorTest {
                 isShuffled = true,
             )
         )
+    }
+
+    @Test
+    fun seekFadeIn_appliesEvenWhenDspFlatAndReplayGainOff() {
+        val song = FakeSong(ReplayGainAdjustment(track = null, album = null))
+        val processor =
+            ReplayGainAudioProcessor(
+                FakePlaybackStateManager(song),
+                FakePlaybackSettings(ReplayGainMode.OFF),
+                FakeDspConfigSource(DspChainConfig(enabled = false, limiterEnabled = false)),
+            ).apply { onIndexMoved(0) }
+
+        processor.configure(AudioProcessor.AudioFormat(48000, 1, C.ENCODING_PCM_FLOAT))
+        processor.flush()
+        processor.requestSmoothFadeIn()
+
+        val frames = 960
+        val input = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) input.putFloat(0.8f)
+        input.flip()
+
+        processor.queueInput(input)
+        val out = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+        val first = out.getFloat(0)
+        val last = out.getFloat((frames - 1) * 4)
+        assertTrue("Expected first sample near 0 during seek fade-in, got $first", abs(first) < 0.05f)
+        assertEquals(0.8f, last, 0.01f)
+    }
+
+    @Test
+    fun replayGainChangeToUnity_rampsSmoothlyWithoutStepClick() {
+        val songA = FakeSong(ReplayGainAdjustment(track = -9.0f, album = null))
+        val songB = FakeSong(ReplayGainAdjustment(track = 0.0f, album = null))
+        val manager = FakePlaybackStateManager(songA)
+        val processor =
+            ReplayGainAudioProcessor(
+                manager,
+                FakePlaybackSettings(ReplayGainMode.TRACK),
+                FakeDspConfigSource(DspChainConfig(enabled = false, limiterEnabled = false)),
+            ).apply { onIndexMoved(0) }
+
+        processor.configure(AudioProcessor.AudioFormat(48000, 1, C.ENCODING_PCM_FLOAT))
+        processor.flush()
+
+        val frames = 1024
+        val input1 = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) input1.putFloat(0.8f)
+        input1.flip()
+        processor.queueInput(input1)
+        val out1 = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+        val prevSample = out1.getFloat((frames - 1) * 4)
+
+        // Transition to 0 dB (unity) mid-stream without flush: must ramp smoothly rather than jump!
+        manager.currentSong = songB
+        processor.onIndexMoved(0)
+
+        val input2 = ByteBuffer.allocateDirect(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) input2.putFloat(0.8f)
+        input2.flip()
+        processor.queueInput(input2)
+        val out2 = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+        val firstAfter = out2.getFloat(0)
+        assertTrue("Expected smooth ramp from -9dB to 0dB, got jump ${abs(firstAfter - prevSample)}", abs(firstAfter - prevSample) < 0.05f)
+    }
+
+    @Test
+    fun dspBandCountChangeMidStream_rampsClicklessly() {
+        val eng = TonewiseDspEngine()
+        eng.configure(48000, 2)
+        val twoBands =
+            DspChainConfig(
+                enabled = true,
+                limiterEnabled = false,
+                bands =
+                    listOf(
+                        BiquadBand(BiquadType.PEAKING, 100.0, 6.0, 1.0, true),
+                        BiquadBand(BiquadType.PEAKING, 1000.0, -4.0, 1.2, true),
+                    ),
+            )
+        val fourBands =
+            DspChainConfig(
+                enabled = true,
+                limiterEnabled = false,
+                bands =
+                    twoBands.bands +
+                        listOf(
+                            BiquadBand(BiquadType.PEAKING, 4000.0, 5.0, 1.4, true),
+                            BiquadBand(BiquadType.HIGH_SHELF, 8000.0, 3.0, 0.71, true),
+                        ),
+            )
+        eng.updateConfig(twoBands)
+        val buf = DoubleArray(512 * 2) { idx ->
+            val f = idx / 2
+            0.4 * sin(2.0 * Math.PI * 1000.0 * f / 48000.0)
+        }
+        eng.processInterleaved(buf, 512, 0.0)
+        val prevL = buf[buf.size - 2]
+
+        eng.updateConfig(fourBands)
+        val buf2 = DoubleArray(512 * 2) { idx ->
+            val f = (idx / 2) + 512
+            0.4 * sin(2.0 * Math.PI * 1000.0 * f / 48000.0)
+        }
+        eng.processInterleaved(buf2, 512, 0.0)
+        assertTrue("Expected clickless band add, got jump ${abs(buf2[0] - prevL)}", abs(buf2[0] - prevL) < 0.06)
+
+        // Removing bands (4 -> 1) ramps surplus bands to identity cleanly
+        eng.updateConfig(twoBands.copy(bands = twoBands.bands.take(1)))
+        val buf3 = DoubleArray(1024 * 2) { idx ->
+            val f = (idx / 2) + 1024
+            0.4 * sin(2.0 * Math.PI * 1000.0 * f / 48000.0)
+        }
+        val prevL2 = buf2[buf2.size - 2]
+        eng.processInterleaved(buf3, 1024, 0.0)
+        assertTrue("Expected clickless band removal, got jump ${abs(buf3[0] - prevL2)}", abs(buf3[0] - prevL2) < 0.06)
+    }
+
+    @Test
+    fun lookaheadLimiter_transientPeak_smoothWithoutHardEnvelopeCliff() {
+        val eng = TonewiseDspEngine()
+        eng.configure(48000, 2)
+        eng.updateConfig(DspChainConfig(enabled = false, limiterEnabled = true, limiterCeilingDb = -0.2))
+
+        val frames = 1600
+        val buf = DoubleArray(frames * 2) { idx ->
+            val f = idx / 2
+            val amp = if (f in 500 until 700) 1.0 else 0.4
+            amp * sin(2.0 * Math.PI * 100.0 * f / 48000.0)
+        }
+        eng.processInterleaved(buf, frames, 3.0)
+
+        val ceiling = 10.0.pow(-0.2 / 20.0)
+        for (f in 300 until frames) {
+            assertTrue("Exceeded limiter ceiling at $f", abs(buf[f * 2]) <= ceiling + 1e-4)
+        }
+        var maxSecondDiff = 0.0
+        for (f in 492 until 550) {
+            val d1 = buf[f * 2] - buf[(f - 1) * 2]
+            val d0 = buf[(f - 1) * 2] - buf[(f - 2) * 2]
+            val d2 = abs(d1 - d0)
+            if (d2 > maxSecondDiff) maxSecondDiff = d2
+        }
+        assertTrue("Expected smooth moving-average limiter trajectory, got maxSecondDiff=$maxSecondDiff", maxSecondDiff < 0.12)
     }
 
     private class FakeDspConfigSource(initial: DspChainConfig) : DspConfigSource {

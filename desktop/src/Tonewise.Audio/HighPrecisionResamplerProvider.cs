@@ -136,6 +136,7 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
                     acc += _inBuf[(startFrame + k) * _channels + ch] * w;
                 }
                 if (!double.IsFinite(acc)) acc = 0.0;
+                else if (Math.Abs(acc) > 0.965) acc = DspSampleProvider.SoftLimitSample(acc, 0.995);
                 buffer[outBase + ch] = (float)acc;
             }
 
