@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Tonewise.SyncHost.Playlists;
+using Tonewise.SyncHost.Workbench;
 
 namespace Tonewise.SyncHost;
 
@@ -792,6 +793,135 @@ public sealed partial class SyncOutboxAndPairingStore
             }
             removedTargets.Reverse();
             return removedTargets;
+        }
+    }
+
+    public IReadOnlyList<string> PruneStaleOutboxItems()
+    {
+        if (!Directory.Exists(_musicRoot)) return [];
+
+        string playlistsDir = PlaylistStore.GetPlaylistsDirectory(_musicRoot);
+        bool canCheckPlaylists = Directory.Exists(playlistsDir);
+        HashSet<string>? validPlaylistNames = null;
+        if (canCheckPlaylists)
+        {
+            validPlaylistNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in ListPlaylistFileHeaders(_musicRoot))
+            {
+                if (!string.IsNullOrWhiteSpace(h.Name)) validPlaylistNames.Add(h.Name.Trim());
+                if (!string.IsNullOrWhiteSpace(h.BaseName)) validPlaylistNames.Add(h.BaseName.Trim());
+            }
+        }
+
+        var (rows, rowsByUid, _) = GetCachedManifestRowsAndIndex(requirePlaylistIndex: false);
+        bool canCheckManifest = rows.Count > 0;
+        HashSet<string>? validArtists = null;
+        HashSet<string>? validAlbums = null;
+        HashSet<string>? validGenres = null;
+        if (canCheckManifest)
+        {
+            validArtists = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            validAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            validGenres = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                foreach (string artist in r.AllArtists)
+                {
+                    if (!string.IsNullOrEmpty(artist)) validArtists.Add(artist);
+                }
+                validAlbums.Add(string.IsNullOrWhiteSpace(r.Album) ? "" : r.Album.Trim());
+                validGenres.Add(string.IsNullOrWhiteSpace(r.Genre) ? "" : r.Genre.Trim());
+            }
+        }
+
+        lock (_gate)
+        {
+            var items = LoadOutboxUnlocked();
+            var removedLabels = new List<string>();
+            bool changed = false;
+
+            for (int i = items.Count - 1; i >= 0; i--)
+            {
+                var item = items[i];
+                string key = (item.TargetKey ?? "").Trim();
+                string label = key.Length > 0 ? key : item.DisplayName;
+
+                switch (item.Kind.ToLowerInvariant())
+                {
+                    case "playlist":
+                        if (canCheckPlaylists && !validPlaylistNames!.Contains(key))
+                        {
+                            removedLabels.Add($"歌单：{label}");
+                            items.RemoveAt(i);
+                            changed = true;
+                        }
+                        break;
+
+                    case "artist":
+                        if (canCheckManifest)
+                        {
+                            string norm = ArtistEntitySplitter.NormalizePerformerName(key);
+                            if (string.IsNullOrEmpty(norm) || !validArtists!.Contains(norm))
+                            {
+                                removedLabels.Add($"艺人：{label}");
+                                items.RemoveAt(i);
+                                changed = true;
+                            }
+                        }
+                        break;
+
+                    case "album":
+                        if (canCheckManifest && (string.IsNullOrEmpty(key) || !validAlbums!.Contains(key)))
+                        {
+                            removedLabels.Add($"专辑：{label}");
+                            items.RemoveAt(i);
+                            changed = true;
+                        }
+                        break;
+
+                    case "genre":
+                        if (canCheckManifest)
+                        {
+                            bool matchUnlabeled = string.Equals(item.TargetKey, "(未标注流派)", StringComparison.OrdinalIgnoreCase);
+                            string gKey = matchUnlabeled ? "" : key;
+                            if (!validGenres!.Contains(gKey))
+                            {
+                                removedLabels.Add($"流派：{label}");
+                                items.RemoveAt(i);
+                                changed = true;
+                            }
+                        }
+                        break;
+
+                    case "tracks":
+                        if (canCheckManifest)
+                        {
+                            var aliveUids = item.TrackUids.Where(uid => rowsByUid.ContainsKey(uid)).ToList();
+                            if (aliveUids.Count == 0)
+                            {
+                                removedLabels.Add($"曲目：{item.DisplayName}");
+                                items.RemoveAt(i);
+                                changed = true;
+                            }
+                            else if (aliveUids.Count < item.TrackUids.Count)
+                            {
+                                int dropped = item.TrackUids.Count - aliveUids.Count;
+                                items[i] = item with { TrackUids = aliveUids };
+                                removedLabels.Add($"曲目：{item.DisplayName}（移除 {dropped} 首缺失曲目）");
+                                changed = true;
+                            }
+                        }
+                        break;
+                }
+            }
+
+            if (changed)
+            {
+                SaveOutboxUnlocked(items);
+            }
+
+            removedLabels.Reverse();
+            return removedLabels;
         }
     }
 

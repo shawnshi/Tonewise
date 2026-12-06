@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.UI.Xaml;
 using Tonewise.Desktop.Services;
@@ -9,7 +10,17 @@ public partial class App : Application
     internal const string AppUserModelId = "ShawnShi.Tonewise.Desktop";
     private static readonly object CrashLogLock = new();
     private const long MaxCrashLogBytes = 512 * 1024;
+    private readonly SingleInstanceGuard _singleInstanceGuard;
     private Window? _window;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     internal static void RegisterProcessAppUserModelId() =>
         ShellAppIdentityRegistrar.Register(AppUserModelId, "Tonewise");
@@ -18,6 +29,15 @@ public partial class App : Application
 
     public App()
     {
+        _singleInstanceGuard = new SingleInstanceGuard();
+        if (!_singleInstanceGuard.IsPrimaryInstance)
+        {
+            _singleInstanceGuard.SignalPrimaryInstance();
+            _singleInstanceGuard.Dispose();
+            Environment.Exit(0);
+            return;
+        }
+
         RegisterProcessAppUserModelId();
         try
         {
@@ -46,6 +66,28 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         _window = new MainWindow();
+        _window.Activate();
+        _singleInstanceGuard.StartListeningForActivation(() =>
+            _window?.DispatcherQueue.TryEnqueue(BringMainWindowToForeground));
+        _window.Closed += (_, _) => _singleInstanceGuard.Dispose();
+    }
+
+    private void BringMainWindowToForeground()
+    {
+        if (_window is null) return;
+        try
+        {
+            IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(_window);
+            if (hwnd != IntPtr.Zero)
+            {
+                ShowWindow(hwnd, IsIconic(hwnd) ? 9 : 5);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        catch
+        {
+            // Ignore Win32 foreground errors
+        }
         _window.Activate();
     }
 

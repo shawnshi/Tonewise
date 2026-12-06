@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Tonewise.Interop;
+using Tonewise.Desktop.Services;
 using Tonewise.SyncHost;
 using Tonewise.SyncHost.Curation;
 using Tonewise.SyncHost.Export;
@@ -477,5 +478,139 @@ public sealed class Wave4SyncHostInvariantTests
             @"C:\Users\.hiddenProfile\Music\.tmp\01.flac",
             isChangeOnly: false,
             musicRoot: @"C:\Users\.hiddenProfile\Music"));
+    }
+
+    [Fact]
+    public void SingleInstanceGuard_SecondInstanceSignalsPrimaryAndDoesNotTakeOwnership()
+    {
+        string suffix = Guid.NewGuid().ToString("N");
+        string mutexName = $@"Local\TonewiseTest_SI_{suffix}";
+        string eventName = $@"Local\TonewiseTest_EV_{suffix}";
+
+        using var activated = new ManualResetEventSlim(false);
+        var primary = new SingleInstanceGuard(mutexName, eventName);
+        try
+        {
+            Assert.True(primary.IsPrimaryInstance);
+            primary.StartListeningForActivation(() => activated.Set());
+
+            using var secondary = new SingleInstanceGuard(mutexName, eventName);
+            Assert.False(secondary.IsPrimaryInstance);
+            Assert.True(secondary.SignalPrimaryInstance());
+            Assert.True(activated.Wait(TimeSpan.FromSeconds(2)));
+        }
+        finally
+        {
+            primary.Dispose();
+        }
+
+        using var replacementPrimary = new SingleInstanceGuard(mutexName, eventName);
+        Assert.True(replacementPrimary.IsPrimaryInstance);
+    }
+
+    [Fact]
+    public void PruneStaleOutboxItems_RemovesStaleArtistAlbumGenrePlaylistAndRestoresAuthoritative()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"tw_w4_prune_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            string dbPath = CreateEmptyManifestDb(tempRoot);
+            string relPath = "Artists/Huang/01.wav";
+            string wavPath = Path.Combine(tempRoot, "Artists", "Huang", "01.wav");
+            Directory.CreateDirectory(Path.GetDirectoryName(wavPath)!);
+            File.WriteAllBytes(wavPath, [0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
+            var fi = new FileInfo(wavPath);
+            string uid = new string('a', 64);
+
+            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                conn.Open();
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO tracks (
+                        track_uid, audio_frame_blake3, header_size, header_blake3, padding_bytes,
+                        rel_path, file_size, mtime_ms, codec, sample_rate_hz, duration_ms,
+                        title, album, album_artist, artists_json, genre
+                    ) VALUES (
+                        $uid, X'01', 4, X'02', 0,
+                        $rel, $sz, $mt, 'wav', 44100, 1000,
+                        'Seed', '马不停蹄的忧伤', '黄舒骏', '["黄舒骏"]', 'Pop'
+                    );
+                    """;
+                ins.Parameters.AddWithValue("$uid", uid);
+                ins.Parameters.AddWithValue("$rel", relPath);
+                ins.Parameters.AddWithValue("$sz", fi.Length);
+                ins.Parameters.AddWithValue("$mt", new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeMilliseconds());
+                ins.ExecuteNonQuery();
+            }
+
+            string playlistsDir = PlaylistStore.GetPlaylistsDirectory(tempRoot);
+            Directory.CreateDirectory(playlistsDir);
+            File.WriteAllText(Path.Combine(playlistsDir, "KeepMix.m3u8"), $"#EXTM3U\n{relPath}\n", Encoding.UTF8);
+
+            var store = new SyncOutboxAndPairingStore(tempRoot);
+            store.SetSyncPolicy(new SyncPolicyConfig(MirrorPruneEnabled: true, PruneScope: "music_folder_all"));
+            store.EnqueuePlaylists(["KeepMix", "GhostMix"], mode: "subscribe");
+            store.EnqueueArtist("黄舒骏", mode: "subscribe");
+            store.EnqueueArtist("黃舒駿", mode: "subscribe");
+            store.EnqueueGenre("Pop", mode: "subscribe");
+            store.EnqueueGenre("GhostGenre", mode: "subscribe");
+
+            // Also seed one valid album + one stale album item via sync_outbox.json
+            var items = store.GetOutboxItems().ToList();
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            items.Add(new SyncOutboxItem("ob_valid_alb", "*", "album", "马不停蹄的忧伤", "专辑：马不停蹄的忧伤", "subscribe", [], nowMs));
+            items.Add(new SyncOutboxItem("ob_ghost_alb", "*", "album", "GhostAlbum", "专辑：GhostAlbum", "subscribe", [], nowMs));
+            File.WriteAllText(
+                Path.Combine(tempRoot, ".tonewise", "sync_outbox.json"),
+                JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = true }),
+                Encoding.UTF8);
+
+            var broken = store.ResolveOutbox();
+            Assert.False(broken.SyncPolicy!.OutboxAuthoritative);
+            Assert.Equal(4, broken.SyncPolicy.MissingSourceCount);
+
+            var removed = store.PruneStaleOutboxItems();
+            Assert.Equal(4, removed.Count);
+            Assert.Contains(removed, x => x.Contains("GhostMix", StringComparison.Ordinal));
+            Assert.Contains(removed, x => x.Contains("黃舒駿", StringComparison.Ordinal));
+            Assert.Contains(removed, x => x.Contains("GhostGenre", StringComparison.Ordinal));
+            Assert.Contains(removed, x => x.Contains("GhostAlbum", StringComparison.Ordinal));
+
+            var remaining = store.GetOutboxItems();
+            Assert.Equal(4, remaining.Count);
+
+            var restored = store.ResolveOutbox();
+            Assert.True(restored.SyncPolicy!.OutboxAuthoritative);
+            Assert.Equal(0, restored.SyncPolicy.MissingSourceCount);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
+    }
+
+    [Fact]
+    public void PruneStaleOutboxItems_DoesNotPruneManifestBackedItemsWhenManifestIsEmpty()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"tw_w4_empty_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            CreateEmptyManifestDb(tempRoot);
+            var store = new SyncOutboxAndPairingStore(tempRoot);
+            store.EnqueueArtist("黃舒駿", mode: "subscribe");
+
+            var removed = store.PruneStaleOutboxItems();
+            Assert.Empty(removed);
+            Assert.Single(store.GetOutboxItems());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
     }
 }

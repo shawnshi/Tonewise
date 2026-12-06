@@ -22,6 +22,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Tonewise.Desktop\Models\TrackItem.cs" Link="Linked\TrackItem.cs" />
     <Compile Include="..\..\src\Tonewise.Desktop\Services\LibraryStore.cs" Link="Linked\LibraryStore.cs" />
+    <Compile Include="..\..\src\Tonewise.Desktop\Services\SingleInstanceGuard.cs" Link="Linked\SingleInstanceGuard.cs" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\..\core\target\release\tonewise_core.dll" Condition="Exists('..\..\..\core\target\release\tonewise_core.dll')">

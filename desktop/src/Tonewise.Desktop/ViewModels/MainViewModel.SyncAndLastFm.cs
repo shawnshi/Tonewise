@@ -337,7 +337,15 @@ public sealed partial class MainViewModel
         }
         catch (Exception ex)
         {
-            LanSyncStatus = $"局域网同步服务启动失败：{ex.Message}";
+            string msg = ex.Message + (ex.InnerException is not null ? " " + ex.InnerException.Message : "");
+            bool isPortInUse =
+                ex is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.AddressAlreadyInUse }
+                || ex.InnerException is System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.AddressAlreadyInUse }
+                || msg.Contains("address already in use", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("45820", StringComparison.OrdinalIgnoreCase);
+            LanSyncStatus = isPortInUse
+                ? $"局域网同步服务启动失败：端口 45820 已被其他进程占用，请检查是否已有另一个 Tonewise 实例或其他程序占用该端口。（{ex.Message}）"
+                : $"局域网同步服务启动失败：{ex.Message}";
             if (!silent) Notify(LanSyncStatus, "error");
             return false;
         }
@@ -800,17 +808,25 @@ public sealed partial class MainViewModel
     {
         var store = EnsureSyncStore();
         if (store is null) return;
-        var removed = store.PruneMissingPlaylistOutboxItems();
+        var removed = store.PruneStaleOutboxItems();
         RefreshLanSyncUiState();
+        int remainingMissing = store.GetOutboxSummary().MissingSourceCount;
         if (removed.Count > 0)
         {
-            string sample = string.Join("、", removed.Take(3));
-            string more = removed.Count > 3 ? " 等" : "";
-            Notify($"已移除 {removed.Count} 个失效歌单订阅（{sample}{more}），镜像清理已恢复。", "success");
+            string sample = string.Join("、", removed.Take(5));
+            string more = removed.Count > 5 ? " 等" : "";
+            if (remainingMissing == 0)
+            {
+                Notify($"已移除 {removed.Count} 个失效订阅（{sample}{more}），镜像清理已恢复。", "success");
+            }
+            else
+            {
+                Notify($"已移除 {removed.Count} 个失效订阅（{sample}{more}），但仍有 {remainingMissing} 处物理音频文件缺失，请先重新扫描曲库。", "warning");
+            }
         }
         else
         {
-            Notify("未发现已删除的歌单订阅；失效源可能为曲库中缺失的物理音频文件，请先重新扫描曲库。", "warning");
+            Notify("未发现已失效的订阅项；失效源可能为曲库中缺失的物理音频文件，请先重新扫描曲库。", "warning");
         }
     }
 
