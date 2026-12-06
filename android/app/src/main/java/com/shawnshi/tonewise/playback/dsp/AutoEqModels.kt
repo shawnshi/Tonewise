@@ -65,6 +65,7 @@ private fun parseFilterList(rawList: Any?): List<BiquadBand> {
             gainDb = (f["gain_db"] as? Number)?.toDouble() ?: 0.0,
             q = (f["q"] as? Number)?.toDouble() ?: 1.41,
             enabled = true,
+            channelMask = (f["channel_mask"] as? Number)?.toInt() ?: BiquadBand.CHANNEL_ALL,
         )
     }.ifEmpty { DspChainConfig.defaultTenBands() }
 }
@@ -76,6 +77,7 @@ private fun bandsToMapList(bands: List<BiquadBand>): List<Map<String, Any?>> =
             "freq_hz" to b.freqHz,
             "gain_db" to b.gainDb,
             "q" to b.q,
+            "channel_mask" to b.channelMask,
         )
     }
 
@@ -266,7 +268,17 @@ object AutoEqResolverBridge {
         return runCatching {
             val raw = TonewiseCore.resolveAutoEqJson(TonewiseCore.stringifyJson(reqMap))
             val parsed = TonewiseCore.parseJson(raw) as Map<String, Any?>
-            ResolvedAutoEq.fromMap(parsed)
+            val res = ResolvedAutoEq.fromMap(parsed)
+            if (res.isCustomRule) {
+                val customRule = policy.customRules[res.matchedRuleKey]
+                if (customRule != null && customRule.bands.isNotEmpty() && customRule.bands.size == res.bands.size) {
+                    res.copy(
+                        bands = res.bands.mapIndexed { idx, band ->
+                            band.copy(channelMask = customRule.bands[idx].channelMask)
+                        }
+                    )
+                } else res
+            } else res
         }.getOrElse {
             resolveFallbackJvm(policy, track, previousWorkKey, previousResolved)
         }
@@ -294,12 +306,21 @@ object AutoEqResolverBridge {
                         "filters" to bandsToMapList(activeContentBands),
                     ),
             )
+        val sourceBands = (activeDeviceBands + activeContentBands).take(64)
         return runCatching {
             val raw = TonewiseCore.composeDspJson(TonewiseCore.stringifyJson(reqMap))
             val parsed = TonewiseCore.parseJson(raw) as Map<String, Any?>
             val preamp = (parsed["preamp_db"] as? Number)?.toDouble() ?: 0.0
             val outBands = parseFilterList(parsed["filters"])
-            preamp to outBands
+            val alignedBands =
+                if (outBands.size == sourceBands.size) {
+                    outBands.mapIndexed { idx, band ->
+                        band.copy(channelMask = sourceBands[idx].channelMask)
+                    }
+                } else {
+                    outBands
+                }
+            preamp to alignedBands
         }.getOrElse {
             composeFallbackJvm(devicePreampDb, activeDeviceBands, contentPreampDb, activeContentBands)
         }

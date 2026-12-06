@@ -201,7 +201,7 @@ class ExoPlaybackStateHolder(
         mainScope.launch {
             var lastHandledSleepExpiryMs = sleepTimerController.state.value.expiredEpochMs
             sleepTimerController.state.collect { st ->
-                player.volume = st.fadeGain.coerceIn(0f, 1f)
+                player.volume = if (st.mode == SleepTimerMode.OFF) 1f else st.fadeGain.coerceIn(0f, 1f)
                 updatePauseAtEndOfMediaItems()
                 if (st.expiredEpochMs > lastHandledSleepExpiryMs) {
                     lastHandledSleepExpiryMs = st.expiredEpochMs
@@ -491,6 +491,8 @@ class ExoPlaybackStateHolder(
     }
 
     override fun next() {
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
         // Replicate the old pseudo-circular queue behavior when no repeat option is implemented.
         // Basically, you can't skip back and wrap around the queue, but you can skip forward and
         // wrap around the queue, albeit playback will be paused.
@@ -534,6 +536,8 @@ class ExoPlaybackStateHolder(
         if (index !in indices.indices) {
             return
         }
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
 
         consecutiveErrorCount = 0
         val trueIndex = indices[index]
@@ -546,6 +550,8 @@ class ExoPlaybackStateHolder(
     }
 
     override fun playNext(songs: List<Song>, ack: StateAck.PlayNext) {
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
         val (insertAt, skippedWorkMovements) = computeWorkSafeInsertIndex()
         if (insertAt == C.INDEX_UNSET) {
             player.addMediaItems(songs.map { it.buildMediaItem() })
@@ -596,23 +602,22 @@ class ExoPlaybackStateHolder(
 
     override fun move(from: Int, to: Int, ack: StateAck.Move) {
         val indices = player.unscrambleQueueIndices()
-        if (indices.isEmpty()) {
+        if (from !in indices.indices || to !in indices.indices) {
             return
         }
-
-        val trueFrom = indices[from]
-        val trueTo = indices[to]
-        // ExoPlayer does not actually update it's ShuffleOrder when moving items. Retain a
-        // semblance of "normalcy" by doing a weird no-op swap that actually moves the item.
-        when {
-            trueFrom > trueTo -> {
-                player.moveMediaItem(trueFrom, trueTo)
-                player.moveMediaItem(trueTo + 1, trueFrom)
-            }
-            trueTo > trueFrom -> {
-                player.moveMediaItem(trueFrom, trueTo)
-                player.moveMediaItem(trueTo - 1, trueFrom)
-            }
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
+        if (from == to) {
+            playbackManager.ack(this, ack)
+            return
+        }
+        if (player.shuffleModeEnabled) {
+            val reordered = indices.toMutableList()
+            val movedItem = reordered.removeAt(from)
+            reordered.add(to, movedItem)
+            player.setShuffleOrder(BetterShuffleOrder(reordered.toIntArray()))
+        } else {
+            player.moveMediaItem(indices[from], indices[to])
         }
         playbackManager.ack(this, ack)
         updatePauseAtEndOfMediaItems()
@@ -624,6 +629,8 @@ class ExoPlaybackStateHolder(
         if (at !in indices.indices) {
             return
         }
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
 
         val trueIndex = indices[at]
         val songWillChange = player.currentMediaItemIndex == trueIndex
@@ -671,6 +678,8 @@ class ExoPlaybackStateHolder(
         repeatMode: RepeatMode,
         ack: StateAck.NewPlayback?,
     ) {
+        shuffleBuildJob?.cancel()
+        shuffleGen.incrementAndGet()
         var sendNewPlaybackEvent = false
         var shouldSeek = false
         if (this.parent != parent) {
@@ -769,6 +778,7 @@ class ExoPlaybackStateHolder(
                         )
                     if (nextIdx != C.INDEX_UNSET) {
                         player.seekTo(nextIdx, 0L)
+                        playbackManager.ack(this, StateAck.IndexMoved)
                     }
                 }
                 deferSave()

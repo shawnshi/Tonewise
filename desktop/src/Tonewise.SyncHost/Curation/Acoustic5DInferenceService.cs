@@ -54,7 +54,8 @@ public static partial class Acoustic5DInferenceService
     private static readonly HashSet<string> CalmOrFocusMoods = new(StringComparer.OrdinalIgnoreCase)
     {
         "calm", "chill", "mellow", "soothing", "peaceful", "serene",
-        "tranquil", "gentle", "relaxed", "ambient", "meditative", "warm", "contemplative", "introspective"
+        "tranquil", "gentle", "relaxed", "ambient", "meditative", "warm", "contemplative", "introspective",
+        "lyrical", "romantic", "tender", "dreamy", "melancholic", "nostalgic", "intimate"
     };
 
     private static readonly HashSet<string> EnergeticMoods = new(StringComparer.OrdinalIgnoreCase)
@@ -259,6 +260,10 @@ public static partial class Acoustic5DInferenceService
                     scenes.Add("focus");
                     scenes.Add("coding");
                 }
+            }
+            else if (tempoBucket is "Very Slow" or "Slow" && hasCalmFocusMood)
+            {
+                scenes.Add("relax");
             }
             else if (isLow || hasCalmFocusMood)
             {

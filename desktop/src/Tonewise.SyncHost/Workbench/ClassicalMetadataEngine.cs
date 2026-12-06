@@ -434,7 +434,17 @@ public static class ClassicalMetadataEngine
 
     private static bool IsProtectedCatalogColon(string s, int colonIdx)
     {
-        if (colonIdx + 1 >= s.Length || !char.IsAsciiDigit(s[colonIdx + 1])) return false;
+        int nextIdx = colonIdx + 1;
+        if (nextIdx < s.Length && s[nextIdx] == ' ') nextIdx++;
+        if (nextIdx >= s.Length || !char.IsAsciiDigit(s[nextIdx])) return false;
+
+        int j = nextIdx;
+        while (j < s.Length && char.IsAsciiDigit(s[j])) j++;
+        if (j < s.Length && (s[j] == '.' || (j + 1 < s.Length && s[j] == ' ' && (s[j + 1] == '-' || s[j + 1] == '–' || s[j + 1] == '—'))))
+        {
+            return false;
+        }
+
         string before = s[..colonIdx].TrimEnd().ToLowerInvariant();
         int windowStart = Math.Max(0, before.Length - 24);
         string tail = before[windowStart..];
@@ -698,7 +708,8 @@ public static class ClassicalMetadataEngine
         string? explicitOrchestra = null,
         IEnumerable<string>? explicitSoloists = null)
     {
-        var conductorKeys = conductors
+        var conductorKeys = (conductors ?? [])
+            .Where(c => c is not null)
             .Select(c => c.Trim().ToLowerInvariant())
             .Where(c => c.Length > 0)
             .ToHashSet(StringComparer.Ordinal);
@@ -706,9 +717,9 @@ public static class ClassicalMetadataEngine
         string? ensemble = string.IsNullOrWhiteSpace(explicitOrchestra) ? null : explicitOrchestra.Trim();
         var soloists = explicitSoloists is null
             ? new List<string>()
-            : explicitSoloists.Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            : explicitSoloists.Where(s => s is not null).Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
 
-        foreach (string raw in artists)
+        foreach (string raw in artists ?? [])
         {
             string clean = (raw ?? "").Trim();
             if (clean.Length == 0) continue;
@@ -742,10 +753,10 @@ public static class ClassicalMetadataEngine
         }
 
         string outName = trimmed
+            .Replace("Radio Symphony Orchestra", "RSO", StringComparison.Ordinal)
             .Replace("Philharmonic Orchestra", "PO", StringComparison.Ordinal)
             .Replace("Symphony Orchestra", "SO", StringComparison.Ordinal)
             .Replace("Chamber Orchestra", "CO", StringComparison.Ordinal)
-            .Replace("Radio Symphony Orchestra", "RSO", StringComparison.Ordinal)
             .Replace("Philharmoniker", "Phil.", StringComparison.Ordinal)
             .Replace("Symphoniker", "Sym.", StringComparison.Ordinal);
         return outName;
@@ -792,8 +803,8 @@ public static class ClassicalMetadataEngine
         int? year)
     {
         string cleanComposer = (composer ?? "").Trim();
-        var cleanConductors = conductors.Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-        var cleanSoloists = soloists.Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+        var cleanConductors = (conductors ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList();
+        var cleanSoloists = (soloists ?? []).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList();
         string? cleanEnsemble = string.IsNullOrWhiteSpace(ensemble) ? null : ensemble.Trim();
         string? yearStr = year is > 0 ? year.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
 

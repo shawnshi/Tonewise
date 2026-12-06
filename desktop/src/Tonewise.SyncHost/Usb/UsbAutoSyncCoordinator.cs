@@ -39,6 +39,7 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
     private CancellationTokenSource? _monitorCts;
     private Task? _monitorTask;
     private CancellationTokenSource? _fallbackCts;
+    private Task _activeFallbackTask = Task.CompletedTask;
     private SyncHostServer? _subscribedHost;
     private UsbCoordinatorState _state;
     private bool _disposed;
@@ -392,15 +393,18 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
                 host.Store.PromoteCopyItemsToSubscribe();
             }
 
+            bool pruneConfirmationSet = false;
             host.ClearCancelActiveSync();
             if (pruneConfirmed && !string.IsNullOrWhiteSpace(pendingLargeDeviceId))
             {
                 host.ConfirmLargePruneForDevice(pendingLargeDeviceId);
+                pruneConfirmationSet = true;
             }
 
             string? pkg = cachedPkg ?? await _adb.DetectTonewisePackageAsync(targetSerial, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(pkg))
             {
+                if (pruneConfirmationSet) host.ClearLargePruneConfirmation(pendingLargeDeviceId);
                 UpdateState(s => s with
                 {
                     ActiveSerial = targetSerial,
@@ -421,6 +425,7 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
             bool tunnelOk = await _adb.SetupReverseTunnelAsync(targetSerial, 45820, host.ListeningPort, ct).ConfigureAwait(false);
             if (!tunnelOk)
             {
+                if (pruneConfirmationSet) host.ClearLargePruneConfirmation(pendingLargeDeviceId);
                 UpdateState(s => s with
                 {
                     ActiveSerial = targetSerial,
@@ -454,6 +459,7 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
 
             if (!ok)
             {
+                if (pruneConfirmationSet) host.ClearLargePruneConfirmation(pendingLargeDeviceId);
                 UpdateState(s => s with
                 {
                     IsSyncing = false,
@@ -560,7 +566,11 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
             && AllowAdbForeignDeleteFallback
             && string.Equals(report.Transport, "usb", StringComparison.OrdinalIgnoreCase))
         {
-            _ = RunAdbForeignFallbackAsync(report);
+            var t = RunAdbForeignFallbackAsync(report);
+            lock (_gate)
+            {
+                _activeFallbackTask = t;
+            }
         }
     }
 
@@ -827,13 +837,13 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        Task fallbackTask;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
             try { _fallbackCts?.Cancel(); } catch { }
-            try { _fallbackCts?.Dispose(); } catch { }
-            _fallbackCts = null;
+            fallbackTask = _activeFallbackTask;
             if (_subscribedHost is not null)
             {
                 _subscribedHost.SyncSessionProgressChanged -= OnHostSyncSessionProgressChanged;
@@ -842,6 +852,12 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
             }
         }
         await StopMonitoringAsync().ConfigureAwait(false);
+        try { await fallbackTask.ConfigureAwait(false); } catch { }
+        lock (_gate)
+        {
+            try { _fallbackCts?.Dispose(); } catch { }
+            _fallbackCts = null;
+        }
         _triggerLock.Dispose();
         _fallbackLock.Dispose();
     }

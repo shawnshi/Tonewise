@@ -42,6 +42,7 @@ public static class UsbCarExporter
 
         var sb = new StringBuilder("#EXTM3U\n");
         var copiedAlbumsCover = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedDestNamesByDir = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         var missing = new List<string>();
         int exportedTracks = 0;
         int exportedCovers = 0;
@@ -58,28 +59,63 @@ public static class UsbCarExporter
             string destAlbumDir = Path.Combine(tracksDir, albumFolderName);
             Directory.CreateDirectory(destAlbumDir);
 
-            string fileName = Path.GetFileName(track.SourceAudioPath);
+            string rawFileName = Path.GetFileName(track.SourceAudioPath);
+            if (!usedDestNamesByDir.TryGetValue(destAlbumDir, out var usedNames))
+            {
+                usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                usedDestNamesByDir[destAlbumDir] = usedNames;
+            }
+            string fileName = rawFileName;
+            if (!usedNames.Add(fileName))
+            {
+                string stem = Path.GetFileNameWithoutExtension(rawFileName);
+                string ext = Path.GetExtension(rawFileName);
+                int suffix = 2;
+                do
+                {
+                    fileName = $"{stem} ({suffix++}){ext}";
+                }
+                while (!usedNames.Add(fileName));
+            }
             string destAudioPath = Path.Combine(destAlbumDir, fileName);
             File.Copy(track.SourceAudioPath, destAudioPath, overwrite: true);
             exportedTracks++;
 
-            if (copiedAlbumsCover.Add(albumFolderName))
+            if (!copiedAlbumsCover.Contains(albumFolderName))
             {
                 string? coverSrc = track.CoverArtSourcePath;
-                if (string.IsNullOrWhiteSpace(coverSrc))
+                if (string.IsNullOrWhiteSpace(coverSrc) || !File.Exists(coverSrc))
                 {
-                    string candidate = Path.Combine(Path.GetDirectoryName(track.SourceAudioPath) ?? "", "cover.jpg");
-                    if (File.Exists(candidate)) coverSrc = candidate;
+                    coverSrc = null;
+                    string srcDir = Path.GetDirectoryName(track.SourceAudioPath) ?? "";
+                    if (!string.IsNullOrEmpty(srcDir))
+                    {
+                        foreach (string candName in new[] { "cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.png" })
+                        {
+                            string candidate = Path.Combine(srcDir, candName);
+                            if (File.Exists(candidate))
+                            {
+                                coverSrc = candidate;
+                                break;
+                            }
+                        }
+                    }
                 }
                 if (!string.IsNullOrWhiteSpace(coverSrc) && File.Exists(coverSrc))
                 {
-                    File.Copy(coverSrc, Path.Combine(destAlbumDir, "cover.jpg"), overwrite: true);
+                    string coverExt = Path.GetExtension(coverSrc).Equals(".png", StringComparison.OrdinalIgnoreCase)
+                        ? ".png"
+                        : ".jpg";
+                    File.Copy(coverSrc, Path.Combine(destAlbumDir, "cover" + coverExt), overwrite: true);
+                    copiedAlbumsCover.Add(albumFolderName);
                     exportedCovers++;
                 }
             }
 
             int durationSec = Math.Max(0, track.DurationMs / 1000);
-            sb.Append($"#EXTINF:{durationSec},{track.Artist} - {track.Title}\n");
+            string safeArtist = SanitizeExtInfText(track.Artist);
+            string safeTitle = SanitizeExtInfText(track.Title);
+            sb.Append($"#EXTINF:{durationSec},{safeArtist} - {safeTitle}\n");
             sb.Append($"../Tracks/{albumFolderName}/{fileName}\n");
         }
 
@@ -90,10 +126,18 @@ public static class UsbCarExporter
         return new UsbExportSummary(exportedTracks, exportedCovers, m3uPath, missing);
     }
 
+    private static string SanitizeExtInfText(string? raw) =>
+        string.IsNullOrEmpty(raw) ? "" : raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
+
     private static string SanitizeSegment(string raw)
     {
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var cleaned = new string(raw.Trim().Select(c => invalid.Contains(c) || c == '/' || c == '\\' ? '_' : c).ToArray());
-        return string.IsNullOrWhiteSpace(cleaned) ? "Untitled" : cleaned;
+        var cleaned = new string(raw.Trim()
+            .Select(c => invalid.Contains(c) || c == '/' || c == '\\' || char.IsControl(c) ? '_' : c)
+            .ToArray())
+            .Trim('.', ' ');
+        if (string.IsNullOrWhiteSpace(cleaned) || cleaned is "." or "..")
+            return "Untitled";
+        return cleaned;
     }
 }

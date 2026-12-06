@@ -28,6 +28,7 @@ public sealed class SandboxedVst3HostBridge : IDisposable
     private BridgeSnapshot _snapshot = new([], 0, null, false, 0);
     private volatile bool _isFaultedBypass;
     private long _watchdogSampleCounter;
+    private long _watchdogWindowAccumTicks;
 
     public int ActiveSlotCount => Volatile.Read(ref _snapshot).ActiveSlotCount;
     public bool IsWorkerConnected => Volatile.Read(ref _snapshot).IsWorkerConnected;
@@ -43,7 +44,8 @@ public sealed class SandboxedVst3HostBridge : IDisposable
         int active = 0;
         foreach (var s in slots.Take(MaxSlots))
         {
-            var clamped = s with { DryWetMix = Math.Clamp(s.DryWetMix, 0.0, 1.0) };
+            double mix = double.IsFinite(s.DryWetMix) ? Math.Clamp(s.DryWetMix, 0.0, 1.0) : 0.0;
+            var clamped = s with { DryWetMix = mix };
             list.Add(clamped);
             if (!clamped.IsBypassed) active++;
         }
@@ -53,18 +55,27 @@ public sealed class SandboxedVst3HostBridge : IDisposable
             new BridgeSnapshot(list.ToArray(), active, externalWorkerCallback, connected, Math.Max(0, latencySamples)));
         _isFaultedBypass = false;
         Interlocked.Exchange(ref _watchdogSampleCounter, 0);
+        Interlocked.Exchange(ref _watchdogWindowAccumTicks, 0);
     }
 
     public double ProcessSample(double drySample, int channel)
     {
+        if (!double.IsFinite(drySample))
+        {
+            drySample = 0.0;
+        }
         var snap = Volatile.Read(ref _snapshot);
         if (snap.ActiveSlotCount == 0 || !snap.IsWorkerConnected || snap.WorkerCallback is null || _isFaultedBypass)
         {
             return drySample;
         }
 
-        bool measureWatchdog = (Interlocked.Increment(ref _watchdogSampleCounter) - 1 & 255) == 0;
-        long startTicks = measureWatchdog ? Stopwatch.GetTimestamp() : 0;
+        long counter = Interlocked.Increment(ref _watchdogSampleCounter);
+        if ((counter & 255) == 0)
+        {
+            Interlocked.Exchange(ref _watchdogWindowAccumTicks, 0);
+        }
+        long startTicks = Stopwatch.GetTimestamp();
         double current = drySample;
         try
         {
@@ -76,15 +87,21 @@ public sealed class SandboxedVst3HostBridge : IDisposable
                 if (slot.IsBypassed || slot.DryWetMix <= 0.0) continue;
 
                 double processed = cb(current, channel, i);
-                current = current * (1.0 - slot.DryWetMix) + processed * slot.DryWetMix;
-
-                if (measureWatchdog && (Stopwatch.GetTimestamp() - startTicks) * MsPerTick > ProcessTimeoutMs)
+                if (!double.IsFinite(processed))
                 {
                     _isFaultedBypass = true;
                     return drySample;
                 }
+                current = current * (1.0 - slot.DryWetMix) + processed * slot.DryWetMix;
             }
-            return current;
+            long elapsedTicks = Math.Max(0L, Stopwatch.GetTimestamp() - startTicks);
+            long windowTicks = Interlocked.Add(ref _watchdogWindowAccumTicks, elapsedTicks);
+            if (elapsedTicks * MsPerTick > ProcessTimeoutMs || windowTicks * MsPerTick > ProcessTimeoutMs * 4.0)
+            {
+                _isFaultedBypass = true;
+                return drySample;
+            }
+            return double.IsFinite(current) ? current : drySample;
         }
         catch
         {
@@ -99,6 +116,7 @@ public sealed class SandboxedVst3HostBridge : IDisposable
         Volatile.Write(ref _snapshot, new BridgeSnapshot([], 0, null, false, 0));
         _isFaultedBypass = false;
         Interlocked.Exchange(ref _watchdogSampleCounter, 0);
+        Interlocked.Exchange(ref _watchdogWindowAccumTicks, 0);
     }
 
     public void Dispose()

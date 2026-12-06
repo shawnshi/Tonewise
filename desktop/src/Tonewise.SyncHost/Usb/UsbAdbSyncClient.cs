@@ -107,6 +107,7 @@ public sealed class UsbAdbSyncClient
         var stopwatch = Stopwatch.StartNew();
 
         var validTracks = new List<ValidatedTrackWork>(tracks.Count);
+        var seenTracks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var failedUids = new List<string>();
         var parentDirs = new HashSet<string>(StringComparer.Ordinal);
         long totalBytes = 0;
@@ -120,6 +121,10 @@ public sealed class UsbAdbSyncClient
                 failedUids.Add(item.TrackUid);
                 continue;
             }
+            if (!seenTracks.Add(relPath))
+            {
+                continue;
+            }
 
             string ioPath = LongPathHelper.ToExtendedIfLong(item.LocalPath);
             if (!File.Exists(ioPath))
@@ -131,7 +136,7 @@ public sealed class UsbAdbSyncClient
             var fileInfo = new FileInfo(ioPath);
             long actualSize = fileInfo.Length;
             uint mtimeSec = ResolveUnixSeconds(item.ExpectedMtimeUnixMs, fileInfo.LastWriteTimeUtc);
-            string tempRelPath = BuildTempRelPath(relPath, item.TrackUid, ".part");
+            string tempRelPath = BuildTempRelPath(relPath, $"{item.TrackUid}|{Guid.NewGuid():N}", ".part");
             string remoteTempPath = $"{normalizedRoot}/{tempRelPath}";
             string remoteFinalPath = $"{normalizedRoot}/{relPath}";
 
@@ -180,8 +185,12 @@ public sealed class UsbAdbSyncClient
             if (!File.Exists(coverIoPath))
                 continue;
 
-            string coverRelPath = string.IsNullOrEmpty(subDir) ? "cover.jpg" : $"{subDir}/cover.jpg";
-            string tempCoverRelPath = BuildTempRelPath(coverRelPath, dedupKey, ".cover.part");
+            string coverExt = Path.GetExtension(coverIoPath).Equals(".png", StringComparison.OrdinalIgnoreCase)
+                ? ".png"
+                : ".jpg";
+            string coverFileName = "cover" + coverExt;
+            string coverRelPath = string.IsNullOrEmpty(subDir) ? coverFileName : $"{subDir}/{coverFileName}";
+            string tempCoverRelPath = BuildTempRelPath(coverRelPath, $"{dedupKey}|{Guid.NewGuid():N}", ".cover.part");
             string remoteDir = string.IsNullOrEmpty(subDir) ? normalizedRoot : $"{normalizedRoot}/{subDir}";
             parentDirs.Add(remoteDir);
 
@@ -191,7 +200,7 @@ public sealed class UsbAdbSyncClient
                 coverInfo.Length,
                 ResolveUnixSeconds(0, coverInfo.LastWriteTimeUtc),
                 $"{normalizedRoot}/{tempCoverRelPath}",
-                $"{remoteDir}/cover.jpg"));
+                $"{remoteDir}/{coverFileName}"));
         }
 
         if (validTracks.Count == 0 && validCovers.Count == 0)
@@ -532,16 +541,20 @@ public sealed class UsbAdbSyncClient
                 }
             }
 
+            int currentBatchBytes = 0;
             foreach (string path in uniquePaths)
             {
                 string quoted = UsbAdbBridge.PosixSingleQuote(path);
-                if (batchPaths.Count > 0 && batchPaths.Sum(x => x.Length + 4) + quoted.Length > MaxShellBatchCommandChars)
+                int quotedBytes = Encoding.UTF8.GetByteCount(quoted) + 1;
+                if (batchPaths.Count > 0 && currentBatchBytes + quotedBytes > MaxShellBatchCommandChars)
                 {
                     await RunScanBatchAsync().ConfigureAwait(false);
                     if (!allBatchesOk) break;
                     batchPaths.Clear();
+                    currentBatchBytes = 0;
                 }
                 batchPaths.Add(path);
+                currentBatchBytes += quotedBytes;
             }
             if (allBatchesOk && batchPaths.Count > 0)
             {
@@ -1110,12 +1123,12 @@ public sealed class UsbAdbSyncClient
         try
         {
             await stream.ReadExactlyAsync(buf.AsMemory(0, capped), ct).ConfigureAwait(false);
-            int remaining = (int)(msgLen - (uint)capped);
+            ulong remaining = msgLen - (uint)capped;
             while (remaining > 0)
             {
-                int chunk = Math.Min(remaining, buf.Length);
+                int chunk = (int)Math.Min(remaining, (ulong)buf.Length);
                 await stream.ReadExactlyAsync(buf.AsMemory(0, chunk), ct).ConfigureAwait(false);
-                remaining -= chunk;
+                remaining -= (ulong)chunk;
             }
             return Encoding.UTF8.GetString(buf, 0, capped);
         }

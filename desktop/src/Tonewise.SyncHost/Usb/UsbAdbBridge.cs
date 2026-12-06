@@ -119,7 +119,11 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
         {
             try
             {
-                await TrackDevicesSingleConnectionAsync(onDevicesChanged, onStatusLog, ct).ConfigureAwait(false);
+                await TrackDevicesSingleConnectionAsync(
+                    onDevicesChanged,
+                    onStatusLog,
+                    onHealthyPayload: () => attempt = 0,
+                    ct).ConfigureAwait(false);
                 attempt = 0;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -156,6 +160,7 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
     private async Task TrackDevicesSingleConnectionAsync(
         Action<IReadOnlyList<AdbDeviceInfo>> onDevicesChanged,
         Action<string>? onStatusLog,
+        Action? onHealthyPayload,
         CancellationToken ct)
     {
         using var client = await ConnectToAdbServerWithAutoStartAsync(onStatusLog, ct).ConfigureAwait(false);
@@ -184,6 +189,7 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
         while (!ct.IsCancellationRequested)
         {
             string payload = await ReadLengthPrefixedUtf8Async(stream, ct).ConfigureAwait(false);
+            onHealthyPayload?.Invoke();
             var devices = ParseTrackDevicesPayload(payload);
             onDevicesChanged(devices);
         }
@@ -339,11 +345,11 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
         string[] buildArgs(string amVerb) =>
         [
             "-s", serial, "shell", "am", amVerb,
-            "-n", component,
-            "-a", ActionStartUsbSync,
+            "-n", PosixSingleQuote(component),
+            "-a", PosixSingleQuote(ActionStartUsbSync),
             "--ei", "extra_usb_port", port.ToString(CultureInfo.InvariantCulture),
-            "--es", "extra_usb_nonce", nonce,
-            "--es", "extra_host_id", hostId,
+            "--es", "extra_usb_nonce", PosixSingleQuote(nonce),
+            "--es", "extra_host_id", PosixSingleQuote(hostId),
             "--ez", "extra_allow_auto_pair", allowAutoPair ? "true" : "false",
         ];
 
@@ -378,9 +384,9 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
         string[] buildArgs(string amVerb) =>
         [
             "-s", serial, "shell", "am", amVerb,
-            "-n", component,
-            "-a", ActionRescanLibrary,
-            "--es", "extra_usb_nonce", nonce,
+            "-n", PosixSingleQuote(component),
+            "-a", PosixSingleQuote(ActionRescanLibrary),
+            "--es", "extra_usb_nonce", PosixSingleQuote(nonce),
         ];
 
         var res = await RunAdbCommandAsync(adb, buildArgs("start-foreground-service"), TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
@@ -495,7 +501,8 @@ public sealed class UsbAdbBridge : IUsbAdbRunner
                 continue;
             if (seen.Add(norm))
             {
-                result.Add(norm);
+                string rawPreserved = raw.Trim().Replace('\\', '/').Trim('/');
+                result.Add(rawPreserved);
             }
         }
         return result;

@@ -72,7 +72,7 @@ pub struct ScannedTrackRecord {
     pub dj_scene_json: String,
     pub mood_json: String,
     pub dj_scene_mask: u8,
-    pub mood_cluster_mask: u8,
+    pub mood_cluster_mask: u64,
     pub tempo_backfilled: bool,
     pub replaygain_backfilled: bool,
 }

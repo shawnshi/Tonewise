@@ -39,7 +39,7 @@ public static class FiveDimBitmasks
         int idx = 0;
         foreach (var cluster in clusters.EnumerateArray())
         {
-            int bit = idx < 8 ? (1 << idx) : 0;
+            int bit = idx < 31 ? (1 << idx) : 0;
             idx++;
             if (bit == 0) continue;
             string? id = cluster.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
@@ -154,6 +154,40 @@ public static class ManifestSchemaProvider
         }
     }
 
+    public static void EnsureLwwDeviceColumns(SqliteConnection conn)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "SELECT name FROM pragma_table_info('tracks');";
+            using var reader = check.ExecuteReader();
+            while (reader.Read())
+            {
+                existing.Add(reader.GetString(0));
+            }
+        }
+        if (existing.Count == 0) return;
+
+        (string Name, string AlterSql)[] lwwDeviceCols =
+        [
+            ("dj_scene_device", "ALTER TABLE tracks ADD COLUMN dj_scene_device TEXT NOT NULL DEFAULT '';"),
+            ("dj_vocals_device", "ALTER TABLE tracks ADD COLUMN dj_vocals_device TEXT NOT NULL DEFAULT '';"),
+            ("dj_energy_device", "ALTER TABLE tracks ADD COLUMN dj_energy_device TEXT NOT NULL DEFAULT '';"),
+            ("tempo_device", "ALTER TABLE tracks ADD COLUMN tempo_device TEXT NOT NULL DEFAULT '';"),
+            ("mood_device", "ALTER TABLE tracks ADD COLUMN mood_device TEXT NOT NULL DEFAULT '';"),
+            ("rating_device", "ALTER TABLE tracks ADD COLUMN rating_device TEXT NOT NULL DEFAULT '';"),
+        ];
+        foreach (var (name, sql) in lwwDeviceCols)
+        {
+            if (!existing.Contains(name))
+            {
+                using var alter = conn.CreateCommand();
+                alter.CommandText = sql;
+                alter.ExecuteNonQuery();
+            }
+        }
+    }
+
     /// <summary>
     /// Idempotently upgrades an existing v1/v2 <c>manifest.db</c> to schema version 3:
     /// ensures v2+v3 columns (<c>dj_scene_mask</c>, <c>mood_cluster_mask</c>), v3 composite/partial indexes,
@@ -168,6 +202,7 @@ public static class ManifestSchemaProvider
             {
                 if (string.Equals(verCmd.ExecuteScalar()?.ToString(), "3", StringComparison.Ordinal))
                 {
+                    EnsureLwwDeviceColumns(conn);
                     return;
                 }
             }
@@ -200,6 +235,12 @@ public static class ManifestSchemaProvider
             ("local_unsynced_expired_count", "ALTER TABLE tracks ADD COLUMN local_unsynced_expired_count INTEGER NOT NULL DEFAULT 0;"),
             ("dj_scene_mask", "ALTER TABLE tracks ADD COLUMN dj_scene_mask INTEGER NOT NULL DEFAULT 0;"),
             ("mood_cluster_mask", "ALTER TABLE tracks ADD COLUMN mood_cluster_mask INTEGER NOT NULL DEFAULT 0;"),
+            ("dj_scene_device", "ALTER TABLE tracks ADD COLUMN dj_scene_device TEXT NOT NULL DEFAULT '';"),
+            ("dj_vocals_device", "ALTER TABLE tracks ADD COLUMN dj_vocals_device TEXT NOT NULL DEFAULT '';"),
+            ("dj_energy_device", "ALTER TABLE tracks ADD COLUMN dj_energy_device TEXT NOT NULL DEFAULT '';"),
+            ("tempo_device", "ALTER TABLE tracks ADD COLUMN tempo_device TEXT NOT NULL DEFAULT '';"),
+            ("mood_device", "ALTER TABLE tracks ADD COLUMN mood_device TEXT NOT NULL DEFAULT '';"),
+            ("rating_device", "ALTER TABLE tracks ADD COLUMN rating_device TEXT NOT NULL DEFAULT '';"),
         ];
 
         foreach (var (name, sql) in upgradeCols)

@@ -144,6 +144,16 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
         }
     }
 
+    private fun hydrateSynchronouslyIfNeededLocked() {
+        if (dbLoaded) return
+        syncDb.ensureLegacyMigrated(context)
+        if (!dirty) {
+            val raw = syncDb.syncKvDao().getValue(KEY_QUICKPLAY_PINS)
+            _pins.value = QuickplayPinCodec.deserializePins(raw)
+        }
+        dbLoaded = true
+    }
+
     fun isPinned(kind: QuickplayPinKind, id: String): Boolean =
         _pins.value.any { it.kind == kind && it.id == id }
 
@@ -161,6 +171,9 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
         val added: Boolean
         val next: List<QuickplayPinRecord>
         synchronized(stateLock) {
+            if (!dbLoaded && Looper.myLooper() != Looper.getMainLooper()) {
+                hydrateSynchronouslyIfNeededLocked()
+            }
             dirty = true
             val current = _pins.value
             val exists = current.any { it.kind == kind && it.id == id }
@@ -190,6 +203,9 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
         if (resolved.isEmpty()) return
         val updated: List<QuickplayPinRecord>?
         synchronized(stateLock) {
+            if (!dbLoaded && Looper.myLooper() != Looper.getMainLooper()) {
+                hydrateSynchronouslyIfNeededLocked()
+            }
             val current = _pins.value
             var changed = false
             val next =
@@ -218,6 +234,9 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
     fun removePin(kind: QuickplayPinKind, id: String) {
         val next: List<QuickplayPinRecord>
         synchronized(stateLock) {
+            if (!dbLoaded && Looper.myLooper() != Looper.getMainLooper()) {
+                hydrateSynchronouslyIfNeededLocked()
+            }
             dirty = true
             next = _pins.value.filterNot { it.kind == kind && it.id == id }
             _pins.value = next

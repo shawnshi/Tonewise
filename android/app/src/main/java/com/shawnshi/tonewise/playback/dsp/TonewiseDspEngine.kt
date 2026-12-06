@@ -39,7 +39,9 @@ import org.json.JSONObject
 import org.oxycblt.musikr.core.TonewiseCore
 
 internal fun softLimitSample(normalized: Double, ceiling: Double): Double {
-    val c = ceiling.coerceIn(0.1, 1.0)
+    if (normalized.isNaN()) return 0.0
+    val c = (if (ceiling.isFinite()) ceiling else 1.0).coerceIn(0.1, 1.0)
+    if (!normalized.isFinite()) return if (normalized > 0.0) c else -c
     val knee = c * 0.97
     val absX = abs(normalized)
     if (absX <= knee) return normalized
@@ -393,6 +395,9 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
         var nextA1 = 0.0
         var nextA2 = 0.0
         if (band.enabled &&
+            band.freqHz.isFinite() &&
+            band.q.isFinite() &&
+            band.gainDb.isFinite() &&
             (band.type == BiquadType.LOW_PASS ||
                 band.type == BiquadType.HIGH_PASS ||
                 abs(band.gainDb) > 1e-4)
@@ -458,11 +463,20 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
                 }
             }
 
-            nextB0 = rb0 / ra0
-            nextB1 = rb1 / ra0
-            nextB2 = rb2 / ra0
-            nextA1 = ra1 / ra0
-            nextA2 = ra2 / ra0
+            if (ra0.isFinite() && abs(ra0) > 1e-18) {
+                val cb0 = rb0 / ra0
+                val cb1 = rb1 / ra0
+                val cb2 = rb2 / ra0
+                val ca1 = ra1 / ra0
+                val ca2 = ra2 / ra0
+                if (cb0.isFinite() && cb1.isFinite() && cb2.isFinite() && ca1.isFinite() && ca2.isFinite()) {
+                    nextB0 = cb0
+                    nextB1 = cb1
+                    nextB2 = cb2
+                    nextA1 = ca1
+                    nextA2 = ca2
+                }
+            }
         }
 
         tb0 = nextB0
@@ -509,6 +523,21 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
         if ((channelMask == BiquadBand.CHANNEL_LEFT && channel != 0) ||
             (channelMask == BiquadBand.CHANNEL_RIGHT && channel != 1)
         ) {
+            if (channelCount == 1 && channelMask == BiquadBand.CHANNEL_RIGHT && rampRemaining > 0) {
+                if (--rampRemaining == 0) {
+                    b0 = tb0
+                    b1 = tb1
+                    b2 = tb2
+                    a1 = ta1
+                    a2 = ta2
+                } else {
+                    b0 += db0
+                    b1 += db1
+                    b2 += db2
+                    a1 += da1
+                    a2 += da2
+                }
+            }
             return x
         }
         if (rampRemaining > 0) {
@@ -668,10 +697,25 @@ class TonewiseDspEngine {
     fun updateConfig(newConfig: DspChainConfig) =
         synchronized(stateLock) {
             if (this.config != newConfig) {
+                val eqTurnedOff = this.config.enabled && !newConfig.enabled
+                val limiterTurnedOff = this.config.limiterEnabled && !newConfig.limiterEnabled
                 this.config = newConfig
                 rebuildStages()
+                if (eqTurnedOff || limiterTurnedOff) {
+                    resetLimiterStateLocked()
+                }
             }
         }
+
+    private fun resetLimiterStateLocked() {
+        for (buf in limiterDelayBuf) buf.fill(0.0)
+        limiterFrameSeq = 0L
+        limiterDequeHead = 0
+        limiterDequeTail = 0
+        limiterDelayPos = 0
+        limiterBufferedFrames = 0
+        limiterEnvelope = 1.0
+    }
 
     fun shouldProcessStages(replayGainLinear: Double): Boolean =
         synchronized(stateLock) {
@@ -716,13 +760,15 @@ class TonewiseDspEngine {
         val targetCrossMix = if (runCrossfeed) 1.0 else 0.0
         val leftGain = if (activeInternal) cachedLeftGain else 1.0
         val rightGain = if (activeInternal) cachedRightGain else 1.0
-        val runBalancePhase =
-            activeInternal &&
-                (cachedRunBalancePhase ||
-                    abs(currentLeftGain - leftGain) > 1e-6 ||
-                    abs(currentRightGain - rightGain) > 1e-6)
+        val balanceSettling =
+            abs(currentLeftGain - leftGain) > 1e-6 ||
+                abs(currentRightGain - rightGain) > 1e-6
+        val runBalancePhase = (activeInternal && cachedRunBalancePhase) || balanceSettling
         val runLimiter =
             config.limiterEnabled && (!config.externalBridgeMode || config.enabled || abs(replayGainDb) > 1e-4)
+        if (!runLimiter && limiterBufferedFrames > 0) {
+            resetLimiterStateLocked()
+        }
 
         if (frameWork.size < chCount) {
             frameWork = DoubleArray(chCount)
@@ -787,7 +833,7 @@ class TonewiseDspEngine {
                 if (chCount >= 2) {
                     var l = frameWork[0] * currentLeftGain
                     var r = frameWork[1] * currentRightGain
-                    if (config.monoFold) {
+                    if (activeInternal && config.monoFold) {
                         val m = 0.5 * (l + r)
                         l = m
                         r = m
@@ -1093,15 +1139,7 @@ class TonewiseDspEngine {
         limiterReleaseCoeff = exp(-1.0 / (0.08 * sampleRateHz))
         limiterCeiling = 10.0.pow(config.limiterCeilingDb.coerceIn(-3.0, -0.05) / 20.0)
 
-        cachedMaxPositiveBoostDb =
-            config.bands
-                .asSequence()
-                .filter {
-                    it.enabled &&
-                        it.type != BiquadType.LOW_PASS &&
-                        it.type != BiquadType.HIGH_PASS
-                }
-                .maxOfOrNull { max(0.0, it.gainDb) } ?: 0.0
+        cachedMaxPositiveBoostDb = computeCascadedPeakBoostDb(config.bands, sampleRateHz)
         cachedRmsShiftDb =
             if (config.gainMatchedBypass) {
                 estimateRmsLoudnessShiftDb(config, sampleRateHz)
@@ -1132,16 +1170,51 @@ class TonewiseDspEngine {
     }
 
     companion object {
-        fun computeEffectivePreampDb(config: DspChainConfig, replayGainDb: Double): Double {
-            val maxBoost =
-                config.bands
-                    .asSequence()
-                    .filter {
-                        it.enabled &&
-                            it.type != BiquadType.LOW_PASS &&
-                            it.type != BiquadType.HIGH_PASS
+        fun computeCascadedPeakBoostDb(bands: List<BiquadBand>, sampleRateHz: Int = 48000): Double {
+            val active =
+                bands.filter {
+                    it.enabled &&
+                        it.freqHz.isFinite() &&
+                        it.q.isFinite() &&
+                        it.gainDb.isFinite() &&
+                        (it.type == BiquadType.LOW_PASS ||
+                            it.type == BiquadType.HIGH_PASS ||
+                            abs(it.gainDb) > 1e-4)
+                }
+            if (active.isEmpty()) return 0.0
+            val fs = max(sampleRateHz, 8000)
+            val leftFilters = active.filter { it.channelMask != BiquadBand.CHANNEL_RIGHT }.map { BiquadFilter64(it, fs, 1) }
+            val rightFilters = active.filter { it.channelMask != BiquadBand.CHANNEL_LEFT }.map { BiquadFilter64(it, fs, 1) }
+            val freqGrid = ArrayList<Double>(128 + active.size)
+            val fMin = ln(20.0)
+            val fMax = ln(min(20000.0, fs * 0.45))
+            for (i in 0 until 128) {
+                freqGrid.add(exp(fMin + (fMax - fMin) * i / 127.0))
+            }
+            for (b in active) {
+                freqGrid.add(b.freqHz.coerceIn(20.0, min(20000.0, fs * 0.49)))
+            }
+            var maxBoostDb = 0.0
+            fun evalChannel(filters: List<BiquadFilter64>) {
+                if (filters.isEmpty()) return
+                for (freq in freqGrid) {
+                    var mag = 1.0
+                    for (f in filters) {
+                        mag *= f.magnitudeAtHz(freq, fs)
                     }
-                    .maxOfOrNull { max(0.0, it.gainDb) } ?: 0.0
+                    if (mag > 1.0 && mag.isFinite()) {
+                        val db = 20.0 * log10(mag)
+                        if (db > maxBoostDb) maxBoostDb = db
+                    }
+                }
+            }
+            evalChannel(leftFilters)
+            evalChannel(rightFilters)
+            return maxBoostDb
+        }
+
+        fun computeEffectivePreampDb(config: DspChainConfig, replayGainDb: Double): Double {
+            val maxBoost = computeCascadedPeakBoostDb(config.bands, 48000)
             val rgEnvelope = replayGainDb - maxBoost
             return min(rgEnvelope, replayGainDb + config.preampDb)
         }
@@ -1250,7 +1323,7 @@ class TonewiseDspEngine {
                             else -> i++
                         }
                     }
-                    if (fc != null && fc > 0.0) {
+                    if (fc != null && fc.isFinite() && fc > 0.0 && gain.isFinite() && q.isFinite()) {
                         parsedBands.add(
                             BiquadBand(
                                 type = kind,

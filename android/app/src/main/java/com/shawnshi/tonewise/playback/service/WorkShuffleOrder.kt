@@ -32,7 +32,7 @@ import org.oxycblt.musikr.Song
 @OptIn(UnstableApi::class)
 object WorkShuffleOrder {
     fun fromSongs(songs: List<Song>, startIndex: Int, random: Random = Random.Default): ShuffleOrder {
-        if (songs.none { !it.workName.isNullOrBlank() }) {
+        if (songs.none { ClassicalWorkKey.workBlockKey(it) != null }) {
             return BetterShuffleOrder(songs.size, startIndex)
         }
         return BetterShuffleOrder(createWorkAwareOrder(songs, startIndex, random))

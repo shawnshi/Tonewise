@@ -133,6 +133,7 @@ public sealed partial class SyncOutboxAndPairingStore
     private long _syncPolicyVersion;
     private string? _cachedHostId;
     private SyncPolicyConfig? _cachedSyncPolicy;
+    private (long WriteTicks, long Length, string Sha256Hex)? _cachedSyncPolicyStamp;
     private Dictionary<string, ManifestTrackRow>? _cachedRowsByUid;
     private sealed record CachedResolvedOutbox(
         ManifestFileStamp ManifestStamp,
@@ -154,6 +155,7 @@ public sealed partial class SyncOutboxAndPairingStore
     private List<PairedDeviceRecord>? _cachedDevices;
     private long _cachedDevicesWriteTicks = -1;
     private long _cachedDevicesLength = -1;
+    private string _cachedDevicesSha256Hex = "";
 
     public SyncOutboxAndPairingStore(string musicRoot)
     {
@@ -207,21 +209,33 @@ public sealed partial class SyncOutboxAndPairingStore
         }
     }
 
+    private static (long WriteTicks, long Length, string Sha256Hex) ReadFileStamp(string path)
+    {
+        var fi = new FileInfo(path);
+        if (!fi.Exists) return (0L, -1L, "");
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        string hex = Convert.ToHexStringLower(SHA256.HashData(fs));
+        return (fi.LastWriteTimeUtc.Ticks, fi.Length, hex);
+    }
+
     public SyncPolicyConfig GetSyncPolicy()
     {
         lock (_gate)
         {
-            if (_cachedSyncPolicy is not null)
-                return _cachedSyncPolicy;
-
             if (File.Exists(_syncPolicyPath))
             {
                 try
                 {
+                    var stamp = ReadFileStamp(_syncPolicyPath);
+                    if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp == stamp)
+                    {
+                        return _cachedSyncPolicy;
+                    }
                     var loaded = JsonSerializer.Deserialize<SyncPolicyConfig>(File.ReadAllText(_syncPolicyPath, Encoding.UTF8));
                     if (loaded is not null)
                     {
                         _cachedSyncPolicy = NormalizeSyncPolicy(loaded);
+                        _cachedSyncPolicyStamp = stamp;
                         return _cachedSyncPolicy;
                     }
                 }
@@ -230,8 +244,13 @@ public sealed partial class SyncOutboxAndPairingStore
                     // Fall back to default policy if corrupt
                 }
             }
+            else if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp is null)
+            {
+                return _cachedSyncPolicy;
+            }
 
             _cachedSyncPolicy = new SyncPolicyConfig();
+            _cachedSyncPolicyStamp = null;
             return _cachedSyncPolicy;
         }
     }
@@ -245,6 +264,7 @@ public sealed partial class SyncOutboxAndPairingStore
             string json = JsonSerializer.Serialize(normalized, JsonWriteOptions);
             WriteTextAtomic(_syncPolicyPath, json + "\n");
             _cachedSyncPolicy = normalized;
+            try { _cachedSyncPolicyStamp = ReadFileStamp(_syncPolicyPath); } catch { _cachedSyncPolicyStamp = null; }
             Interlocked.Increment(ref _syncPolicyVersion);
             return normalized;
         }
@@ -252,9 +272,9 @@ public sealed partial class SyncOutboxAndPairingStore
 
     private static SyncPolicyConfig NormalizeSyncPolicy(SyncPolicyConfig raw)
     {
-        string scope = string.Equals(raw.PruneScope?.Trim(), "managed_only", StringComparison.OrdinalIgnoreCase)
-            ? "managed_only"
-            : "music_folder_all";
+        string scope = string.Equals(raw.PruneScope?.Trim(), "music_folder_all", StringComparison.OrdinalIgnoreCase)
+            ? "music_folder_all"
+            : "managed_only";
         int thresholdCount = Math.Max(1, raw.LargePruneConfirmThresholdCount);
         double thresholdRatio = double.IsFinite(raw.LargePruneConfirmThresholdRatio)
             ? Math.Clamp(raw.LargePruneConfirmThresholdRatio, 0.05, 1.0)
@@ -509,18 +529,36 @@ public sealed partial class SyncOutboxAndPairingStore
     public bool UnpairDevice(string deviceId)
     {
         if (string.IsNullOrWhiteSpace(deviceId)) return false;
+        string cleanDevice = deviceId.Trim();
         lock (_gate)
         {
             var devices = LoadDevicesUnlocked();
-            int removed = devices.RemoveAll(d => string.Equals(d.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+            int removed = devices.RemoveAll(d => string.Equals((d.DeviceId ?? "").Trim(), cleanDevice, StringComparison.OrdinalIgnoreCase));
             if (removed > 0)
             {
                 SaveDevicesUnlocked(devices);
             }
 
             var items = LoadOutboxUnlocked();
-            int removedOutbox = items.RemoveAll(i => string.Equals(i.DeviceId, deviceId.Trim(), StringComparison.OrdinalIgnoreCase));
-            if (removedOutbox > 0)
+            int removedOutbox = items.RemoveAll(i => string.Equals((i.DeviceId ?? "").Trim(), cleanDevice, StringComparison.OrdinalIgnoreCase));
+            bool modifiedWildcards = false;
+            if (devices.Count > 0)
+            {
+                for (int k = items.Count - 1; k >= 0; k--)
+                {
+                    var item = items[k];
+                    if (string.Equals(item.Mode, "copy", StringComparison.OrdinalIgnoreCase)
+                        && string.Equals(item.DeviceId, "*", StringComparison.OrdinalIgnoreCase)
+                        && item.CompletedDeviceIds is { Count: > 0 }
+                        && devices.All(p => item.CompletedDeviceIds.Any(c => string.Equals(c.Trim(), p.DeviceId.Trim(), StringComparison.OrdinalIgnoreCase))))
+                    {
+                        items.RemoveAt(k);
+                        modifiedWildcards = true;
+                        removedOutbox++;
+                    }
+                }
+            }
+            if (removedOutbox > 0 || modifiedWildcards)
             {
                 SaveOutboxUnlocked(items);
             }
@@ -830,10 +868,11 @@ public sealed partial class SyncOutboxAndPairingStore
                         .Where(d => !string.IsNullOrWhiteSpace(d))
                         .Select(d => d.Trim())
                         .ToList();
+                    bool itemChanged = false;
                     if (!completedSet.Contains(cleanDevice, StringComparer.OrdinalIgnoreCase))
                     {
                         completedSet.Add(cleanDevice);
-                        changed = true;
+                        itemChanged = true;
                     }
 
                     bool allPairedDone = pairedDevices.All(p =>
@@ -841,13 +880,18 @@ public sealed partial class SyncOutboxAndPairingStore
                     if (allPairedDone)
                     {
                         items.RemoveAt(idx);
-                        changed = true;
+                        itemChanged = true;
                     }
-                    else
+                    else if (itemChanged)
                     {
                         items[idx] = item with { CompletedDeviceIds = completedSet };
                     }
-                    completedCount++;
+
+                    if (itemChanged)
+                    {
+                        changed = true;
+                        completedCount++;
+                    }
                 }
             }
 
@@ -927,16 +971,16 @@ public sealed partial class SyncOutboxAndPairingStore
             _cachedDevices = null;
             _cachedDevicesWriteTicks = -1;
             _cachedDevicesLength = -1;
+            _cachedDevicesSha256Hex = "";
             return [];
         }
         try
         {
-            var fi = new FileInfo(_devicesPath);
-            long writeTicks = fi.LastWriteTimeUtc.Ticks;
-            long len = fi.Length;
+            var (writeTicks, len, shaHex) = ReadFileStamp(_devicesPath);
             if (_cachedDevices is not null
                 && _cachedDevicesWriteTicks == writeTicks
-                && _cachedDevicesLength == len)
+                && _cachedDevicesLength == len
+                && string.Equals(_cachedDevicesSha256Hex, shaHex, StringComparison.Ordinal))
             {
                 return new List<PairedDeviceRecord>(_cachedDevices);
             }
@@ -944,6 +988,7 @@ public sealed partial class SyncOutboxAndPairingStore
             _cachedDevices = parsed;
             _cachedDevicesWriteTicks = writeTicks;
             _cachedDevicesLength = len;
+            _cachedDevicesSha256Hex = shaHex;
             return new List<PairedDeviceRecord>(parsed);
         }
         catch
@@ -959,16 +1004,18 @@ public sealed partial class SyncOutboxAndPairingStore
         WriteTextAtomic(_devicesPath, json + "\n");
         try
         {
-            var fi = new FileInfo(_devicesPath);
+            var (writeTicks, len, shaHex) = ReadFileStamp(_devicesPath);
             _cachedDevices = new List<PairedDeviceRecord>(devices);
-            _cachedDevicesWriteTicks = fi.LastWriteTimeUtc.Ticks;
-            _cachedDevicesLength = fi.Length;
+            _cachedDevicesWriteTicks = writeTicks;
+            _cachedDevicesLength = len;
+            _cachedDevicesSha256Hex = shaHex;
         }
         catch
         {
             _cachedDevices = null;
             _cachedDevicesWriteTicks = -1;
             _cachedDevicesLength = -1;
+            _cachedDevicesSha256Hex = "";
         }
     }
 

@@ -14,19 +14,19 @@ public sealed class TpdfDitherProcessor
     private const double ShapeC2 = -0.982;
     private const int MaxChannels = 8;
 
+    private sealed record QuantConfig(int TargetBitDepth, double QuantScale, double Lsb);
+
     private ulong _rngState;
     private volatile bool _isEnabled = true;
     private volatile bool _noiseShapingEnabled;
-    private int _targetBitDepth = 24;
-    private double _lsb = 1.0 / (1L << 23);
-    private double _quantScale = 1L << 23;
+    private QuantConfig _quant = new(24, 1L << 23, 1.0 / (1L << 23));
     private readonly double[] _err1 = new double[MaxChannels];
     private readonly double[] _err2 = new double[MaxChannels];
 
     public TpdfDitherProcessor(int? deterministicSeed = null)
     {
         ulong seed = deterministicSeed.HasValue
-            ? (uint)deterministicSeed.Value | 0x9E3779B97F4A7C15UL
+            ? (uint)deterministicSeed.Value ^ 0x9E3779B97F4A7C15UL
             : (ulong)Random.Shared.NextInt64();
         _rngState = seed == 0 ? 0x9E3779B97F4A7C15UL : seed;
     }
@@ -47,21 +47,21 @@ public sealed class TpdfDitherProcessor
         set => _noiseShapingEnabled = value;
     }
 
-    public bool IsNoiseShapingActive => _isEnabled && _noiseShapingEnabled && _targetBitDepth == 16;
+    public bool IsNoiseShapingActive => _isEnabled && _noiseShapingEnabled && Volatile.Read(ref _quant).TargetBitDepth == 16;
 
     public int TargetBitDepth
     {
-        get => _targetBitDepth;
+        get => Volatile.Read(ref _quant).TargetBitDepth;
         set
         {
-            _targetBitDepth = value switch
+            int depth = value switch
             {
                 16 => 16,
                 20 => 20,
                 _ => 24,
             };
-            _quantScale = 1L << (_targetBitDepth - 1);
-            _lsb = 1.0 / _quantScale;
+            double scale = 1L << (depth - 1);
+            Volatile.Write(ref _quant, new QuantConfig(depth, scale, 1.0 / scale));
         }
     }
 
@@ -79,33 +79,34 @@ public sealed class TpdfDitherProcessor
         {
             sample = 0.0;
         }
+        var quant = Volatile.Read(ref _quant);
         if (!_isEnabled)
         {
-            return Math.Clamp(sample, -1.0, 1.0 - _lsb);
+            return Math.Clamp(sample, -1.0, 1.0 - quant.Lsb);
         }
 
         const double Inv2Pow53 = 1.0 / (1UL << 53);
         double u1 = ((NextUInt64() >> 11) * Inv2Pow53) - 0.5;
         double u2 = ((NextUInt64() >> 11) * Inv2Pow53) - 0.5;
-        double dither = (u1 + u2) * _lsb;
+        double dither = (u1 + u2) * quant.Lsb;
 
-        if (_noiseShapingEnabled && _targetBitDepth == 16 && (uint)channel < MaxChannels)
+        if (_noiseShapingEnabled && quant.TargetBitDepth == 16 && (uint)channel < MaxChannels)
         {
             double shaped = sample + ShapeC1 * _err1[channel] + ShapeC2 * _err2[channel];
-            double quantized = Math.Round((shaped + dither) * _quantScale) * _lsb;
+            double quantized = Math.Round((shaped + dither) * quant.QuantScale) * quant.Lsb;
             double err = shaped - quantized;
             // Guard against NaN poisoning and clamp error feedback to prevent oscillation on saturation.
-            double maxErr = 2.0 * _lsb;
+            double maxErr = 2.0 * quant.Lsb;
             if (!double.IsFinite(err) || Math.Abs(err) < 1e-25) err = 0.0;
             else if (err > maxErr) err = maxErr;
             else if (err < -maxErr) err = -maxErr;
 
             _err2[channel] = _err1[channel];
             _err1[channel] = err;
-            return Math.Clamp(quantized, -1.0, 1.0 - _lsb);
+            return Math.Clamp(quantized, -1.0, 1.0 - quant.Lsb);
         }
 
-        return Math.Clamp(sample + dither, -1.0, 1.0 - _lsb);
+        return Math.Clamp(sample + dither, -1.0, 1.0 - quant.Lsb);
     }
 
     private ulong NextUInt64()

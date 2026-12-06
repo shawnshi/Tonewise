@@ -55,10 +55,17 @@ pub fn parse_equalizer_apo(text: &str) -> Result<DspProfile, DspParseError> {
         }
         if let Some(rest) = line.strip_prefix("Preamp:") {
             let db_str = rest.trim().trim_end_matches("dB").trim();
-            profile.preamp_db = db_str.parse::<f32>().map_err(|e| DspParseError::InvalidNumber {
+            let val = db_str.parse::<f32>().map_err(|e| DspParseError::InvalidNumber {
                 line: line_no,
                 detail: e.to_string(),
             })?;
+            if !val.is_finite() {
+                return Err(DspParseError::InvalidNumber {
+                    line: line_no,
+                    detail: "non-finite preamp value".to_string(),
+                });
+            }
+            profile.preamp_db = val;
         } else if let Some(rest) = strip_apo_filter_prefix(line) {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.len() < 4 || !tokens[0].eq_ignore_ascii_case("ON") {
@@ -79,30 +86,51 @@ pub fn parse_equalizer_apo(text: &str) -> Result<DspProfile, DspParseError> {
             while i + 1 < tokens.len() {
                 match tokens[i] {
                     "Fc" => {
-                        freq_hz = Some(tokens[i + 1].parse::<f32>().map_err(|e| {
+                        let fc = tokens[i + 1].parse::<f32>().map_err(|e| {
                             DspParseError::InvalidNumber {
                                 line: line_no,
                                 detail: e.to_string(),
                             }
-                        })?);
+                        })?;
+                        if !fc.is_finite() || fc <= 0.0 {
+                            return Err(DspParseError::InvalidNumber {
+                                line: line_no,
+                                detail: "Fc must be finite and > 0".to_string(),
+                            });
+                        }
+                        freq_hz = Some(fc);
                         i += 2;
                     }
                     "Gain" => {
-                        gain_db = tokens[i + 1].parse::<f32>().map_err(|e| {
+                        let g = tokens[i + 1].parse::<f32>().map_err(|e| {
                             DspParseError::InvalidNumber {
                                 line: line_no,
                                 detail: e.to_string(),
                             }
                         })?;
+                        if !g.is_finite() {
+                            return Err(DspParseError::InvalidNumber {
+                                line: line_no,
+                                detail: "Gain must be finite".to_string(),
+                            });
+                        }
+                        gain_db = g;
                         i += 2;
                     }
                     "Q" => {
-                        q = tokens[i + 1].parse::<f32>().map_err(|e| {
+                        let qv = tokens[i + 1].parse::<f32>().map_err(|e| {
                             DspParseError::InvalidNumber {
                                 line: line_no,
                                 detail: e.to_string(),
                             }
                         })?;
+                        if !qv.is_finite() || qv <= 0.0 {
+                            return Err(DspParseError::InvalidNumber {
+                                line: line_no,
+                                detail: "Q must be finite and > 0".to_string(),
+                            });
+                        }
+                        q = qv;
                         i += 2;
                     }
                     _ => i += 1,
@@ -135,15 +163,20 @@ fn strip_apo_filter_prefix(line: &str) -> Option<&str> {
 }
 
 /// Computes clipping-safe total preamp gain in dB:
-/// `G_total = min(replay_gain_db - max(0, max_positive_eq_db), explicit_preamp_db)`.
+/// `G_total = min(replay_gain_db - peak_boost_db, replay_gain_db + explicit_preamp_db)`.
 pub fn effective_preamp_db(profile: &DspProfile, replay_gain_db: f32) -> f32 {
-    let max_boost = profile
+    let safe_rg = if replay_gain_db.is_finite() { replay_gain_db } else { 0.0 };
+    let safe_preamp = if profile.preamp_db.is_finite() { profile.preamp_db } else { 0.0 };
+    let max_single_boost = profile
         .filters
         .iter()
+        .filter(|f| f.gain_db.is_finite())
         .map(|f| f.gain_db.max(0.0))
         .fold(0.0f32, f32::max);
-    let rg_envelope = replay_gain_db - max_boost;
-    rg_envelope.min(profile.preamp_db + replay_gain_db)
+    let cascade_boost = auto_eq::compute_cascade_peak_boost_db(&profile.filters, 48000.0);
+    let peak_boost = max_single_boost.max(cascade_boost);
+    let rg_envelope = safe_rg - peak_boost;
+    rg_envelope.min(safe_preamp + safe_rg)
 }
 
 #[cfg(test)]
@@ -177,5 +210,19 @@ FilterBank: ON PK Fc 500 Hz Gain 1.0 dB Q 1.0
         assert_eq!(profile.filters.len(), 2);
         assert_eq!(profile.filters[0].kind, FilterKind::Peaking);
         assert_eq!(profile.filters[1].kind, FilterKind::LowShelf);
+    }
+
+    #[test]
+    fn rejects_nan_apo_values_and_protects_overlapping_bands() {
+        assert!(parse_equalizer_apo("Filter: ON PK Fc 1000 Gain 3 Q NaN").is_err());
+        assert!(parse_equalizer_apo("Preamp: NaN dB").is_err());
+        let overlap = DspProfile {
+            preamp_db: 0.0,
+            filters: vec![
+                BiquadFilter { kind: FilterKind::Peaking, freq_hz: 1000.0, gain_db: 6.0, q: 1.41 },
+                BiquadFilter { kind: FilterKind::Peaking, freq_hz: 1000.0, gain_db: 6.0, q: 1.41 },
+            ],
+        };
+        assert!(effective_preamp_db(&overlap, 0.0) <= -11.9);
     }
 }

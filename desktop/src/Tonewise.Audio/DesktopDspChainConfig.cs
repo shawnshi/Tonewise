@@ -140,28 +140,50 @@ public sealed record DesktopDspChainConfig(
     public static double EstimateRmsLoudnessShiftDb(EqualizerApoProfile? profile, int sampleRateHz = 48000)
     {
         if (profile is null) return 0.0;
-        var active = profile.Filters
-            .Where(f => Math.Abs(f.GainDb) > 1e-4)
-            .Select(f => new BiquadFilter64(f, sampleRateHz, 1))
-            .ToList();
+        var leftFilters = new List<BiquadFilter64>();
+        var rightFilters = new List<BiquadFilter64>();
+        foreach (var spec in profile.Filters)
+        {
+            if (spec.Kind is BiquadKind.LowPass or BiquadKind.HighPass || Math.Abs(spec.GainDb) > 1e-4)
+            {
+                var filter = new BiquadFilter64(spec, sampleRateHz, 1);
+                if (spec.Channel == BiquadChannelScope.All || spec.Channel == BiquadChannelScope.Left)
+                {
+                    leftFilters.Add(filter);
+                }
+                if (spec.Channel == BiquadChannelScope.All || spec.Channel == BiquadChannelScope.Right)
+                {
+                    rightFilters.Add(filter);
+                }
+            }
+        }
         double preampShift = profile.ComputeEffectivePreampDb(0.0);
-        if (active.Count == 0) return Math.Clamp(preampShift, -15.0, 6.0);
+        if (!double.IsFinite(preampShift)) preampShift = 0.0;
+        if (leftFilters.Count == 0 && rightFilters.Count == 0) return Math.Clamp(preampShift, -15.0, 6.0);
 
         const int steps = 24;
         double fMin = Math.Log(40.0);
         double fMax = Math.Log(Math.Min(14000.0, Math.Max(sampleRateHz, 8000) * 0.45));
-        double powerSum = 0.0;
+        double powerSumL = 0.0;
+        double powerSumR = 0.0;
         for (int i = 0; i < steps; i++)
         {
             double freq = Math.Exp(fMin + (fMax - fMin) * i / (steps - 1));
-            double mag = 1.0;
-            foreach (var f in active)
+            double magL = 1.0;
+            foreach (var f in leftFilters)
             {
-                mag *= f.MagnitudeAtHz(freq, sampleRateHz);
+                magL *= f.MagnitudeAtHz(freq, sampleRateHz);
             }
-            powerSum += mag * mag;
+            double magR = 1.0;
+            foreach (var f in rightFilters)
+            {
+                magR *= f.MagnitudeAtHz(freq, sampleRateHz);
+            }
+            powerSumL += magL * magL;
+            powerSumR += magR * magR;
         }
-        double rmsDb = 10.0 * Math.Log10(Math.Max(powerSum / steps, 1e-6));
+        double avgPow = 0.5 * ((powerSumL / steps) + (powerSumR / steps));
+        double rmsDb = 10.0 * Math.Log10(Math.Max(avgPow, 1e-6));
         return Math.Clamp(preampShift + rmsDb, -15.0, 6.0);
     }
 

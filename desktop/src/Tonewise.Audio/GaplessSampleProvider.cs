@@ -32,8 +32,11 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
     private GaplessDspTransition _nextTransition = new(0.0);
 
     private volatile bool _reachedEndOfStream;
+    private bool _disposed;
 
     internal DecodeReadAheadSampleProvider? CurrentReadAhead => _currentReadAhead;
+    internal WaveStream? CurrentWaveStream => Volatile.Read(ref _currentWaveStream);
+    internal ISampleProvider? CurrentSamples => Volatile.Read(ref _currentSamples);
 
     public GaplessSampleProvider(
         string initialPath,
@@ -150,6 +153,11 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
         lock (_sourceLock)
         {
+            if (_disposed)
+            {
+                disposable?.Dispose();
+                return false;
+            }
             DisposeNextUnlocked();
             _nextPath = filePath;
             _nextWaveStream = waveStream;
@@ -198,18 +206,18 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
     public void Seek(double fraction)
     {
+        if (!double.IsFinite(fraction)) return;
         double clamped = Math.Clamp(fraction, 0.0, 1.0);
-        var ra = _currentReadAhead;
-        if (ra is not null)
-        {
-            _reachedEndOfStream = false;
-            ra.Seek(clamped);
-            return;
-        }
         lock (_sourceLock)
         {
+            if (_disposed) return;
             _reachedEndOfStream = false;
-            if (_currentWaveStream is not null && _currentWaveStream.TotalTime.TotalSeconds > 0)
+            var ra = _currentReadAhead;
+            if (ra is not null)
+            {
+                ra.Seek(clamped);
+            }
+            else if (_currentWaveStream is not null && _currentWaveStream.TotalTime.TotalSeconds > 0)
             {
                 _currentWaveStream.CurrentTime = TimeSpan.FromSeconds(_currentWaveStream.TotalTime.TotalSeconds * clamped);
             }
@@ -222,6 +230,7 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
     public int Read(float[] buffer, int offset, int count)
     {
+        if (count <= 0) return 0;
         int totalRead = 0;
         while (totalRead < count)
         {
@@ -244,6 +253,7 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
             lock (_sourceLock)
             {
+                if (_disposed) break;
                 n = _currentSamples.Read(buffer, offset + totalRead, count - totalRead);
                 if (n > 0)
                 {
@@ -266,8 +276,8 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
                 oldDisposable = _currentDisposable;
                 _currentPath = _nextPath;
-                _currentWaveStream = _nextWaveStream;
-                _currentSamples = _nextSamples;
+                Volatile.Write(ref _currentWaveStream, _nextWaveStream);
+                Volatile.Write(ref _currentSamples, _nextSamples);
                 _currentReadAhead = _nextSamples as DecodeReadAheadSampleProvider;
                 _currentDisposable = _nextDisposable;
                 transitionedPath = _currentPath;
@@ -318,10 +328,12 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
     {
         lock (_sourceLock)
         {
+            if (_disposed) return;
+            _disposed = true;
             DisposeNextUnlocked();
             var cur = _currentDisposable;
             _currentDisposable = null;
-            _currentWaveStream = null;
+            Volatile.Write(ref _currentWaveStream, null);
             _currentReadAhead = null;
             try { cur?.Dispose(); } catch { }
         }

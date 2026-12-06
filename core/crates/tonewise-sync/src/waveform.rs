@@ -58,6 +58,9 @@ impl WaveformArchiveIndex {
             let idx = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
             entries.push((prefix, idx));
         }
+        if !entries.windows(2).all(|w| w[0].0 <= w[1].0) {
+            return Ok(None);
+        }
 
         Ok(Some(Self {
             count,
@@ -256,6 +259,16 @@ impl WaveformArchive {
         let Some(payload_base) = (HEADER_SIZE as u64).checked_add(index_bytes) else {
             return Ok(None);
         };
+        let Some(payload_bytes) = count.checked_mul(WAVEFORM_POINTS as u64) else {
+            return Ok(None);
+        };
+        let Some(total_len) = payload_base.checked_add(payload_bytes) else {
+            return Ok(None);
+        };
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        if total_len > file_len {
+            return Ok(None);
+        }
         let mut lo = 0u64;
         let mut hi = count;
         let mut entry = [0u8; INDEX_ENTRY_SIZE];
@@ -376,5 +389,18 @@ mod tests {
         huge_count.extend_from_slice(&pref);
         huge_count.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(WaveformArchive::lookup_bytes(&huge_count, &pref), None);
+        assert_eq!(
+            WaveformArchive::lookup_reader(&mut Cursor::new(&huge_count), &pref).unwrap(),
+            None
+        );
+
+        // Unsorted archive index must return None instead of broken binary search
+        let mut h2 = [0u8; 32];
+        h2[0] = 0xAA;
+        let mut unsorted = WaveformArchive::encode(&[(h1, [1u8; 150]), (h2, [2u8; 150])]);
+        // Swap the two 20-byte index entries so order becomes [0xAA.., 0x11..]
+        let (left, right) = unsorted[HEADER_SIZE..HEADER_SIZE + 40].split_at_mut(20);
+        left.swap_with_slice(right);
+        assert!(WaveformArchiveIndex::from_reader(&mut Cursor::new(&unsorted)).unwrap().is_none());
     }
 }

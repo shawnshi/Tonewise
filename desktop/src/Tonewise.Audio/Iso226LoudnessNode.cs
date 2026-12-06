@@ -28,8 +28,8 @@ public sealed class Iso226LoudnessNode
 
     public void Configure(bool isEnabled, double referenceSplDb, double volumeAttenuationDb)
     {
-        double clampedSpl = Math.Clamp(referenceSplDb, 70.0, 90.0);
-        double clampedVol = Math.Clamp(volumeAttenuationDb, -60.0, 0.0);
+        double clampedSpl = double.IsFinite(referenceSplDb) ? Math.Clamp(referenceSplDb, 70.0, 90.0) : 80.0;
+        double clampedVol = double.IsFinite(volumeAttenuationDb) ? Math.Clamp(volumeAttenuationDb, -60.0, 0.0) : 0.0;
 
         bool changed = _isEnabled != isEnabled
             || Math.Abs(_referenceSplDb - clampedSpl) > 0.05
@@ -71,13 +71,15 @@ public sealed class Iso226LoudnessNode
 
     public double ProcessSample(double sample, int channel)
     {
-        if (!_isEnabled || _lowShelf is null || _highShelf is null)
+        var ls = _lowShelf;
+        var hs = _highShelf;
+        if (!_isEnabled || ls is null || hs is null)
         {
-            return sample;
+            return double.IsFinite(sample) ? sample : 0.0;
         }
         int safeCh = Math.Clamp(channel, 0, _channels - 1);
-        double s = _lowShelf.ProcessSample(sample, safeCh);
-        return _highShelf.ProcessSample(s, safeCh);
+        double s = ls.ProcessSample(sample, safeCh);
+        return hs.ProcessSample(s, safeCh);
     }
 
     public void Reset()

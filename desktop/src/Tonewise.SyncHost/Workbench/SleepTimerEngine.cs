@@ -34,10 +34,13 @@ public sealed class SleepTimerEngine
         get { lock (_lock) return _mode; }
     }
 
+    private static DateTime NormalizeUtc(DateTime dt) =>
+        dt.Kind == DateTimeKind.Local ? dt.ToUniversalTime() : dt;
+
     public void SetCountdown(int minutes, DateTime? utcNow = null)
     {
         int clampedMin = Math.Clamp(minutes, 1, 720);
-        DateTime now = utcNow ?? DateTime.UtcNow;
+        DateTime now = NormalizeUtc(utcNow ?? DateTime.UtcNow);
         lock (_lock)
         {
             _mode = SleepTimerMode.Countdown;
@@ -78,7 +81,7 @@ public sealed class SleepTimerEngine
 
     public SleepTimerTickResult Tick(DateTime? utcNow = null)
     {
-        DateTime now = utcNow ?? DateTime.UtcNow;
+        DateTime now = NormalizeUtc(utcNow ?? DateTime.UtcNow);
         lock (_lock)
         {
             switch (_mode)
@@ -100,9 +103,13 @@ public sealed class SleepTimerEngine
                     double fadeGain = remaining.TotalSeconds < DefaultFadeWindowSeconds
                         ? Math.Clamp(remaining.TotalSeconds / DefaultFadeWindowSeconds, 0.0, 1.0)
                         : 1.0;
-                    string badge = remaining.TotalHours >= 1.0
-                        ? $"🌙 {(int)remaining.TotalHours}:{remaining.Minutes:D2}:{remaining.Seconds:D2}"
-                        : $"🌙 {remaining.Minutes:D2}:{remaining.Seconds:D2}";
+                    int totalCeilSec = Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds));
+                    int hours = totalCeilSec / 3600;
+                    int mins = (totalCeilSec % 3600) / 60;
+                    int secs = totalCeilSec % 60;
+                    string badge = hours >= 1
+                        ? $"🌙 {hours}:{mins:D2}:{secs:D2}"
+                        : $"🌙 {mins:D2}:{secs:D2}";
                     return new SleepTimerTickResult(true, false, fadeGain, remaining, badge);
                 }
                 default:

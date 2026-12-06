@@ -202,7 +202,7 @@ class SleepTimerController internal constructor(
                     SleepTimerState(
                         mode = SleepTimerMode.OFF,
                         remainingMs = 0L,
-                        fadeGain = 0f,
+                        fadeGain = 1f,
                         expiredEpochMs = nowMs(),
                     )
                 return false

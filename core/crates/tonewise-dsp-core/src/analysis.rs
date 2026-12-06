@@ -163,16 +163,17 @@ struct StreamingFeatureAccumulator {
 
 impl StreamingFeatureAccumulator {
     fn new(sample_rate_hz: u32, total_frames_hint: Option<u64>) -> Self {
-        let sr = sample_rate_hz.max(8_000);
-        let fs = sr as f64;
+        let sr = sample_rate_hz.max(1);
+        let fs_raw = sr as f64;
+        let fs_filter = fs_raw.max(8_000.0);
         let hop_frames = (sr as usize / 100).max(1);
         // Up to 180 seconds of active (post-silence) 10ms hops (~504 KB max)
         let max_hops = 18_000usize;
         let est_hops = total_frames_hint
             .map(|n| (n as usize / hop_frames).min(max_hops))
             .unwrap_or(6_000);
-        let a_low = (1.0 - (-2.0 * PI * 220.0 / fs).exp()) as f32;
-        let a_mid = (1.0 - (-2.0 * PI * 3400.0 / fs).exp()) as f32;
+        let a_low = (1.0 - (-2.0 * PI * (220.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
+        let a_mid = (1.0 - (-2.0 * PI * (3400.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
         let lufs_block_frames = (sr as usize / 5).max(512); // 200 ms blocks
         let est_lufs_blocks = total_frames_hint
             .map(|n| (n / lufs_block_frames as u64).clamp(16, 65_536) as usize)
@@ -200,8 +201,8 @@ impl StreamingFeatureAccumulator {
             cur_side_outer_sq: 0.0,
             cur_zero_crossings: 0,
             hops: Vec::with_capacity(est_hops),
-            k_hp: BiquadState::highpass(fs, 38.135, 0.5003),
-            k_hs: BiquadState::high_shelf(fs, 1681.97, 0.7071, 4.0),
+            k_hp: BiquadState::highpass(fs_filter, 38.135, 0.5003),
+            k_hs: BiquadState::high_shelf(fs_filter, 1681.97, 0.7071, 4.0),
             lufs_block_frames,
             cur_lufs_count: 0,
             cur_lufs_sq: 0.0,
@@ -364,8 +365,10 @@ pub fn extract_150_rms_envelope(mono_samples: &[f32]) -> [u8; ENVELOPE_POINTS] {
 
     let len = mono_samples.len();
     for (bucket, slot) in rms.iter_mut().enumerate() {
-        let start = bucket * len / ENVELOPE_POINTS;
-        let end = ((bucket + 1) * len / ENVELOPE_POINTS).max(start + 1).min(len);
+        let start = ((bucket as u64 * len as u64) / ENVELOPE_POINTS as u64) as usize;
+        let end = (((bucket + 1) as u64 * len as u64) / ENVELOPE_POINTS as u64)
+            .max(start as u64 + 1)
+            .min(len as u64) as usize;
         let slice = &mono_samples[start..end];
         let sum_sq: f64 = slice.iter().map(|&s| (s as f64) * (s as f64)).sum();
         *slot = (sum_sq / slice.len() as f64).sqrt() as f32;
@@ -1057,8 +1060,10 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     if !block_rms_sq.is_empty() {
         let n = block_rms_sq.len();
         for (i, slot) in rms_150.iter_mut().enumerate() {
-            let s = i * n / ENVELOPE_POINTS;
-            let e = ((i + 1) * n / ENVELOPE_POINTS).max(s + 1).min(n);
+            let s = ((i as u64 * n as u64) / ENVELOPE_POINTS as u64) as usize;
+            let e = (((i + 1) as u64 * n as u64) / ENVELOPE_POINTS as u64)
+                .max(s as u64 + 1)
+                .min(n as u64) as usize;
             let avg_sq: f64 = block_rms_sq[s..e].iter().sum::<f64>() / (e - s) as f64;
             *slot = avg_sq.sqrt() as f32;
         }

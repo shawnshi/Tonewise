@@ -107,7 +107,7 @@ public static partial class LastFmLedgerService
     public const long CloudDedupToleranceSeconds = 120L;
     public const int MaxBatchSize = 50;
 
-    private static readonly Lock HistoryFileLock = new();
+    internal static readonly Lock HistoryFileLock = new();
     private static readonly Lock LoveOutboxLock = new();
 
     public static int ComputeEffectivePlayCount(
@@ -196,11 +196,6 @@ public static partial class LastFmLedgerService
                 );
                 newLines.Add(JsonSerializer.Serialize(ev));
             }
-
-            if (newLines.Count > 0)
-            {
-                File.AppendAllLines(cloudJsonlPath, newLines, new UTF8Encoding(false));
-            }
         }
 
         if (newlyAddedByTrack.Count > 0)
@@ -224,6 +219,14 @@ public static partial class LastFmLedgerService
             tx.Commit();
         }
 
+        if (newLines.Count > 0)
+        {
+            lock (HistoryFileLock)
+            {
+                File.AppendAllLines(cloudJsonlPath, newLines, new UTF8Encoding(false));
+            }
+        }
+
         return matchedTotal;
     }
 
@@ -243,7 +246,8 @@ public static partial class LastFmLedgerService
         using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
         foreach (var loved in lovedTracks)
         {
-            if (!TryResolveTrackUids(loved.Artist, loved.Title, artistAliasMap, index, out var uids) || uids.Count == 0) continue;
+            if (!TryResolveTrackUids(loved.Artist, loved.Title, artistAliasMap, index, out var uids, allowTitleOnlyFallback: false) || uids.Count == 0) continue;
+            long loveTsMs = loved.LovedAtUnixSec > 0 ? loved.LovedAtUnixSec * 1000L : nowMs;
 
             foreach (string uid in uids)
             {
@@ -253,9 +257,9 @@ public static partial class LastFmLedgerService
                     UPDATE tracks
                     SET rating = 5,
                         rating_ts = CASE WHEN rating_ts < $ts THEN $ts ELSE rating_ts END
-                    WHERE track_uid = $uid AND rating < 5;
+                    WHERE track_uid = $uid AND rating < 5 AND rating_ts <= $ts;
                     """;
-                cmd.Parameters.AddWithValue("$ts", nowMs);
+                cmd.Parameters.AddWithValue("$ts", loveTsMs);
                 cmd.Parameters.AddWithValue("$uid", uid);
                 updated += cmd.ExecuteNonQuery();
             }
@@ -331,6 +335,7 @@ public static partial class LastFmLedgerService
         int deduplicatedCount = 0;
         int expiredCount = 0;
 
+        var pendingRewrites = new List<(string FilePath, List<LedgerPlaybackEvent> Events)>();
         lock (HistoryFileLock)
         {
             string[] jsonlFiles = Directory.GetFiles(tonewiseDir, "history*.jsonl");
@@ -382,10 +387,7 @@ public static partial class LastFmLedgerService
 
                 if (modifiedFile)
                 {
-                    var rewritten = events.Select(e => JsonSerializer.Serialize(e));
-                    string tmpPath = filePath + ".tmp." + Guid.NewGuid().ToString("N")[..6];
-                    File.WriteAllLines(tmpPath, rewritten, new UTF8Encoding(false));
-                    File.Move(tmpPath, filePath, overwrite: true);
+                    pendingRewrites.Add((filePath, events));
                 }
             }
         }
@@ -411,6 +413,27 @@ public static partial class LastFmLedgerService
             tx.Commit();
         }
 
+        if (pendingRewrites.Count > 0)
+        {
+            lock (HistoryFileLock)
+            {
+                foreach (var (filePath, events) in pendingRewrites)
+                {
+                    var rewritten = events.Select(e => JsonSerializer.Serialize(e));
+                    string tmpPath = filePath + ".tmp." + Guid.NewGuid().ToString("N")[..6];
+                    try
+                    {
+                        File.WriteAllLines(tmpPath, rewritten, new UTF8Encoding(false));
+                        File.Move(tmpPath, filePath, overwrite: true);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
+                }
+            }
+        }
+
         var batches = pendingForPush
             .OrderBy(e => e.PlayedAtUnixSec)
             .Chunk(MaxBatchSize)
@@ -431,11 +454,12 @@ public static partial class LastFmLedgerService
             _lookupIndex = lookupIndex;
         }
 
-        public static TrackUidResolver Build(SqliteConnection conn)
+        public static TrackUidResolver Build(SqliteConnection conn, SqliteTransaction? tx = null)
         {
             var uidByKey = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             using (var qUids = conn.CreateCommand())
             {
+                qUids.Transaction = tx;
                 qUids.CommandText = "SELECT track_uid, lower(hex(audio_frame_blake3)) FROM tracks;";
                 using var reader = qUids.ExecuteReader();
                 while (reader.Read())
@@ -450,7 +474,7 @@ public static partial class LastFmLedgerService
                     }
                 }
             }
-            return new TrackUidResolver(uidByKey, BuildTrackLookupIndex(conn, null));
+            return new TrackUidResolver(uidByKey, BuildTrackLookupIndex(conn, null, tx));
         }
 
         public string? ResolveFromJson(JsonElement obj)
@@ -503,9 +527,9 @@ public static partial class LastFmLedgerService
         using var stateConn = TonewiseSqlite.OpenReadWrite(stateDbPath);
         DesktopStateStore.EnsureSchema(stateConn);
 
-        var resolver = TrackUidResolver.Build(conn);
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+        var resolver = TrackUidResolver.Build(conn, tx);
         using var stateTx = TonewiseSqlite.BeginImmediateTransaction(stateConn);
         int merged = 0;
 
@@ -673,13 +697,14 @@ public static partial class LastFmLedgerService
         if (merged > 0)
         {
             tx.Commit();
+            DesktopStateStore.PruneOldLanSyncAcks(stateConn, stateTx, nowMs);
+            stateTx.Commit();
         }
         else
         {
             tx.Rollback();
+            stateTx.Rollback();
         }
-        DesktopStateStore.PruneOldLanSyncAcks(stateConn, stateTx, nowMs);
-        stateTx.Commit();
         var (effectiveCounts, lovedUids) = ReadEffectiveCountsAndLoved(conn);
         return new IncomingHistoryMergeResult(merged, effectiveCounts, lovedUids);
     }
@@ -866,7 +891,8 @@ public static partial class LastFmLedgerService
 
     private static TrackLookupIndex BuildTrackLookupIndex(
         SqliteConnection conn,
-        IReadOnlyDictionary<string, string>? artistAliasMap)
+        IReadOnlyDictionary<string, string>? artistAliasMap,
+        SqliteTransaction? tx = null)
     {
         var exactMap = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var coreMap = new Dictionary<string, List<string>>(StringComparer.Ordinal);
@@ -885,6 +911,7 @@ public static partial class LastFmLedgerService
         }
 
         using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = "SELECT track_uid, title, artists_json, album_artist FROM tracks;";
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -1154,7 +1181,16 @@ public static partial class LastFmLedgerService
                 }
                 if (modified)
                 {
-                    File.WriteAllLines(filePath, events.Select(e => JsonSerializer.Serialize(e)), new UTF8Encoding(false));
+                    string tmpPath = filePath + ".tmp." + Guid.NewGuid().ToString("N")[..6];
+                    try
+                    {
+                        File.WriteAllLines(tmpPath, events.Select(e => JsonSerializer.Serialize(e)), new UTF8Encoding(false));
+                        File.Move(tmpPath, filePath, overwrite: true);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
                 }
             }
         }
@@ -1748,17 +1784,18 @@ public sealed class LastFmWebApiClient
         resp.EnsureSuccessStatusCode();
     }
 
-    private async Task<IReadOnlyList<T>> FetchPagedAsync<T>(
+    private async Task<(IReadOnlyList<T> Items, bool WasTruncated)> FetchPagedWithStatusAsync<T>(
         Func<int, Task<(IReadOnlyList<T> Items, int TotalPages)>> fetchPage,
         int maxPagesCap,
         int maxConcurrency,
         CancellationToken ct)
     {
         var (firstItems, totalPages) = await fetchPage(1);
+        bool wasTruncated = totalPages > maxPagesCap;
         int maxPage = Math.Min(Math.Max(1, totalPages), maxPagesCap);
         if (maxPage <= 1 || firstItems.Count == 0)
         {
-            return firstItems;
+            return (firstItems, wasTruncated);
         }
 
         var pageBuckets = new IReadOnlyList<T>[maxPage + 1];
@@ -1794,8 +1831,15 @@ public sealed class LastFmWebApiClient
                 combined.AddRange(items);
             }
         }
-        return combined;
+        return (combined, wasTruncated);
     }
+
+    private async Task<IReadOnlyList<T>> FetchPagedAsync<T>(
+        Func<int, Task<(IReadOnlyList<T> Items, int TotalPages)>> fetchPage,
+        int maxPagesCap,
+        int maxConcurrency,
+        CancellationToken ct) =>
+        (await FetchPagedWithStatusAsync(fetchPage, maxPagesCap, maxConcurrency, ct)).Items;
 
     private static readonly Regex SensitiveQueryParamRegex = new(
         @"(?<=^|[?&])(api_key|sk|api_sig)=[^&\s]+",
@@ -1837,7 +1881,8 @@ public sealed class LastFmWebApiClient
                 }
                 await Task.Delay(delayMs, ct);
             }
-            catch (HttpRequestException) when (attempt < maxAttempts - 1)
+            catch (HttpRequestException ex) when (attempt < maxAttempts - 1
+                && (ex.StatusCode is null || ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests || (int)ex.StatusCode >= 500))
             {
                 int delayMs = attempt == 0 ? 300 : 900;
                 await Task.Delay(delayMs, ct);
@@ -1846,7 +1891,7 @@ public sealed class LastFmWebApiClient
         throw new HttpRequestException($"Last.fm API GET failed after {maxAttempts} attempts: {RedactSensitiveQueryParams(url)}");
     }
 
-    public async Task<IReadOnlyList<CloudRecentTrack>> FetchRecentTracksAsync(
+    public Task<(IReadOnlyList<CloudRecentTrack> Items, bool WasTruncated)> FetchRecentTracksWithStatusAsync(
         string apiKey,
         string username,
         long fromUnixSec = 0,
@@ -1854,7 +1899,7 @@ public sealed class LastFmWebApiClient
         CancellationToken ct = default)
     {
         int perPage = Math.Clamp(limit, 1, 200);
-        return await FetchPagedAsync(
+        return FetchPagedWithStatusAsync(
             async page =>
             {
                 string url =
@@ -1868,6 +1913,14 @@ public sealed class LastFmWebApiClient
             maxConcurrency: 4,
             ct);
     }
+
+    public async Task<IReadOnlyList<CloudRecentTrack>> FetchRecentTracksAsync(
+        string apiKey,
+        string username,
+        long fromUnixSec = 0,
+        int limit = 200,
+        CancellationToken ct = default) =>
+        (await FetchRecentTracksWithStatusAsync(apiKey, username, fromUnixSec, limit, ct)).Items;
 
     public async Task<IReadOnlyList<CloudLovedTrack>> FetchLovedTracksAsync(
         string apiKey,
@@ -1974,7 +2027,8 @@ public sealed class LastFmWebApiClient
             int accepted = await PushScrobbleBatchAsync(config.ApiKey, config.ApiSecret, config.SessionKey, batch, ct);
             if (accepted > 0)
             {
-                LastFmLedgerService.MarkEventsScrobbled(tonewiseDir, batch.Items);
+                var toMark = accepted >= batch.Items.Count ? batch.Items : batch.Items.Take(accepted).ToList();
+                LastFmLedgerService.MarkEventsScrobbled(tonewiseDir, toMark);
                 pushedTotal += accepted;
             }
         }
@@ -2040,11 +2094,11 @@ public sealed class LastFmWebApiClient
 
         long nowUnixSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         long effectiveFromSec = config.LastPullUnixSec;
-        var recent = await FetchRecentTracksAsync(config.ApiKey, config.Username, effectiveFromSec, ct: ct);
+        var (recent, recentTruncated) = await FetchRecentTracksWithStatusAsync(config.ApiKey, config.Username, effectiveFromSec, ct: ct);
         if (ShouldRecoverFutureWatermark(effectiveFromSec, nowUnixSec, recent.Count))
         {
             // Recover from a future or skewed watermark (e.g. testing clock ahead of Last.fm server time)
-            recent = await FetchRecentTracksAsync(config.ApiKey, config.Username, fromUnixSec: 0, ct: ct);
+            (recent, recentTruncated) = await FetchRecentTracksWithStatusAsync(config.ApiKey, config.Username, fromUnixSec: 0, ct: ct);
         }
         int pulledCount = LastFmLedgerService.IngestPulledCloudPlays(manifestDbPath, tonewiseDir, recent);
 
@@ -2066,13 +2120,16 @@ public sealed class LastFmWebApiClient
                 int accepted = await PushScrobbleBatchAsync(config.ApiKey, config.ApiSecret, config.SessionKey, batch, ct);
                 if (accepted > 0)
                 {
-                    LastFmLedgerService.MarkEventsScrobbled(tonewiseDir, batch.Items);
+                    var toMark = accepted >= batch.Items.Count ? batch.Items : batch.Items.Take(accepted).ToList();
+                    LastFmLedgerService.MarkEventsScrobbled(tonewiseDir, toMark);
                     pushedTotal += accepted;
                 }
             }
         }
 
-        long maxPulledTs = recent.Count > 0 ? recent.Max(r => r.PlayedAtUnixSec) + 1 : config.LastPullUnixSec;
+        long maxPulledTs = (!recentTruncated && recent.Count > 0)
+            ? recent.Max(r => r.PlayedAtUnixSec) + 1
+            : config.LastPullUnixSec;
         LastFmAccountConfig.Save(tonewiseDir, config with { LastPullUnixSec = maxPulledTs });
 
         return new LastFmFullSyncSummary(

@@ -727,12 +727,6 @@ constructor(
                 ) {
                     false
                 } else {
-                    val localTotal = playCountRepository.getPlayCount(song)
-                    val prevSynced = playCountRepository.getLastFmSyncedCount(uid)
-                    val nextSynced = minOf(localTotal, prevSynced + 1)
-                    if (nextSynced > prevSynced) {
-                        playCountRepository.markLastFmSyncedCount(uid, nextSynced)
-                    }
                     pendingQueue.add(entry)
                     _state.value = snapshotState("Queued scrobble: ${entry.track}")
                     true
@@ -741,6 +735,13 @@ constructor(
         if (queued) {
             ioScope.launch {
                 ensureDbLoaded()
+                playCountRepository.ensureLoaded()
+                val localTotal = playCountRepository.getPlayCount(song)
+                val prevSynced = playCountRepository.getLastFmSyncedCount(uid)
+                val nextSynced = minOf(localTotal, prevSynced + 1)
+                if (nextSynced > prevSynced) {
+                    playCountRepository.markLastFmSyncedCount(uid, nextSynced)
+                }
                 val queueSnapshot = synchronized(this@LastFmRepository) { pendingQueue.toList() }
                 persistPendingQueueSnapshot(queueSnapshot)
                 flushPendingLoveOps()
@@ -880,12 +881,12 @@ constructor(
                             }
                             syntheticOffsetSec += trackSpacing
                         }
-                        if (afterLoved.hasValidApiSession || afterLoved.broadcastEnabled) {
+                        if (shouldScrobbleTrack(song.durationMs) && afterLoved.apiEnabled && afterLoved.hasValidApiSession) {
                             playCountRepository.markLastFmSyncedCount(uid, totalLocal)
                         }
                     }
                     if (newlyQueued.isNotEmpty()) {
-                        if (afterLoved.apiEnabled || afterLoved.hasValidApiSession) {
+                        if (afterLoved.apiEnabled && afterLoved.hasValidApiSession) {
                             val filtered =
                                 filterAndDedupPendingScrobbles(
                                     newlyQueued,
@@ -1111,7 +1112,7 @@ constructor(
             loveFlushMutex.withLock {
                 ensureDbLoaded()
                 val cfg = _state.value
-                if (!cfg.hasValidApiSession) return@withLock 0
+                if (!cfg.apiEnabled || !cfg.hasValidApiSession) return@withLock 0
 
                 var totalSent = 0
                 var droppedPoison = 0
@@ -1161,7 +1162,7 @@ constructor(
             scrobbleFlushMutex.withLock {
                 ensureDbLoaded()
                 val cfg = _state.value
-                if (!cfg.hasValidApiSession) return@withLock 0
+                if (!cfg.apiEnabled || !cfg.hasValidApiSession) return@withLock 0
 
                 val nowSec = System.currentTimeMillis() / 1000L
                 var expiredDropped = 0

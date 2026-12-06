@@ -1908,37 +1908,39 @@ public static partial class PlaylistTrackMatcher
     private static int CountFuzzyMatchedTokens(string[] shorterTokens, string[] longerTokens)
     {
         bool[] used = new bool[longerTokens.Length];
+        bool[] shorterMatched = new bool[shorterTokens.Length];
         int matched = 0;
 
-        foreach (string st in shorterTokens)
+        for (int i = 0; i < shorterTokens.Length; i++)
         {
-            int hitIdx = -1;
+            string st = shorterTokens[i];
             for (int j = 0; j < longerTokens.Length; j++)
             {
                 if (!used[j] && string.Equals(st, longerTokens[j], StringComparison.Ordinal))
                 {
-                    hitIdx = j;
+                    used[j] = true;
+                    shorterMatched[i] = true;
+                    matched++;
                     break;
                 }
             }
+        }
 
-            if (hitIdx < 0 && st.Length >= 6 && !ContainsEastAsianScript(st))
+        for (int i = 0; i < shorterTokens.Length; i++)
+        {
+            if (shorterMatched[i]) continue;
+            string st = shorterTokens[i];
+            if (st.Length < 6 || ContainsEastAsianScript(st)) continue;
+
+            for (int j = 0; j < longerTokens.Length; j++)
             {
-                for (int j = 0; j < longerTokens.Length; j++)
+                if (!used[j] && longerTokens[j].Length >= 6 && !ContainsEastAsianScript(longerTokens[j])
+                    && BoundedLevenshtein(st, longerTokens[j], 1) <= 1)
                 {
-                    if (!used[j] && longerTokens[j].Length >= 6 && !ContainsEastAsianScript(longerTokens[j])
-                        && BoundedLevenshtein(st, longerTokens[j], 1) <= 1)
-                    {
-                        hitIdx = j;
-                        break;
-                    }
+                    used[j] = true;
+                    matched++;
+                    break;
                 }
-            }
-
-            if (hitIdx >= 0)
-            {
-                used[hitIdx] = true;
-                matched++;
             }
         }
 
@@ -3089,6 +3091,7 @@ public static partial class PlaylistTrackMatcher
             if (sc == "bach" && candComposers.Contains("bach_js")) return true;
             if (sc == "bach_js" && candComposers.Contains("bach")) return true;
             if (sc == "strauss" && (candComposers.Contains("strauss_j") || candComposers.Contains("strauss_r"))) return true;
+            if ((sc == "strauss_j" || sc == "strauss_r") && candComposers.Contains("strauss")) return true;
         }
         return false;
     }
@@ -3378,8 +3381,7 @@ public static partial class PlaylistTrackMatcher
                 + (sharedStrongCat ? 60 : 0)
                 + (sharedIconic ? 40 : 0)
                 + (sharedSection ? 50 : 0)
-                + (seedSig.MovementOrdinal.HasValue && candSig.MovementOrdinal == seedSig.MovementOrdinal ? 30 : 0)
-                + (seedSig.Sections.Contains("aria") && !seedSig.Sections.Contains("aria_da_capo") && candSig.Sections.Contains("aria_da_capo") ? -100 : 0);
+                + (seedSig.MovementOrdinal.HasValue && candSig.MovementOrdinal == seedSig.MovementOrdinal ? 30 : 0);
 
             var rank = ComputeCandidateRank(
                 titleScore: confidenceScore,
@@ -3419,7 +3421,7 @@ public static partial class PlaylistTrackMatcher
     [GeneratedRegex(@"\bjb\s*1\s*[:\s]\s*")]
     private static partial Regex Jb1CatalogueRegex();
 
-    [GeneratedRegex(@"\b(?:symphonie|sinfonie|klaviersonate|sonate|violinkonzert|klavierkonzert|klarinettenkonzert|cellosonate|ouverture|praeludium|preludio|menuetto|menuet|valse|danse)\b")]
+    [GeneratedRegex(@"\b(?:symphonie|sinfonie|klaviersonate|sonate|violinkonzert|klavierkonzert|klarinettenkonzert|cellosonate|ouverture|praeludium|preludio|menuetto|menuet|menuett|minueto|corrente|valse|danse)\b")]
     private static partial Regex ClassicalWordCanonRegex();
 
     [GeneratedRegex(@"\bbwv\.?\s*(\d+[a-z]?)\b(?!\s*[-–—]\s*\d)")]

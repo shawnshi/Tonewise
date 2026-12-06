@@ -39,6 +39,7 @@ pub fn compute_audio_frame_fingerprint<R: Read + Seek>(
     }
     let footer_size = file_size.saturating_sub(span.end);
     if footer_size > 0 {
+        header_hasher.update(&span.start.to_le_bytes());
         hash_exact_span(reader, &mut header_hasher, span.end, file_size)?;
     }
 
@@ -152,9 +153,10 @@ pub(crate) fn detect_audio_span<R: Read + Seek>(reader: &mut R, file_size: u64) 
         if &magic == b"fLaC" {
             let (flac_audio_start, padding_bytes) =
                 skip_flac_metadata_blocks(reader, offset + 4, file_size)?;
+            let flac_audio_end = strip_trailing_id3v1_and_apev2(reader, flac_audio_start, file_size)?;
             return Ok(AudioSpan {
                 start: flac_audio_start,
-                end: file_size,
+                end: flac_audio_end,
                 padding_bytes,
             });
         }
@@ -217,7 +219,8 @@ fn skip_flac_metadata_blocks<R: Read + Seek>(
             | ((block_hdr[2] as u64) << 8)
             | (block_hdr[3] as u64);
         if block_type == 1 {
-            total_padding += len;
+            let avail = file_size.saturating_sub(pos + 4);
+            total_padding += len.min(avail);
         }
         pos = (pos + 4 + len).min(file_size);
         if is_last {
@@ -238,7 +241,7 @@ fn skip_ogg_header_pages<R: Read + Seek>(
     let mut completed_packets = 0usize;
     let mut page_idx = 0usize;
 
-    while page_idx < 128 && pos + 27 <= file_size {
+    while page_idx < 2048 && pos + 27 <= file_size {
         reader.seek(SeekFrom::Start(pos))?;
         let mut page_hdr = [0u8; 27];
         reader.read_exact(&mut page_hdr)?;
@@ -420,7 +423,7 @@ fn find_riff_wave_data_span<R: Read + Seek>(
         reader.read_exact(&mut hdr)?;
         let chunk_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
         let data_start = pos + 8;
-        let data_end = (data_start + chunk_len).min(file_size);
+        let data_end = data_start.saturating_add(chunk_len).min(file_size);
         if &hdr[0..4] == b"data" {
             return Ok(Some(AudioSpan {
                 start: data_start,

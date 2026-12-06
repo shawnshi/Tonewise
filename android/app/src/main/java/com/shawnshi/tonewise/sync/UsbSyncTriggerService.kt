@@ -229,18 +229,22 @@ class UsbSyncTriggerService : Service() {
                             } catch (t: Throwable) {
                                 L.w(t, "UsbSyncTriggerService execution error")
                             } finally {
-                                releaseSyncWakeLock()
                                 watchdogJob.cancel()
                                 progressJob.cancel()
                                 lastUsbSyncElapsedMs = SystemClock.elapsedRealtime()
-                                activeSessionNonce = null
+                                var releasedAndCleared = false
                                 val stopId =
                                     synchronized(jobLock) {
                                         if (activeSyncJob === launched) {
                                             activeSyncJob = null
+                                            activeSessionNonce = null
+                                            releasedAndCleared = true
                                         }
                                         if (activeSyncJob?.isActive != true) latestStartId else null
                                     }
+                                if (releasedAndCleared) {
+                                    releaseSyncWakeLock()
+                                }
                                 if (stopId != null) {
                                     ServiceCompat.stopForeground(
                                         this@UsbSyncTriggerService,

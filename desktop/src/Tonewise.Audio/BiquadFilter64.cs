@@ -37,25 +37,64 @@ public sealed record EqualizerApoProfile(
 {
     public const int MaxBandsPerChannel = 64;
 
-    public double ComputeEffectivePreampDb(double replayGainDb)
+    public double ComputeEffectivePreampDb(double replayGainDb, int sampleRateHz = 48000)
     {
-        double maxBoostL = 0.0;
-        double maxBoostR = 0.0;
+        double safeRg = double.IsFinite(replayGainDb) ? replayGainDb : 0.0;
+        double safePreamp = double.IsFinite(PreampDb) ? PreampDb : 0.0;
+        double peakBoost = Math.Max(
+            ComputeChannelPeakBoostDb(BiquadChannelScope.Left, sampleRateHz),
+            ComputeChannelPeakBoostDb(BiquadChannelScope.Right, sampleRateHz));
+        double rgEnvelope = safeRg - peakBoost;
+        return Math.Min(rgEnvelope, safePreamp + safeRg);
+    }
+
+    private double ComputeChannelPeakBoostDb(BiquadChannelScope channelSide, int sampleRateHz)
+    {
+        var active = new List<BiquadFilter64>();
+        double maxSingleGain = 0.0;
         foreach (var f in Filters)
         {
-            if (f.GainDb <= 0.0) continue;
-            if (f.Channel is BiquadChannelScope.All or BiquadChannelScope.Left && f.GainDb > maxBoostL)
+            if (f.Channel != BiquadChannelScope.All && f.Channel != channelSide) continue;
+            bool isPass = f.Kind is BiquadKind.LowPass or BiquadKind.HighPass;
+            double safeGain = double.IsFinite(f.GainDb) ? f.GainDb : 0.0;
+            if (!isPass && Math.Abs(safeGain) <= 1e-4) continue;
+            if (!isPass && safeGain > maxSingleGain) maxSingleGain = safeGain;
+            active.Add(new BiquadFilter64(f, sampleRateHz, 1));
+        }
+        if (active.Count == 0) return 0.0;
+
+        int fs = Math.Max(sampleRateHz, 8000);
+        double fMin = Math.Log(10.0);
+        double fMax = Math.Log(Math.Max(100.0, Math.Min(22000.0, fs * 0.48)));
+        const int steps = 128;
+        var freqs = new List<double>(steps + active.Count);
+        for (int i = 0; i < steps; i++)
+        {
+            freqs.Add(Math.Exp(fMin + (fMax - fMin) * i / (steps - 1)));
+        }
+        foreach (var f in Filters)
+        {
+            if ((f.Channel == BiquadChannelScope.All || f.Channel == channelSide) && double.IsFinite(f.FrequencyHz))
             {
-                maxBoostL = f.GainDb;
-            }
-            if (f.Channel is BiquadChannelScope.All or BiquadChannelScope.Right && f.GainDb > maxBoostR)
-            {
-                maxBoostR = f.GainDb;
+                freqs.Add(Math.Clamp(f.FrequencyHz, 10.0, fs * 0.49));
             }
         }
-        double maxBoost = Math.Max(maxBoostL, maxBoostR);
-        double rgEnvelope = replayGainDb - maxBoost;
-        return Math.Min(rgEnvelope, PreampDb + replayGainDb);
+
+        double maxDb = maxSingleGain;
+        foreach (double freq in freqs)
+        {
+            double mag = 1.0;
+            foreach (var bq in active)
+            {
+                mag *= bq.MagnitudeAtHz(freq, fs);
+            }
+            if (mag > 1.0 && double.IsFinite(mag))
+            {
+                double db = 20.0 * Math.Log10(mag);
+                if (db > maxDb) maxDb = db;
+            }
+        }
+        return maxDb;
     }
 
     public static EqualizerApoProfile Parse(string text)
@@ -103,9 +142,10 @@ public sealed record EqualizerApoProfile(
             else if (line.StartsWith("Preamp:", StringComparison.OrdinalIgnoreCase))
             {
                 string num = line["Preamp:".Length..].Replace("dB", "", StringComparison.OrdinalIgnoreCase).Trim();
-                if (double.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out double db))
+                if (double.TryParse(num, NumberStyles.Float, CultureInfo.InvariantCulture, out double db)
+                    && double.IsFinite(db))
                 {
-                    preampDb = db;
+                    preampDb = Math.Clamp(db, -48.0, 24.0);
                 }
             }
             else if (TryExtractFilterPayload(line, out string payload))
@@ -132,17 +172,17 @@ public sealed record EqualizerApoProfile(
                 {
                     switch (tokens[i])
                     {
-                        case "Fc" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double f):
+                        case "Fc" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double f) && double.IsFinite(f) && f > 0.0:
                             fc = f; i += 2; break;
-                        case "Gain" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double g):
-                            gain = g; i += 2; break;
-                        case "Q" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double qv):
-                            q = qv; i += 2; break;
+                        case "Gain" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double g) && double.IsFinite(g):
+                            gain = Math.Clamp(g, -48.0, 48.0); i += 2; break;
+                        case "Q" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double qv) && double.IsFinite(qv) && qv > 0.0:
+                            q = Math.Clamp(qv, 0.05, 30.0); i += 2; break;
                         default:
                             i++; break;
                     }
                 }
-                if (fc is > 0)
+                if (fc is > 0 && double.IsFinite(fc.Value) && double.IsFinite(gain) && double.IsFinite(q))
                 {
                     bool allow = currentScope switch
                     {
@@ -155,7 +195,7 @@ public sealed record EqualizerApoProfile(
                     if (currentScope is BiquadChannelScope.All or BiquadChannelScope.Left) leftCount++;
                     if (currentScope is BiquadChannelScope.All or BiquadChannelScope.Right) rightCount++;
 
-                    filters.Add(new BiquadSpec(kind.Value, fc.Value, gain, Math.Max(q, 0.05), currentScope));
+                    filters.Add(new BiquadSpec(kind.Value, fc.Value, gain, Math.Clamp(q, 0.05, 30.0), currentScope));
                 }
             }
         }
@@ -243,13 +283,16 @@ public sealed class BiquadFilter64
     {
         ChannelScope = spec.Channel;
         double fs = Math.Max(sampleRateHz, 8000);
-        double fc = Math.Clamp(spec.FrequencyHz, 10.0, fs * 0.49);
+        double rawFc = double.IsFinite(spec.FrequencyHz) ? spec.FrequencyHz : 1000.0;
+        double rawQ = double.IsFinite(spec.Q) ? spec.Q : 0.707;
+        double rawGain = double.IsFinite(spec.GainDb) ? spec.GainDb : 0.0;
+        double fc = Math.Clamp(rawFc, 10.0, fs * 0.49);
         double w0 = 2.0 * Math.PI * fc / fs;
         double cosW0 = Math.Cos(w0);
         double sinW0 = Math.Sin(w0);
-        double q = Math.Max(spec.Q, 0.05);
+        double q = Math.Clamp(rawQ, 0.05, 30.0);
         double alpha = sinW0 / (2.0 * q);
-        double a = Math.Pow(10.0, spec.GainDb / 40.0);
+        double a = Math.Pow(10.0, Math.Clamp(rawGain, -48.0, 48.0) / 40.0);
 
         double b0, b1, b2, a0, a1, a2;
         switch (spec.Kind)
@@ -305,11 +348,24 @@ public sealed class BiquadFilter64
                 break;
         }
 
-        _tb0 = b0 / a0;
-        _tb1 = b1 / a0;
-        _tb2 = b2 / a0;
-        _ta1 = a1 / a0;
-        _ta2 = a2 / a0;
+        if (!double.IsFinite(a0) || Math.Abs(a0) < 1e-18 ||
+            !double.IsFinite(b0) || !double.IsFinite(b1) || !double.IsFinite(b2) ||
+            !double.IsFinite(a1) || !double.IsFinite(a2))
+        {
+            _tb0 = 1.0;
+            _tb1 = 0.0;
+            _tb2 = 0.0;
+            _ta1 = 0.0;
+            _ta2 = 0.0;
+        }
+        else
+        {
+            _tb0 = b0 / a0;
+            _tb1 = b1 / a0;
+            _tb2 = b2 / a0;
+            _ta1 = a1 / a0;
+            _ta2 = a2 / a0;
+        }
 
         if (!_initialized)
         {
@@ -349,6 +405,14 @@ public sealed class BiquadFilter64
 
     public double ProcessSample(double x, int channel)
     {
+        if ((uint)channel >= (uint)_channels)
+        {
+            return double.IsFinite(x) ? x : 0.0;
+        }
+        if (!double.IsFinite(x))
+        {
+            x = 0.0;
+        }
         if (_rampRemaining > 0)
         {
             int stepChannel = (_channels > 1 && ChannelScope == BiquadChannelScope.Right) ? 1 : 0;
@@ -376,6 +440,12 @@ public sealed class BiquadFilter64
         double y = _b0 * x + _z1[channel];
         double z1 = _b1 * x - _a1 * y + _z2[channel];
         double z2 = _b2 * x - _a2 * y;
+        if (!double.IsFinite(y) || !double.IsFinite(z1) || !double.IsFinite(z2))
+        {
+            _z1[channel] = 0.0;
+            _z2[channel] = 0.0;
+            return 0.0;
+        }
         if (Math.Abs(z1) < 1e-25 && Math.Abs(z2) < 1e-25)
         {
             _z1[channel] = 0.0;
@@ -425,7 +495,7 @@ public sealed class DualChannelBiquadNode
 {
     private readonly List<BiquadFilter64> _leftChain = [];
     private readonly List<BiquadFilter64> _rightChain = [];
-    private readonly List<BiquadFilter64> _extraChain = [];
+    private List<BiquadFilter64>[] _extraChains = [];
     private int _configuredSampleRateHz;
     private int _configuredChannels;
 
@@ -440,7 +510,7 @@ public sealed class DualChannelBiquadNode
         {
             _leftChain.Clear();
             _rightChain.Clear();
-            _extraChain.Clear();
+            _extraChains = [];
             TotalSpecCount = 0;
             HasActiveNonZeroFilter = false;
             _configuredSampleRateHz = sampleRateHz;
@@ -455,7 +525,7 @@ public sealed class DualChannelBiquadNode
 
         foreach (var spec in profile.Filters)
         {
-            if (Math.Abs(spec.GainDb) > 1e-4 || spec.Kind is BiquadKind.LowPass or BiquadKind.HighPass)
+            if ((double.IsFinite(spec.GainDb) && Math.Abs(spec.GainDb) > 1e-4) || spec.Kind is BiquadKind.LowPass or BiquadKind.HighPass)
             {
                 anyActive = true;
             }
@@ -466,17 +536,23 @@ public sealed class DualChannelBiquadNode
 
         TotalSpecCount = profile.Filters.Count;
         HasActiveNonZeroFilter = anyActive;
+        int extraChCount = Math.Max(0, channels - 2);
         bool canHotUpdate = _configuredSampleRateHz == sampleRateHz
             && _configuredChannels == channels
             && _leftChain.Count == leftSpecs.Count
             && _rightChain.Count == rightSpecs.Count
-            && _extraChain.Count == extraSpecs.Count;
+            && _extraChains.Length == extraChCount
+            && (extraChCount == 0 || _extraChains[0].Count == extraSpecs.Count);
 
         if (canHotUpdate)
         {
             for (int i = 0; i < leftSpecs.Count; i++) _leftChain[i].UpdateCoefficients(leftSpecs[i], sampleRateHz);
             for (int i = 0; i < rightSpecs.Count; i++) _rightChain[i].UpdateCoefficients(rightSpecs[i], sampleRateHz);
-            for (int i = 0; i < extraSpecs.Count; i++) _extraChain[i].UpdateCoefficients(extraSpecs[i], sampleRateHz);
+            for (int ec = 0; ec < _extraChains.Length; ec++)
+            {
+                var ecChain = _extraChains[ec];
+                for (int i = 0; i < extraSpecs.Count; i++) ecChain[i].UpdateCoefficients(extraSpecs[i], sampleRateHz);
+            }
             return;
         }
 
@@ -484,37 +560,40 @@ public sealed class DualChannelBiquadNode
         _configuredChannels = channels;
         _leftChain.Clear();
         _rightChain.Clear();
-        _extraChain.Clear();
 
         foreach (var s in leftSpecs) _leftChain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
         foreach (var s in rightSpecs) _rightChain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
-        foreach (var s in extraSpecs) _extraChain.Add(new BiquadFilter64(s, sampleRateHz, channels));
+        _extraChains = new List<BiquadFilter64>[extraChCount];
+        for (int ec = 0; ec < extraChCount; ec++)
+        {
+            var chain = new List<BiquadFilter64>(extraSpecs.Count);
+            foreach (var s in extraSpecs) chain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
+            _extraChains[ec] = chain;
+        }
     }
 
     public double ProcessSample(double x, int channel)
     {
-        List<BiquadFilter64> chain;
-        int filterChannel;
+        List<BiquadFilter64>? chain;
         switch (channel)
         {
             case 0:
                 chain = _leftChain;
-                filterChannel = 0;
                 break;
             case 1:
                 chain = _rightChain;
-                filterChannel = 0;
                 break;
             default:
-                chain = _extraChain;
-                filterChannel = channel;
+                int extraIdx = channel - 2;
+                chain = (uint)extraIdx < (uint)_extraChains.Length ? _extraChains[extraIdx] : null;
                 break;
         }
+        if (chain is null) return double.IsFinite(x) ? x : 0.0;
 
         double sample = x;
         for (int i = 0; i < chain.Count; i++)
         {
-            sample = chain[i].ProcessSample(sample, filterChannel);
+            sample = chain[i].ProcessSample(sample, 0);
         }
         return sample;
     }
@@ -523,6 +602,9 @@ public sealed class DualChannelBiquadNode
     {
         foreach (var f in _leftChain) f.Reset();
         foreach (var f in _rightChain) f.Reset();
-        foreach (var f in _extraChain) f.Reset();
+        foreach (var ch in _extraChains)
+        {
+            foreach (var f in ch) f.Reset();
+        }
     }
 }

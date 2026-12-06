@@ -50,15 +50,19 @@ public static class FiveDimQueryBuilder
         return result;
     }
 
+    private static bool IsAllOrEmpty(string? value) =>
+        string.IsNullOrWhiteSpace(value) || string.Equals(value.Trim(), "all", StringComparison.OrdinalIgnoreCase);
+
     public static bool RequiresFilterOrSort(FiveDimFilterQuery query) =>
-        query.Scene != "all"
-        || query.Energy != "all"
-        || query.Vocals != "all"
+        !IsAllOrEmpty(query.Scene)
+        || !IsAllOrEmpty(query.Energy)
+        || !IsAllOrEmpty(query.Vocals)
         || query.ExcludeVocal
-        || query.TempoBucket != "all"
-        || query.MoodCluster != "all"
+        || !IsAllOrEmpty(query.TempoBucket)
+        || !IsAllOrEmpty(query.MoodCluster)
         || NormalizeGenres(query.Genres).Count > 0
-        || !string.Equals(query.SortArc, "flat", StringComparison.OrdinalIgnoreCase);
+        || (!string.IsNullOrWhiteSpace(query.SortArc)
+            && !string.Equals(query.SortArc.Trim(), "flat", StringComparison.OrdinalIgnoreCase));
 
     public static string BuildSceneCardJson(FiveDimFilterQuery query)
     {
@@ -69,13 +73,13 @@ public static class FiveDimQueryBuilder
         {
             predicates.Add(new { predicate = new { field = "genre", op = "in", values = genres } });
         }
-        if (!string.IsNullOrWhiteSpace(query.Scene) && query.Scene != "all")
+        if (!IsAllOrEmpty(query.Scene))
         {
-            predicates.Add(new { predicate = new { field = "dj_scene", op = "in", values = new[] { query.Scene } } });
+            predicates.Add(new { predicate = new { field = "dj_scene", op = "in", values = new[] { query.Scene!.Trim() } } });
         }
-        if (!string.IsNullOrWhiteSpace(query.Energy) && query.Energy != "all")
+        if (!IsAllOrEmpty(query.Energy))
         {
-            predicates.Add(new { predicate = new { field = "dj_energy", op = "eq", values = new[] { query.Energy } } });
+            predicates.Add(new { predicate = new { field = "dj_energy", op = "eq", values = new[] { query.Energy!.Trim() } } });
         }
         if (query.ExcludeVocal)
         {
@@ -87,17 +91,17 @@ public static class FiveDimQueryBuilder
                 }
             });
         }
-        else if (!string.IsNullOrWhiteSpace(query.Vocals) && query.Vocals != "all")
+        else if (!IsAllOrEmpty(query.Vocals))
         {
-            predicates.Add(new { predicate = new { field = "dj_vocals", op = "eq", values = new[] { query.Vocals } } });
+            predicates.Add(new { predicate = new { field = "dj_vocals", op = "eq", values = new[] { query.Vocals!.Trim() } } });
         }
-        if (!string.IsNullOrWhiteSpace(query.TempoBucket) && query.TempoBucket != "all")
+        if (!IsAllOrEmpty(query.TempoBucket))
         {
-            predicates.Add(new { predicate = new { field = "tempo_bucket", op = "in", values = new[] { query.TempoBucket } } });
+            predicates.Add(new { predicate = new { field = "tempo_bucket", op = "in", values = new[] { query.TempoBucket!.Trim() } } });
         }
-        if (!string.IsNullOrWhiteSpace(query.MoodCluster) && query.MoodCluster != "all")
+        if (!IsAllOrEmpty(query.MoodCluster))
         {
-            string normalizedMood = NormalizeMoodClusterId(query.MoodCluster);
+            string normalizedMood = NormalizeMoodClusterId(query.MoodCluster!);
             predicates.Add(new { predicate = new { field = "mood_cluster", op = "in", values = new[] { normalizedMood } } });
         }
 
@@ -413,9 +417,14 @@ public static class ClassicalAbSwitchHelper
 
     public static long ComputeTargetPositionMs(long currentPositionMs, long currentDurationMs, long targetDurationMs)
     {
-        if (currentDurationMs <= 0 || targetDurationMs <= 0) return 0;
-        double ratio = Math.Clamp(currentPositionMs / (double)currentDurationMs, 0.0, 1.0);
-        return (long)Math.Round(targetDurationMs * ratio);
+        if (currentDurationMs <= 0 || targetDurationMs <= 0 || currentPositionMs <= 0) return 0;
+        if (currentPositionMs >= currentDurationMs) return targetDurationMs;
+        double ratio = currentPositionMs / (double)currentDurationMs;
+        if (!double.IsFinite(ratio) || ratio <= 0.0) return 0;
+        if (ratio >= 1.0) return targetDurationMs;
+        double scaled = Math.Round(targetDurationMs * ratio);
+        if (!double.IsFinite(scaled) || scaled >= targetDurationMs) return targetDurationMs;
+        return scaled <= 0.0 ? 0L : (long)scaled;
     }
 
     private static string NormalizeSegment(string? raw)
@@ -512,6 +521,9 @@ public static class SessionSlotStore
 
     public static IReadOnlyList<SessionSlotDto> SaveSlot(string sessionsJsonPath, SessionSlotDto updatedSlot)
     {
+        if (updatedSlot.SlotIndex is < 1 or > 5)
+            throw new ArgumentOutOfRangeException(nameof(updatedSlot), $"SlotIndex {updatedSlot.SlotIndex} must be between 1 and 5.");
+
         lock (SyncFileLock)
         {
             var all = LoadOrInitializeDefaultUnlocked(sessionsJsonPath).ToList();
@@ -941,7 +953,9 @@ public static class ArtistEntitySplitter
         {
             if (string.Equals(working, w, StringComparison.OrdinalIgnoreCase))
             {
-                return [working];
+                string cleanW = NormalizePunctuationAndHygiene(working);
+                string normW = composerMode ? NormalizeComposerName(cleanW) : NormalizePerformerName(cleanW);
+                return normW.Length > 0 ? [normW] : [w];
             }
         }
 
@@ -1134,6 +1148,7 @@ public sealed record DesktopUserSettings(
 
 public static class DesktopSettingsStore
 {
+    private static readonly Lock SaveLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -1168,16 +1183,26 @@ public static class DesktopSettingsStore
     public static void Save(DesktopUserSettings settings, string? settingsPath = null)
     {
         string path = string.IsNullOrWhiteSpace(settingsPath) ? DefaultSettingsPath : settingsPath;
-        string? dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrWhiteSpace(dir))
+        lock (SaveLock)
         {
-            Directory.CreateDirectory(dir);
-        }
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
 
-        string json = JsonSerializer.Serialize(settings, JsonOptions);
-        string tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..6];
-        File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        File.Move(tmp, path, overwrite: true);
+            string json = JsonSerializer.Serialize(settings, JsonOptions);
+            string tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..6];
+            try
+            {
+                File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                File.Move(tmp, path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
     }
 
     public static string SerializeEndpointVolumes(IReadOnlyDictionary<string, double> volumes)
@@ -1342,9 +1367,20 @@ public static class AutoDjPlaylistGenerator
 
         var rng = randomSeed.HasValue ? new Random(randomSeed.Value) : new Random();
         var features = candidates
+            .Where(c => c is not null && !string.IsNullOrWhiteSpace(c.TrackUid))
             .GroupBy(c => c.TrackUid, StringComparer.Ordinal)
             .Select((g, idx) => BuildFeatureNode(g.First(), profile, rng, idx))
             .ToList();
+        if (features.Count == 0)
+        {
+            return new AutoDjGenerationResult(
+                profile,
+                [],
+                0,
+                0,
+                0,
+                $"{profile.PeriodLabel} AutoDJ：当前曲库无可编排的本地曲目。");
+        }
 
         total = Math.Min(total, features.Count);
         targetFrequent = (int)Math.Round(total * 0.70);
@@ -1396,7 +1432,7 @@ public static class AutoDjPlaylistGenerator
         foreach (var u in freqPool)
         {
             u.PoolWeight = u.AverageCompatibilityScore
-                           + Math.Log10(1.0 + u.EffectivePlayCount) * 1.15
+                           + Math.Log10(1.0 + Math.Max(0, u.EffectivePlayCount)) * 1.15
                            + u.AverageRating * 0.12
                            + u.Jitter * 0.40;
             u.IsFrequent = true;
@@ -1553,7 +1589,7 @@ public static class AutoDjPlaylistGenerator
             {
                 UnitKey = key,
                 Nodes = list,
-                EffectivePlayCount = list.Max(n => n.Candidate.EffectivePlayCount),
+                EffectivePlayCount = list.Max(n => Math.Max(0, n.Candidate.EffectivePlayCount)),
                 AverageRating = list.Average(n => (double)n.Candidate.Rating),
                 AverageCompatibilityScore = list.Average(n => n.BaseCompatibilityScore),
                 Jitter = list[0].Jitter,
@@ -1637,10 +1673,10 @@ public static class AutoDjPlaylistGenerator
     {
         double v = 0.55;
         int moodHits = 0;
-        foreach (string raw in c.Moods.Concat(c.DjScene))
+        foreach (string raw in (c.Moods ?? []).Concat(c.DjScene ?? []))
         {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
             string m = raw.Trim().ToLowerInvariant();
-            if (string.IsNullOrEmpty(m)) continue;
             if (m is "warm" or "romantic" or "cheerful" or "bright" or "uplifting" or "groovy" or "happy")
             {
                 v += 0.22;
@@ -1830,6 +1866,7 @@ public sealed record PlaybackSessionSnapshot(
 
 public static class PlaybackSessionStore
 {
+    private static readonly Lock SaveLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public static string GetSessionFilePath(string musicRoot) =>
@@ -1855,13 +1892,23 @@ public static class PlaybackSessionStore
     public static void Save(string musicRoot, PlaybackSessionSnapshot snapshot)
     {
         if (string.IsNullOrWhiteSpace(musicRoot)) return;
-        string path = GetSessionFilePath(musicRoot);
-        string? dir = Path.GetDirectoryName(path);
-        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-        string tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..6];
-        string json = JsonSerializer.Serialize(snapshot, JsonOptions);
-        File.WriteAllText(tmp, json + "\n", new UTF8Encoding(false));
-        File.Move(tmp, path, overwrite: true);
+        lock (SaveLock)
+        {
+            string path = GetSessionFilePath(musicRoot);
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            string tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..6];
+            string json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            try
+            {
+                File.WriteAllText(tmp, json + "\n", new UTF8Encoding(false));
+                File.Move(tmp, path, overwrite: true);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            }
+        }
     }
 
     public static void Clear(string musicRoot)
@@ -1999,11 +2046,11 @@ public static class WorkAwareShuffleEngine
         int ia = 0, ib = 0;
         while (ia < sa.Length && ib < sb.Length)
         {
-            if (char.IsDigit(sa[ia]) && char.IsDigit(sb[ib]))
+            if (char.IsAsciiDigit(sa[ia]) && char.IsAsciiDigit(sb[ib]))
             {
                 int startA = ia, startB = ib;
-                while (ia < sa.Length && char.IsDigit(sa[ia])) ia++;
-                while (ib < sb.Length && char.IsDigit(sb[ib])) ib++;
+                while (ia < sa.Length && char.IsAsciiDigit(sa[ia])) ia++;
+                while (ib < sb.Length && char.IsAsciiDigit(sb[ib])) ib++;
                 string digitsA = sa[startA..ia].TrimStart('0');
                 string digitsB = sb[startB..ib].TrimStart('0');
                 int lenCmp = digitsA.Length.CompareTo(digitsB.Length);
@@ -2045,14 +2092,21 @@ public static class WorkAwareShuffleEngine
         if (!sameLeadTrack && !sameLeadWork) return;
 
         string firstWork = (workSelector(ordered[0]) ?? "").Trim();
-        string firstScope = ((albumScopeSelector?.Invoke(ordered[0]) ?? albumSelector(ordered[0])) ?? "").Trim();
+        string? rawFirstScope = albumScopeSelector?.Invoke(ordered[0]);
+        string firstScope = !string.IsNullOrWhiteSpace(rawFirstScope)
+            ? rawFirstScope.Trim()
+            : (albumSelector(ordered[0]) ?? "").Trim();
         int blockLen = 1;
         if (!string.IsNullOrEmpty(firstWork))
         {
             while (blockLen < ordered.Count
-                   && string.Equals((workSelector(ordered[blockLen]) ?? "").Trim(), firstWork, StringComparison.OrdinalIgnoreCase)
-                   && string.Equals(((albumScopeSelector?.Invoke(ordered[blockLen]) ?? albumSelector(ordered[blockLen])) ?? "").Trim(), firstScope, StringComparison.OrdinalIgnoreCase))
+                   && string.Equals((workSelector(ordered[blockLen]) ?? "").Trim(), firstWork, StringComparison.OrdinalIgnoreCase))
             {
+                string? rawScope = albumScopeSelector?.Invoke(ordered[blockLen]);
+                string candScope = !string.IsNullOrWhiteSpace(rawScope)
+                    ? rawScope.Trim()
+                    : (albumSelector(ordered[blockLen]) ?? "").Trim();
+                if (!string.Equals(candScope, firstScope, StringComparison.OrdinalIgnoreCase)) break;
                 blockLen++;
             }
         }
@@ -2130,8 +2184,7 @@ public static class ReplayGainResolver
             else
             {
                 int sameWorkCount = 0;
-                int cap = Math.Min(queueCount, 256);
-                for (int i = 0; i < cap; i++)
+                for (int i = 0; i < queueCount; i++)
                 {
                     if (string.Equals((workKeyAt(i) ?? "").Trim(), normWork, StringComparison.OrdinalIgnoreCase))
                     {
@@ -2145,14 +2198,12 @@ public static class ReplayGainResolver
         if (isShuffleEnabled) return false;
         if (isSingleAlbumParent) return true;
 
-        int checkCap = Math.Min(queueCount, 256);
-        int sameAlbumCount = 0;
-        for (int i = 0; i < checkCap; i++)
+        for (int i = 0; i < queueCount; i++)
         {
-            if (string.Equals((albumAt(i) ?? "").Trim(), normAlbum, StringComparison.OrdinalIgnoreCase))
-                sameAlbumCount++;
+            if (!string.Equals((albumAt(i) ?? "").Trim(), normAlbum, StringComparison.OrdinalIgnoreCase))
+                return false;
         }
-        return sameAlbumCount >= checkCap;
+        return true;
     }
 
     public static double ResolveGainDb(
@@ -2166,15 +2217,20 @@ public static class ReplayGainResolver
         string normalized = (mode ?? "dynamic").Trim().ToLowerInvariant();
         if (normalized == "off") return 0.0;
 
+        double? safeTrack = trackDb is { } t && double.IsFinite(t) ? t : null;
+        double? safeAlbum = albumDb is { } a && double.IsFinite(a) ? a : null;
+        double safeWithTag = double.IsFinite(preAmpWithTagDb) ? preAmpWithTagDb : 0.0;
+        double safeWithoutTag = double.IsFinite(preAmpWithoutTagDb) ? preAmpWithoutTagDb : 0.0;
+
         double? resolved = normalized switch
         {
-            "track" => trackDb ?? albumDb,
-            "album" => albumDb ?? trackDb,
-            _ => isAlbumContext ? (albumDb ?? trackDb) : (trackDb ?? albumDb),
+            "track" => safeTrack ?? safeAlbum,
+            "album" => safeAlbum ?? safeTrack,
+            _ => isAlbumContext ? (safeAlbum ?? safeTrack) : (safeTrack ?? safeAlbum),
         };
 
         return resolved.HasValue
-            ? resolved.Value + preAmpWithTagDb
-            : preAmpWithoutTagDb;
+            ? resolved.Value + safeWithTag
+            : safeWithoutTag;
     }
 }

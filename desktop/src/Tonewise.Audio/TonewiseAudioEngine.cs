@@ -74,6 +74,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     private volatile bool _pausePending;
     private volatile bool _pauseRequested;
     private long _transportOpGen;
+    private long _playSessionGen;
     private int _outputLatencyMs = 100;
     private Task? _pendingErrorTeardown;
     private volatile BypassSnapshot _bypassSnapshot = new(false, 0.0, false, false, false, false);
@@ -193,7 +194,8 @@ public sealed class TonewiseAudioEngine : IDisposable
             DesktopSignalPathState? changed;
             lock (_engineLock)
             {
-                _volumeAttenuationDb = Math.Clamp(value, -80.0, 0.0);
+                double safeVol = double.IsFinite(value) ? value : -80.0;
+                _volumeAttenuationDb = Math.Clamp(safeVol, -80.0, 0.0);
                 changed = ApplyRuntimeDspConfigLocked();
             }
             if (changed is not null) SignalPathChanged?.Invoke(changed);
@@ -205,7 +207,7 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     public void SetSleepFadeLinear(double linear)
     {
-        double clamped = Math.Clamp(linear, 0.0, 1.0);
+        double clamped = double.IsFinite(linear) ? Math.Clamp(linear, 0.0, 1.0) : 1.0;
         lock (_engineLock)
         {
             _sleepFadeLinear = clamped;
@@ -240,13 +242,14 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     public void SetPreferences(bool preferExclusive, string? deviceId, EqualizerApoProfile? profile, double replayGainDb)
     {
+        double safeRg = double.IsFinite(replayGainDb) ? Math.Clamp(replayGainDb, -48.0, 24.0) : 0.0;
         DesktopSignalPathState? changed;
         lock (_engineLock)
         {
             _preferExclusive = preferExclusive;
             _selectedDeviceId = deviceId;
             _activeProfile = profile;
-            _activeReplayGainDb = replayGainDb;
+            _activeReplayGainDb = safeRg;
 
             bool reloadFir = false;
             if (profile is not null)
@@ -281,11 +284,14 @@ public sealed class TonewiseAudioEngine : IDisposable
         DesktopSignalPathState? changed;
         lock (_engineLock)
         {
+            double safeRef = double.IsFinite(referenceSplDb) ? referenceSplDb : 80.0;
+            double safeVol = double.IsFinite(volumeAttenuationDb) ? volumeAttenuationDb : -80.0;
+            double safeMix = double.IsFinite(firDryWetMix) ? firDryWetMix : 1.0;
             _iso226Enabled = iso226Enabled;
-            _iso226RefSplDb = Math.Clamp(referenceSplDb, 70.0, 90.0);
-            _volumeAttenuationDb = Math.Clamp(volumeAttenuationDb, -80.0, 0.0);
+            _iso226RefSplDb = Math.Clamp(safeRef, 70.0, 90.0);
+            _volumeAttenuationDb = Math.Clamp(safeVol, -80.0, 0.0);
             _tpdfDitherEnabled = tpdfDitherEnabled;
-            _firDryWetMix = Math.Clamp(firDryWetMix, 0.0, 1.0);
+            _firDryWetMix = Math.Clamp(safeMix, 0.0, 1.0);
             changed = ApplyRuntimeDspConfigLocked();
         }
         if (changed is not null) SignalPathChanged?.Invoke(changed);
@@ -361,7 +367,16 @@ public sealed class TonewiseAudioEngine : IDisposable
                 parsed = parsed with { FirImpulsePath = resolvedFir };
             }
 
-            SetPreferences(_preferExclusive, _selectedDeviceId, parsed, _activeReplayGainDb);
+            bool preferExclusive;
+            string? selectedDeviceId;
+            double activeRg;
+            lock (_engineLock)
+            {
+                preferExclusive = _preferExclusive;
+                selectedDeviceId = _selectedDeviceId;
+                activeRg = _activeReplayGainDb;
+            }
+            SetPreferences(preferExclusive, selectedDeviceId, parsed, activeRg);
             return txtPath;
         }
 
@@ -469,47 +484,61 @@ public sealed class TonewiseAudioEngine : IDisposable
                     onTransitionSync: (newPath, transition) =>
                     {
                         bool nextIsDsd = Path.GetExtension(newPath).ToLowerInvariant() is ".dsf" or ".dff";
-                        double newRgDb = transition.ReplayGainDb;
-                        CurrentFilePath = newPath;
-                        _isDsdSource = nextIsDsd;
-                        _activeReplayGainDb = newRgDb;
-                        bool dspChanged = false;
-                        if (transition.HasProfileOverride)
+                        double newRgDb = double.IsFinite(transition.ReplayGainDb) ? transition.ReplayGainDb : 0.0;
+                        lock (_engineLock)
                         {
-                            _activeProfile = transition.ComposedProfile;
-                            dspChanged = true;
-                        }
-                        if (transition.CrossfeedEnabled.HasValue && _extendedDsp.CrossfeedEnabled != transition.CrossfeedEnabled.Value)
-                        {
-                            _extendedDsp = _extendedDsp with { CrossfeedEnabled = transition.CrossfeedEnabled.Value };
-                            dspChanged = true;
-                        }
-                        if (dspChanged && dsp is not null)
-                        {
-                            dsp.Configure(_activeProfile, newRgDb);
-                            bool extActive = _extendedDsp.Enabled;
-                            bool firLoaded = _hasFirWavFile || (_firLeftIr is not null && _firRightIr is not null);
-                            bool hasEq = _activeProfile is not null && _activeProfile.Filters.Any(HasNonIdentityFilter);
-                            dsp.ConfigureExtendedDsp(
-                                gainMatchedBypass: extActive && _extendedDsp.GainMatchedBypass,
-                                rmsShiftDbOverride: null,
-                                crossfeedEnabled: extActive && _extendedDsp.CrossfeedEnabled,
-                                crossfeedCutoffHz: _extendedDsp.CrossfeedCutoffHz,
-                                crossfeedFeedDb: _extendedDsp.CrossfeedFeedDb,
-                                crossfeedDelayMs: _extendedDsp.CrossfeedDelayMs,
-                                balanceDb: extActive ? _extendedDsp.BalanceDb : 0.0,
-                                monoFold: extActive && _extendedDsp.MonoFold,
-                                limiterEnabled: _extendedDsp.LimiterEnabled && (extActive || hasEq || firLoaded || Math.Abs(newRgDb) > 1e-4),
-                                limiterCeilingDb: _extendedDsp.LimiterCeilingDb);
-                            UpdateBypassSnapshotLocked();
-                        }
-                        else
-                        {
-                            dsp?.SetReplayGainDb(newRgDb);
-                        }
-                        if (dsp is not null)
-                        {
-                            dsp.IsBypassed = ShouldBypassDspFromSnapshot(_bypassSnapshot, exclusiveOk, nextIsDsd, newRgDb);
+                            CurrentFilePath = newPath;
+                            _isDsdSource = nextIsDsd;
+                            _activeReplayGainDb = newRgDb;
+                            if (_gapless is { } activeGapless)
+                            {
+                                _sourceWaveStream = activeGapless.CurrentWaveStream;
+                                if (activeGapless.CurrentSamples is { } nextSamples)
+                                {
+                                    _sourceSamples = nextSamples;
+                                }
+                            }
+                            bool dspChanged = false;
+                            if (transition.HasProfileOverride)
+                            {
+                                _activeProfile = transition.ComposedProfile;
+                                dspChanged = true;
+                            }
+                            if (transition.CrossfeedEnabled.HasValue && _extendedDsp.CrossfeedEnabled != transition.CrossfeedEnabled.Value)
+                            {
+                                _extendedDsp = _extendedDsp with { CrossfeedEnabled = transition.CrossfeedEnabled.Value };
+                                dspChanged = true;
+                            }
+                            if (dspChanged && dsp is not null)
+                            {
+                                dsp.Configure(_activeProfile, newRgDb);
+                                bool extActive = _extendedDsp.Enabled;
+                                bool firLoaded = _hasFirWavFile || (_firLeftIr is not null && _firRightIr is not null);
+                                bool hasEq = _activeProfile is not null && _activeProfile.Filters.Any(HasNonIdentityFilter);
+                                bool hasIso = _iso226Enabled && _volumeAttenuationDb < -0.5;
+                                bool hasBoostOrGain = Math.Abs(newRgDb) > 1e-4 || Math.Abs(_activeProfile?.PreampDb ?? 0.0) > 1e-4;
+                                dsp.ConfigureExtendedDsp(
+                                    gainMatchedBypass: extActive && _extendedDsp.GainMatchedBypass,
+                                    rmsShiftDbOverride: null,
+                                    crossfeedEnabled: extActive && _extendedDsp.CrossfeedEnabled,
+                                    crossfeedCutoffHz: _extendedDsp.CrossfeedCutoffHz,
+                                    crossfeedFeedDb: _extendedDsp.CrossfeedFeedDb,
+                                    crossfeedDelayMs: _extendedDsp.CrossfeedDelayMs,
+                                    balanceDb: extActive ? _extendedDsp.BalanceDb : 0.0,
+                                    monoFold: extActive && _extendedDsp.MonoFold,
+                                    limiterEnabled: _extendedDsp.LimiterEnabled && (extActive || hasEq || firLoaded || hasIso || hasBoostOrGain),
+                                    limiterCeilingDb: _extendedDsp.LimiterCeilingDb);
+                                UpdateBypassSnapshotLocked();
+                            }
+                            else
+                            {
+                                UpdateBypassSnapshotLocked();
+                                dsp?.SetReplayGainDb(newRgDb);
+                            }
+                            if (dsp is not null)
+                            {
+                                dsp.IsBypassed = ShouldBypassDspLocked(exclusiveOk);
+                            }
                         }
                     });
                 gapless.TrackTransitioned += nextPath =>
@@ -824,6 +853,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                     gapless.Seek(Math.Clamp(initialSeekFraction, 0.0, 0.999));
                 }
 
+                _playSessionGen++;
                 CurrentFilePath = filePath;
                 _sourceWaveStream = sourceWaveStream;
                 _sourceSamples = sourceSamples;
@@ -997,6 +1027,7 @@ public sealed class TonewiseAudioEngine : IDisposable
         string savedPath;
         TimeSpan savedPos = TimeSpan.Zero;
         bool wasPlaying;
+        long suspendGen;
         lock (_engineLock)
         {
             _gapless?.ClearStagedNextIfMatching(targets);
@@ -1023,16 +1054,21 @@ public sealed class TonewiseAudioEngine : IDisposable
 
             wasPlaying = IsPlaying;
             savedPath = CurrentFilePath;
+            suspendGen = _playSessionGen;
             detached = DetachPlaybackHandlesLocked();
         }
         DisposeDetachedHandles(detached);
-        return new ResumePlaybackToken(this, savedPath, savedPos, wasPlaying);
+        return new ResumePlaybackToken(this, savedPath, savedPos, wasPlaying, suspendGen);
     }
 
-    private void ResumeSuspendedPlayback(string filePath, TimeSpan position, bool shouldPlay)
+    private void ResumeSuspendedPlayback(string filePath, TimeSpan position, bool shouldPlay, long expectedSessionGen)
     {
         try
         {
+            lock (_engineLock)
+            {
+                if (_playSessionGen != expectedSessionGen) return;
+            }
             string probePath = ToExtendedPathIfLong(filePath);
             if (!File.Exists(filePath) && !File.Exists(probePath)) return;
             PlayFile(filePath, startPaused: !shouldPlay, initialPosition: position);
@@ -1049,14 +1085,14 @@ public sealed class TonewiseAudioEngine : IDisposable
         public void Dispose() { }
     }
 
-    private sealed class ResumePlaybackToken(TonewiseAudioEngine engine, string path, TimeSpan pos, bool play) : IDisposable
+    private sealed class ResumePlaybackToken(TonewiseAudioEngine engine, string path, TimeSpan pos, bool play, long expectedSessionGen) : IDisposable
     {
         private int _disposed;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
             {
-                engine.ResumeSuspendedPlayback(path, pos, play);
+                engine.ResumeSuspendedPlayback(path, pos, play, expectedSessionGen);
             }
         }
     }
@@ -1270,6 +1306,7 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     public void Seek(double fraction)
     {
+        if (!double.IsFinite(fraction)) return;
         lock (_engineLock)
         {
             bool resumeFadeIn = !_pausePending && _output?.PlaybackState == PlaybackState.Playing;
@@ -1277,29 +1314,35 @@ public sealed class TonewiseAudioEngine : IDisposable
             {
                 _dsp?.BeginSeekSilenceHold();
             }
-            _dsp?.ResetEndOfStream();
-            Interlocked.Exchange(ref _playbackEndedSignaled, 0);
-            double clamped = Math.Clamp(fraction, 0.0, 1.0);
-            if (_gapless is not null)
+            try
             {
-                _gapless.Seek(clamped);
+                _dsp?.ResetEndOfStream();
+                Interlocked.Exchange(ref _playbackEndedSignaled, 0);
+                double clamped = Math.Clamp(fraction, 0.0, 1.0);
+                if (_gapless is not null)
+                {
+                    _gapless.Seek(clamped);
+                }
+                else if (_sourceWaveStream is not null && _sourceWaveStream.TotalTime.TotalSeconds > 0)
+                {
+                    _sourceWaveStream.CurrentTime = TimeSpan.FromSeconds(_sourceWaveStream.TotalTime.TotalSeconds * clamped);
+                }
+                else if (_sourceSamples is DsdStreamReader dsd)
+                {
+                    dsd.SeekFraction(clamped);
+                }
+                _sharedResampler?.Reset();
             }
-            else if (_sourceWaveStream is not null && _sourceWaveStream.TotalTime.TotalSeconds > 0)
+            finally
             {
-                _sourceWaveStream.CurrentTime = TimeSpan.FromSeconds(_sourceWaveStream.TotalTime.TotalSeconds * clamped);
-            }
-            else if (_sourceSamples is DsdStreamReader dsd)
-            {
-                dsd.SeekFraction(clamped);
-            }
-            _sharedResampler?.Reset();
-            if (resumeFadeIn)
-            {
-                _dsp?.ResetFilterStatesAndBeginFadeIn(durationMs: 12.0, startFromZero: true);
-            }
-            else
-            {
-                _dsp?.ResetFilterStates();
+                if (resumeFadeIn)
+                {
+                    _dsp?.ResetFilterStatesAndBeginFadeIn(durationMs: 12.0, startFromZero: true);
+                }
+                else
+                {
+                    _dsp?.ResetFilterStates();
+                }
             }
         }
     }
@@ -1360,6 +1403,7 @@ public sealed class TonewiseAudioEngine : IDisposable
         DesktopSignalPathState standby;
         lock (_engineLock)
         {
+            _playSessionGen++;
             detached = DetachPlaybackHandlesLocked();
             pendingTeardown = _pendingErrorTeardown;
             _pendingErrorTeardown = null;
@@ -1580,11 +1624,15 @@ public sealed class TonewiseAudioEngine : IDisposable
             _ => (120, 150),
         };
 
-    private static string ToExtendedPathIfLong(string path)
+    internal static string ToExtendedPathIfLong(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal))
             return path;
-        return Path.IsPathRooted(path) && path.Length >= 240 ? @"\\?\" + path : path;
+        if (!Path.IsPathRooted(path) || path.Length < 240)
+            return path;
+        return path.StartsWith(@"\\", StringComparison.Ordinal)
+            ? @"\\?\UNC\" + path.AsSpan(2).ToString()
+            : @"\\?\" + path;
     }
 
     private static (WaveStream Stream, ISampleProvider Samples, IDisposable Disposable) OpenPcmSourceWithLongPathFallback(string filePath)
@@ -1622,8 +1670,13 @@ public sealed class TonewiseAudioEngine : IDisposable
             }
         }
 
-        static string pathPrefixEnsure(string raw) =>
-            raw.StartsWith(@"\\?\", StringComparison.Ordinal) ? raw : (Path.IsPathRooted(raw) ? @"\\?\" + raw : raw);
+        static string pathPrefixEnsure(string raw)
+        {
+            if (raw.StartsWith(@"\\?\", StringComparison.Ordinal) || !Path.IsPathRooted(raw)) return raw;
+            return raw.StartsWith(@"\\", StringComparison.Ordinal)
+                ? @"\\?\UNC\" + raw.AsSpan(2).ToString()
+                : @"\\?\" + raw;
+        }
     }
 
     private sealed class CompositeSourceDisposable(IDisposable primary, IDisposable secondary) : IDisposable

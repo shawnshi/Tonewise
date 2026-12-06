@@ -237,7 +237,8 @@ public sealed class StagingDiffStore
                     source_tag = excluded.source_tag,
                     status = $status,
                     batch_id = NULL,
-                    created_at_ms = excluded.created_at_ms;
+                    created_at_ms = excluded.created_at_ms
+                WHERE COALESCE(staging_diff_queue.status, '') != 'Committed';
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$uid", p.TrackUid);
@@ -699,39 +700,59 @@ public sealed class StagingDiffStore
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var stateConn = OpenStateConnection();
 
-        using (var checkCmd = stateConn.CreateCommand())
-        {
-            checkCmd.CommandText = "SELECT rolled_back FROM curation_batches WHERE batch_id = $bid;";
-            checkCmd.Parameters.AddWithValue("$bid", batchId);
-            object? res = checkCmd.ExecuteScalar();
-            if (res is null || Convert.ToInt64(res) != 0)
-            {
-                return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
-            }
-        }
-
         var items = new List<(string ProposalId, string TrackUid, string FieldName, string? OriginalValue, string? SuggestedValue)>();
-        using (var listCmd = stateConn.CreateCommand())
+        using (var claimTx = TonewiseSqlite.BeginImmediateTransaction(stateConn))
         {
-            listCmd.CommandText = """
-                SELECT proposal_id, track_uid, field_name, original_value, suggested_value
-                FROM staging_diff_queue
-                WHERE batch_id = $bid AND status = 'Committed';
-                """;
-            listCmd.Parameters.AddWithValue("$bid", batchId);
-            using var reader = listCmd.ExecuteReader();
-            while (reader.Read())
+            using (var checkCmd = stateConn.CreateCommand())
             {
-                items.Add((
-                    reader.GetString(0),
-                    reader.GetString(1),
-                    reader.GetString(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetString(4)
-                ));
+                checkCmd.Transaction = claimTx;
+                checkCmd.CommandText = "SELECT rolled_back FROM curation_batches WHERE batch_id = $bid;";
+                checkCmd.Parameters.AddWithValue("$bid", batchId);
+                object? res = checkCmd.ExecuteScalar();
+                if (res is null || Convert.ToInt64(res) != 0)
+                {
+                    return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
+                }
             }
+
+            using (var listCmd = stateConn.CreateCommand())
+            {
+                listCmd.Transaction = claimTx;
+                listCmd.CommandText = """
+                    SELECT proposal_id, track_uid, field_name, original_value, suggested_value
+                    FROM staging_diff_queue
+                    WHERE batch_id = $bid AND status = 'Committed';
+                    """;
+                listCmd.Parameters.AddWithValue("$bid", batchId);
+                using var reader = listCmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    items.Add((
+                        reader.GetString(0),
+                        reader.GetString(1),
+                        reader.GetString(2),
+                        reader.IsDBNull(3) ? null : reader.GetString(3),
+                        reader.IsDBNull(4) ? null : reader.GetString(4)
+                    ));
+                }
+            }
+
+            // Atomically claim the batch so concurrent RollbackBatch calls cannot double-rollback.
+            using (var claimCmd = stateConn.CreateCommand())
+            {
+                claimCmd.Transaction = claimTx;
+                claimCmd.CommandText = "UPDATE curation_batches SET rolled_back = 2 WHERE batch_id = $bid AND rolled_back = 0;";
+                claimCmd.Parameters.AddWithValue("$bid", batchId);
+                if (claimCmd.ExecuteNonQuery() == 0)
+                {
+                    return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
+                }
+            }
+            claimTx.Commit();
         }
 
+        try
+        {
         using var conn = OpenConnection();
         EnsureOptionalTrackColumns(conn);
 
@@ -746,7 +767,7 @@ public sealed class StagingDiffStore
                     trackUpdates = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                     rollbackUpdatesByTrack[item.TrackUid] = trackUpdates;
                 }
-                trackUpdates[column] = item.OriginalValue;
+                trackUpdates[column] = NormalizePersonColumnForWrite(column, item.OriginalValue);
             }
         }
 
@@ -791,19 +812,33 @@ public sealed class StagingDiffStore
                 updCmd.ExecuteNonQuery();
             }
 
-            if (skippedCount == 0)
-            {
-                using var markBatchCmd = stateConn.CreateCommand();
-                markBatchCmd.Transaction = stateTx;
-                markBatchCmd.CommandText = "UPDATE curation_batches SET rolled_back = 1 WHERE batch_id = $bid;";
-                markBatchCmd.Parameters.AddWithValue("$bid", batchId);
-                markBatchCmd.ExecuteNonQuery();
-            }
+            using var markBatchCmd = stateConn.CreateCommand();
+            markBatchCmd.Transaction = stateTx;
+            markBatchCmd.CommandText = "UPDATE curation_batches SET rolled_back = $rb WHERE batch_id = $bid;";
+            markBatchCmd.Parameters.AddWithValue("$rb", skippedCount == 0 ? 1 : 0);
+            markBatchCmd.Parameters.AddWithValue("$bid", batchId);
+            markBatchCmd.ExecuteNonQuery();
             stateTx.Commit();
         }
 
         var affectedUids = rolledBackItems.Select(x => x.TrackUid).Distinct(StringComparer.Ordinal).ToList();
         return new RollbackBatchResult(rolledBackItems.Count, affectedUids, forwardUpdatesByTrack);
+        }
+        catch
+        {
+            try
+            {
+                using var resetCmd = stateConn.CreateCommand();
+                resetCmd.CommandText = "UPDATE curation_batches SET rolled_back = 0 WHERE batch_id = $bid AND rolled_back = 2;";
+                resetCmd.Parameters.AddWithValue("$bid", batchId);
+                resetCmd.ExecuteNonQuery();
+            }
+            catch
+            {
+                // Best-effort release of provisional claim
+            }
+            throw;
+        }
     }
 
     private (List<(string TrackUid, AudioFrameFingerprint Fingerprint, long MtimeMs)> Succeeded, Dictionary<string, string> FailedByTrack) WriteBackPhysicalFilesOutsideTx(
@@ -1112,7 +1147,7 @@ public sealed class StagingDiffStore
                 }
                 catch
                 {
-                    return trimmed;
+                    return "[]";
                 }
             }
             var normalized = composerMode
@@ -1123,7 +1158,22 @@ public sealed class StagingDiffStore
         if (column.EndsWith("_json", StringComparison.Ordinal))
         {
             string trimmed = rawValue.Trim();
-            if (trimmed.StartsWith('[')) return trimmed;
+            if (trimmed.StartsWith('['))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(trimmed);
+                    if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        return trimmed;
+                    }
+                }
+                catch
+                {
+                    return "[]";
+                }
+                return "[]";
+            }
             var parts = trimmed.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             return JsonSerializer.Serialize(parts);
         }

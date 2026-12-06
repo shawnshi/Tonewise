@@ -142,6 +142,7 @@ public sealed class ZuneMosaicWallState
 
     public bool Advance(double deltaSeconds, int coverCount)
     {
+        if (!double.IsFinite(deltaSeconds)) return false;
         double dt = Math.Clamp(deltaSeconds, 0.0, 0.1);
         if (dt <= 0.0 || _cells.Count == 0 || coverCount <= 0 || PatternWidthPx <= 0)
         {
@@ -156,6 +157,10 @@ public sealed class ZuneMosaicWallState
         for (int i = 0; i < _cells.Count; i++)
         {
             var cell = _cells[i];
+            if (cell.CurrentCoverIndex < 0 || cell.CurrentCoverIndex >= coverCount)
+                cell.CurrentCoverIndex = Math.Abs(cell.CurrentCoverIndex) % coverCount;
+            if (cell.NextCoverIndex < 0 || cell.NextCoverIndex >= coverCount)
+                cell.NextCoverIndex = Math.Abs(cell.NextCoverIndex) % coverCount;
             if (!cell.IsTransitioning) continue;
             float next = cell.TransitionProgress + step;
             if (next >= 1f)
@@ -195,12 +200,22 @@ public sealed class ZuneMosaicWallState
         int picked = 0;
         int n = _cells.Count;
         int start = NextDeterministicInt(n);
-        int stride = n > 7 ? 7 : 1;
+        int stride = 1;
+        foreach (int cand in (ReadOnlySpan<int>)[7, 5, 3, 1])
+        {
+            if (cand < n && Gcd(cand, n) == 1)
+            {
+                stride = cand;
+                break;
+            }
+        }
 
         for (int attempt = 0; attempt < n && picked < count; attempt++)
         {
             int idx = (start + attempt * stride) % n;
             var cell = _cells[idx];
+            if (cell.CurrentCoverIndex < 0 || cell.CurrentCoverIndex >= coverCount)
+                cell.CurrentCoverIndex = Math.Abs(cell.CurrentCoverIndex) % coverCount;
             if (cell.IsTransitioning) continue;
 
             int delta = 1 + NextDeterministicInt(coverCount - 1);
@@ -209,6 +224,15 @@ public sealed class ZuneMosaicWallState
             cell.TransitionProgress = 0f;
             picked++;
         }
+    }
+
+    private static int Gcd(int a, int b)
+    {
+        while (b != 0)
+        {
+            (a, b) = (b, a % b);
+        }
+        return a;
     }
 
     private int NextDeterministicInt(int maxExclusive)

@@ -57,7 +57,7 @@ public sealed class AsyncPlaybackOpenCoordinator
         {
             long gen = ++_requestGen;
             double durSec = Math.Max(0.0, durationMs / 1000.0);
-            double clampedFrac = Math.Clamp(initialSeekFraction, 0.0, 1.0);
+            double clampedFrac = double.IsFinite(initialSeekFraction) ? Math.Clamp(initialSeekFraction, 0.0, 1.0) : 0.0;
             double posSec = durSec * clampedFrac;
             var state = new PendingPlaybackOpenState(
                 RequestGen: gen,
@@ -84,8 +84,9 @@ public sealed class AsyncPlaybackOpenCoordinator
         lock (_gate)
         {
             long gen = ++_requestGen;
-            double safeDur = Math.Max(0.0, durationSeconds);
-            double posSec = Math.Max(0.0, initialPosition.TotalSeconds);
+            double safeDur = double.IsFinite(durationSeconds) ? Math.Max(0.0, durationSeconds) : 0.0;
+            double initSec = initialPosition.TotalSeconds;
+            double posSec = double.IsFinite(initSec) ? Math.Max(0.0, initSec) : 0.0;
             if (safeDur > 0)
             {
                 posSec = Math.Clamp(posSec, 0.0, safeDur);
@@ -174,6 +175,11 @@ public sealed class AsyncPlaybackOpenCoordinator
                 && !string.IsNullOrEmpty(currentTrackUid)
                 && string.Equals(p.TrackUid, currentTrackUid, StringComparison.Ordinal))
             {
+                if (!double.IsFinite(fraction))
+                {
+                    updated = p;
+                    return false;
+                }
                 double clampedFrac = Math.Clamp(fraction, 0.0, 0.995);
                 double posSec = p.DurationSeconds * clampedFrac;
                 updated = p with
@@ -200,6 +206,11 @@ public sealed class AsyncPlaybackOpenCoordinator
                 && !string.IsNullOrEmpty(currentTrackUid)
                 && string.Equals(p.TrackUid, currentTrackUid, StringComparison.Ordinal))
             {
+                if (!double.IsFinite(seconds))
+                {
+                    updated = p;
+                    return false;
+                }
                 double clampedSec = p.DurationSeconds > 0
                     ? Math.Clamp(seconds, 0.0, p.DurationSeconds * 0.995)
                     : Math.Max(0.0, seconds);

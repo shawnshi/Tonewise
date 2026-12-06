@@ -254,8 +254,20 @@ internal class LwwMutationStore(
     ) {
         ioScope.launch {
             syncDb.runInTransaction {
-                syncDb.lwwMutationDao().upsertOverride(overrideEntity)
-                syncDb.lwwMutationDao().upsertPendingMutation(mutationEntity)
+                val dao = syncDb.lwwMutationDao()
+                val effectiveOverride =
+                    if (overrideEntity.audioFrameBlake3Hex.length == 64) {
+                        overrideEntity
+                    } else {
+                        val existingFp =
+                            dao.getOverridesForUid(overrideEntity.trackUid)
+                                .firstOrNull { it.audioFrameBlake3Hex.length == 64 }
+                                ?.audioFrameBlake3Hex
+                                .orEmpty()
+                        if (existingFp.isNotEmpty()) overrideEntity.copy(audioFrameBlake3Hex = existingFp) else overrideEntity
+                    }
+                dao.upsertOverride(effectiveOverride)
+                dao.upsertPendingMutation(mutationEntity)
             }
         }
     }

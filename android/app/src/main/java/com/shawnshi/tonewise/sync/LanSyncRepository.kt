@@ -224,6 +224,7 @@ constructor(
         val songCount: Int,
         val lwwVersion: Long,
         val playCountVersion: Long,
+        val dayBucket: Long,
     )
 
     private val writeBackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -572,19 +573,25 @@ constructor(
     }
 
     @Volatile private var localLargePruneConfirmedOnce: Boolean = false
+    @Volatile private var localLargePruneConfirmedHostKey: String? = null
 
     fun confirmLargePruneLocally() {
         localLargePruneConfirmedOnce = true
+        localLargePruneConfirmedHostKey = _pairedHost.value?.let { it.hostId.ifBlank { normalizeBaseUrl(it.baseUrl) } }
     }
 
     fun dismissPendingLargePrune() {
         _pendingLargePrune.value = null
         localLargePruneConfirmedOnce = false
+        localLargePruneConfirmedHostKey = null
     }
 
     fun confirmLargePruneAndResync() {
         val pending = _pendingLargePrune.value
         localLargePruneConfirmedOnce = true
+        localLargePruneConfirmedHostKey =
+            _pairedHost.value?.let { it.hostId.ifBlank { normalizeBaseUrl(it.baseUrl) } }
+                ?: pending?.baseUrl?.let { normalizeBaseUrl(it) }
         _pendingLargePrune.value = null
         val targetUrl =
             pending?.baseUrl?.takeIf { it.isNotBlank() }
@@ -1218,7 +1225,11 @@ constructor(
                                             (pushResult.coversPushed + pushResult.coversSkipped) >= coverCandidates.size
                                         ) {
                                             for (c in coverCandidates) {
-                                                fastPushCoveredDirs.add(c.albumDir.lowercase())
+                                                val normDir =
+                                                    LanSyncV2Client.sanitizeRelativePathSegments(c.albumDir)
+                                                        .joinToString("/")
+                                                        .lowercase()
+                                                fastPushCoveredDirs.add(normDir)
                                             }
                                         }
 
@@ -1232,7 +1243,11 @@ constructor(
                                         (pushResult.coversPushed + pushResult.coversSkipped) >= coverCandidates.size
                                     ) {
                                         for (c in coverCandidates) {
-                                            fastPushCoveredDirs.add(c.albumDir.lowercase())
+                                            val normDir =
+                                                LanSyncV2Client.sanitizeRelativePathSegments(c.albumDir)
+                                                    .joinToString("/")
+                                                    .lowercase()
+                                            fastPushCoveredDirs.add(normDir)
                                         }
                                     }
                                 }
@@ -1427,9 +1442,13 @@ constructor(
                                 for (track in uniqueOutboxTracks) {
                                     cancelToken.throwIfCancelled()
                                     if (!track.hasCover || track.trackUid in failedTrackUids) continue
-                                    val dirKey = track.targetRelPath.substringBeforeLast('/', "")
+                                    val dirKey =
+                                        LanSyncV2Client.sanitizeRelativePathSegments(track.targetRelPath)
+                                            .dropLast(1)
+                                            .joinToString("/")
+                                            .lowercase()
                                     if (!attemptedCoverDirs.add(dirKey)) continue
-                                    if (dirKey.lowercase() in fastPushCoveredDirs) continue
+                                    if (dirKey in fastPushCoveredDirs) continue
                                     coverTasks.add(dirKey to track)
                                 }
 
@@ -1558,9 +1577,10 @@ constructor(
                                 if (!item.mode.equals("copy", ignoreCase = true)) return@filter false
                                 val memberTracks =
                                     uniqueOutboxTracks.filter { item.id in it.sourceOutboxIds }
-                                memberTracks.all {
-                                    it.trackUid in confirmedTrackUids && it.trackUid !in failedTrackUids
-                                }
+                                (memberTracks.isNotEmpty() || item.trackUids.isEmpty()) &&
+                                    memberTracks.all {
+                                        it.trackUid in confirmedTrackUids && it.trackUid !in failedTrackUids
+                                    }
                             }
                             .map { it.id }
 
@@ -1689,11 +1709,17 @@ constructor(
                         val desiredRelPaths = uniqueOutboxTracks.map { it.targetRelPath }
                         val managedRelPaths = syncDb.syncedTrackDao().getAll().map { it.relativePath }.toSet()
                         val syncCompletedCleanly = failedTrackUids.isEmpty() && !cancelToken.isCancelled
+                        val pairedHostKey = paired.hostId.ifBlank { cleanBase }
+                        val hostScopedLocalConfirmed =
+                            localLargePruneConfirmedOnce &&
+                                (localLargePruneConfirmedHostKey == null ||
+                                    localLargePruneConfirmedHostKey == pairedHostKey ||
+                                    localLargePruneConfirmedHostKey == cleanBase)
                         val effectiveConfirmed =
                             resolveEffectivePruneConfirmed(
                                 transport = transport,
                                 baseUrl = cleanBase,
-                                localConfirmed = localLargePruneConfirmedOnce,
+                                localConfirmed = hostScopedLocalConfirmed,
                                 remoteConfirmed = syncPolicy.pruneConfirmedForSession,
                             )
                         val effectivePolicy =
@@ -1711,6 +1737,7 @@ constructor(
                         when (prunePlan.decision) {
                             PruneDecision.PROCEED -> {
                                 localLargePruneConfirmedOnce = false
+                                localLargePruneConfirmedHostKey = null
                                 _pendingLargePrune.value = null
                                 val playingUris = HashSet<String>()
                                 val playingNormRels = HashSet<String>()
@@ -1723,6 +1750,12 @@ constructor(
                                     val normCurRel = SyncMirrorPrunePlanner.normalizeRelPath(curRel)
                                     if (normCurRel.isNotEmpty()) {
                                         playingNormRels.add(normCurRel)
+                                        if (normCurRel.startsWith("music/")) {
+                                            val stripped = normCurRel.removePrefix("music/")
+                                            if (stripped.isNotEmpty()) {
+                                                playingNormRels.add(stripped)
+                                            }
+                                        }
                                     }
                                 }
                                 val pruneResult =
@@ -1871,6 +1904,8 @@ constructor(
                     _syncStatus.value = msg
                     pushProgress(phase = msg, isRunning = false, errorMessage = msg, completed = false, force = true)
                 } finally {
+                    localLargePruneConfirmedOnce = false
+                    localLargePruneConfirmedHostKey = null
                     managedSyncStorage.invalidatePathCache()
                     activeCancelToken = null
                     activeSyncJob = null
@@ -2026,10 +2061,16 @@ constructor(
     fun getEffectiveDjEnergy(song: Song): String =
         lwwStore.getLwwOverride(song.uid.toString(), "dj_energy") ?: (song.djEnergy ?: "unknown")
 
-    fun getEffectiveDjTempo(song: Song): String? =
-        lwwStore.getLwwOverride(song.uid.toString(), "tempo")?.takeIf { it.isNotBlank() }
-            ?: lwwStore.getLwwOverride(song.uid.toString(), "tempo_bucket")?.takeIf { it.isNotBlank() }
-            ?: song.tempoBucket
+    fun getEffectiveDjTempo(song: Song): String? {
+        val raw =
+            lwwStore.getLwwOverride(song.uid.toString(), "tempo")
+                ?: lwwStore.getLwwOverride(song.uid.toString(), "tempo_bucket")
+        return if (raw != null) {
+            raw.trim().takeIf { it.isNotEmpty() }
+        } else {
+            song.tempoBucket
+        }
+    }
 
     fun getEffectiveMoods(song: Song): List<String> {
         val rawOverride = lwwStore.getLwwOverride(song.uid.toString(), "mood")
@@ -2070,12 +2111,17 @@ constructor(
             deviceId = provisionalDeviceId,
         )
 
-        val overrideEntity = LwwOverrideEntity(uid, cleanField, cleanValue, now)
         writeBackScope.launch {
             val stableDeviceId = runCatching { lwwStore.getOrCreateStableDeviceId() }.getOrDefault(provisionalDeviceId)
+            val fpHex =
+                waveformRepository.getOrComputeAudioFrameBlake3(song)
+                    ?.trim()
+                    ?.lowercase()
+                    ?.takeIf { it.length == 64 }
+                    .orEmpty()
+            val overrideEntity = LwwOverrideEntity(uid, cleanField, cleanValue, now, fpHex)
             val mutationEntity = PendingTagMutationEntity(uid, cleanField, cleanValue, now, stableDeviceId)
             lwwStore.persistMutationEntities(overrideEntity, mutationEntity)
-            waveformRepository.getOrComputeAudioFrameBlake3(song)
         }
     }
 
@@ -2154,7 +2200,11 @@ constructor(
                 tempoBucket = tempoBucket,
                 moodCluster = moodCluster,
                 sortArc = sortArc,
-            ) ?: return songs.toList()
+            ) ?: return if (sortArc.equals("work_shuffle", ignoreCase = true)) {
+                orderSongsWorkShuffle(songs.toList())
+            } else {
+                songs.toList()
+            }
         val matchedUids =
             runCatching { TonewiseCore.evaluateScene(sceneJson, getOrBuildTracksJson(songs)) }
                 .getOrElse {
@@ -2294,28 +2344,31 @@ constructor(
     }
 
     private fun getOrBuildTracksJson(songs: Collection<Song>): String {
+        val dayBucket = System.currentTimeMillis() / 86_400_000L
         val key =
             TracksCacheKey(
                 songsIdentityHash = System.identityHashCode(songs),
                 songCount = songs.size,
                 lwwVersion = lwwStore.lwwVersion,
                 playCountVersion = playCountRepository.updates.value,
+                dayBucket = dayBucket,
             )
         if (cachedTracksKey == key) {
             return cachedTracksJson
         }
         return synchronized(tracksCacheLock) {
+            val nowMs = System.currentTimeMillis()
             val recheckKey =
                 TracksCacheKey(
                     songsIdentityHash = System.identityHashCode(songs),
                     songCount = songs.size,
                     lwwVersion = lwwStore.lwwVersion,
                     playCountVersion = playCountRepository.updates.value,
+                    dayBucket = nowMs / 86_400_000L,
                 )
             if (cachedTracksKey == recheckKey) {
                 return cachedTracksJson
             }
-            val nowMs = System.currentTimeMillis()
             val built =
                 SceneRuleEvaluator.buildTracksJson(
                     songs = songs,
@@ -2568,16 +2621,32 @@ constructor(
             )
         val stillEvicts = evictStaleOverridesForTracks(evictCopy, songByPcUid, songsByUid)
         synchronized(pendingRemoteLedgerLock) {
-            pendingRemoteCounts.clear()
-            pendingRemoteLoved.clear()
-            pendingRemoteUnloved.clear()
-            pendingEvictTrackMtimes.clear()
+            for ((k, snapshotVal) in countsCopy) {
+                if (pendingRemoteCounts[k] == snapshotVal) {
+                    pendingRemoteCounts.remove(k)
+                }
+            }
+            for (k in lovedCopy) {
+                pendingRemoteLoved.remove(k)
+            }
+            for (k in unlovedCopy) {
+                pendingRemoteUnloved.remove(k)
+            }
+            for ((k, snapshotVal) in evictCopy) {
+                if (pendingEvictTrackMtimes[k] == snapshotVal) {
+                    pendingEvictTrackMtimes.remove(k)
+                }
+            }
             pendingRemoteReconcileRemaining -= 1
             if (pendingRemoteReconcileRemaining > 0) {
-                pendingRemoteCounts.putAll(res.unmatchedCounts)
+                for ((k, v) in res.unmatchedCounts) {
+                    pendingRemoteCounts.putIfAbsent(k, v)
+                }
                 pendingRemoteLoved.addAll(res.unmatchedLoved)
                 pendingRemoteUnloved.addAll(res.unmatchedUnloved)
-                pendingEvictTrackMtimes.putAll(stillEvicts)
+                for ((k, v) in stillEvicts) {
+                    pendingEvictTrackMtimes.putIfAbsent(k, v)
+                }
             }
         }
     }

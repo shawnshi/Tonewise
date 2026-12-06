@@ -230,10 +230,12 @@ constructor(
                 preAmp.without
             }
 
-        L.d("Applying ReplayGain adjustment ${amplifiedAdjustment}db")
+        val safeAdjustment =
+            if (amplifiedAdjustment.isFinite()) amplifiedAdjustment.coerceIn(-48f, 48f) else 0f
+        L.d("Applying ReplayGain adjustment ${safeAdjustment}db")
 
         // Final adjustment published atomically alongside dB adjustment.
-        gainState = GainState(10f.pow(amplifiedAdjustment / 20f), amplifiedAdjustment)
+        gainState = GainState(10f.pow(safeAdjustment / 20f), safeAdjustment)
     }
 
     // --- AUDIO PROCESSOR IMPLEMENTATION ---

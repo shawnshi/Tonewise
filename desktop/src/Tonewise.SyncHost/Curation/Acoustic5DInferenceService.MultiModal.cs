@@ -231,8 +231,10 @@ public static partial class Acoustic5DInferenceService
     /// </summary>
     public static Acoustic5DResult Infer5DFromSignals(Track5DContext ctx, NativeAudioAnalysisDto? analysis)
     {
-        string combinedText = $"{ctx.Title} {ctx.WorkName} {ctx.MovementName} {ctx.Album} {ctx.Genre}".Trim();
+        string movementTitleText = $"{ctx.MovementName} {ctx.Title} {ctx.WorkName}".Trim();
+        string combinedText = $"{movementTitleText} {ctx.Album} {ctx.Genre}".Trim();
         string lowerText = combinedText.ToLowerInvariant();
+        string lowerMovementTitle = movementTitleText.ToLowerInvariant();
         bool isClassical = ctx.IsClassicalHint
             || (!string.IsNullOrWhiteSpace(ctx.Genre) && ClassicalGenreRegex().IsMatch(ctx.Genre))
             || ClassicalFormInstrumentalRegex().IsMatch(combinedText)
@@ -241,8 +243,13 @@ public static partial class Acoustic5DInferenceService
         // ---------------------------------------------------------------------
         // 1. Parse classical tempo & expression markings + major/minor key hints
         // ---------------------------------------------------------------------
-        TempoGlossaryEntry? tempoMark = MatchClassicalTempoMarking(lowerText);
-        var exprMarks = MatchClassicalExpressionMarkings(lowerText);
+        TempoGlossaryEntry? tempoMark = MatchClassicalTempoMarking(lowerMovementTitle)
+            ?? MatchClassicalTempoMarking(lowerText);
+        var exprMarks = MatchClassicalExpressionMarkings(lowerMovementTitle);
+        if (exprMarks.Count == 0 && !string.Equals(lowerMovementTitle, lowerText, StringComparison.Ordinal))
+        {
+            exprMarks = MatchClassicalExpressionMarkings(lowerText);
+        }
 
         double keyValenceBias = 0.0;
         if (MinorKeyRegex().IsMatch(combinedText)) keyValenceBias = -0.18;
@@ -261,14 +268,20 @@ public static partial class Acoustic5DInferenceService
         // ---------------------------------------------------------------------
         // 4. Calibrated Loudness, Dynamics, Arousal & Valence
         // ---------------------------------------------------------------------
-        double gatedLufs = analysis?.GatedLufs
-            ?? (analysis?.ReplayGainTrackDb is { } rg ? Math.Clamp(-18.0 - rg, -36.0, -3.0)
-                : (ctx.ReplayGainTrackDb is { } ctxRg ? Math.Clamp(-18.0 - ctxRg, -36.0, -3.0) : -15.5));
-        double p95Lufs = analysis?.ShortTermP95Lufs ?? (gatedLufs + 3.0);
-        double drDb = analysis?.DynamicRangeDb ?? 7.0;
-        double brightness = analysis?.SpectralBrightness ?? 0.35;
-        double onsetRate = analysis?.OnsetRateHz ?? 2.2;
-        double tonalStability = analysis?.TonalStability ?? 0.55;
+        double rawGatedLufs = analysis?.GatedLufs
+            ?? (analysis?.ReplayGainTrackDb is { } rg && double.IsFinite(rg) ? Math.Clamp(-18.0 - rg, -36.0, -3.0)
+                : (ctx.ReplayGainTrackDb is { } ctxRg && double.IsFinite(ctxRg) ? Math.Clamp(-18.0 - ctxRg, -36.0, -3.0) : -15.5));
+        double gatedLufs = double.IsFinite(rawGatedLufs) ? rawGatedLufs : -15.5;
+        double rawP95 = analysis?.ShortTermP95Lufs ?? (gatedLufs + 3.0);
+        double p95Lufs = double.IsFinite(rawP95) ? rawP95 : (gatedLufs + 3.0);
+        double rawDr = analysis?.DynamicRangeDb ?? 7.0;
+        double drDb = double.IsFinite(rawDr) ? rawDr : 7.0;
+        double rawBright = analysis?.SpectralBrightness ?? 0.35;
+        double brightness = double.IsFinite(rawBright) ? Math.Clamp(rawBright, 0.0, 1.0) : 0.35;
+        double rawOnset = analysis?.OnsetRateHz ?? 2.2;
+        double onsetRate = double.IsFinite(rawOnset) ? Math.Max(0.0, rawOnset) : 2.2;
+        double rawTonal = analysis?.TonalStability ?? 0.55;
+        double tonalStability = double.IsFinite(rawTonal) ? Math.Clamp(rawTonal, 0.0, 1.0) : 0.55;
 
         // Effective energy loudness gives partial credit to P95 short-term peaks for wide-DR orchestral/acoustic works
         double effectiveLufs = drDb >= 10.0
@@ -291,9 +304,12 @@ public static partial class Acoustic5DInferenceService
         if (ctx.OnlineTags is { Count: > 0 })
         {
             int tagHits = 0;
-            foreach (string rawTag in ctx.OnlineTags)
+            foreach (string rawTag in ctx.OnlineTags
+                         .Where(t => !string.IsNullOrWhiteSpace(t))
+                         .Select(t => t.Trim())
+                         .Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                if (OnlineTagMoodMap.TryGetValue(rawTag.Trim(), out var info))
+                if (OnlineTagMoodMap.TryGetValue(rawTag, out var info))
                 {
                     tagArousalBias += info.ArousalBias;
                     tagValenceBias += info.ValenceBias;
@@ -580,9 +596,9 @@ public static partial class Acoustic5DInferenceService
         void AddMood(string mood, double score)
         {
             if (scores.TryGetValue(mood, out double cur))
-                scores[mood] = Math.Max(cur, score) + 0.05;
+                scores[mood] = Math.Min(1.0, Math.Max(cur, score) + 0.05);
             else
-                scores[mood] = score;
+                scores[mood] = Math.Min(1.0, score);
         }
 
         // Explicit classical expression markings & online community mood tags (highest semantic precision)
@@ -656,10 +672,16 @@ public static partial class Acoustic5DInferenceService
         if (string.IsNullOrWhiteSpace(lowerText)) return null;
         foreach (var (pattern, entry) in ClassicalTempoGlossary)
         {
-            int idx = lowerText.IndexOf(pattern, StringComparison.Ordinal);
-            if (idx >= 0 && IsWordBoundary(lowerText, idx, pattern.Length))
+            int searchFrom = 0;
+            while (searchFrom <= lowerText.Length - pattern.Length)
             {
-                return entry;
+                int idx = lowerText.IndexOf(pattern, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) break;
+                if (IsWordBoundary(lowerText, idx, pattern.Length))
+                {
+                    return entry;
+                }
+                searchFrom = idx + 1;
             }
         }
         return null;
@@ -671,10 +693,17 @@ public static partial class Acoustic5DInferenceService
         if (string.IsNullOrWhiteSpace(lowerText)) return hits;
         foreach (var (pattern, entry) in ClassicalExpressionGlossary)
         {
-            int idx = lowerText.IndexOf(pattern, StringComparison.Ordinal);
-            if (idx >= 0 && IsWordBoundary(lowerText, idx, pattern.Length))
+            int searchFrom = 0;
+            while (searchFrom <= lowerText.Length - pattern.Length)
             {
-                hits.Add(entry);
+                int idx = lowerText.IndexOf(pattern, searchFrom, StringComparison.Ordinal);
+                if (idx < 0) break;
+                if (IsWordBoundary(lowerText, idx, pattern.Length))
+                {
+                    hits.Add(entry);
+                    break;
+                }
+                searchFrom = idx + 1;
             }
         }
         return hits;

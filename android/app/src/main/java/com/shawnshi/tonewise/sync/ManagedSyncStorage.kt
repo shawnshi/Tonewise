@@ -187,9 +187,15 @@ constructor(
         val touchedParentDirs = HashSet<String>()
         val legacyDeletedPaths = ArrayList<String>()
 
+        val playingMediaStoreIds =
+            currentlyPlayingUris
+                .mapNotNull { extractMediaStoreId(it) }
+                .toHashSet()
         for (file in filesToDelete) {
             val normRel = SyncMirrorPrunePlanner.normalizeRelPath(file.relativePath)
+            val fileMediaId = extractMediaStoreId(file.documentUri)
             if (file.documentUri in currentlyPlayingUris ||
+                (fileMediaId != null && fileMediaId in playingMediaStoreIds) ||
                 (normRel.isNotEmpty() && normRel in currentlyPlayingNormRelPaths)
             ) {
                 skippedPlayingRelPaths.add(file.relativePath)
@@ -1492,16 +1498,28 @@ constructor(
         }
 
         fun removeEntry(treeKey: String, parentDocId: String, displayName: String) {
-            dirs[dirKey(treeKey, parentDocId)]?.remove(displayName.lowercase())
+            synchronized(lock) {
+                dirs[dirKey(treeKey, parentDocId)]?.remove(displayName.lowercase())
+            }
         }
 
         fun invalidateDir(treeKey: String, parentDocId: String) {
-            dirs.remove(dirKey(treeKey, parentDocId))
+            synchronized(lock) {
+                dirs.remove(dirKey(treeKey, parentDocId))
+            }
         }
 
         fun clear() {
-            dirs.clear()
+            synchronized(lock) {
+                dirs.clear()
+            }
         }
+    }
+
+    private fun extractMediaStoreId(rawUri: String): String? {
+        if (!rawUri.startsWith("content://media/", ignoreCase = true)) return null
+        val tail = rawUri.substringAfterLast('/', "").substringBefore('?')
+        return tail.takeIf { it.isNotEmpty() && it.all(Char::isDigit) }
     }
 
     private fun findSafChild(

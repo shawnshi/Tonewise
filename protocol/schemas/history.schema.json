@@ -30,7 +30,9 @@
         "value": {},
         "lww_ts_ms": { "type": "integer", "minimum": 0 },
         "updated_at_ms": { "type": "integer", "minimum": 0 },
-        "device_id": { "type": "string", "minLength": 1 }
+        "device_id": { "type": "string", "minLength": 1 },
+        "artist": { "type": "string" },
+        "title": { "type": "string" }
       }
     },
     "SessionSlot": {

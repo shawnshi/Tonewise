@@ -37,12 +37,22 @@ public static class AudioDeviceRouter
             {
                 using (dev)
                 {
-                    string name = dev.FriendlyName;
-                    bool isUsb =
-                        name.Contains("USB", StringComparison.OrdinalIgnoreCase)
-                        || name.Contains("DAC", StringComparison.OrdinalIgnoreCase)
-                        || dev.DeviceFriendlyName.Contains("USB", StringComparison.OrdinalIgnoreCase);
-                    list.Add(new AudioOutputEndpoint(dev.ID, name, isUsb, dev.ID == defaultId, IsAsio: false));
+                    try
+                    {
+                        string id = dev.ID;
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        string name = dev.FriendlyName;
+                        string devFriendly = dev.DeviceFriendlyName;
+                        bool isUsb =
+                            name.Contains("USB", StringComparison.OrdinalIgnoreCase)
+                            || name.Contains("DAC", StringComparison.OrdinalIgnoreCase)
+                            || devFriendly.Contains("USB", StringComparison.OrdinalIgnoreCase);
+                        list.Add(new AudioOutputEndpoint(id, name, isUsb, id == defaultId, IsAsio: false));
+                    }
+                    catch
+                    {
+                        // Skip unreadable endpoint without dropping remaining devices
+                    }
                 }
             }
         }

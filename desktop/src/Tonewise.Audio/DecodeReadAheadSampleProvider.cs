@@ -52,7 +52,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
 
         _channels = Math.Max(WaveFormat.Channels, 1);
         _lastFrame = new float[_channels];
-        _sampleRate = Math.Max(WaveFormat.SampleRate, 8000);
+        _sampleRate = Math.Max(WaveFormat.SampleRate, 1);
         int effectiveMs = _sampleRate >= 88_200 ? Math.Max(bufferDurationMs, 1000) : bufferDurationMs;
         int clampedMs = Math.Clamp(effectiveMs, 200, 2000);
         long desiredFloats = (long)_sampleRate * _channels * clampedMs / 1000L;

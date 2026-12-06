@@ -16,7 +16,7 @@ use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene, evaluate_scenes_batch
 use tonewise_sync::{
     LwwTrackState, SessionSlot, TagMutationEvent, WAVEFORM_POINTS,
     WaveformArchiveIndex, apply_header_delta_patch_with_backup, apply_lww_mutations,
-    apply_lww_mutations_batch, compute_audio_frame_fingerprint, decode_hex_prefix16,
+    compute_audio_frame_fingerprint, decode_hex_prefix16,
     merge_m3u8_three_way, merge_session_slots,
 };
 
@@ -191,9 +191,34 @@ fn fingerprint_fd_impl(_fd: i32) -> String {
     json_error("raw fd fingerprinting is only supported on Unix/Android targets")
 }
 
-type CachedWfIndexEntry = (Option<SystemTime>, u64, Arc<WaveformArchiveIndex>);
+type CachedWfIndexEntry = (Option<SystemTime>, u64, Vec<u8>, Arc<WaveformArchiveIndex>);
 static WAVEFORM_INDEX_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedWfIndexEntry>>> =
     OnceLock::new();
+
+fn compute_waveform_archive_stamp(file: &mut File, file_len: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut stamp = Vec::with_capacity(256);
+    let mut head = [0u8; 128];
+    file.seek(SeekFrom::Start(0)).map_err(|e| format!("seek failed: {e}"))?;
+    let head_len = file_len.min(head.len() as u64) as usize;
+    if head_len > 0 {
+        file.read_exact(&mut head[..head_len])
+            .map_err(|e| format!("read failed: {e}"))?;
+        stamp.extend_from_slice(&head[..head_len]);
+    }
+    if file_len > 128 {
+        let tail_start = file_len.saturating_sub(128);
+        let tail_len = (file_len - tail_start) as usize;
+        let mut tail = [0u8; 128];
+        file.seek(SeekFrom::Start(tail_start))
+            .map_err(|e| format!("seek failed: {e}"))?;
+        file.read_exact(&mut tail[..tail_len])
+            .map_err(|e| format!("read failed: {e}"))?;
+        stamp.extend_from_slice(&tail[..tail_len]);
+    }
+    Ok(stamp)
+}
 
 fn get_or_load_waveform_index(
     archive_path: &Path,
@@ -202,12 +227,14 @@ fn get_or_load_waveform_index(
     let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
     let mtime = meta.modified().ok();
     let len = meta.len();
+    let stamp = compute_waveform_archive_stamp(file, len)?;
 
     let cache = WAVEFORM_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(guard) = cache.read()
-        && let Some((c_mtime, c_len, idx)) = guard.get(archive_path)
+        && let Some((c_mtime, c_len, c_stamp, idx)) = guard.get(archive_path)
         && *c_len == len
         && *c_mtime == mtime
+        && *c_stamp == stamp
     {
         return Ok(Some(Arc::clone(idx)));
     }
@@ -222,7 +249,10 @@ fn get_or_load_waveform_index(
         if guard.len() >= 8 {
             guard.clear();
         }
-        guard.insert(archive_path.to_path_buf(), (mtime, len, Arc::clone(&arc)));
+        guard.insert(
+            archive_path.to_path_buf(),
+            (mtime, len, stamp, Arc::clone(&arc)),
+        );
     }
     Ok(Some(arc))
 }
@@ -307,20 +337,20 @@ fn apply_lww_mutations_batch_json_impl(request_json: &str) -> String {
         Ok(r) => r,
         Err(e) => return json_error(&format!("invalid lww batch request json: {e}")),
     };
-    let order: Vec<String> = req.states.iter().map(|s| s.track_uid.clone()).collect();
-    let mut map: HashMap<String, LwwTrackState> =
-        HashMap::with_capacity(req.states.len());
-    for st in req.states {
-        map.insert(st.track_uid.clone(), st);
+    let mut states = req.states;
+    let mut by_uid: HashMap<String, Vec<usize>> = HashMap::with_capacity(states.len());
+    for (idx, st) in states.iter().enumerate() {
+        by_uid.entry(st.track_uid.clone()).or_default().push(idx);
     }
-    let applied = apply_lww_mutations_batch(&mut map, &req.mutations);
-    let mut out_states = Vec::with_capacity(order.len());
-    for uid in order {
-        if let Some(st) = map.remove(&uid) {
-            out_states.push(st);
+    let mut applied = 0usize;
+    for ev in &req.mutations {
+        if let Some(indices) = by_uid.get(&ev.track_uid) {
+            for &idx in indices {
+                applied += apply_lww_mutations(&mut states[idx], std::slice::from_ref(ev));
+            }
         }
     }
-    serde_json::json!({ "applied": applied, "states": out_states }).to_string()
+    serde_json::json!({ "applied": applied, "states": states }).to_string()
 }
 
 fn merge_sessions_json_impl(request_json: &str) -> String {
@@ -350,6 +380,11 @@ fn apply_header_patch_file_impl(file: &mut File, expected_old_hex: &str, new_hea
             if matches!(outcome, tonewise_sync::HeaderPatchOutcome::Applied { .. })
                 && let Err(e) = sync_file_best_effort(file)
             {
+                if let Some(orig) = backup_hdr {
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.write_all(&orig);
+                    let _ = sync_file_best_effort(file);
+                }
                 return json_error(&format!("sync failed: {e}"));
             }
             serde_json::to_string(&outcome).unwrap_or_else(|e| json_error(&e.to_string()))

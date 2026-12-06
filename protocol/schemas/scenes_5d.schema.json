@@ -30,6 +30,7 @@
           "enum": ["flat", "energy_asc", "energy_desc_sleep", "work_shuffle", "rediscovery_90d"]
         },
         "tempo_null_passthrough": { "type": "boolean", "default": true },
+        "expand_whole_works": { "type": "boolean", "default": true },
         "rule": { "$ref": "#/$defs/RuleExpr" }
       }
     },

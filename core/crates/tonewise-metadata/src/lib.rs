@@ -519,6 +519,8 @@ pub fn normalize_album_artist(raw: &str) -> String {
 
     let delimiters = ["; ", ", ", " & ", ";", ","];
     let mut out = String::new();
+    let mut pending_delim: Option<&str> = None;
+    let mut has_emitted = false;
     let mut pos = 0usize;
     while pos <= working.len() {
         let mut best: Option<(usize, &str)> = None;
@@ -544,17 +546,21 @@ pub fn normalize_album_artist(raw: &str) -> String {
         let restored = restore_placeholders(&working[pos..seg_end], &replacements);
         let seg_clean = normalize_punctuation_and_hygiene(&restored);
         if !seg_clean.is_empty() {
+            if has_emitted && let Some(d) = pending_delim {
+                out.push_str(d);
+            }
             let seg_key = seg_clean.to_lowercase();
             if let Some(multi) = table.multi_value_aliases.get(&seg_key) {
                 out.push_str(&multi.join(", "));
             } else {
                 out.push_str(&normalize_performer_already_clean(seg_clean));
             }
+            has_emitted = true;
+            pending_delim = matched_delim;
+        } else if !has_emitted {
+            pending_delim = None;
         }
 
-        if let Some(delim) = matched_delim {
-            out.push_str(delim);
-        }
         pos = next_pos;
     }
 
@@ -629,8 +635,34 @@ pub fn normalize_year(raw: &str) -> Option<u16> {
         return None;
     }
     let bytes = trimmed.as_bytes();
-    for win in bytes.windows(4) {
+    for (idx, win) in bytes.windows(4).enumerate() {
         if win.iter().all(|b| b.is_ascii_digit()) {
+            let left_digit = idx > 0 && bytes[idx - 1].is_ascii_digit();
+            if left_digit {
+                continue;
+            }
+            let right_idx = idx + 4;
+            // Reject 5+ digit numbers (e.g. "Op. 18502"), while permitting 8-digit YYYYMMDD dates.
+            let right_digits = bytes[right_idx..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if right_digits != 0 && right_digits != 4 {
+                continue;
+            }
+            if right_digits == 4 {
+                let mm = std::str::from_utf8(&bytes[right_idx..right_idx + 2])
+                    .ok()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0);
+                let dd = std::str::from_utf8(&bytes[right_idx + 2..right_idx + 4])
+                    .ok()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(0);
+                if !(1..=12).contains(&mm) || !(1..=31).contains(&dd) {
+                    continue;
+                }
+            }
             let s = std::str::from_utf8(win).ok()?;
             if let Ok(year) = s.parse::<u16>()
                 && (1800..=2100).contains(&year)
@@ -824,6 +856,9 @@ mod tests {
             normalize_album_artist("Above & Beyond, Wiener Philharmoniker"),
             "Above & Beyond, Vienna Philharmonic"
         );
+        assert_eq!(normalize_album_artist("(Writer), Mozart"), "Mozart");
+        assert_eq!(normalize_year("Op. 18502"), None);
+        assert_eq!(normalize_year("20240115"), Some(2024));
     }
 
     #[test]

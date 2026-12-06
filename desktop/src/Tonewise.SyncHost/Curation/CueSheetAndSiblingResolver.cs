@@ -53,7 +53,7 @@ public static partial class CueSheetAndSiblingResolver
         "music", "downloads", "download", "audio", "songs", "tracks", "unknown", "unknown album", "various", "temp", "tmp"
     };
 
-    private readonly record struct CachedCueEntry(long MtimeTicks, IReadOnlyList<CueSheetMetadata> Sheets);
+    private readonly record struct CachedCueEntry(string Signature, IReadOnlyList<CueSheetMetadata> Sheets);
     private static readonly ConcurrentDictionary<string, CachedCueEntry> DirCueCache = new(StringComparer.OrdinalIgnoreCase);
 
     public static void ClearCache() => DirCueCache.Clear();
@@ -242,6 +242,7 @@ public static partial class CueSheetAndSiblingResolver
         string? currentFile = null;
 
         int currentTrackNo = 0;
+        bool inNonAudioTrack = false;
         string? trkTitle = null;
         string? trkPerformer = null;
         string? trkSongwriter = null;
@@ -262,6 +263,7 @@ public static partial class CueSheetAndSiblingResolver
                     Isrc: NullIfEmpty(trkIsrc)));
             }
             currentTrackNo = 0;
+            inNonAudioTrack = false;
             trkTitle = null;
             trkPerformer = null;
             trkSongwriter = null;
@@ -276,7 +278,20 @@ public static partial class CueSheetAndSiblingResolver
 
             if (line.StartsWith("FILE ", StringComparison.OrdinalIgnoreCase))
             {
-                currentFile = ExtractQuotedOrRest(line[5..]);
+                string? nextFile = ExtractQuotedOrRest(line[5..]);
+                if (currentTrackNo > 0 && tracks.Count == 0 && trkFile is null)
+                {
+                    trkFile = nextFile;
+                }
+                else if (currentTrackNo > 0)
+                {
+                    // Trailing FILE declaration belongs to the NEXT track (EAC non-compliant gap/split format).
+                    currentFile = nextFile;
+                }
+                else
+                {
+                    currentFile = nextFile;
+                }
                 continue;
             }
 
@@ -292,8 +307,14 @@ public static partial class CueSheetAndSiblingResolver
                     currentTrackNo = tn;
                     trkFile = currentFile;
                 }
+                else
+                {
+                    inNonAudioTrack = true;
+                }
                 continue;
             }
+
+            if (inNonAudioTrack) continue;
 
             if (line.StartsWith("REM ", StringComparison.OrdinalIgnoreCase))
             {
@@ -410,22 +431,30 @@ public static partial class CueSheetAndSiblingResolver
     {
         try
         {
-            long dirTicks = Directory.GetLastWriteTimeUtc(albumDirectory).Ticks;
-            if (DirCueCache.TryGetValue(albumDirectory, out var cached) && cached.MtimeTicks == dirTicks)
+            string[] cueFiles = Directory.GetFiles(albumDirectory, "*.cue", SearchOption.TopDirectoryOnly)
+                .OrderBy(p => p, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            string sig = cueFiles.Length == 0
+                ? "empty"
+                : string.Join("|", cueFiles.Select(p =>
+                {
+                    var fi = new FileInfo(p);
+                    return $"{fi.Name}:{fi.LastWriteTimeUtc.Ticks}:{fi.Length}";
+                }));
+            if (DirCueCache.TryGetValue(albumDirectory, out var cached) && string.Equals(cached.Signature, sig, StringComparison.Ordinal))
             {
                 return cached.Sheets;
             }
 
-            string[] cueFiles = Directory.GetFiles(albumDirectory, "*.cue", SearchOption.TopDirectoryOnly);
             if (cueFiles.Length == 0)
             {
                 if (DirCueCache.Count >= 512) DirCueCache.Clear();
-                DirCueCache[albumDirectory] = new CachedCueEntry(dirTicks, []);
+                DirCueCache[albumDirectory] = new CachedCueEntry(sig, []);
                 return [];
             }
 
             var parsed = new List<CueSheetMetadata>(cueFiles.Length);
-            foreach (string cuePath in cueFiles.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            foreach (string cuePath in cueFiles)
             {
                 string content = ReadTextAutoEncoding(cuePath, maxBytes: 256 * 1024);
                 if (!string.IsNullOrWhiteSpace(content))
@@ -434,7 +463,7 @@ public static partial class CueSheetAndSiblingResolver
                 }
             }
             if (DirCueCache.Count > 512) DirCueCache.Clear();
-            DirCueCache[albumDirectory] = new CachedCueEntry(dirTicks, parsed);
+            DirCueCache[albumDirectory] = new CachedCueEntry(sig, parsed);
             return parsed;
         }
         catch
@@ -507,10 +536,12 @@ public static partial class CueSheetAndSiblingResolver
                 counts[clean] = (clean, 1);
         }
         if (counts.Count == 0) return null;
-        var best = counts.Values.OrderByDescending(x => x.Count).First();
+        var ordered = counts.Values.OrderByDescending(x => x.Count).Take(2).ToList();
+        var best = ordered[0];
+        if (ordered.Count >= 2 && ordered[0].Count == ordered[1].Count) return null;
         if (best.Count < minAgreementCount) return null;
         if (best.Count / (double)Math.Max(1, nonEmptyTotal) < 0.75
-            && best.Count / (double)totalTracks < minAgreementRatio)
+            || best.Count / (double)totalTracks < minAgreementRatio)
         {
             return null;
         }
@@ -528,10 +559,12 @@ public static partial class CueSheetAndSiblingResolver
             counts[v.Value] = counts.TryGetValue(v.Value, out int c) ? c + 1 : 1;
         }
         if (counts.Count == 0) return null;
-        var best = counts.OrderByDescending(kv => kv.Value).First();
+        var ordered = counts.OrderByDescending(kv => kv.Value).Take(2).ToList();
+        var best = ordered[0];
+        if (ordered.Count >= 2 && ordered[0].Value == ordered[1].Value) return null;
         if (best.Value < minAgreementCount) return null;
         if (best.Value / (double)Math.Max(1, nonEmptyTotal) < 0.75
-            && best.Value / (double)totalTracks < minAgreementRatio)
+            || best.Value / (double)totalTracks < minAgreementRatio)
         {
             return null;
         }

@@ -100,17 +100,20 @@ internal static class HanziPinyinConverter
         {
             if (c >= CjkStart && c <= CjkEnd)
             {
-                if (PolyphoneOverrides.TryGetValue(c, out string[]? readings) && readings.Length > 1 && builders.Count < maxVariants)
+                if (PolyphoneOverrides.TryGetValue(c, out string[]? readings) && readings.Length > 0)
                 {
                     int currentCount = builders.Count;
-                    for (int ri = 1; ri < readings.Length && builders.Count < maxVariants; ri++)
+                    if (readings.Length > 1 && currentCount < maxVariants)
                     {
-                        string alt = readings[ri];
-                        for (int bi = 0; bi < currentCount && builders.Count < maxVariants; bi++)
+                        for (int ri = 1; ri < readings.Length && builders.Count < maxVariants; ri++)
                         {
-                            var copy = new StringBuilder(builders[bi].ToString(), builders[bi].Length + alt.Length + 8);
-                            copy.Append(alt);
-                            builders.Add(copy);
+                            string alt = readings[ri];
+                            for (int bi = 0; bi < currentCount && builders.Count < maxVariants; bi++)
+                            {
+                                var copy = new StringBuilder(builders[bi].ToString(), builders[bi].Length + alt.Length + 8);
+                                copy.Append(alt);
+                                builders.Add(copy);
+                            }
                         }
                     }
 

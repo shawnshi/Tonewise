@@ -31,6 +31,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
     private long _currentBitIndex;
     private long _blockBaseBitIndex = -1;
     private int _blockValidBytesPerChannel;
+    private int _blockBytesRead;
     private bool _disposed;
 
     public WaveFormat WaveFormat { get; }
@@ -196,7 +197,9 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             _stream.Seek(fileOffset, SeekOrigin.Begin);
             int toRead = (int)Math.Min(stride, Math.Max(0, _dataStartOffset + _dataLengthBytes - fileOffset));
             int read = ReadExactOrAvailable(_stream, _blockBuffer, toRead);
+            if (read < _blockBuffer.Length) Array.Clear(_blockBuffer, read, _blockBuffer.Length - read);
             _blockBaseBitIndex = blockStartBit;
+            _blockBytesRead = read;
             _blockValidBytesPerChannel = Channels > 0 ? read / Channels : 0;
         }
         else
@@ -212,7 +215,9 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             _stream.Seek(fileOffset, SeekOrigin.Begin);
             int toRead = (int)Math.Min(stride, Math.Max(0, _dataStartOffset + _dataLengthBytes - fileOffset));
             int read = ReadExactOrAvailable(_stream, _blockBuffer, toRead);
+            if (read < _blockBuffer.Length) Array.Clear(_blockBuffer, read, _blockBuffer.Length - read);
             _blockBaseBitIndex = blockStartBit;
+            _blockBytesRead = read;
             _blockValidBytesPerChannel = Channels > 0 ? read / Channels : 0;
         }
     }
@@ -222,11 +227,20 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
         long relBit = bitIndex - _blockBaseBitIndex;
         int byteInBlock = (int)(relBit >> 3);
         int bitInByte = (int)(relBit & 7);
-        if (byteInBlock >= _blockValidBytesPerChannel) return 0.0;
-
         int bufferIdx = _isDsf
             ? channel * _blockSizePerChannel + byteInBlock
             : byteInBlock * Channels + channel;
+
+        if (_isDsf)
+        {
+            if (byteInBlock < 0 || byteInBlock >= _blockSizePerChannel || bufferIdx < 0 || bufferIdx >= _blockBytesRead)
+                return 0.0;
+        }
+        else
+        {
+            if (byteInBlock < 0 || byteInBlock >= _blockValidBytesPerChannel || bufferIdx < 0 || bufferIdx >= _blockBytesRead)
+                return 0.0;
+        }
 
         byte b = _blockBuffer[bufferIdx];
         int bit = _lsbFirst
@@ -261,7 +275,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
         int sampleRate = (int)BinaryPrimitives.ReadUInt32LittleEndian(fmtHdr.Slice(28, 4));
         uint bps = BinaryPrimitives.ReadUInt32LittleEndian(fmtHdr.Slice(32, 4));
         bool lsbFirst = bps == 1;
-        long sampleCount = (long)BinaryPrimitives.ReadUInt64LittleEndian(fmtHdr.Slice(36, 8));
+        ulong rawSampleCount = BinaryPrimitives.ReadUInt64LittleEndian(fmtHdr.Slice(36, 8));
         int blockSize = (int)BinaryPrimitives.ReadUInt32LittleEndian(fmtHdr.Slice(44, 4));
         if (blockSize <= 0 || blockSize > MaxDsfBlockSizeBytes)
             throw new InvalidDataException($"Invalid DSF block size: {blockSize}");
@@ -270,8 +284,13 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
         if (s.Read(dataHdr) < 12 || Encoding.ASCII.GetString(dataHdr[0..4]) != "data")
             throw new InvalidDataException("Missing DSF 'data' chunk");
 
-        long dataChunkSize = (long)BinaryPrimitives.ReadUInt64LittleEndian(dataHdr.Slice(4, 8));
-        long payloadBytes = Math.Max(0, dataChunkSize - 12);
+        ulong rawDataChunkSize = BinaryPrimitives.ReadUInt64LittleEndian(dataHdr.Slice(4, 8));
+        long availableBytes = Math.Max(0L, s.Length - s.Position);
+        long payloadBytes = rawDataChunkSize >= 12
+            ? (long)Math.Min(rawDataChunkSize - 12, (ulong)availableBytes)
+            : 0L;
+        ulong maxBits = (ulong)(payloadBytes / channels) * 8UL;
+        long sampleCount = (long)Math.Min(rawSampleCount, Math.Min((ulong)long.MaxValue, maxBits));
         return (channels, Math.Max(sampleRate, 2_822_400), lsbFirst, sampleCount, blockSize, s.Position, payloadBytes);
     }
 
@@ -301,14 +320,15 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             if (rawSize > remaining)
                 throw new InvalidDataException($"Malformed DFF chunk '{id}' size {rawSize} exceeds remaining stream {remaining}");
 
+            long chunkPayloadStart = s.Position;
             long size = (long)rawSize;
             long padding = size & 1L;
-            long nextPos = s.Position + size + (s.Position + size + padding <= s.Length ? padding : 0L);
+            long nextPos = chunkPayloadStart + size + (chunkPayloadStart + size + padding <= s.Length ? padding : 0L);
 
             if (id == "PROP")
             {
                 if (size < 4) throw new InvalidDataException("Truncated DFF 'PROP' chunk");
-                long propEnd = s.Position + size;
+                long propEnd = chunkPayloadStart + size;
                 s.Seek(4, SeekOrigin.Current); // 'SND '
                 while (s.Position + 12 <= propEnd)
                 {
@@ -318,18 +338,25 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
                     ulong propRem = (ulong)Math.Max(0L, propEnd - s.Position);
                     if (rawSubSz > propRem)
                         throw new InvalidDataException($"Malformed DFF subchunk '{subId}' size {rawSubSz} exceeds PROP chunk");
+                    long subPayloadStart = s.Position;
                     long subSz = (long)rawSubSz;
                     long subPad = subSz & 1L;
-                    long subNext = s.Position + subSz + (s.Position + subSz + subPad <= propEnd ? subPad : 0L);
+                    long subNext = subPayloadStart + subSz + (subPayloadStart + subSz + subPad <= propEnd ? subPad : 0L);
                     if (subId == "FS  " && subSz >= 4)
                     {
-                        if (s.Read(fsB) == 4) sampleRate = (int)BinaryPrimitives.ReadUInt32BigEndian(fsB);
+                        if (s.Read(fsB) == 4)
+                        {
+                            uint fsVal = BinaryPrimitives.ReadUInt32BigEndian(fsB);
+                            if (fsVal == 0 || fsVal > int.MaxValue)
+                                throw new InvalidDataException($"Invalid DFF sample rate: {fsVal}");
+                            sampleRate = Math.Max((int)fsVal, 2_822_400);
+                        }
                     }
                     else if (subId == "CHNL" && subSz >= 2)
                     {
                         if (s.Read(chB) == 2) channels = Math.Clamp((int)BinaryPrimitives.ReadUInt16BigEndian(chB), 1, 8);
                     }
-                    if (subNext <= s.Position) break;
+                    if (subNext < subPayloadStart) break;
                     s.Position = subNext;
                 }
             }
@@ -340,7 +367,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
                 break;
             }
 
-            if (nextPos <= s.Position) break;
+            if (nextPos < chunkPayloadStart) break;
             s.Position = nextPos;
         }
 

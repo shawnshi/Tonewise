@@ -29,6 +29,10 @@ public static class SystemApoConflictDetector
         }
 
         string normalizedGuid = ExtractDeviceGuidToken(mmDeviceId);
+        if (string.IsNullOrEmpty(normalizedGuid))
+        {
+            return new ApoConflictStatus(false, null);
+        }
         IEnumerable<string> subKeys = injectedRegistrySubkeys ?? EnumerateEqualizerApoEndpointsFromRegistry();
 
         foreach (string key in subKeys)

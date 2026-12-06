@@ -43,12 +43,15 @@ public static class TonewiseSqlite
                 ? $"""
                   PRAGMA journal_mode = WAL;
                   PRAGMA synchronous = NORMAL;
+                  PRAGMA recursive_triggers = ON;
                   PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
                   PRAGMA cache_size = -16000;
                   PRAGMA temp_store = MEMORY;
                   """
                 : $"""
+                  PRAGMA synchronous = NORMAL;
+                  PRAGMA recursive_triggers = ON;
                   PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
                   PRAGMA cache_size = -16000;
@@ -103,21 +106,33 @@ public static class TonewiseSqlite
 
     public static void CreateConsistentSnapshot(string sourceDbPath, string snapshotFilePath)
     {
-        string? snapDir = Path.GetDirectoryName(Path.GetFullPath(snapshotFilePath));
+        if (string.IsNullOrWhiteSpace(sourceDbPath) || !File.Exists(sourceDbPath))
+        {
+            throw new FileNotFoundException("Source SQLite database does not exist.", sourceDbPath);
+        }
+
+        string fullSnapshotPath = Path.GetFullPath(snapshotFilePath);
+        string? snapDir = Path.GetDirectoryName(fullSnapshotPath);
         if (!string.IsNullOrWhiteSpace(snapDir))
         {
             Directory.CreateDirectory(snapDir);
         }
 
-        if (File.Exists(snapshotFilePath))
+        string tmpPath = fullSnapshotPath + ".tmp." + Guid.NewGuid().ToString("N")[..8];
+        try
         {
-            File.Delete(snapshotFilePath);
+            using (var conn = OpenReadWrite(sourceDbPath))
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "VACUUM INTO $dst;";
+                cmd.Parameters.AddWithValue("$dst", tmpPath);
+                cmd.ExecuteNonQuery();
+            }
+            File.Move(tmpPath, fullSnapshotPath, overwrite: true);
         }
-
-        using var conn = OpenReadWrite(sourceDbPath);
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "VACUUM INTO $dst;";
-        cmd.Parameters.AddWithValue("$dst", snapshotFilePath);
-        cmd.ExecuteNonQuery();
+        finally
+        {
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+        }
     }
 }

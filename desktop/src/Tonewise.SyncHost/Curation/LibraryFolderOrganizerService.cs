@@ -194,6 +194,13 @@ public static partial class LibraryFolderOrganizerService
             ? TonewiseSqlite.OpenReadOnly(manifestDbPath)
             : TonewiseSqlite.OpenReadWrite(manifestDbPath);
 
+        string journalDir = Path.GetDirectoryName(Path.GetFullPath(manifestDbPath)) ?? Path.Combine(normalizedRoot, ".tonewise");
+        string journalPath = Path.Combine(journalDir, "organize_journal.json");
+        if (!dryRun)
+        {
+            ReconcileStaleOrganizeJournal(conn, normalizedRoot, journalPath);
+        }
+
         bool hasAlbumArtistCol = HasColumn(conn, "tracks", "album_artist");
         var rows = new List<(string Uid, string RelPath, string Title, string Album, string? AlbumArtist, IReadOnlyList<string> Artists)>();
         using (var cmd = conn.CreateCommand())
@@ -280,11 +287,39 @@ public static partial class LibraryFolderOrganizerService
             int maxTitleLen = Math.Min(
                 MaxFileNameLength - discTrack.Length - 1 - ext.Length,
                 MaxTargetFullPathLength - targetDir.Length - 1 - discTrack.Length - 1 - ext.Length);
-            maxTitleLen = Math.Max(12, maxTitleLen);
+            maxTitleLen = Math.Max(4, maxTitleLen);
 
             string titleSeg = SanitizeSegment(cleanTitle, maxTitleLen, "Unknown Track");
             string targetFileName = $"{discTrack} {titleSeg}{ext}";
             string targetFull = Path.GetFullPath(Path.Combine(targetDir, targetFileName));
+            if (targetFull.Length > MaxTargetFullPathLength)
+            {
+                int over = targetFull.Length - MaxTargetFullPathLength;
+                if (titleSeg.Length > 4)
+                {
+                    int trim = Math.Min(over, titleSeg.Length - 4);
+                    titleSeg = titleSeg[..^trim].TrimEnd('.', ' ', '-');
+                    if (titleSeg.Length == 0) titleSeg = "Trk";
+                }
+                targetFileName = $"{discTrack} {titleSeg}{ext}";
+                targetFull = Path.GetFullPath(Path.Combine(targetDir, targetFileName));
+                if (targetFull.Length > MaxTargetFullPathLength)
+                {
+                    over = targetFull.Length - MaxTargetFullPathLength;
+                    int newAlbumLen = Math.Max(4, albumSeg.Length - over);
+                    albumSeg = SanitizeSegment(rawAlbum, newAlbumLen, "Alb");
+                    targetDir = Path.Combine(normalizedRoot, artistSeg, albumSeg);
+                    targetFull = Path.GetFullPath(Path.Combine(targetDir, targetFileName));
+                }
+                if (targetFull.Length > MaxTargetFullPathLength)
+                {
+                    over = targetFull.Length - MaxTargetFullPathLength;
+                    int newArtistLen = Math.Max(4, artistSeg.Length - over);
+                    artistSeg = CondenseArtistSegment(rawArtist, newArtistLen);
+                    targetDir = Path.Combine(normalizedRoot, artistSeg, albumSeg);
+                    targetFull = Path.GetFullPath(Path.Combine(targetDir, targetFileName));
+                }
+            }
             if (!targetFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 skippedCount++;
@@ -330,6 +365,7 @@ public static partial class LibraryFolderOrganizerService
                     targetRelPosix = Path.GetRelativePath(normalizedRoot, targetFull).Replace('\\', '/');
                 }
 
+                AppendOrganizeJournalEntry(journalPath, sourceFull, targetFull);
                 File.Move(LongPathHelper.ToExtendedPath(sourceFull), LongPathHelper.ToExtendedPath(targetFull));
                 movedPairs.Add((sourceFull, targetFull));
                 movedCount++;
@@ -360,24 +396,6 @@ public static partial class LibraryFolderOrganizerService
         if (dryRun)
         {
             return new FolderOrganizeSummary(totalChecked, movedCount, longPathFixedCount, staleUids.Count, skippedCount, samples);
-        }
-
-        string journalDir = Path.GetDirectoryName(Path.GetFullPath(manifestDbPath)) ?? Path.Combine(normalizedRoot, ".tonewise");
-        string journalPath = Path.Combine(journalDir, "organize_journal.json");
-        if (movedPairs.Count > 0)
-        {
-            try
-            {
-                Directory.CreateDirectory(journalDir);
-                string journalJson = JsonSerializer.Serialize(
-                    movedPairs.Select(p => new { source = p.SourceFull, target = p.TargetFull }),
-                    new JsonSerializerOptions { WriteIndented = true });
-                File.WriteAllText(journalPath, journalJson + "\n", new UTF8Encoding(false));
-            }
-            catch
-            {
-                // Best-effort forensic journal write before DB commit
-            }
         }
 
         if (staleUids.Count > 0 || dbUpdates.Count > 0)
@@ -662,11 +680,19 @@ public static partial class LibraryFolderOrganizerService
     {
         try
         {
-            string cur = dir.TrimEnd('\\', '/');
-            string rootClean = musicRoot.TrimEnd('\\', '/');
+            string cur = Path.GetFullPath(LongPathHelper.StripExtendedPrefix(dir)).TrimEnd('\\', '/');
+            string rootClean = Path.GetFullPath(LongPathHelper.StripExtendedPrefix(musicRoot)).TrimEnd('\\', '/');
+            string? pathRoot = Path.GetPathRoot(rootClean);
+            if (!string.IsNullOrEmpty(pathRoot) && string.Equals(Path.GetFullPath(LongPathHelper.StripExtendedPrefix(musicRoot)), pathRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                rootClean = pathRoot;
+            }
+            string rootWithSep = rootClean.EndsWith(Path.DirectorySeparatorChar)
+                ? rootClean
+                : rootClean + Path.DirectorySeparatorChar;
             while (!string.IsNullOrWhiteSpace(cur)
                    && cur.Length > rootClean.Length
-                   && cur.StartsWith(rootClean, StringComparison.OrdinalIgnoreCase))
+                   && cur.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
             {
                 string extCur = LongPathHelper.ToExtendedPath(cur);
                 if (!Directory.Exists(extCur)) break;
@@ -678,6 +704,94 @@ public static partial class LibraryFolderOrganizerService
         catch
         {
             // Ignore locked or non-empty folders
+        }
+    }
+
+    private static void AppendOrganizeJournalEntry(string journalPath, string sourceFull, string targetFull)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(journalPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            string line = JsonSerializer.Serialize(new { source = sourceFull, target = targetFull }) + "\n";
+            File.AppendAllText(journalPath, line, new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Best-effort crash-recovery journal write-ahead log
+        }
+    }
+
+    private static void ReconcileStaleOrganizeJournal(SqliteConnection conn, string normalizedRoot, string journalPath)
+    {
+        if (!File.Exists(journalPath)) return;
+        try
+        {
+            string raw = File.ReadAllText(journalPath, Encoding.UTF8).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                File.Delete(journalPath);
+                return;
+            }
+
+            var entries = new List<(string Source, string Target)>();
+            if (raw.StartsWith('['))
+            {
+                using var doc = JsonDocument.Parse(raw);
+                foreach (var el in doc.RootElement.EnumerateArray())
+                {
+                    if (el.TryGetProperty("source", out var s) && el.TryGetProperty("target", out var t))
+                    {
+                        string? sv = s.GetString();
+                        string? tv = t.GetString();
+                        if (!string.IsNullOrWhiteSpace(sv) && !string.IsNullOrWhiteSpace(tv))
+                            entries.Add((sv, tv));
+                    }
+                }
+            }
+            else
+            {
+                foreach (string line in raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    if (doc.RootElement.TryGetProperty("source", out var s) && doc.RootElement.TryGetProperty("target", out var t))
+                    {
+                        string? sv = s.GetString();
+                        string? tv = t.GetString();
+                        if (!string.IsNullOrWhiteSpace(sv) && !string.IsNullOrWhiteSpace(tv))
+                            entries.Add((sv, tv));
+                    }
+                }
+            }
+
+            string rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                string src = Path.GetFullPath(LongPathHelper.StripExtendedPrefix(entries[i].Source));
+                string dst = Path.GetFullPath(LongPathHelper.StripExtendedPrefix(entries[i].Target));
+                if (!src.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
+                    || !dst.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string srcRel = Path.GetRelativePath(normalizedRoot, src).Replace('\\', '/');
+                using var chk = conn.CreateCommand();
+                chk.CommandText = "SELECT 1 FROM tracks WHERE rel_path = $rel LIMIT 1;";
+                chk.Parameters.AddWithValue("$rel", srcRel);
+                bool dbStillExpectsSource = chk.ExecuteScalar() is not null;
+                if (dbStillExpectsSource && !LongPathHelper.FileExists(src) && LongPathHelper.FileExists(dst))
+                {
+                    string? srcParent = Path.GetDirectoryName(src);
+                    if (!string.IsNullOrWhiteSpace(srcParent)) LongPathHelper.EnsureDirectory(srcParent);
+                    File.Move(LongPathHelper.ToExtendedPath(dst), LongPathHelper.ToExtendedPath(src));
+                }
+            }
+            File.Delete(journalPath);
+        }
+        catch
+        {
+            // Non-fatal stale journal recovery
         }
     }
 
@@ -880,15 +994,15 @@ public sealed class LibraryFileWatcherService : IDisposable
 
     private void OnWatcherEvent(object sender, FileSystemEventArgs e)
     {
-        if (!ShouldProcessPath(e.FullPath, isChangeOnly: e.ChangeType == WatcherChangeTypes.Changed))
+        if (!ShouldProcessPath(e.FullPath, isChangeOnly: e.ChangeType == WatcherChangeTypes.Changed, _musicRoot))
             return;
         EnqueuePath(e.FullPath);
     }
 
     private void OnWatcherRenamed(object sender, RenamedEventArgs e)
     {
-        bool oldOk = ShouldProcessPath(e.OldFullPath, isChangeOnly: false);
-        bool newOk = ShouldProcessPath(e.FullPath, isChangeOnly: false);
+        bool oldOk = ShouldProcessPath(e.OldFullPath, isChangeOnly: false, _musicRoot);
+        bool newOk = ShouldProcessPath(e.FullPath, isChangeOnly: false, _musicRoot);
         if (!oldOk && !newOk) return;
         if (oldOk) EnqueuePath(e.OldFullPath);
         if (newOk) EnqueuePath(e.FullPath);
@@ -909,7 +1023,10 @@ public sealed class LibraryFileWatcherService : IDisposable
         }
     }
 
-    public static bool ShouldProcessPath(string? fullPath, bool isChangeOnly)
+    public static bool ShouldProcessPath(string? fullPath, bool isChangeOnly) =>
+        ShouldProcessPath(fullPath, isChangeOnly, musicRoot: null);
+
+    public static bool ShouldProcessPath(string? fullPath, bool isChangeOnly, string? musicRoot)
     {
         if (string.IsNullOrWhiteSpace(fullPath)) return false;
 
@@ -920,9 +1037,29 @@ public sealed class LibraryFileWatcherService : IDisposable
             return false;
         }
 
-        string normalized = fullPath.Replace('\\', '/');
+        string pathToInspect = fullPath;
+        if (!string.IsNullOrWhiteSpace(musicRoot))
+        {
+            try
+            {
+                string normRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(musicRoot)).TrimEnd('\\', '/');
+                string normFull = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(fullPath));
+                string rel = Path.GetRelativePath(normRoot, normFull);
+                if (!rel.StartsWith("..", StringComparison.Ordinal))
+                {
+                    pathToInspect = rel;
+                }
+            }
+            catch
+            {
+                // Fall back to fullPath inspection if path normalization fails
+            }
+        }
+
+        string normalized = pathToInspect.Replace('\\', '/');
         foreach (string seg in normalized.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
+            if (seg is "." or "..") continue;
             if (seg.StartsWith('.')) return false;
         }
 

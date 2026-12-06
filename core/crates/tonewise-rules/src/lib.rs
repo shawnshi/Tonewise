@@ -22,7 +22,7 @@ pub struct MoodClusterDef {
 
 pub struct MoodDictionary {
     synonym_to_cluster: HashMap<String, String>,
-    synonym_to_bit: HashMap<String, u8>,
+    synonym_to_bit: HashMap<String, u64>,
     clusters: Vec<MoodClusterDef>,
 }
 
@@ -36,7 +36,7 @@ impl MoodDictionary {
             let mut map = HashMap::new();
             let mut bit_map = HashMap::new();
             for (idx, cluster) in parsed.clusters.iter().enumerate() {
-                let bit = if idx < 8 { 1u8 << idx } else { 0 };
+                let bit = if idx < 64 { 1u64 << idx } else { 0 };
                 let cid_lower = cluster.id.to_lowercase();
                 map.insert(cid_lower.clone(), cluster.id.clone());
                 if bit != 0 {
@@ -81,7 +81,7 @@ impl MoodDictionary {
     }
 
     #[inline]
-    pub fn resolve_cluster_bit(&self, mood: &str) -> u8 {
+    pub fn resolve_cluster_bit(&self, mood: &str) -> u64 {
         let trimmed = mood.trim();
         if trimmed.is_empty() {
             return 0;
@@ -101,8 +101,8 @@ impl MoodDictionary {
             .unwrap_or(0)
     }
 
-    pub fn resolve_cluster_bitmask(&self, moods: &[String]) -> u8 {
-        let mut mask = 0u8;
+    pub fn resolve_cluster_bitmask(&self, moods: &[String]) -> u64 {
+        let mut mask = 0u64;
         for m in moods {
             mask |= self.resolve_cluster_bit(m);
         }
@@ -362,7 +362,7 @@ enum CompiledPredicate {
     },
     MoodCluster {
         negated: bool,
-        mask: u8,
+        mask: u64,
     },
     Genre {
         negated: bool,
@@ -433,6 +433,9 @@ fn compile_predicate(
             };
             let vals: Box<[u64]> = match op {
                 NumericOp::In | NumericOp::NotIn => {
+                    if pred.values.is_empty() {
+                        return CompiledPredicate::Always(matches!(op, NumericOp::NotIn));
+                    }
                     let parsed: Vec<u64> = pred.values.iter().filter_map(parse_json_u64).collect();
                     if parsed.is_empty() {
                         return CompiledPredicate::Always(false);
@@ -512,7 +515,7 @@ fn compile_predicate(
             }
         }
         "mood_cluster" => {
-            let mut mask = 0u8;
+            let mut mask = 0u64;
             for s in &str_values {
                 mask |= dict.resolve_cluster_bit(s);
             }
@@ -1065,6 +1068,24 @@ mod tests {
             },
         };
         assert!(evaluate_scene(&unknown_op, &tracks).is_empty());
+
+        // Empty not_in on numeric field matches all (consistent with string not_in [])
+        let empty_numeric_not_in = SceneCard {
+            id: "s4".into(),
+            title: "Empty Numeric Not In".into(),
+            updated_at_ms: 0,
+            sort_arc: SortArc::Flat,
+            tempo_null_passthrough: true,
+            expand_whole_works: true,
+            rule: RuleExpr::Leaf {
+                predicate: Predicate {
+                    field: "rating".into(),
+                    op: "not_in".into(),
+                    values: vec![],
+                },
+            },
+        };
+        assert_eq!(evaluate_scene(&empty_numeric_not_in, &tracks).len(), 2);
     }
 
     #[test]

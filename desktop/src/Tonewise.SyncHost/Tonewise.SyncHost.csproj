@@ -7,6 +7,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <ProjectReference Include="..\Tonewise.Interop\Tonewise.Interop.csproj" />
+    <InternalsVisibleTo Include="Tonewise.Desktop.Tests" />
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="..\..\..\protocol\schemas\manifest.sql" LogicalName="Tonewise.SyncHost.protocol.manifest.sql" />

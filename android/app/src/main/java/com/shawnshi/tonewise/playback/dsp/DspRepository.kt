@@ -170,6 +170,8 @@ internal constructor(
             buildString {
                 append(policy.updatedAtMs)
                 append('|').append(policy.customRules.size)
+                append('|').append(policy.lockWithinClassicalWork)
+                append('|').append(if (policy.lockWithinClassicalWork) lastWorkKey.orEmpty() else "")
                 append('|').append(workKey.orEmpty())
                 append('|').append(workName.orEmpty())
                 append('|').append(djVocals.orEmpty())
@@ -186,7 +188,7 @@ internal constructor(
                     previousWorkKey = lastWorkKey,
                     previousResolved = _activeContentResolution.value.takeIf { lastWorkKey != null },
                 ).also { res ->
-                    if (lastWorkKey == null || workKey != lastWorkKey) {
+                    if (!policy.lockWithinClassicalWork || lastWorkKey == null || workKey != lastWorkKey) {
                         synchronized(autoEqResolutionCacheLock) {
                             autoEqResolutionCache[cacheKey] = res
                         }

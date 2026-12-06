@@ -54,7 +54,8 @@ public sealed record ReportApiRequest(
 public sealed record UsbPairApiRequest(
     [property: JsonPropertyName("nonce")] string Nonce,
     [property: JsonPropertyName("device_id")] string DeviceId,
-    [property: JsonPropertyName("device_name")] string? DeviceName
+    [property: JsonPropertyName("device_name")] string? DeviceName,
+    [property: JsonPropertyName("serial")] string? Serial = null
 );
 
 public sealed record UsbPushTrackRequestItem(
@@ -125,7 +126,7 @@ public sealed class SyncHostServer : IAsyncDisposable
     private readonly List<UsbNonceEntry> _usbNonces = [];
     private readonly HashSet<string> _largePruneConfirmedDevices = new(StringComparer.OrdinalIgnoreCase);
     private bool _cancelActiveSync;
-    private CancellationTokenSource? _activeUsbDirectPushCts;
+    private readonly HashSet<CancellationTokenSource> _activeUsbDirectPushCts = [];
     private WebApplication? _app;
     private MdnsAdvertiser? _mdns;
     private ManifestSnapshotCache? _manifestSnapshot;
@@ -257,12 +258,14 @@ public sealed class SyncHostServer : IAsyncDisposable
             long headerSize = 0;
             byte[]? headerHash = null;
             byte[]? audioHash = null;
+            long dbFileSize = 0;
+            long dbMtimeMs = 0;
 
             using (var conn = TonewiseSqlite.OpenReadOnly(dbPath))
             {
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = """
-                    SELECT rel_path, header_size, header_blake3, audio_frame_blake3
+                    SELECT rel_path, header_size, header_blake3, audio_frame_blake3, file_size, mtime_ms
                     FROM tracks
                     WHERE track_uid = $uid;
                     """;
@@ -276,6 +279,8 @@ public sealed class SyncHostServer : IAsyncDisposable
                 headerSize = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
                 headerHash = reader.IsDBNull(2) ? null : (byte[])reader[2];
                 audioHash = reader.IsDBNull(3) ? null : (byte[])reader[3];
+                dbFileSize = reader.IsDBNull(4) ? 0 : reader.GetInt64(4);
+                dbMtimeMs = reader.IsDBNull(5) ? 0 : reader.GetInt64(5);
             }
 
             if (string.IsNullOrWhiteSpace(relPath) || headerSize <= 0)
@@ -294,6 +299,38 @@ public sealed class SyncHostServer : IAsyncDisposable
             if (!audioFull.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase) || !File.Exists(audioFull))
             {
                 return Results.NotFound();
+            }
+
+            var liveInfo = new FileInfo(audioFull);
+            long liveSize = liveInfo.Length;
+            long liveMtime = new DateTimeOffset(liveInfo.LastWriteTimeUtc).ToUnixTimeMilliseconds();
+            if (dbFileSize > 0 && liveSize != dbFileSize)
+            {
+                return Results.Json(
+                    new { error = "track_modified_since_scan" },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            if (dbMtimeMs > 0 && liveMtime != dbMtimeMs
+                && headerHash is { Length: 32 } && audioHash is { Length: 32 })
+            {
+                try
+                {
+                    var liveFp = TonewiseCoreClient.ComputeFingerprint(audioFull);
+                    if ((long)liveFp.HeaderSize != headerSize
+                        || !string.Equals(liveFp.HeaderBlake3Hex, Convert.ToHexStringLower(headerHash), StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(liveFp.AudioFrameBlake3Hex, Convert.ToHexStringLower(audioHash), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return Results.Json(
+                            new { error = "track_modified_since_scan" },
+                            statusCode: StatusCodes.Status409Conflict);
+                    }
+                }
+                catch
+                {
+                    return Results.Json(
+                        new { error = "track_modified_since_scan" },
+                        statusCode: StatusCodes.Status409Conflict);
+                }
             }
 
             try
@@ -428,7 +465,10 @@ public sealed class SyncHostServer : IAsyncDisposable
 
             List<string> effectiveOurs;
             var extinfByNormPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var seedLines = new List<string>();
             var unmatchedEntries = new List<(string? ExtInf, string UnmatchedLine)>();
+            M3u8MergeResult result;
+            bool deleted = false;
             lock (_fileLock)
             {
                 if (File.Exists(outPath))
@@ -439,6 +479,12 @@ public sealed class SyncHostServer : IAsyncDisposable
                     {
                         string line = rawLine.Trim();
                         if (string.IsNullOrEmpty(line)) continue;
+                        if (line.StartsWith("#EXTTW-SEED:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            seedLines.Add(line);
+                            pendingExtInf = null;
+                            continue;
+                        }
                         if (line.StartsWith("#EXTINF:", StringComparison.OrdinalIgnoreCase))
                         {
                             pendingExtInf = line;
@@ -476,15 +522,11 @@ public sealed class SyncHostServer : IAsyncDisposable
                         && !normalizedOurs.SequenceEqual(normalizedBase, StringComparer.OrdinalIgnoreCase);
                     effectiveOurs = hasExplicitDistinctOurs ? normalizedOurs : [];
                 }
-            }
 
-            var result = TonewiseCoreClient.MergeM3u8(normalizedBase, effectiveOurs, normalizedTheirs);
-            bool deleted = false;
-            if (result.Conflicts.Count == 0)
-            {
-                lock (_fileLock)
+                result = TonewiseCoreClient.MergeM3u8(normalizedBase, effectiveOurs, normalizedTheirs);
+                if (result.Conflicts.Count == 0)
                 {
-                    if (result.Merged.Count == 0 && unmatchedEntries.Count == 0 && normalizedBase.Count > 0)
+                    if (result.Merged.Count == 0 && unmatchedEntries.Count == 0 && seedLines.Count == 0 && normalizedBase.Count > 0)
                     {
                         if (File.Exists(outPath)) File.Delete(outPath);
                         deleted = true;
@@ -494,6 +536,10 @@ public sealed class SyncHostServer : IAsyncDisposable
                         Directory.CreateDirectory(playlistsDir);
                         var sb = new StringBuilder();
                         sb.Append("#EXTM3U\n#PLAYLIST:").Append(displayName).Append('\n');
+                        foreach (string seedLine in seedLines)
+                        {
+                            sb.Append(seedLine).Append('\n');
+                        }
                         foreach (string trackPath in result.Merged)
                         {
                             if (extinfByNormPath.TryGetValue(trackPath, out string? extinf))
@@ -515,6 +561,9 @@ public sealed class SyncHostServer : IAsyncDisposable
                         File.Move(tmpPath, outPath, overwrite: true);
                     }
                 }
+            }
+            if (result.Conflicts.Count == 0)
+            {
                 SyncStateChanged?.Invoke();
             }
             return Results.Json(new
@@ -527,16 +576,19 @@ public sealed class SyncHostServer : IAsyncDisposable
 
         app.MapPost("/api/v1/history/push", async (HttpRequest request) =>
         {
-            if (!TryAuthenticateV2(request, out _, out var authErr))
+            if (!TryAuthenticateV2(request, out var authedDevice, out var authErr))
                 return authErr!;
             if (!RequireJsonContentType(request, out var ctErr))
                 return ctErr!;
 
             var body = await JsonSerializer.DeserializeAsync<HistoryPushRequest>(request.Body);
-            if (body is null || string.IsNullOrWhiteSpace(body.DeviceId))
+            if (body is null)
                 return Results.BadRequest(new { error = "invalid history payload" });
 
-            string safeDevice = SanitizeId(body.DeviceId);
+            string effectiveDeviceId = authedDevice!.DeviceId;
+            string safeDevice = SanitizeId(effectiveDeviceId);
+            if (string.IsNullOrEmpty(safeDevice))
+                return Results.BadRequest(new { error = "invalid device_id" });
             string histPath = Path.Combine(_tonewiseDir, $"history.{safeDevice}.jsonl");
             var lines = body.Events.Select(e => e.GetRawText()).ToList();
             IncomingHistoryMergeResult mergeResult = new(0, new Dictionary<string, int>(StringComparer.Ordinal), []);
@@ -544,10 +596,13 @@ public sealed class SyncHostServer : IAsyncDisposable
 
             lock (_fileLock)
             {
-                File.AppendAllLines(histPath, lines, new UTF8Encoding(false));
+                lock (LastFmLedgerService.HistoryFileLock)
+                {
+                    File.AppendAllLines(histPath, lines, new UTF8Encoding(false));
+                }
                 if (File.Exists(dbPath))
                 {
-                    mergeResult = LastFmLedgerService.MergeIncomingHistoryEventsDetailed(dbPath, body.Events, safeDevice);
+                    mergeResult = LastFmLedgerService.MergeIncomingHistoryEventsDetailed(dbPath, body.Events, effectiveDeviceId);
                 }
             }
             return Results.Json(new
@@ -561,16 +616,18 @@ public sealed class SyncHostServer : IAsyncDisposable
 
         app.MapPost("/api/v1/mutations/push", async (HttpRequest request) =>
         {
-            if (!TryAuthenticateV2(request, out _, out var authErr))
+            if (!TryAuthenticateV2(request, out var authedDevice, out var authErr))
                 return authErr!;
             if (!RequireJsonContentType(request, out var ctErr))
                 return ctErr!;
 
             var body = await JsonSerializer.DeserializeAsync<MutationsPushRequest>(request.Body);
-            if (body is null || string.IsNullOrWhiteSpace(body.DeviceId))
+            if (body is null)
                 return Results.BadRequest(new { error = "invalid mutations payload" });
 
-            string safeDevice = SanitizeId(body.DeviceId);
+            string safeDevice = SanitizeId(authedDevice!.DeviceId);
+            if (string.IsNullOrEmpty(safeDevice))
+                return Results.BadRequest(new { error = "invalid device_id" });
             string mutPath = Path.Combine(_tonewiseDir, $"mutations.{safeDevice}.jsonl");
             var lines = body.Mutations.Select(m => m.GetRawText()).ToList();
             LwwApplyResult applyResult = new(0, [], []);
@@ -766,7 +823,7 @@ public sealed class SyncHostServer : IAsyncDisposable
             if (body is null || string.IsNullOrWhiteSpace(body.Nonce) || string.IsNullOrWhiteSpace(body.DeviceId))
                 return Results.BadRequest(new { error = "nonce and device_id are required" });
 
-            if (!TryConsumeUsbSyncNonce(body.Nonce, requireAllowAutoPair: true))
+            if (!TryConsumeUsbSyncNonce(body.Nonce, requireAllowAutoPair: true, body.Serial, out var consumedNonce))
             {
                 return Results.Json(
                     new { error = "invalid_or_expired_usb_nonce" },
@@ -782,6 +839,11 @@ public sealed class SyncHostServer : IAsyncDisposable
             catch (ArgumentException)
             {
                 return Results.BadRequest(new { error = "invalid device_id" });
+            }
+
+            if (consumedNonce is { PruneConfirmed: true })
+            {
+                ConfirmLargePruneForDevice(device.DeviceId);
             }
 
             SyncStateChanged?.Invoke();
@@ -895,7 +957,7 @@ public sealed class SyncHostServer : IAsyncDisposable
                 return Results.Json(new { error = "invalid_json" }, statusCode: StatusCodes.Status400BadRequest);
             }
 
-            if (body is null)
+            if (body is null || body.Tracks is null)
                 return Results.Json(new { error = "invalid_request" }, statusCode: StatusCodes.Status400BadRequest);
             if (!UsbAdbSyncClient.TryValidateRemoteMusicRoot(body.RemoteMusicRoot, out _))
                 return Results.Json(new { error = "invalid_remote_music_root" }, statusCode: StatusCodes.Status400BadRequest);
@@ -919,7 +981,7 @@ public sealed class SyncHostServer : IAsyncDisposable
                 }
 
                 linkedCts = CancellationTokenSource.CreateLinkedTokenSource(httpContext.RequestAborted);
-                _activeUsbDirectPushCts = linkedCts;
+                _activeUsbDirectPushCts.Add(linkedCts);
             }
 
             httpContext.Response.StatusCode = StatusCodes.Status200OK;
@@ -946,24 +1008,33 @@ public sealed class SyncHostServer : IAsyncDisposable
                 }
             }
 
+            var committedTracks = new List<UsbDirectPushProgress>();
             UsbDirectPushSummary summary;
             try
             {
                 summary = await handler(
                     body,
-                    progress => WriteNdjsonLineAsync(
-                        JsonSerializer.Serialize(new
+                    progress =>
+                    {
+                        if (string.Equals(progress.Stage, "track_done", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(progress.Stage, "track_committed", StringComparison.OrdinalIgnoreCase))
                         {
-                            @event = "progress",
-                            stage = progress.Stage,
-                            completed_tracks = progress.CompletedTracks,
-                            total_tracks = progress.TotalTracks,
-                            bytes_transferred = progress.BytesTransferred,
-                            total_bytes = progress.TotalBytes,
-                            speed_mbps = Math.Round(progress.SpeedMbps, 2),
-                            current_rel_path = progress.CurrentRelPath
-                        }),
-                        httpContext.RequestAborted),
+                            lock (committedTracks) committedTracks.Add(progress);
+                        }
+                        return WriteNdjsonLineAsync(
+                            JsonSerializer.Serialize(new
+                            {
+                                @event = "progress",
+                                stage = progress.Stage,
+                                completed_tracks = progress.CompletedTracks,
+                                total_tracks = progress.TotalTracks,
+                                bytes_transferred = progress.BytesTransferred,
+                                total_bytes = progress.TotalBytes,
+                                speed_mbps = Math.Round(progress.SpeedMbps, 2),
+                                current_rel_path = progress.CurrentRelPath
+                            }),
+                            httpContext.RequestAborted);
+                    },
                     linkedCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
@@ -974,12 +1045,12 @@ public sealed class SyncHostServer : IAsyncDisposable
                     cancelledByUi = _cancelActiveSync;
                 }
                 summary = new UsbDirectPushSummary(
-                    UsedDirectPush: false,
+                    UsedDirectPush: committedTracks.Count > 0,
                     PushedTracks: [],
                     FailedTrackUids: body.Tracks.Select(t => t.TrackUid).ToArray(),
                     CoversPushed: 0,
                     CoversSkipped: 0,
-                    TotalBytesTransferred: 0,
+                    TotalBytesTransferred: committedTracks.LastOrDefault()?.BytesTransferred ?? 0,
                     ElapsedSeconds: 0,
                     AverageMbps: 0,
                     Error: cancelledByUi ? "sync_cancelled" : "request_cancelled");
@@ -1001,10 +1072,7 @@ public sealed class SyncHostServer : IAsyncDisposable
             {
                 lock (_usbSessionLock)
                 {
-                    if (ReferenceEquals(_activeUsbDirectPushCts, linkedCts))
-                    {
-                        _activeUsbDirectPushCts = null;
-                    }
+                    _activeUsbDirectPushCts.Remove(linkedCts);
                 }
                 linkedCts.Dispose();
             }
@@ -1190,9 +1258,11 @@ public sealed class SyncHostServer : IAsyncDisposable
         lock (_usbSessionLock)
         {
             _usbNonces.RemoveAll(n => n.ExpiresAtUtc <= nowUtc);
-            while (_usbNonces.Count >= 16)
+            while (_usbNonces.Count(n => n.AllowAutoPair == allowAutoPair) >= 16)
             {
-                _usbNonces.RemoveAt(0);
+                int evictIdx = _usbNonces.FindIndex(n => n.AllowAutoPair == allowAutoPair);
+                if (evictIdx < 0) break;
+                _usbNonces.RemoveAt(evictIdx);
             }
             _usbNonces.Add(new UsbNonceEntry(
                 Nonce: nonce,
@@ -1207,20 +1277,23 @@ public sealed class SyncHostServer : IAsyncDisposable
 
     public void RequestCancelActiveSync()
     {
-        CancellationTokenSource? activePushCts;
+        CancellationTokenSource[] activePushCts;
         lock (_usbSessionLock)
         {
             _cancelActiveSync = true;
-            activePushCts = _activeUsbDirectPushCts;
+            activePushCts = _activeUsbDirectPushCts.ToArray();
         }
 
-        try
+        foreach (var cts in activePushCts)
         {
-            activePushCts?.Cancel();
-        }
-        catch
-        {
-            // Best-effort cancellation of active direct push
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // Best-effort cancellation of active direct push
+            }
         }
     }
 
@@ -1261,8 +1334,13 @@ public sealed class SyncHostServer : IAsyncDisposable
         }
     }
 
-    private bool TryConsumeUsbSyncNonce(string submittedNonce, bool requireAllowAutoPair)
+    private bool TryConsumeUsbSyncNonce(
+        string submittedNonce,
+        bool requireAllowAutoPair,
+        string? submittedSerial,
+        out UsbNonceEntry? consumedEntry)
     {
+        consumedEntry = null;
         byte[] submittedBytes = Encoding.UTF8.GetBytes(submittedNonce.Trim());
         var nowUtc = DateTimeOffset.UtcNow;
         lock (_usbSessionLock)
@@ -1279,6 +1357,13 @@ public sealed class SyncHostServer : IAsyncDisposable
                     {
                         return false;
                     }
+                    if (!string.IsNullOrWhiteSpace(entry.Serial)
+                        && !string.IsNullOrWhiteSpace(submittedSerial)
+                        && !string.Equals(entry.Serial.Trim(), submittedSerial.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    consumedEntry = entry;
                     _usbNonces.RemoveAt(i);
                     return true;
                 }
@@ -1341,12 +1426,21 @@ public sealed class SyncHostServer : IAsyncDisposable
                 long len = new FileInfo(snapPath).Length;
                 // Re-read stamp after VACUUM INTO to detect concurrent mutations occurring mid-snapshot.
                 string finalStamp = ComputeManifestSourceStamp(dbPath);
-                var next = new ManifestSnapshotCache(snapPath, hex, len, finalStamp);
+                if (!string.Equals(finalStamp, stamp, StringComparison.Ordinal))
+                {
+                    stamp = finalStamp;
+                    TonewiseSqlite.CreateConsistentSnapshot(dbPath, snapPath);
+                    hex = ComputeSha256Hex(snapPath);
+                    len = new FileInfo(snapPath).Length;
+                    finalStamp = ComputeManifestSourceStamp(dbPath);
+                }
+                string cacheStamp = string.Equals(finalStamp, stamp, StringComparison.Ordinal) ? stamp : "";
+                var next = new ManifestSnapshotCache(snapPath, hex, len, cacheStamp);
                 if (_manifestSnapshot is { } prev && !string.Equals(prev.FilePath, snapPath, StringComparison.OrdinalIgnoreCase))
                 {
                     _retiredManifestSnapshots.Add(prev.FilePath);
                 }
-                _manifestSnapshot = next;
+                _manifestSnapshot = !string.IsNullOrEmpty(cacheStamp) ? next : null;
                 TryPruneRetiredSnapshotsUnlocked();
                 return next;
             }
@@ -1640,6 +1734,8 @@ public sealed class SyncHostServer : IAsyncDisposable
         var acknowledged = new List<string>();
         var unmatched = new List<string>();
 
+        var pendingLoveOps = new List<(string TrackUid, string Artist, string Title, bool IsLoved, long UpdatedAtUnixSec)>();
+        var batchUpdatedTempoCols = new Dictionary<string, (long Ts, HashSet<string> Cols)>(StringComparer.Ordinal);
         using var conn = TonewiseSqlite.OpenReadWrite(dbPath);
         ManifestSchemaProvider.EnsureSchemaV3(conn);
         var resolver = LastFmLedgerService.TrackUidResolver.Build(conn);
@@ -1658,6 +1754,12 @@ public sealed class SyncHostServer : IAsyncDisposable
             else if (m.TryGetProperty("ts", out var tsEl) && tsEl.TryGetInt64(out long t1)) incomingTs = t1;
             else if (m.TryGetProperty("ts_ms", out var ts2El) && ts2El.TryGetInt64(out long t2)) incomingTs = t2;
             else if (m.TryGetProperty("updated_at_ms", out var ts3El) && ts3El.TryGetInt64(out long t3)) incomingTs = t3;
+
+            string incomingDev = "";
+            if (m.TryGetProperty("device_id", out var dEl) && dEl.ValueKind == JsonValueKind.String)
+                incomingDev = dEl.GetString() ?? "";
+            else if (m.TryGetProperty("device", out var d2El) && d2El.ValueKind == JsonValueKind.String)
+                incomingDev = d2El.GetString() ?? "";
 
             if (string.IsNullOrWhiteSpace(rawField) || incomingTs <= 0)
                 continue;
@@ -1683,12 +1785,13 @@ public sealed class SyncHostServer : IAsyncDisposable
             }
 
             long currentTs = 0;
+            string currentDev = "";
             string existingTitle = "";
             string existingArtistsJson = "[]";
             using (var checkCmd = conn.CreateCommand())
             {
                 checkCmd.Transaction = tx;
-                checkCmd.CommandText = $"SELECT {mapping.TsCol}, title, artists_json FROM tracks WHERE track_uid = $uid;";
+                checkCmd.CommandText = $"SELECT {mapping.TsCol}, {mapping.DevCol}, title, artists_json FROM tracks WHERE track_uid = $uid;";
                 checkCmd.Parameters.AddWithValue("$uid", resolvedUid);
                 using var reader = checkCmd.ExecuteReader();
                 if (!reader.Read())
@@ -1697,11 +1800,23 @@ public sealed class SyncHostServer : IAsyncDisposable
                     continue;
                 }
                 currentTs = reader.IsDBNull(0) ? 0L : reader.GetInt64(0);
-                existingTitle = reader.IsDBNull(1) ? "" : reader.GetString(1);
-                existingArtistsJson = reader.IsDBNull(2) ? "[]" : reader.GetString(2);
+                currentDev = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                existingTitle = reader.IsDBNull(2) ? "" : reader.GetString(2);
+                existingArtistsJson = reader.IsDBNull(3) ? "[]" : reader.GetString(3);
             }
 
-            if (incomingTs > currentTs)
+            bool isSharedTempoSiblingInBatch =
+                mapping.TsCol == "tempo_ts"
+                && incomingTs == currentTs
+                && batchUpdatedTempoCols.TryGetValue(resolvedUid, out var tempoEntry)
+                && tempoEntry.Ts == incomingTs
+                && !tempoEntry.Cols.Contains(mapping.ValCol);
+
+            bool shouldApply = incomingTs > currentTs
+                || isSharedTempoSiblingInBatch
+                || (incomingTs == currentTs && string.CompareOrdinal(incomingDev, currentDev) > 0);
+
+            if (shouldApply)
             {
                 string? maskCol = null;
                 int maskVal = 0;
@@ -1729,10 +1844,11 @@ public sealed class SyncHostServer : IAsyncDisposable
                 using var updCmd = conn.CreateCommand();
                 updCmd.Transaction = tx;
                 updCmd.CommandText = maskCol is not null
-                    ? $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts, {maskCol} = $mask WHERE track_uid = $uid;"
-                    : $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts WHERE track_uid = $uid;";
+                    ? $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts, {mapping.DevCol} = $dev, {maskCol} = $mask WHERE track_uid = $uid;"
+                    : $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts, {mapping.DevCol} = $dev WHERE track_uid = $uid;";
                 updCmd.Parameters.AddWithValue("$val", dbVal);
                 updCmd.Parameters.AddWithValue("$ts", incomingTs);
+                updCmd.Parameters.AddWithValue("$dev", incomingDev);
                 updCmd.Parameters.AddWithValue("$uid", resolvedUid);
                 if (maskCol is not null)
                 {
@@ -1740,6 +1856,16 @@ public sealed class SyncHostServer : IAsyncDisposable
                 }
                 int rows = updCmd.ExecuteNonQuery();
                 applied += rows;
+
+                if (rows > 0 && mapping.TsCol == "tempo_ts")
+                {
+                    if (!batchUpdatedTempoCols.TryGetValue(resolvedUid, out var te) || te.Ts != incomingTs)
+                    {
+                        te = (incomingTs, new HashSet<string>(StringComparer.Ordinal));
+                        batchUpdatedTempoCols[resolvedUid] = te;
+                    }
+                    te.Cols.Add(mapping.ValCol);
+                }
 
                 if (rows > 0 && mapping.ValCol == "rating" && !string.IsNullOrWhiteSpace(tonewiseDir) && dbVal is int newRating)
                 {
@@ -1753,13 +1879,7 @@ public sealed class SyncHostServer : IAsyncDisposable
                     {
                         // Ignore malformed artists_json
                     }
-                    LastFmLedgerService.EnqueueLoveChange(
-                        tonewiseDir: tonewiseDir,
-                        trackUid: resolvedUid,
-                        artist: primaryArtist,
-                        title: existingTitle,
-                        isLoved: newRating >= 5,
-                        updatedAtUnixSec: Math.Max(1L, incomingTs / 1000L));
+                    pendingLoveOps.Add((resolvedUid, primaryArtist, existingTitle, newRating >= 5, Math.Max(1L, incomingTs / 1000L)));
                 }
             }
 
@@ -1768,6 +1888,16 @@ public sealed class SyncHostServer : IAsyncDisposable
         }
 
         tx.Commit();
+        foreach (var op in pendingLoveOps)
+        {
+            LastFmLedgerService.EnqueueLoveChange(
+                tonewiseDir: tonewiseDir!,
+                trackUid: op.TrackUid,
+                artist: op.Artist,
+                title: op.Title,
+                isLoved: op.IsLoved,
+                updatedAtUnixSec: op.UpdatedAtUnixSec);
+        }
         return new LwwApplyResult(applied, acknowledged, unmatched);
     }
 
@@ -1796,9 +1926,21 @@ public sealed class SyncHostServer : IAsyncDisposable
                     return true;
                 }
                 string str = valEl.ValueKind == JsonValueKind.String ? (valEl.GetString() ?? "") : valEl.ToString();
-                dbVal = str.TrimStart().StartsWith('[')
-                    ? str
-                    : JsonSerializer.Serialize(str.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+                if (str.TrimStart().StartsWith('['))
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(str);
+                        if (doc.RootElement.ValueKind != JsonValueKind.Array) return false;
+                        dbVal = doc.RootElement.GetRawText();
+                        return true;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+                dbVal = JsonSerializer.Serialize(str.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
                 return true;
             }
             case "rating":
@@ -1886,23 +2028,23 @@ public sealed class SyncHostServer : IAsyncDisposable
         }
     }
 
-    private static readonly IReadOnlyDictionary<string, (string ValCol, string TsCol)> LwwFieldColumnMap =
-        new Dictionary<string, (string, string)>(StringComparer.OrdinalIgnoreCase)
+    private static readonly IReadOnlyDictionary<string, (string ValCol, string TsCol, string DevCol)> LwwFieldColumnMap =
+        new Dictionary<string, (string, string, string)>(StringComparer.OrdinalIgnoreCase)
         {
-            ["dj_scene"] = ("dj_scene_json", "dj_scene_ts"),
-            ["dj_scene_json"] = ("dj_scene_json", "dj_scene_ts"),
-            ["dj_vocals"] = ("dj_vocals", "dj_vocals_ts"),
-            ["dj_energy"] = ("dj_energy", "dj_energy_ts"),
-            ["tempo_bpm"] = ("tempo_bpm", "tempo_ts"),
-            ["tempo"] = ("tempo_bucket", "tempo_ts"),
-            ["tempo_bucket"] = ("tempo_bucket", "tempo_ts"),
-            ["mood"] = ("mood_json", "mood_ts"),
-            ["mood_json"] = ("mood_json", "mood_ts"),
-            ["rating"] = ("rating", "rating_ts"),
+            ["dj_scene"] = ("dj_scene_json", "dj_scene_ts", "dj_scene_device"),
+            ["dj_scene_json"] = ("dj_scene_json", "dj_scene_ts", "dj_scene_device"),
+            ["dj_vocals"] = ("dj_vocals", "dj_vocals_ts", "dj_vocals_device"),
+            ["dj_energy"] = ("dj_energy", "dj_energy_ts", "dj_energy_device"),
+            ["tempo_bpm"] = ("tempo_bpm", "tempo_ts", "tempo_device"),
+            ["tempo"] = ("tempo_bucket", "tempo_ts", "tempo_device"),
+            ["tempo_bucket"] = ("tempo_bucket", "tempo_ts", "tempo_device"),
+            ["mood"] = ("mood_json", "mood_ts", "mood_device"),
+            ["mood_json"] = ("mood_json", "mood_ts", "mood_device"),
+            ["rating"] = ("rating", "rating_ts", "rating_device"),
         };
 
     private static string SanitizeId(string id) =>
-        string.Concat(id.Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_'));
+        string.Concat(id.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.')).Trim('.');
 
     private static (string DisplayName, string FileName) NormalizePlaylistMergeName(string raw)
     {

@@ -599,7 +599,8 @@ public static partial class PlaylistImporter
                             out long secs)
                         && secs > 0)
                     {
-                        pendingDurationMs = (int)Math.Min(secs * 1000L, int.MaxValue);
+                        const long maxSecs = int.MaxValue / 1000L;
+                        pendingDurationMs = secs >= maxSecs ? int.MaxValue : (int)(secs * 1000L);
                     }
                     else
                     {
@@ -1673,7 +1674,7 @@ public static partial class PlaylistTrackMatcher
                     Title: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? seed.SeedTitle! : seed.Title,
                     Artist: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? (seed.SeedArtist ?? "") : seed.Artist,
                     Album: !string.IsNullOrWhiteSpace(seed.SeedTitle) ? (seed.SeedAlbum ?? seed.Album) : seed.Album,
-                    DurationMs: 0,
+                    DurationMs: Math.Max(0, seed.DurationMs),
                     IsLocalMatched: false,
                     MatchedTrackUid: null
                 ));
@@ -1996,6 +1997,21 @@ public static partial class PlaylistTrackMatcher
             return bestCand.Track;
         }
 
+        var albumHits = !string.IsNullOrEmpty(seedAlbumNorm)
+            ? rankedList.Where(x => x.Rank.AlbumScore > 0).ToList()
+            : [];
+        if (albumHits.Count == 1)
+        {
+            return albumHits[0].Cand.Track;
+        }
+        var durationHits = seedDurationMs > 0
+            ? rankedList.Where(x => x.Rank.DurationScore >= 2).ToList()
+            : [];
+        if (durationHits.Count == 1)
+        {
+            return durationHits[0].Cand.Track;
+        }
+
         bool uniqueByAlbum = bestRank.AlbumScore > 0;
         bool uniqueByDuration = bestRank.DurationScore >= 2;
 
@@ -2042,7 +2058,7 @@ public static partial class PlaylistTrackMatcher
             }
         }
 
-        foreach (string st in seedArtistTokens)
+        foreach (string st in seedArtistTokens.Order(StringComparer.Ordinal))
         {
             if (string.IsNullOrEmpty(st) || PlaceholderArtists.Contains(st)) continue;
             if (index.ByArtistToken.TryGetValue(st, out var hits))
@@ -2051,7 +2067,7 @@ public static partial class PlaylistTrackMatcher
             }
         }
 
-        foreach (string word in ExtractSignificantCreditWords(seedArtistTokens))
+        foreach (string word in ExtractSignificantCreditWords(seedArtistTokens).Order(StringComparer.Ordinal))
         {
             if (exactPool.Count >= maxFuzzyPool) break;
             if (index.ByArtistWord.TryGetValue(word, out var hits))
@@ -2500,16 +2516,47 @@ public static class PlaylistStore
         string dir = GetPlaylistsDirectory(musicRoot);
         Directory.CreateDirectory(dir);
 
-        string fileName = SanitizePlaylistFileName(cleanName) + ".m3u8";
-        string outPath = Path.Combine(dir, fileName);
+        string dirFull = Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            + Path.DirectorySeparatorChar;
+        string stem = SanitizePlaylistFileName(cleanName);
+        string outPath = Path.Combine(dir, stem + ".m3u8");
+        if (previousFilePath is null && File.Exists(outPath))
+        {
+            string existingHeader = "";
+            try
+            {
+                foreach (string line in File.ReadLines(outPath, Encoding.UTF8).Take(5))
+                {
+                    if (line.StartsWith("#PLAYLIST:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        existingHeader = line["#PLAYLIST:".Length..].Trim();
+                        break;
+                    }
+                }
+            }
+            catch { }
+            if (!string.IsNullOrWhiteSpace(existingHeader)
+                && !string.Equals(existingHeader, cleanName, StringComparison.OrdinalIgnoreCase))
+            {
+                int suffix = 2;
+                while (File.Exists(outPath))
+                {
+                    outPath = Path.Combine(dir, $"{stem} ({suffix++}).m3u8");
+                }
+            }
+        }
 
         WritePlaylistAtomic(outPath, cleanName, entries);
 
-        if (!string.IsNullOrWhiteSpace(previousFilePath)
-            && !string.Equals(Path.GetFullPath(previousFilePath), Path.GetFullPath(outPath), StringComparison.OrdinalIgnoreCase)
-            && File.Exists(previousFilePath))
+        if (!string.IsNullOrWhiteSpace(previousFilePath))
         {
-            File.Delete(previousFilePath);
+            string prevFull = Path.GetFullPath(previousFilePath);
+            if (prevFull.StartsWith(dirFull, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(prevFull, Path.GetFullPath(outPath), StringComparison.OrdinalIgnoreCase)
+                && File.Exists(prevFull))
+            {
+                File.Delete(prevFull);
+            }
         }
 
         return outPath;
@@ -2582,7 +2629,7 @@ public static class PlaylistStore
                         }
                     }
 
-                    relPath ??= raw.Replace('\\', '/').TrimStart('.', '/');
+                    relPath ??= raw.Normalize(NormalizationForm.FormC).Replace('\\', '/').Trim().TrimStart('/');
                 }
             }
 
@@ -2962,8 +3009,20 @@ public static class PlaylistStore
         }
 
         string stem = sb.ToString().Trim().TrimEnd('.').Trim();
-        return string.IsNullOrWhiteSpace(stem) || stem is "." or ".." ? "Untitled" : stem;
+        if (string.IsNullOrWhiteSpace(stem) || stem is "." or "..") return "Untitled";
+        if (ReservedWindowsDeviceNames.Contains(stem))
+        {
+            stem += "_";
+        }
+        return stem;
     }
+
+    private static readonly HashSet<string> ReservedWindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
 
     private static string SanitizeTab(string raw) =>
         raw.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();

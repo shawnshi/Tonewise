@@ -190,7 +190,7 @@ public static class VinylMaterialMath
         {
             return float.IsFinite(target) ? target : 0f;
         }
-        if (dtSeconds <= 0.0 || !double.IsFinite(dtSeconds) || halfLifeSec <= 0f)
+        if (dtSeconds <= 0.0 || !double.IsFinite(dtSeconds) || !float.IsFinite(halfLifeSec) || halfLifeSec <= 0f)
         {
             return current;
         }
@@ -200,6 +200,7 @@ public static class VinylMaterialMath
         }
         float decay = MathF.Pow(0.5f, (float)(dtSeconds / halfLifeSec));
         float next = target + (current - target) * decay;
+        if (!float.IsFinite(next)) return target;
         return MathF.Abs(target - next) < 0.005f ? target : next;
     }
 

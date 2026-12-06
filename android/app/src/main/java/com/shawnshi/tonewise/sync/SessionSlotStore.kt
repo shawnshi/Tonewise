@@ -107,10 +107,42 @@ class SessionSlotStore @Inject constructor(@ApplicationContext private val conte
         }
     }
 
+    private fun hydrateSynchronouslyIfNeededLocked() {
+        if (dbLoaded) return
+        syncDb.ensureLegacyMigrated(context)
+        val kv = syncDb.syncKvDao()
+        if (!slotsDirty) {
+            val raw = kv.getValue(KEY_SLOTS_JSON)
+            val parsed =
+                if (!raw.isNullOrBlank()) {
+                    runCatching { parseSlots(raw) }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+            _slots.value = withDefaultPresets(parsed)
+        }
+        if (!activeSceneDirty) {
+            val scene = kv.getValue(KEY_ACTIVE_SCENE)
+            if (!scene.isNullOrBlank()) {
+                _activeSceneLabel.value = scene
+            }
+        }
+        if (!activeSlotDirty) {
+            val slotIdx = kv.getValue(KEY_ACTIVE_SLOT)?.toIntOrNull()?.coerceIn(1, 5)
+            if (slotIdx != null) {
+                _activeSlotIndex.value = slotIdx
+            }
+        }
+        dbLoaded = true
+    }
+
     fun setActiveScene(sceneLabel: String, slotIndex: Int = _activeSlotIndex.value) {
         val cleanLabel = sceneLabel.trim().ifEmpty { "Default" }
         val cleanSlot = slotIndex.coerceIn(1, 5)
         synchronized(stateLock) {
+            if (!dbLoaded && !isMainThread()) {
+                hydrateSynchronouslyIfNeededLocked()
+            }
             activeSceneDirty = true
             activeSlotDirty = true
             _activeSceneLabel.value = cleanLabel
@@ -124,15 +156,24 @@ class SessionSlotStore @Inject constructor(@ApplicationContext private val conte
     }
 
     fun saveSlot(slot: SessionSlotItem, activate: Boolean = true) {
+        if (slot.slotIndex !in 1..5) return
+        val sanitized =
+            slot.copy(
+                currentIndex = slot.currentIndex.coerceAtLeast(0),
+                positionMs = slot.positionMs.coerceAtLeast(0L),
+            )
         val merged =
             synchronized(stateLock) {
+                if (!dbLoaded && !isMainThread()) {
+                    hydrateSynchronouslyIfNeededLocked()
+                }
                 withDefaultPresets(
-                    _slots.value.filterNot { it.slotIndex == slot.slotIndex }.plus(slot)
+                    _slots.value.filterNot { it.slotIndex == sanitized.slotIndex }.plus(sanitized)
                 )
             }
         persist(merged)
         if (activate) {
-            setActiveScene(slot.name, slot.slotIndex)
+            setActiveScene(sanitized.name, sanitized.slotIndex)
         }
     }
 
@@ -238,15 +279,16 @@ class SessionSlotStore @Inject constructor(@ApplicationContext private val conte
                 val rawUids = o["queue_track_uids"] as? List<*> ?: emptyList<Any?>()
                 val uids = rawUids.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 val slotIndex = (o["slot_index"] as? Number)?.toInt() ?: continue
+                if (slotIndex !in 1..5) continue
                 out.add(
                     SessionSlotItem(
                         slotIndex = slotIndex,
                         name = o["name"]?.toString()?.takeIf { it.isNotEmpty() } ?: "Session #$slotIndex",
                         sceneId = o["scene_id"]?.toString()?.takeIf { it.isNotEmpty() && it != "null" },
-                        updatedAtMs = (o["updated_at_ms"] as? Number)?.toLong() ?: 0L,
+                        updatedAtMs = ((o["updated_at_ms"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L),
                         queueTrackUids = uids,
-                        currentIndex = (o["current_index"] as? Number)?.toInt() ?: 0,
-                        positionMs = (o["position_ms"] as? Number)?.toLong() ?: 0L,
+                        currentIndex = ((o["current_index"] as? Number)?.toInt() ?: 0).coerceAtLeast(0),
+                        positionMs = ((o["position_ms"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L),
                     )
                 )
             }

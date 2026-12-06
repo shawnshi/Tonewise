@@ -16,6 +16,7 @@ public static class DesktopStateStore
     public const int DefaultAckMaxRows = 50_000;
     private static readonly ConcurrentDictionary<string, byte> SchemaInitializedPaths = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, byte> LegacyMigratedManifestPaths = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, Lock> LegacyMigrationLocks = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] LegacyOperationalTables =
     [
@@ -249,6 +250,17 @@ public static class DesktopStateStore
         string fullManifestPath = Path.GetFullPath(manifestDbPath);
         if (LegacyMigratedManifestPaths.ContainsKey(fullManifestPath)) return;
 
+        var pathLock = LegacyMigrationLocks.GetOrAdd(fullManifestPath, static _ => new Lock());
+        lock (pathLock)
+        {
+            if (LegacyMigratedManifestPaths.ContainsKey(fullManifestPath)) return;
+            MigrateLegacyOperationalTablesIfPresentUnlocked(manifestDbPath, stateDbPath, fullManifestPath);
+        }
+    }
+
+    private static void MigrateLegacyOperationalTablesIfPresentUnlocked(string manifestDbPath, string stateDbPath, string fullManifestPath)
+    {
+        if (!File.Exists(manifestDbPath)) return;
         var foundTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var probeConn = TonewiseSqlite.OpenReadOnly(manifestDbPath))
         {
@@ -560,18 +572,39 @@ public static class DesktopStateStore
             }
         }
 
-        for (int offset = 0; offset < albums.Count; offset += batchSize)
+        if (albums.Count > 0)
         {
-            int count = Math.Min(batchSize, albums.Count - offset);
-            var paramNames = Enumerable.Range(0, count).Select(i => $"$a{i}").ToArray();
-            using var delAlbumPin = conn.CreateCommand();
-            delAlbumPin.Transaction = tx;
-            delAlbumPin.CommandText = $"DELETE FROM quickplay_pins WHERE kind = 'album' AND lower(target_key) IN ({string.Join(", ", paramNames)});";
-            for (int i = 0; i < count; i++)
+            var albumSet = new HashSet<string>(albums, StringComparer.Ordinal);
+            var matchedPinIds = new List<string>();
+            using (var selPins = conn.CreateCommand())
             {
-                delAlbumPin.Parameters.AddWithValue(paramNames[i], albums[offset + i]);
+                selPins.Transaction = tx;
+                selPins.CommandText = "SELECT pin_id, target_key FROM quickplay_pins WHERE lower(kind) = 'album';";
+                using var r = selPins.ExecuteReader();
+                while (r.Read())
+                {
+                    string pinId = r.GetString(0);
+                    string targetKey = r.IsDBNull(1) ? "" : r.GetString(1).Trim().ToLowerInvariant();
+                    if (albumSet.Contains(targetKey))
+                    {
+                        matchedPinIds.Add(pinId);
+                    }
+                }
             }
-            pinsPruned += delAlbumPin.ExecuteNonQuery();
+
+            for (int offset = 0; offset < matchedPinIds.Count; offset += batchSize)
+            {
+                int count = Math.Min(batchSize, matchedPinIds.Count - offset);
+                var paramNames = Enumerable.Range(0, count).Select(i => $"$p{i}").ToArray();
+                using var delAlbumPin = conn.CreateCommand();
+                delAlbumPin.Transaction = tx;
+                delAlbumPin.CommandText = $"DELETE FROM quickplay_pins WHERE pin_id IN ({string.Join(", ", paramNames)});";
+                for (int i = 0; i < count; i++)
+                {
+                    delAlbumPin.Parameters.AddWithValue(paramNames[i], matchedPinIds[offset + i]);
+                }
+                pinsPruned += delAlbumPin.ExecuteNonQuery();
+            }
         }
 
         tx.Commit();

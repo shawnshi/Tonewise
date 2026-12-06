@@ -55,12 +55,19 @@ public static class AudioEndpointReconciler
             }
         }
 
-        // Track remaining IDs and update properties in-place only when changed
+        // Track remaining IDs, deduplicating any duplicate Id already in current, and update properties in-place
         var presentIds = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = current.Count - 1; i >= 0; i--)
+        {
+            if (!presentIds.Add(current[i].Id))
+            {
+                current.RemoveAt(i);
+                mutated = true;
+            }
+        }
         for (int i = 0; i < current.Count; i++)
         {
             var existing = current[i];
-            presentIds.Add(existing.Id);
             if (latestById.TryGetValue(existing.Id, out var updated) && !Equals(existing, updated))
             {
                 current[i] = updated;

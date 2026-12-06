@@ -43,7 +43,7 @@ public sealed class PartitionedFirConvolver
     public double DryWetMix
     {
         get => Volatile.Read(ref _dryWetMix);
-        set => Volatile.Write(ref _dryWetMix, Math.Clamp(value, 0.0, 1.0));
+        set => Volatile.Write(ref _dryWetMix, double.IsFinite(value) ? Math.Clamp(value, 0.0, 1.0) : 0.0);
     }
 
     public int LoadedTapCount { get; private set; }
@@ -108,22 +108,32 @@ public sealed class PartitionedFirConvolver
         using var reader = new AudioFileReader(wavPath);
         int srcRate = reader.WaveFormat.SampleRate;
         int wavChannels = Math.Max(reader.WaveFormat.Channels, 1);
-        float[] temp = new float[8192];
+        int chunkLen = Math.Max(wavChannels, (8192 / wavChannels) * wavChannels);
+        float[] temp = new float[chunkLen];
+        int carry = 0;
         var left = new List<double>();
         var right = new List<double>();
 
         while (left.Count < MaxTaps)
         {
-            int read = reader.Read(temp, 0, temp.Length);
-            if (read <= 0) break;
+            int read = reader.Read(temp, carry, temp.Length - carry);
+            int avail = carry + Math.Max(0, read);
+            if (avail == 0) break;
 
-            for (int i = 0; i + wavChannels <= read && left.Count < MaxTaps; i += wavChannels)
+            int usable = (avail / wavChannels) * wavChannels;
+            for (int i = 0; i + wavChannels <= usable && left.Count < MaxTaps; i += wavChannels)
             {
-                double lVal = temp[i];
-                double rVal = wavChannels > 1 ? temp[i + 1] : lVal;
+                double lVal = double.IsFinite(temp[i]) ? temp[i] : 0.0;
+                double rVal = wavChannels > 1 ? (double.IsFinite(temp[i + 1]) ? temp[i + 1] : 0.0) : lVal;
                 left.Add(lVal);
                 right.Add(rVal);
             }
+            carry = avail - usable;
+            if (carry > 0)
+            {
+                Array.Copy(temp, usable, temp, 0, carry);
+            }
+            if (read <= 0) break;
         }
 
         double[] lArr = left.ToArray();
@@ -223,7 +233,7 @@ public sealed class PartitionedFirConvolver
         var arrayKey = (fullPath, writeUtc, targetSampleRateHz);
         if (s_impulseArrayCache.TryGetValue(arrayKey, out var cached))
         {
-            return cached;
+            return (cached.Left.ToArray(), cached.Right.ToArray());
         }
 
         (double[] Left, double[] Right) loaded;
@@ -241,7 +251,7 @@ public sealed class PartitionedFirConvolver
             s_impulseArrayCache.Clear();
         }
         s_impulseArrayCache[arrayKey] = loaded;
-        return loaded;
+        return (loaded.Left.ToArray(), loaded.Right.ToArray());
     }
 
     private static (double[] Left, double[] Right) ReadSofaImpulseUncached(string filePath, int? targetSampleRateHz)
@@ -253,6 +263,10 @@ public sealed class PartitionedFirConvolver
         {
             jsonSpan = jsonSpan[3..];
         }
+        while (jsonSpan.Length > 0 && (jsonSpan[0] == (byte)' ' || jsonSpan[0] == (byte)'\t' || jsonSpan[0] == (byte)'\r' || jsonSpan[0] == (byte)'\n'))
+        {
+            jsonSpan = jsonSpan[1..];
+        }
         // 1. Compact TW-SOFA JSON envelope (`{ "left_ir": [...], "right_ir": [...] }`)
         if (jsonSpan.Length > 0 && jsonSpan[0] == (byte)'{')
         {
@@ -260,7 +274,21 @@ public sealed class PartitionedFirConvolver
             double[] l = ReadJsonDoubleArray(doc.RootElement, "left_ir");
             double[] r = doc.RootElement.TryGetProperty("right_ir", out _)
                 ? ReadJsonDoubleArray(doc.RootElement, "right_ir")
-                : l;
+                : l.ToArray();
+            int srcRate = 0;
+            if ((doc.RootElement.TryGetProperty("sample_rate_hz", out var srEl)
+                    || doc.RootElement.TryGetProperty("sampleRateHz", out srEl))
+                && srEl.ValueKind == JsonValueKind.Number
+                && srEl.TryGetDouble(out double srVal)
+                && double.IsFinite(srVal) && srVal > 0)
+            {
+                srcRate = (int)Math.Clamp(Math.Round(srVal), 1.0, int.MaxValue);
+            }
+            if (targetSampleRateHz is > 0 && srcRate > 0 && srcRate != targetSampleRateHz.Value && l.Length > 0)
+            {
+                l = ResampleImpulseLinear(l, srcRate, targetSampleRateHz.Value);
+                r = ResampleImpulseLinear(r, srcRate, targetSampleRateHz.Value);
+            }
             return (l, r);
         }
 
@@ -279,11 +307,13 @@ public sealed class PartitionedFirConvolver
                 double[] r = new double[taps];
                 for (int i = 0; i < taps && dataPos + 4 <= raw.Length; i++)
                 {
-                    l[i] = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(dataPos, 4)));
+                    float lv = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(dataPos, 4)));
+                    l[i] = double.IsFinite(lv) ? lv : 0.0;
                     dataPos += 4;
                     if (chCount == 2 && dataPos + 4 <= raw.Length)
                     {
-                        r[i] = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(dataPos, 4)));
+                        float rv = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(raw.AsSpan(dataPos, 4)));
+                        r[i] = double.IsFinite(rv) ? rv : 0.0;
                         dataPos += 4;
                     }
                     else
@@ -306,7 +336,8 @@ public sealed class PartitionedFirConvolver
         {
             foreach (var v in arr.EnumerateArray())
             {
-                list.Add(v.GetDouble());
+                double val = v.GetDouble();
+                list.Add(double.IsFinite(val) ? val : 0.0);
             }
         }
         return list.ToArray();
@@ -314,6 +345,10 @@ public sealed class PartitionedFirConvolver
 
     public double ProcessSample(double drySample, int channel)
     {
+        if (!double.IsFinite(drySample))
+        {
+            drySample = 0.0;
+        }
         var convs = Volatile.Read(ref _channelConvolvers);
         if (!_isEnabled || convs is null || channel < 0 || channel >= convs.Length)
         {
@@ -321,6 +356,10 @@ public sealed class PartitionedFirConvolver
         }
 
         double wet = convs[channel].ProcessSample(drySample);
+        if (!double.IsFinite(wet))
+        {
+            return drySample;
+        }
         double mix = DryWetMix;
         return drySample * (1.0 - mix) + wet * mix;
     }
@@ -341,7 +380,7 @@ public sealed class PartitionedFirConvolver
     {
         if (ir.Length <= 1 || srcRate <= 0 || dstRate <= 0 || srcRate == dstRate) return ir;
         double ratio = dstRate / (double)srcRate;
-        int outLen = Math.Clamp((int)Math.Round(ir.Length * ratio), 1, MaxTaps);
+        int outLen = (int)Math.Clamp(Math.Round(ir.Length * ratio), 1.0, MaxTaps);
         double[] resampled = new double[outLen];
         double gainScale = srcRate / (double)dstRate;
         for (int i = 0; i < outLen; i++)
@@ -360,7 +399,10 @@ public sealed class PartitionedFirConvolver
     {
         int len = Math.Min(ir.Length, MaxTaps);
         double[] copy = new double[len];
-        Array.Copy(ir, copy, len);
+        for (int i = 0; i < len; i++)
+        {
+            copy[i] = double.IsFinite(ir[i]) ? ir[i] : 0.0;
+        }
         return copy;
     }
 
@@ -408,6 +450,7 @@ public sealed class PartitionedFirConvolver
 
     private sealed class ChannelConvolver
     {
+        private readonly object _sync = new();
         private readonly double[] _headIr;
         private readonly double[] _headRing;
         private int _headCursor;
@@ -445,35 +488,38 @@ public sealed class PartitionedFirConvolver
 
         public double ProcessSample(double x)
         {
-            int headLen = _headIr.Length;
-            _headRing[_headCursor] = x;
-
-            double headSum = 0.0;
-            int idx = _headCursor;
-            for (int m = 0; m < headLen; m++)
+            lock (_sync)
             {
-                headSum += _headRing[idx] * _headIr[m];
-                idx--;
-                if (idx < 0) idx = headLen - 1;
+                int headLen = _headIr.Length;
+                _headRing[_headCursor] = x;
+
+                double headSum = 0.0;
+                int idx = _headCursor;
+                for (int m = 0; m < headLen; m++)
+                {
+                    headSum += _headRing[idx] * _headIr[m];
+                    idx--;
+                    if (idx < 0) idx = headLen - 1;
+                }
+                _headCursor = (_headCursor + 1) % headLen;
+
+                if (_tailIrFfts.Length == 0)
+                {
+                    return headSum;
+                }
+
+                double tailContribution = _tailOutReady[_blockPos];
+                _blockIn[_blockPos] = x;
+                _blockPos++;
+
+                if (_blockPos == PartitionSize)
+                {
+                    ComputeNextTailBlock();
+                    _blockPos = 0;
+                }
+
+                return headSum + tailContribution;
             }
-            _headCursor = (_headCursor + 1) % headLen;
-
-            if (_tailIrFfts.Length == 0)
-            {
-                return headSum;
-            }
-
-            double tailContribution = _tailOutReady[_blockPos];
-            _blockIn[_blockPos] = x;
-            _blockPos++;
-
-            if (_blockPos == PartitionSize)
-            {
-                ComputeNextTailBlock();
-                _blockPos = 0;
-            }
-
-            return headSum + tailContribution;
         }
 
         private void ComputeNextTailBlock()
@@ -511,16 +557,19 @@ public sealed class PartitionedFirConvolver
 
         public void Reset()
         {
-            Array.Clear(_headRing);
-            _headCursor = 0;
-            Array.Clear(_blockIn);
-            Array.Clear(_tailOutReady);
-            Array.Clear(_prevUpperHalf);
-            _blockPos = 0;
-            _fdlCursor = 0;
-            for (int p = 0; p < _fdl.Length; p++)
+            lock (_sync)
             {
-                Array.Clear(_fdl[p]);
+                Array.Clear(_headRing);
+                _headCursor = 0;
+                Array.Clear(_blockIn);
+                Array.Clear(_tailOutReady);
+                Array.Clear(_prevUpperHalf);
+                _blockPos = 0;
+                _fdlCursor = 0;
+                for (int p = 0; p < _fdl.Length; p++)
+                {
+                    Array.Clear(_fdl[p]);
+                }
             }
         }
     }

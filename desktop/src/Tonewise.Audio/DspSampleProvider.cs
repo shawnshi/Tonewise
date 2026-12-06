@@ -42,7 +42,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private volatile int _transportFadeStateInt = (int)TransportFadeState.SteadyFull;
     private int _transportFadePosFrames;
     private int _transportFadeTotalFrames;
-    private int _transportSilenceEmittedFrames;
+    private long _transportSilenceEmittedFrames;
     private double _transportFadeCurrentGain = 1.0;
     private double _transportFadeStartGain = 1.0;
 
@@ -190,7 +190,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     private void UpdateGainMatchedBypassLinearUnlocked()
     {
-        _targetGainMatchedBypassLinear = Math.Pow(10.0, Math.Clamp(_lastReplayGainDb + _rmsShiftDb, -24.0, 12.0) / 20.0);
+        double db = double.IsFinite(_lastReplayGainDb + _rmsShiftDb)
+            ? Math.Clamp(_lastReplayGainDb + _rmsShiftDb, -24.0, 12.0)
+            : 0.0;
+        _targetGainMatchedBypassLinear = Math.Pow(10.0, db / 20.0);
         _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;
     }
 
@@ -374,16 +377,18 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     public void Configure(EqualizerApoProfile? profile, double replayGainDb)
     {
+        double safeRg = double.IsFinite(replayGainDb) ? Math.Clamp(replayGainDb, -48.0, 24.0) : 0.0;
         double effectiveDb = profile is not null
-            ? profile.ComputeEffectivePreampDb(replayGainDb)
-            : replayGainDb;
+            ? profile.ComputeEffectivePreampDb(safeRg)
+            : safeRg;
+        if (!double.IsFinite(effectiveDb)) effectiveDb = 0.0;
         double linear = Math.Pow(10.0, effectiveDb / 20.0);
         double rmsShift = DesktopDspChainConfig.EstimateRmsLoudnessShiftDb(profile, WaveFormat.SampleRate);
 
         lock (_dspLock)
         {
             _lastProfile = profile;
-            _lastReplayGainDb = replayGainDb;
+            _lastReplayGainDb = safeRg;
             EffectivePreampDb = effectiveDb;
             _targetPreampLinear = linear;
             if (!_hasProcessedSamples)
@@ -398,12 +403,14 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     public void SetReplayGainDb(double replayGainDb)
     {
+        double safeRg = double.IsFinite(replayGainDb) ? Math.Clamp(replayGainDb, -48.0, 24.0) : 0.0;
         lock (_dspLock)
         {
-            _lastReplayGainDb = replayGainDb;
+            _lastReplayGainDb = safeRg;
             double effectiveDb = _lastProfile is not null
-                ? _lastProfile.ComputeEffectivePreampDb(replayGainDb)
-                : replayGainDb;
+                ? _lastProfile.ComputeEffectivePreampDb(safeRg)
+                : safeRg;
+            if (!double.IsFinite(effectiveDb)) effectiveDb = 0.0;
             EffectivePreampDb = effectiveDb;
             double linear = Math.Pow(10.0, effectiveDb / 20.0);
             _targetPreampLinear = linear;
@@ -429,17 +436,22 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     {
         int sr = Math.Max(WaveFormat.SampleRate, 8000);
         int ch = Math.Max(WaveFormat.Channels, 1);
+        double safeCutoff = double.IsFinite(crossfeedCutoffHz) ? crossfeedCutoffHz : 700.0;
+        double safeFeed = double.IsFinite(crossfeedFeedDb) ? crossfeedFeedDb : 4.5;
+        double safeDelay = double.IsFinite(crossfeedDelayMs) ? crossfeedDelayMs : 0.28;
+        double safeBalance = double.IsFinite(balanceDb) ? balanceDb : 0.0;
+        double safeCeiling = double.IsFinite(limiterCeilingDb) ? limiterCeilingDb : -0.2;
 
         lock (_dspLock)
         {
             _gainMatchedBypass = gainMatchedBypass;
-            if (rmsShiftDbOverride.HasValue)
+            if (rmsShiftDbOverride.HasValue && double.IsFinite(rmsShiftDbOverride.Value))
             {
-                _rmsShiftDb = rmsShiftDbOverride.Value;
+                _rmsShiftDb = Math.Clamp(rmsShiftDbOverride.Value, -24.0, 12.0);
             }
             UpdateGainMatchedBypassLinearUnlocked();
             bool formatChanged = _configuredSampleRateHz != sr || _configuredChannels != ch || _limiterDelayBuf.Length != ch;
-            bool crossDelayChanged = Math.Abs(_lastCrossfeedDelayMs - crossfeedDelayMs) > 1e-4;
+            bool crossDelayChanged = Math.Abs(_lastCrossfeedDelayMs - safeDelay) > 1e-4;
             bool crossTurnedOn = !_crossfeedEnabled && crossfeedEnabled;
             bool crossTurnedOff = _crossfeedEnabled && !crossfeedEnabled;
 
@@ -449,7 +461,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             {
                 _currentCrossfeedMix = _targetCrossfeedMix;
             }
-            _balanceDb = Math.Clamp(balanceDb, -6.0, 6.0);
+            _balanceDb = Math.Clamp(safeBalance, -6.0, 6.0);
             _leftBalanceGain = _balanceDb > 0.0 ? Math.Pow(10.0, -_balanceDb / 20.0) : 1.0;
             _rightBalanceGain = _balanceDb < 0.0 ? Math.Pow(10.0, _balanceDb / 20.0) : 1.0;
             if (!_hasProcessedSamples)
@@ -459,21 +471,21 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             }
             _monoFold = monoFold;
             _limiterEnabled = limiterEnabled;
-            _limiterCeilingDb = limiterCeilingDb;
+            _limiterCeilingDb = safeCeiling;
 
             if (formatChanged)
             {
-                InitExtendedBuffersUnlocked(sr, ch, crossfeedCutoffHz, crossfeedFeedDb, crossfeedDelayMs, limiterCeilingDb);
+                InitExtendedBuffersUnlocked(sr, ch, safeCutoff, safeFeed, safeDelay, safeCeiling);
             }
             else
             {
-                _lastCrossfeedCutoffHz = crossfeedCutoffHz;
-                _lastCrossfeedFeedDb = crossfeedFeedDb;
-                _lastCrossfeedDelayMs = crossfeedDelayMs;
+                _lastCrossfeedCutoffHz = safeCutoff;
+                _lastCrossfeedFeedDb = safeFeed;
+                _lastCrossfeedDelayMs = safeDelay;
 
-                double cutoff = Math.Clamp(crossfeedCutoffHz, 450.0, 950.0);
+                double cutoff = Math.Clamp(safeCutoff, 450.0, 950.0);
                 _crossAlphaLp = Math.Clamp(1.0 - Math.Exp(-2.0 * Math.PI * cutoff / sr), 0.001, 0.999);
-                double feedDb = Math.Clamp(crossfeedFeedDb, 1.5, 9.5);
+                double feedDb = Math.Clamp(safeFeed, 1.5, 9.5);
                 double rawFeed = Math.Pow(10.0, -feedDb / 20.0);
                 double norm = 1.0 / Math.Sqrt(1.0 + rawFeed * rawFeed);
                 _crossDirectGain = norm;
@@ -481,7 +493,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
                 if (crossDelayChanged || (crossTurnedOn && !_hasProcessedSamples))
                 {
-                    _crossDelaySamples = Math.Clamp((int)Math.Round(Math.Clamp(crossfeedDelayMs, 0.15, 0.45) / 1000.0 * sr), 1, 256);
+                    _crossDelaySamples = Math.Clamp((int)Math.Round(Math.Clamp(safeDelay, 0.15, 0.45) / 1000.0 * sr), 1, 256);
                     if (_crossDelayBufL.Length < _crossDelaySamples)
                     {
                         _crossDelayBufL = new double[_crossDelaySamples];
@@ -494,7 +506,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     _crossLpR = 0.0;
                 }
 
-                _limiterCeilingLinear = Math.Pow(10.0, Math.Clamp(limiterCeilingDb, -3.0, -0.05) / 20.0);
+                _limiterCeilingLinear = Math.Pow(10.0, Math.Clamp(safeCeiling, -3.0, -0.05) / 20.0);
             }
         }
     }
@@ -512,7 +524,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     /// </summary>
     public void ConfigureMasterVolume(double attenuationDb, bool muted)
     {
-        double clamped = Math.Clamp(attenuationDb, -80.0, 0.0);
+        double clamped = double.IsFinite(attenuationDb) ? Math.Clamp(attenuationDb, -80.0, 0.0) : -80.0;
         double linear = (muted || clamped <= -79.5)
             ? 0.0
             : (clamped >= -0.05 ? 1.0 : Math.Pow(10.0, clamped / 20.0));
@@ -529,7 +541,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     public void SetSleepFadeLinear(double linear)
     {
-        double clamped = Math.Clamp(linear, 0.0, 1.0);
+        double clamped = double.IsFinite(linear) ? Math.Clamp(linear, 0.0, 1.0) : 1.0;
         lock (_dspLock)
         {
             _sleepFadeLinear = clamped;
@@ -938,12 +950,12 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                 {
                     _currentCrossfeedMix += (_targetCrossfeedMix - _currentCrossfeedMix) * _gainRampCoeff;
                     if (_currentCrossfeedMix < 1e-6 && _targetCrossfeedMix == 0.0) _currentCrossfeedMix = 0.0;
-                    double inL = frameWork[0];
-                    double inR = frameWork[1];
+                    double inL = double.IsFinite(frameWork[0]) ? frameWork[0] : 0.0;
+                    double inR = double.IsFinite(frameWork[1]) ? frameWork[1] : 0.0;
                     _crossLpL += _crossAlphaLp * (inL - _crossLpL);
                     _crossLpR += _crossAlphaLp * (inR - _crossLpR);
-                    if (Math.Abs(_crossLpL) < 1e-25) _crossLpL = 0.0;
-                    if (Math.Abs(_crossLpR) < 1e-25) _crossLpR = 0.0;
+                    if (!double.IsFinite(_crossLpL) || Math.Abs(_crossLpL) < 1e-25) _crossLpL = 0.0;
+                    if (!double.IsFinite(_crossLpR) || Math.Abs(_crossLpR) < 1e-25) _crossLpR = 0.0;
                     double delayedR = _crossDelayBufR[_crossDelayPos];
                     double delayedL = _crossDelayBufL[_crossDelayPos];
                     _crossDelayBufL[_crossDelayPos] = _crossLpL;
@@ -1068,6 +1080,24 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     }
                 }
             }
+
+            int remStart = frameCount * channels;
+            for (int i = remStart; i < read; i++)
+            {
+                int c = i % channels;
+                double sample = (double.IsFinite(buffer[offset + i]) ? buffer[offset + i] : 0.0)
+                    * (abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear);
+                if (anyIso) sample = _iso226.ProcessSample(sample, c);
+                if (anyEq) sample = _biquadNode.ProcessSample(sample, c);
+                if (anyFir) sample = _firConvolver.ProcessSample(sample, c);
+                if (anyVst3) sample = _vst3Bridge.ProcessSample(sample, c);
+                sample *= _currentMasterLinear;
+                if (runLimiter)
+                {
+                    sample = SoftLimitSample(sample, _limiterCeilingLinear);
+                }
+                buffer[offset + i] = (float)_dither.ProcessSample(sample, c);
+            }
         }
     }
 
@@ -1142,7 +1172,11 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
     public static double SoftLimitSample(double normalized, double ceiling)
     {
-        double c = Math.Clamp(ceiling, 0.1, 1.0);
+        double c = Math.Clamp(double.IsFinite(ceiling) ? ceiling : 0.98, 0.1, 1.0);
+        if (!double.IsFinite(normalized))
+        {
+            return double.IsNaN(normalized) ? 0.0 : (normalized > 0.0 ? c : -c);
+        }
         double knee = c * 0.97;
         double absX = Math.Abs(normalized);
         if (absX <= knee) return normalized;

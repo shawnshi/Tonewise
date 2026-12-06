@@ -238,11 +238,14 @@ public static class ZuneColorMath
 
     public static (byte R, byte G, byte B) HslToRgb(double h, double s, double l)
     {
-        if (s <= 1e-6)
+        double safeS = double.IsFinite(s) ? Math.Clamp(s, 0.0, 1.0) : 0.0;
+        double safeL = double.IsFinite(l) ? Math.Clamp(l, 0.0, 1.0) : 0.0;
+        if (!double.IsFinite(h) || safeS <= 1e-6)
         {
-            byte gray = (byte)Math.Clamp(Math.Round(l * 255.0), 0, 255);
+            byte gray = (byte)Math.Clamp(Math.Round(safeL * 255.0), 0, 255);
             return (gray, gray, gray);
         }
+        double normH = ((h % 1.0) + 1.0) % 1.0;
 
         static double HueToRgb(double p, double q, double t)
         {
@@ -254,11 +257,11 @@ public static class ZuneColorMath
             return p;
         }
 
-        double q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
-        double p = 2.0 * l - q;
-        byte r = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, h + 1.0 / 3.0) * 255.0), 0, 255);
-        byte g = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, h) * 255.0), 0, 255);
-        byte b = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, h - 1.0 / 3.0) * 255.0), 0, 255);
+        double q = safeL < 0.5 ? safeL * (1.0 + safeS) : safeL + safeS - safeL * safeS;
+        double p = 2.0 * safeL - q;
+        byte r = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, normH + 1.0 / 3.0) * 255.0), 0, 255);
+        byte g = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, normH) * 255.0), 0, 255);
+        byte b = (byte)Math.Clamp(Math.Round(HueToRgb(p, q, normH - 1.0 / 3.0) * 255.0), 0, 255);
         return (r, g, b);
     }
 }
@@ -512,6 +515,11 @@ public static class QuickplayPinMatcher
         string albumDirectory,
         string relPath)
     {
+        if (string.IsNullOrWhiteSpace(pin.TargetKey))
+        {
+            return false;
+        }
+
         if (string.Equals(pin.Kind, "track", StringComparison.OrdinalIgnoreCase))
         {
             return string.Equals(trackUid, pin.TargetKey, StringComparison.Ordinal);
@@ -525,25 +533,31 @@ public static class QuickplayPinMatcher
 
         if (string.Equals(pin.Kind, "album", StringComparison.OrdinalIgnoreCase))
         {
-            if (pin.TargetKey is EmptyAlbumSentinel or "(未分配专辑)")
+            string targetAlbum = pin.TargetKey.StartsWith("album::", StringComparison.OrdinalIgnoreCase)
+                ? pin.TargetKey["album::".Length..]
+                : pin.TargetKey;
+            if (targetAlbum is EmptyAlbumSentinel or "(未分配专辑)")
             {
                 return string.IsNullOrWhiteSpace(album);
             }
-            return string.Equals(album, pin.TargetKey, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(album, targetAlbum, StringComparison.OrdinalIgnoreCase);
         }
 
         if (string.Equals(pin.Kind, "work", StringComparison.OrdinalIgnoreCase))
         {
+            string targetWork = pin.TargetKey.StartsWith("work::", StringComparison.OrdinalIgnoreCase)
+                ? pin.TargetKey["work::".Length..]
+                : pin.TargetKey;
             string? trackWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
                 workName,
                 album,
                 WorkAwareShuffleEngine.BuildAlbumScope(album, conductorsDisplay));
-            if (pin.TargetKey.Contains("::", StringComparison.Ordinal))
+            if (targetWork.Contains("::", StringComparison.Ordinal))
             {
                 return !string.IsNullOrEmpty(trackWorkKey)
-                    && string.Equals(trackWorkKey, pin.TargetKey, StringComparison.OrdinalIgnoreCase);
+                    && string.Equals(trackWorkKey, targetWork, StringComparison.OrdinalIgnoreCase);
             }
-            return string.Equals(workName, pin.TargetKey, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(workName, targetWork, StringComparison.OrdinalIgnoreCase);
         }
 
         if (string.Equals(pin.Kind, "genre", StringComparison.OrdinalIgnoreCase))
@@ -652,6 +666,11 @@ public sealed class QuickplayLookupIndex<TTrack>
 
     public IEnumerable<TTrack> MatchTracks(QuickplayPinRecord pin)
     {
+        if (string.IsNullOrWhiteSpace(pin.TargetKey))
+        {
+            return [];
+        }
+
         if (string.Equals(pin.Kind, "track", StringComparison.OrdinalIgnoreCase))
         {
             return _byUid.TryGetValue(pin.TargetKey, out var tr) ? [tr] : [];
@@ -665,19 +684,25 @@ public sealed class QuickplayLookupIndex<TTrack>
 
         if (string.Equals(pin.Kind, "album", StringComparison.OrdinalIgnoreCase))
         {
-            string key = pin.TargetKey is QuickplayPinMatcher.EmptyAlbumSentinel or "(未分配专辑)"
-                ? QuickplayPinMatcher.EmptyAlbumSentinel
+            string targetAlbum = pin.TargetKey.StartsWith("album::", StringComparison.OrdinalIgnoreCase)
+                ? pin.TargetKey["album::".Length..]
                 : pin.TargetKey;
+            string key = targetAlbum is QuickplayPinMatcher.EmptyAlbumSentinel or "(未分配专辑)"
+                ? QuickplayPinMatcher.EmptyAlbumSentinel
+                : targetAlbum;
             return _byAlbum.TryGetValue(key, out var list) ? list : [];
         }
 
         if (string.Equals(pin.Kind, "work", StringComparison.OrdinalIgnoreCase))
         {
-            if (pin.TargetKey.Contains("::", StringComparison.Ordinal))
+            string targetWork = pin.TargetKey.StartsWith("work::", StringComparison.OrdinalIgnoreCase)
+                ? pin.TargetKey["work::".Length..]
+                : pin.TargetKey;
+            if (targetWork.Contains("::", StringComparison.Ordinal))
             {
-                return _byWorkBlock.TryGetValue(pin.TargetKey, out var scoped) ? scoped : [];
+                return _byWorkBlock.TryGetValue(targetWork, out var scoped) ? scoped : [];
             }
-            return _byWorkName.TryGetValue(pin.TargetKey, out var byWork) ? byWork : [];
+            return _byWorkName.TryGetValue(targetWork, out var byWork) ? byWork : [];
         }
 
         if (string.Equals(pin.Kind, "genre", StringComparison.OrdinalIgnoreCase))
@@ -744,7 +769,7 @@ public static class InboxAuditEvaluator
         long nowMs) => (navMode ?? "").Trim().ToLowerInvariant() switch
     {
         "rediscovery_90d" => lastPlayedTsMs <= 0 || (nowMs - lastPlayedTsMs) >= NinetyDaysMs,
-        "audit_missing_tempo" => tempoBucket is null && tempoBpm is null,
+        "audit_missing_tempo" => string.IsNullOrWhiteSpace(tempoBucket) && (tempoBpm is null || !double.IsFinite(tempoBpm.Value) || tempoBpm.Value <= 0),
         "audit_missing_scene" => djSceneCount == 0,
         "audit_missing_vocals" => string.IsNullOrWhiteSpace(djVocals) || string.Equals(djVocals, "unknown", StringComparison.OrdinalIgnoreCase),
         "audit_missing_cover" => string.IsNullOrWhiteSpace(coverArtPath),
@@ -793,7 +818,7 @@ public static class InboxAuditEvaluator
             if (string.IsNullOrWhiteSpace(t.Album)) missingAlbum++;
             if (string.IsNullOrWhiteSpace(t.Publisher)) missingPublisher++;
             if (t.DjSceneCount == 0) missingScene++;
-            if (t.TempoBucket is null && t.TempoBpm is null) missingTempo++;
+            if (string.IsNullOrWhiteSpace(t.TempoBucket) && (t.TempoBpm is null || !double.IsFinite(t.TempoBpm.Value) || t.TempoBpm.Value <= 0)) missingTempo++;
             if (string.IsNullOrWhiteSpace(t.CoverArtPath)) missingCover++;
             if (string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase)) missingVocals++;
             if (t.LastPlayedTsMs <= 0 || (nowMs - t.LastPlayedTsMs) >= NinetyDaysMs) rediscovery90d++;

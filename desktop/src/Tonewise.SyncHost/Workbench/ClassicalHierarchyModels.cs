@@ -99,19 +99,31 @@ public static class ClassicalHierarchyBuilder
     {
         if (string.IsNullOrWhiteSpace(composerName) || candidateDirs is null) return null;
         string clean = composerName.Trim();
+        if (clean.Contains("..", StringComparison.Ordinal)
+            || clean.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, Path.VolumeSeparatorChar]) >= 0
+            || clean.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            return null;
+        }
+
         string slug = new string(clean.ToLowerInvariant().Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray()).Trim('_');
         string[] exts = [".jpg", ".jpeg", ".png", ".webp"];
         foreach (string dir in candidateDirs)
         {
             if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) continue;
+            string rootFull = Path.GetFullPath(dir);
+            string rootWithSep = rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
             foreach (string ext in exts)
             {
-                string exact = Path.Combine(dir, clean + ext);
-                if (File.Exists(exact)) return exact;
+                string exact = Path.GetFullPath(Path.Combine(rootFull, clean + ext));
+                if (exact.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) && File.Exists(exact))
+                    return exact;
                 if (!string.IsNullOrEmpty(slug))
                 {
-                    string slugFile = Path.Combine(dir, slug + ext);
-                    if (File.Exists(slugFile)) return slugFile;
+                    string slugFile = Path.GetFullPath(Path.Combine(rootFull, slug + ext));
+                    if (slugFile.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase) && File.Exists(slugFile))
+                        return slugFile;
                 }
             }
         }
@@ -295,6 +307,20 @@ public static class ClassicalHierarchyBuilder
             return cached;
         }
 
+        List<string>? existingPortraitDirs = null;
+        if (portraitDirectories is not null)
+        {
+            foreach (string dir in portraitDirectories)
+            {
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    existingPortraitDirs ??= [];
+                    if (!existingPortraitDirs.Contains(dir, StringComparer.OrdinalIgnoreCase))
+                        existingPortraitDirs.Add(dir);
+                }
+            }
+        }
+
         var byEnsembleWorkKey = new Dictionary<string, (
             string Ensemble,
             string WorkKey,
@@ -346,8 +372,7 @@ public static class ClassicalHierarchyBuilder
                 bool isComposerCredit = composerKeys.Contains(p)
                     || (composers.Count > 0
                         && composerKeys.Contains(ClassicalMetadataEngine.ShortSurname(p))
-                        && !string.IsNullOrEmpty(ClassicalMetadataEngine.ClassifyComposerEra(p, null)))
-                    || !string.IsNullOrEmpty(ClassicalMetadataEngine.ClassifyComposerEra(p, null));
+                        && !string.IsNullOrEmpty(ClassicalMetadataEngine.ClassifyComposerEra(p, null)));
                 if (!isComposerCredit)
                 {
                     nonComposerPerformers.Add(p);
@@ -449,6 +474,10 @@ public static class ClassicalHierarchyBuilder
                 ? $"{composerCount} composers · {sortedWorks.Count} works · {totalRecs} recordings"
                 : $"{sortedWorks.Count} works · {totalRecs} recordings";
 
+            string? portrait = existingPortraitDirs is not null
+                ? ResolveLocalComposerPortrait(ensembleName, existingPortraitDirs)
+                : null;
+
             result.Add(new ClassicalComposerNode<TTrack>(
                 ComposerName: ensembleName,
                 DisplayLowercase: ensembleName.ToLowerInvariant(),
@@ -457,7 +486,7 @@ public static class ClassicalHierarchyBuilder
                 WorkCount: sortedWorks.Count,
                 RecordingCount: totalRecs,
                 StatsLine: statsLine,
-                LocalPortraitPath: null,
+                LocalPortraitPath: portrait,
                 Works: sortedWorks));
         }
 
@@ -486,7 +515,7 @@ public static class ClassicalHierarchyBuilder
         {
             var ordered = recKv.Value
                 .OrderBy(x => x.Seed.DiscNumber > 0 ? x.Seed.DiscNumber : int.MaxValue)
-                .ThenBy(x => x.Parsed.MovementNumber ?? int.MaxValue)
+                .ThenBy(x => x.Parsed.MovementNumber is > 0 ? x.Parsed.MovementNumber.Value : int.MaxValue)
                 .ThenBy(x => x.Seed.TrackNumber > 0 ? x.Seed.TrackNumber : int.MaxValue)
                 .ThenBy(x => x.Seed.Title, StringComparer.OrdinalIgnoreCase)
                 .ToList();
@@ -513,7 +542,7 @@ public static class ClassicalHierarchyBuilder
             for (int i = 0; i < ordered.Count; i++)
             {
                 var (seed, parsed) = ordered[i];
-                int num = parsed.MovementNumber ?? (i + 1);
+                int num = parsed.MovementNumber is > 0 ? parsed.MovementNumber.Value : (i + 1);
                 string roman = $"{ClassicalMetadataEngine.FormatRomanNumeral(num)}.";
                 string displayTitle = !string.IsNullOrWhiteSpace(parsed.Movement) ? parsed.Movement : seed.Title;
                 movements.Add(new ClassicalMovementNode<TTrack>(

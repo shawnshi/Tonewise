@@ -21,9 +21,17 @@ object ClassicalWorkKey {
     }
 
     fun workBlockKey(song: Song): String? {
-        val explicitWork = song.workName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val explicitWork = song.workName?.trim()?.takeIf { it.isNotEmpty() }
         if (explicitWork != null) {
-            return "${recordingScope(song)}::$explicitWork"
+            val parsed =
+                ClassicalMetadataEngine.splitWorkAndMovement(
+                    rawTitle = song.name.raw,
+                    explicitWork = explicitWork,
+                    explicitMovement = song.movementName,
+                    explicitMovementNumber = song.movementNumber,
+                )
+            val normalizedWork = parsed.work.trim().lowercase().ifEmpty { explicitWork.lowercase() }
+            return "${recordingScope(song)}::$normalizedWork"
         }
 
         val rawTitle = song.name.raw

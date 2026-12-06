@@ -544,8 +544,16 @@ public static class LibraryDeletionService
         return result;
     }
 
-    private static string NormalizeDirectoryPath(string path) =>
-        Path.GetFullPath(LongPathHelper.StripExtendedPrefix(path)).TrimEnd('\\', '/');
+    private static string NormalizeDirectoryPath(string path)
+    {
+        string full = Path.GetFullPath(LongPathHelper.StripExtendedPrefix(path));
+        string? root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+        {
+            return full;
+        }
+        return full.TrimEnd('\\', '/');
+    }
 
     private static bool TryResolveSafePathInsideRoot(string normRoot, LibraryDeletionCandidate candidate, out string normFullPath)
     {
@@ -734,17 +742,10 @@ public static class LibraryDeletionService
         if (affectedAlbums.Count > 0)
         {
             var remainingAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            for (int offset = 0; offset < affectedAlbums.Count; offset += batchSize)
+            using (var sel = conn.CreateCommand())
             {
-                int count = Math.Min(batchSize, affectedAlbums.Count - offset);
-                var paramNames = Enumerable.Range(0, count).Select(i => $"$a{i}").ToArray();
-                using var sel = conn.CreateCommand();
                 sel.Transaction = tx;
-                sel.CommandText = $"SELECT DISTINCT album FROM tracks WHERE album IS NOT NULL AND lower(album) IN ({string.Join(", ", paramNames)});";
-                for (int i = 0; i < count; i++)
-                {
-                    sel.Parameters.AddWithValue(paramNames[i], affectedAlbums[offset + i].ToLowerInvariant());
-                }
+                sel.CommandText = "SELECT DISTINCT album FROM tracks WHERE album IS NOT NULL;";
                 using var r = sel.ExecuteReader();
                 while (r.Read())
                 {

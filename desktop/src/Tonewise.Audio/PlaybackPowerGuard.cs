@@ -195,6 +195,63 @@ public sealed class WindowsPlaybackPowerGuard : IPlaybackPowerGuard
         private bool _executionHeld;
         private bool _threadFallbackActive;
         private bool _disposed;
+        private readonly object _fallbackWorkerLock = new();
+        private System.Collections.Concurrent.BlockingCollection<(bool Active, ManualResetEventSlim Done, Action<bool> SetResult)>? _fallbackQueue;
+        private Thread? _fallbackThread;
+
+        private bool InvokeThreadExecutionFallback(bool active)
+        {
+            System.Collections.Concurrent.BlockingCollection<(bool Active, ManualResetEventSlim Done, Action<bool> SetResult)>? q;
+            lock (_fallbackWorkerLock)
+            {
+                if (_disposed) return false;
+                if (_fallbackQueue is null)
+                {
+                    _fallbackQueue = new System.Collections.Concurrent.BlockingCollection<(bool, ManualResetEventSlim, Action<bool>)>();
+                    var queueRef = _fallbackQueue;
+                    _fallbackThread = new Thread(() =>
+                    {
+                        foreach (var item in queueRef.GetConsumingEnumerable())
+                        {
+                            bool ok = false;
+                            try
+                            {
+                                _ = SetThreadExecutionState(item.Active ? (EsContinuous | EsSystemRequired) : EsContinuous);
+                                ok = true;
+                            }
+                            catch
+                            {
+                                ok = false;
+                            }
+                            finally
+                            {
+                                item.SetResult(ok);
+                                item.Done.Set();
+                            }
+                        }
+                    })
+                    {
+                        IsBackground = true,
+                        Name = "Tonewise.PowerGuard.ThreadExecFallback",
+                    };
+                    _fallbackThread.Start();
+                }
+                q = _fallbackQueue;
+            }
+
+            bool succeeded = false;
+            using var done = new ManualResetEventSlim(false);
+            try
+            {
+                q.Add((active, done, r => succeeded = r));
+                done.Wait();
+                return succeeded;
+            }
+            catch
+            {
+                return false;
+            }
+        }
 
         public Win32PowerRequestBackend(string reason)
         {
@@ -252,16 +309,12 @@ public sealed class WindowsPlaybackPowerGuard : IPlaybackPowerGuard
                     }
                 }
 
-                try
+                if (InvokeThreadExecutionFallback(true))
                 {
-                    _ = SetThreadExecutionState(EsContinuous | EsSystemRequired);
                     _threadFallbackActive = true;
                     return true;
                 }
-                catch
-                {
-                    return false;
-                }
+                return false;
             }
             else
             {
@@ -281,7 +334,7 @@ public sealed class WindowsPlaybackPowerGuard : IPlaybackPowerGuard
                 }
                 if (_threadFallbackActive)
                 {
-                    try { _ = SetThreadExecutionState(EsContinuous); } catch { cleared = false; }
+                    if (!InvokeThreadExecutionFallback(false)) cleared = false;
                     _threadFallbackActive = false;
                 }
                 return cleared;
@@ -293,6 +346,21 @@ public sealed class WindowsPlaybackPowerGuard : IPlaybackPowerGuard
             if (_disposed) return;
             SetActive(false);
             _disposed = true;
+            System.Collections.Concurrent.BlockingCollection<(bool Active, ManualResetEventSlim Done, Action<bool> SetResult)>? q;
+            Thread? worker;
+            lock (_fallbackWorkerLock)
+            {
+                q = _fallbackQueue;
+                worker = _fallbackThread;
+                _fallbackQueue = null;
+                _fallbackThread = null;
+            }
+            if (q is not null)
+            {
+                try { q.CompleteAdding(); } catch { }
+                try { worker?.Join(1000); } catch { }
+                try { q.Dispose(); } catch { }
+            }
             if (_requestHandle != IntPtr.Zero)
             {
                 try { _ = CloseHandle(_requestHandle); } catch { }

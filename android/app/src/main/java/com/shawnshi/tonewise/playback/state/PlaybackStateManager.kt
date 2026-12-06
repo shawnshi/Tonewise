@@ -805,7 +805,11 @@ class PlaybackStateManagerImpl @Inject constructor() : PlaybackStateManager {
 
         val shuffledMapping =
             savedState.shuffledMapping.mapNotNullTo(mutableListOf()) { index ->
-                adjustments[index]?.let { index + it }
+                if (index in adjustments.indices) {
+                    adjustments[index]?.let { index + it }
+                } else {
+                    null
+                }
             }
 
         // Make sure we re-align the index to point to the previously playing song.

@@ -4,6 +4,7 @@
 
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
 
 CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
@@ -47,21 +48,27 @@ CREATE TABLE IF NOT EXISTS tracks (
     replaygain_album_db  REAL,
     replaygain_peak      REAL,
 
-    -- Five-dimensional curation metadata with per-tag LWW vector timestamps (UTC epoch ms)
+    -- Five-dimensional curation metadata with per-tag LWW vector timestamps (UTC epoch ms) and device tie-breakers
     dj_scene_json        TEXT NOT NULL DEFAULT '[]',    -- Multi-value JSON array e.g. ["focus","coding","relax","energy","pop"]
     dj_scene_ts          INTEGER NOT NULL DEFAULT 0,
+    dj_scene_device      TEXT NOT NULL DEFAULT '',
     dj_vocals            TEXT CHECK (dj_vocals IN ('vocal', 'instrumental', 'unknown') OR dj_vocals IS NULL),
     dj_vocals_ts         INTEGER NOT NULL DEFAULT 0,
+    dj_vocals_device     TEXT NOT NULL DEFAULT '',
     dj_energy            TEXT CHECK (dj_energy IN ('low', 'medium', 'high', 'unknown') OR dj_energy IS NULL),
     dj_energy_ts         INTEGER NOT NULL DEFAULT 0,
+    dj_energy_device     TEXT NOT NULL DEFAULT '',
     tempo_bpm            REAL,
     tempo_bucket         TEXT CHECK (tempo_bucket IN ('Very Slow', 'Slow', 'Moderate', 'Fast', 'Very Fast') OR tempo_bucket IS NULL),
     tempo_ts             INTEGER NOT NULL DEFAULT 0,
+    tempo_device         TEXT NOT NULL DEFAULT '',
     mood_json            TEXT NOT NULL DEFAULT '[]',    -- Raw mood tags normalized against mood_clusters.json
     mood_ts              INTEGER NOT NULL DEFAULT 0,
+    mood_device          TEXT NOT NULL DEFAULT '',
 
     rating                       INTEGER CHECK (rating BETWEEN 0 AND 5) DEFAULT 0,
     rating_ts                    INTEGER NOT NULL DEFAULT 0,
+    rating_device                TEXT NOT NULL DEFAULT '',
     play_count_total             INTEGER NOT NULL DEFAULT 0,
     last_played_ts               INTEGER NOT NULL DEFAULT 0,
     waveform_offset              INTEGER,                       -- Byte offset into waveforms.bin payload (NULL if pending)

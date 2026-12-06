@@ -37,7 +37,7 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         }
 
         _channels = Math.Max(source.WaveFormat.Channels, 1);
-        _inRate = Math.Max(source.WaveFormat.SampleRate, 8000);
+        _inRate = Math.Max(source.WaveFormat.SampleRate, 1);
         _outRate = targetSampleRateHz;
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(_outRate, _channels);
 
@@ -151,16 +151,39 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         // Shift consumed frames out, keeping (HalfTaps - 1) lookback frames before floor(_srcPos)
         int intPos = (int)Math.Floor(_srcPos);
         int keepFromFrame = Math.Max(0, intPos - HalfTaps + 1);
-        if (keepFromFrame > 0 && keepFromFrame <= _inCountFrames)
+        if (keepFromFrame > 0)
         {
-            int remainFrames = _inCountFrames - keepFromFrame;
-            if (remainFrames > 0)
+            if (keepFromFrame <= _inCountFrames)
             {
-                Array.Copy(_inBuf, keepFromFrame * _channels, _inBuf, 0, remainFrames * _channels);
+                int remainFrames = _inCountFrames - keepFromFrame;
+                if (remainFrames > 0)
+                {
+                    Array.Copy(_inBuf, keepFromFrame * _channels, _inBuf, 0, remainFrames * _channels);
+                }
+                _inCountFrames = remainFrames;
+                _srcPos -= keepFromFrame;
+                neededFrames -= keepFromFrame;
             }
-            _inCountFrames = remainFrames;
-            _srcPos -= keepFromFrame;
-            neededFrames -= keepFromFrame;
+            else
+            {
+                int framesToSkip = keepFromFrame - _inCountFrames;
+                _inCountFrames = 0;
+                _srcPos -= keepFromFrame;
+                neededFrames -= keepFromFrame;
+                while (framesToSkip > 0 && !_sourceEof)
+                {
+                    int maxChunkFrames = Math.Max(1, _inBuf.Length / _channels);
+                    int wantFrames = Math.Min(framesToSkip, maxChunkFrames);
+                    int skippedSamples = _source.Read(_inBuf, 0, wantFrames * _channels);
+                    int skippedFrames = skippedSamples / _channels;
+                    if (skippedFrames <= 0)
+                    {
+                        _sourceEof = true;
+                        break;
+                    }
+                    framesToSkip -= skippedFrames;
+                }
+            }
         }
 
         int maxFrames = _inBuf.Length / _channels;

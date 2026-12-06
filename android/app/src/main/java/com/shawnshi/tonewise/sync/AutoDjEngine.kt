@@ -151,12 +151,12 @@ object AutoDjEngine {
         )
 
     private val POSITIVE_MOODS =
-        setOf("warm", "romantic", "cheerful", "bright", "uplifting", "groovy", "happy")
+        setOf("warm", "romantic", "cheerful", "bright", "uplifting", "groovy", "happy", "bright_joyful", "warm_romantic")
     private val CALM_MOODS =
-        setOf("calm", "chill", "mellow", "soothing", "peaceful", "relax", "dreamy")
+        setOf("calm", "chill", "mellow", "soothing", "peaceful", "relax", "dreamy", "calm_relaxed")
     private val FOCUS_MOODS = setOf("focus", "coding", "contemplative")
     private val TENSE_MOODS =
-        setOf("melancholic", "sad", "dark", "somber", "tragic", "aggressive", "dramatic", "energetic")
+        setOf("melancholic", "sad", "dark", "somber", "tragic", "aggressive", "dramatic", "energetic", "deep_introspective", "high_tension")
 
     fun resolveTimeProfile(hourOfDay: Int = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)): AutoDjTimeProfile {
         val hour = ((hourOfDay % 24) + 24) % 24

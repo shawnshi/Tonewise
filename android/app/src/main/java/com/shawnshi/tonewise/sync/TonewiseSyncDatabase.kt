@@ -237,6 +237,9 @@ interface LwwMutationDao {
     @Query("DELETE FROM pending_tag_mutations WHERE trackUid = :uid AND field = :field")
     fun deletePendingMutation(uid: String, field: String)
 
+    @Query("DELETE FROM pending_tag_mutations WHERE trackUid = :uid")
+    fun deleteAllPendingMutationsForUid(uid: String)
+
     @Query("DELETE FROM lww_overrides WHERE trackUid = :uid AND field = :field")
     fun deleteOverride(uid: String, field: String)
 
@@ -374,14 +377,17 @@ abstract class TonewiseSyncDatabase : RoomDatabase() {
                         audioFrameBlake3Hex = cleanHex
                     )
                 for (old in orphanLedgers) {
+                    val baseLan = maxOf(merged.lanSyncedCount, old.lanSyncedCount)
+                    val mergedUnsyncedLan = (merged.playCount - merged.lanSyncedCount).coerceAtLeast(0)
+                    val oldUnsyncedLan = (old.playCount - old.lanSyncedCount).coerceAtLeast(0)
                     merged =
                         merged.copy(
-                            playCount = maxOf(merged.playCount, old.playCount),
+                            playCount = maxOf(merged.playCount, old.playCount, baseLan + mergedUnsyncedLan + oldUnsyncedLan),
                             lastPlayedMs = maxOf(merged.lastPlayedMs, old.lastPlayedMs),
                             loved = merged.loved || old.loved,
                             syncedCount = maxOf(merged.syncedCount, old.syncedCount),
                             pulledCloudCount = maxOf(merged.pulledCloudCount, old.pulledCloudCount),
-                            lanSyncedCount = maxOf(merged.lanSyncedCount, old.lanSyncedCount),
+                            lanSyncedCount = baseLan,
                         )
                 }
                 ledgerDao.upsert(merged)
@@ -418,6 +424,36 @@ abstract class TonewiseSyncDatabase : RoomDatabase() {
                 changed = true
             } else if (curOverrides.any { it.audioFrameBlake3Hex != cleanHex }) {
                 lwwDao.updateOverrideAudioFrameBlake3Hex(cleanUid, cleanHex)
+            }
+
+            // Also re-anchor queued pending_tag_mutations from orphan UIDs to newLocalUid
+            val candidateOldUids = orphanLedgers.mapTo(HashSet()) { it.trackUid } + orphanOverrides.map { it.trackUid }
+            if (candidateOldUids.isNotEmpty()) {
+                val allPending = lwwDao.getAllPendingMutations()
+                val curPendingByField =
+                    allPending
+                        .filter { it.trackUid == cleanUid }
+                        .associateBy { it.field }
+                        .toMutableMap()
+                val oldPending = allPending.filter { it.trackUid in candidateOldUids }
+                if (oldPending.isNotEmpty()) {
+                    val migrated = ArrayList<PendingTagMutationEntity>()
+                    for (oldMut in oldPending) {
+                        val existing = curPendingByField[oldMut.field]
+                        if (existing == null || oldMut.updatedAtMs > existing.updatedAtMs) {
+                            val next = oldMut.copy(trackUid = cleanUid)
+                            curPendingByField[oldMut.field] = next
+                            migrated.add(next)
+                        }
+                    }
+                    if (migrated.isNotEmpty()) {
+                        lwwDao.upsertPendingMutations(migrated)
+                    }
+                    for (oldUid in oldPending.mapTo(HashSet()) { it.trackUid }) {
+                        lwwDao.deleteAllPendingMutationsForUid(oldUid)
+                    }
+                    changed = true
+                }
             }
         }
         return changed

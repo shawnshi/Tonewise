@@ -395,13 +395,13 @@ public sealed partial class SyncOutboxAndPairingStore
         int duplicateTrackCount = 0;
         int missingSourceCount = 0;
 
-        bool AttachTrack(ManifestTrackRow row, string outboxId)
+        bool AttachTrack(ManifestTrackRow row, string outboxId, out string canonicalUid)
         {
+            canonicalUid = row.TrackUid;
             if (!TryGetCachedPhysicalFileInfo(row.RelPath, out string resolvedFullPath, out long realSize, out long realMtime))
                 return false;
 
             string targetRel = BuildTargetRelPath(row);
-            string canonicalUid = row.TrackUid;
             bool isDuplicate = false;
 
             if (outboxIdsByUid.ContainsKey(row.TrackUid))
@@ -441,6 +441,25 @@ public sealed partial class SyncOutboxAndPairingStore
 
         Dictionary<string, List<ManifestTrackRow>>? tracksByGenre = null;
         Dictionary<string, List<ManifestTrackRow>>? tracksByArtist = null;
+        Dictionary<string, List<ManifestTrackRow>>? tracksByAlbum = null;
+
+        Dictionary<string, List<ManifestTrackRow>> GetAlbumIndex()
+        {
+            if (tracksByAlbum is not null) return tracksByAlbum;
+            var idx = new Dictionary<string, List<ManifestTrackRow>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                string key = string.IsNullOrWhiteSpace(r.Album) ? "" : r.Album.Trim();
+                if (!idx.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    idx[key] = list;
+                }
+                list.Add(r);
+            }
+            tracksByAlbum = idx;
+            return idx;
+        }
 
         Dictionary<string, List<ManifestTrackRow>> GetGenreIndex()
         {
@@ -505,14 +524,15 @@ public sealed partial class SyncOutboxAndPairingStore
                             missingSourceCount++;
                             continue;
                         }
-                        if (!AttachTrack(row, item.Id))
+                        if (!AttachTrack(row, item.Id, out string canonicalUid))
                         {
                             missingSourceCount++;
                             continue;
                         }
 
-                        plTrackUids.Add(row.TrackUid);
-                        plRelPaths.Add(BuildTargetRelPath(row));
+                        var canonRow = rowsByUid.TryGetValue(canonicalUid, out var resolvedCanon) ? resolvedCanon : row;
+                        plTrackUids.Add(canonicalUid);
+                        plRelPaths.Add(BuildTargetRelPath(canonRow));
                     }
                     resolvedPlaylists.Add(new ResolvedSyncPlaylist(item.Id, plMeta.Name, plRelPaths, plTrackUids));
                     break;
@@ -521,11 +541,34 @@ public sealed partial class SyncOutboxAndPairingStore
                 {
                     bool matchUnlabeled = string.Equals(item.TargetKey, "(未标注流派)", StringComparison.OrdinalIgnoreCase);
                     string genreKey = matchUnlabeled ? "" : item.TargetKey.Trim();
-                    if (GetGenreIndex().TryGetValue(genreKey, out var matchingRows))
+                    if (!GetGenreIndex().TryGetValue(genreKey, out var matchingRows) || matchingRows.Count == 0)
+                    {
+                        missingSourceCount++;
+                    }
+                    else
                     {
                         foreach (var row in matchingRows)
                         {
-                            if (!AttachTrack(row, item.Id))
+                            if (!AttachTrack(row, item.Id, out _))
+                            {
+                                missingSourceCount++;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case "album":
+                {
+                    string albumKey = item.TargetKey.Trim();
+                    if (!GetAlbumIndex().TryGetValue(albumKey, out var matchingRows) || matchingRows.Count == 0)
+                    {
+                        missingSourceCount++;
+                    }
+                    else
+                    {
+                        foreach (var row in matchingRows)
+                        {
+                            if (!AttachTrack(row, item.Id, out _))
                             {
                                 missingSourceCount++;
                             }
@@ -536,11 +579,15 @@ public sealed partial class SyncOutboxAndPairingStore
                 case "artist":
                 {
                     string normTarget = ArtistEntitySplitter.NormalizePerformerName(item.TargetKey.Trim());
-                    if (!string.IsNullOrEmpty(normTarget) && GetArtistIndex().TryGetValue(normTarget, out var matchingRows))
+                    if (string.IsNullOrEmpty(normTarget) || !GetArtistIndex().TryGetValue(normTarget, out var matchingRows) || matchingRows.Count == 0)
+                    {
+                        missingSourceCount++;
+                    }
+                    else
                     {
                         foreach (var row in matchingRows)
                         {
-                            if (!AttachTrack(row, item.Id))
+                            if (!AttachTrack(row, item.Id, out _))
                             {
                                 missingSourceCount++;
                             }
@@ -554,7 +601,7 @@ public sealed partial class SyncOutboxAndPairingStore
                     {
                         if (rowsByUid.TryGetValue(uid, out var row))
                         {
-                            if (!AttachTrack(row, item.Id))
+                            if (!AttachTrack(row, item.Id, out _))
                             {
                                 missingSourceCount++;
                             }

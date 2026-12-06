@@ -320,6 +320,15 @@ object QuickplayAggregator {
         }
 
         val cutoff = nowMs - REDISCOVERY_AGE_MS
+        val maxLastPlayedByAlbum = HashMap<String, Long>()
+        for (c in candidates) {
+            if (c.lastPlayedMs > 0L) {
+                val prevMax = maxLastPlayedByAlbum[c.albumUid] ?: 0L
+                if (c.lastPlayedMs > prevMax) {
+                    maxLastPlayedByAlbum[c.albumUid] = c.lastPlayedMs
+                }
+            }
+        }
         val historyByAlbum = HashMap<String, QuickplayTrackCandidate>()
         val newByAlbum = HashMap<String, QuickplayTrackCandidate>()
         val rediscByAlbum = HashMap<String, QuickplayTrackCandidate>()
@@ -341,7 +350,8 @@ object QuickplayAggregator {
                 newByAlbum[album] = c
             }
 
-            if (c.playCount > 0 && c.lastPlayedMs in 1L until cutoff) {
+            val albumMaxLastPlayed = maxLastPlayedByAlbum[album] ?: 0L
+            if (c.playCount > 0 && albumMaxLastPlayed in 1L until cutoff && c.lastPlayedMs in 1L until cutoff) {
                 val prevRedisc = rediscByAlbum[album]
                 if (prevRedisc == null ||
                     c.lastPlayedMs < prevRedisc.lastPlayedMs ||
