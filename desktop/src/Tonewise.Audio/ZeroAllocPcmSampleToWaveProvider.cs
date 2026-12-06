@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
 
@@ -81,15 +82,12 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
 
         if (_isIeeeFloat)
         {
+            Span<byte> dest = buffer.AsSpan(offset, completeFrames * _bytesPerFrame);
             for (int i = 0; i < sampleCount; i++)
             {
                 float s = _floatBuffer[i];
                 if (!float.IsFinite(s)) s = 0f;
-                int bits = BitConverter.SingleToInt32Bits(s);
-                buffer[outPos++] = (byte)bits;
-                buffer[outPos++] = (byte)(bits >> 8);
-                buffer[outPos++] = (byte)(bits >> 16);
-                buffer[outPos++] = (byte)(bits >> 24);
+                BinaryPrimitives.WriteSingleLittleEndian(dest.Slice(i * 4, 4), s);
             }
             return completeFrames * _bytesPerFrame;
         }
@@ -102,7 +100,7 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
                     float s = _floatBuffer[i];
                     int q = !float.IsFinite(s)
                         ? 0
-                        : (int)Math.Clamp(Math.Round(Math.Clamp(s, -1.0f, 1.0f) * 8388608.0), -8388608.0, 8388607.0);
+                        : (int)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 8388608.0), -8388608.0, 8388607.0);
                     buffer[outPos++] = (byte)q;
                     buffer[outPos++] = (byte)(q >> 8);
                     buffer[outPos++] = (byte)(q >> 16);
@@ -110,30 +108,32 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
                 break;
 
             case 4: // 32-bit little-endian signed PCM
+            {
+                Span<byte> dest = buffer.AsSpan(offset, completeFrames * _bytesPerFrame);
                 for (int i = 0; i < sampleCount; i++)
                 {
                     float s = _floatBuffer[i];
                     int q = !float.IsFinite(s)
                         ? 0
-                        : (int)Math.Clamp(Math.Round(Math.Clamp(s, -1.0f, 1.0f) * 2147483648.0), -2147483648.0, 2147483647.0);
-                    buffer[outPos++] = (byte)q;
-                    buffer[outPos++] = (byte)(q >> 8);
-                    buffer[outPos++] = (byte)(q >> 16);
-                    buffer[outPos++] = (byte)(q >> 24);
+                        : (int)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 2147483648.0), -2147483648.0, 2147483647.0);
+                    BinaryPrimitives.WriteInt32LittleEndian(dest.Slice(i * 4, 4), q);
                 }
                 break;
+            }
 
             case 2: // 16-bit little-endian signed PCM
+            {
+                Span<byte> dest = buffer.AsSpan(offset, completeFrames * _bytesPerFrame);
                 for (int i = 0; i < sampleCount; i++)
                 {
                     float s = _floatBuffer[i];
                     short q = !float.IsFinite(s)
                         ? (short)0
-                        : (short)Math.Clamp(Math.Round(Math.Clamp(s, -1.0f, 1.0f) * 32768.0), -32768.0, 32767.0);
-                    buffer[outPos++] = (byte)q;
-                    buffer[outPos++] = (byte)(q >> 8);
+                        : (short)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 32768.0), -32768.0, 32767.0);
+                    BinaryPrimitives.WriteInt16LittleEndian(dest.Slice(i * 2, 2), q);
                 }
                 break;
+            }
         }
 
         return completeFrames * _bytesPerFrame;

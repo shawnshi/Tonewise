@@ -1,7 +1,9 @@
 using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.Input;
 using Tonewise.Desktop.Models;
 using Tonewise.SyncHost;
+using Tonewise.SyncHost.Curation;
 using Tonewise.SyncHost.Workbench;
 
 namespace Tonewise.Desktop.ViewModels;
@@ -709,6 +711,330 @@ public sealed partial class MainViewModel
         foreach (var work in ClassicalVisibleWorks)
         {
             work.UpdatePlayingTrackUid(trackUid);
+        }
+    }
+
+    private static ClassicalLookupQuery ToClassicalLookupQuery(TrackItem t) =>
+        new(
+            TrackUid: t.TrackUid,
+            FullPath: t.FullPath,
+            RelPath: t.RelPath,
+            Title: t.Title,
+            Artists: SplitPerformers(t.ArtistsDisplay),
+            Album: t.Album,
+            AlbumArtist: t.AlbumArtist,
+            Composers: SplitComposers(t.ComposersDisplay),
+            Conductors: SplitPerformers(t.ConductorsDisplay),
+            WorkName: t.WorkName,
+            MovementName: t.MovementName,
+            MovementNumber: t.MovementNumber,
+            Genre: t.Genre,
+            Year: t.Year,
+            Publisher: t.Publisher,
+            DiscNumber: t.DiscNumber,
+            TrackNumber: t.TrackNumber,
+            DurationMs: t.DurationMs,
+            AlbumDirectory: t.AlbumDirectory);
+
+    private IReadOnlyList<TrackItem> GetAllClassicalLibraryTracks() =>
+        _allTracks
+            .Where(t => ClassicalMetadataEngine.IsClassicalTrack(
+                t.Genre,
+                t.WorkName,
+                t.ComposersDisplay,
+                t.ConductorsDisplay,
+                t.Title))
+            .ToList();
+
+    private IReadOnlyList<TrackItem> GetCurrentClassicalScopeTracks()
+    {
+        if (IsClassicalComposerDetailOpen && _selectedClassicalComposerNode is not null)
+        {
+            return _selectedClassicalComposerNode.Works
+                .SelectMany(w => w.Recordings)
+                .SelectMany(r => r.Movements)
+                .Select(m => m.Track)
+                .DistinctBy(t => t.TrackUid, StringComparer.Ordinal)
+                .ToList();
+        }
+        return GetAllClassicalLibraryTracks();
+    }
+
+    [RelayCommand]
+    private async Task RunClassicalHealthAuditAsync()
+    {
+        if (IsBusy)
+        {
+            Notify("当前有正在进行的任务，请等待完成后再执行古典健康审计。", "warning");
+            return;
+        }
+        var diffStore = _store.GetStagingDiffStore();
+        if (diffStore is null || string.IsNullOrWhiteSpace(_store.MusicRoot))
+        {
+            Notify("请先加载含 .tonewise/manifest.db 的音乐目录。", "warning");
+            return;
+        }
+
+        var scopeTracks = GetCurrentClassicalScopeTracks();
+        if (scopeTracks.Count == 0)
+        {
+            Notify("当前范围没有古典曲目可供审计。", "warning");
+            return;
+        }
+
+        BeginBusy($"正在执行古典曲库 6 类健康审计 ({scopeTracks.Count} 首)...", indeterminate: true, cancellable: false);
+        try
+        {
+            var queries = scopeTracks.Select(ToClassicalLookupQuery).ToList();
+            var (report, fillEnqueued, cleanupEnqueued) = await Task.Run(() =>
+            {
+                var r = ClassicalAuditAndMaintenanceService.AuditClassicalLibrary(queries);
+                var (fill, cleanup) = ClassicalAuditAndMaintenanceService.EnqueueAuditProposals(
+                    diffStore, r, includeOptInCleanups: true);
+                return (r, fill, cleanup);
+            });
+
+            RefreshStagingProposals();
+            if (fillEnqueued + cleanupEnqueued > 0)
+            {
+                Notify($"{report.FormatSummary()}。已入队 {fillEnqueued} 条补缺 + {cleanupEnqueued} 条待审清洗提案，请前往「待审队列」审阅应用。", "success");
+            }
+            else
+            {
+                Notify($"古典健康审计完成（{report.TotalClassicalTracks} 首）：未发现需要补缺或清洗的古典元数据异常。", "success");
+            }
+        }
+        catch (Exception ex)
+        {
+            Notify($"古典健康审计失败：{ex.Message}", "warning");
+        }
+        finally
+        {
+            EndBusy();
+        }
+    }
+
+    [RelayCommand]
+    private async Task EnrichClassicalMetadataAsync()
+    {
+        var selected = GetSelectedClassicalTracks();
+        IReadOnlyList<TrackItem> targets;
+        if (selected.Count > 0)
+        {
+            targets = selected;
+        }
+        else
+        {
+            targets = GetCurrentClassicalScopeTracks()
+                .Where(t =>
+                    string.IsNullOrWhiteSpace(t.WorkName)
+                    || string.IsNullOrWhiteSpace(t.MovementName)
+                    || t.MovementNumber is null or <= 0
+                    || string.IsNullOrWhiteSpace(t.ComposersDisplay)
+                    || string.IsNullOrWhiteSpace(t.ConductorsDisplay)
+                    || string.IsNullOrWhiteSpace(t.Publisher))
+                .ToList();
+        }
+
+        if (targets.Count == 0)
+        {
+            Notify("当前范围古典曲目的核心字段已完整，无需补全。", "success");
+            return;
+        }
+
+        await EnrichClassicalTracksAsync(targets);
+    }
+
+    public async Task EnrichClassicalTracksAsync(IReadOnlyList<TrackItem> targets)
+    {
+        if (IsBusy)
+        {
+            Notify("当前有正在进行的任务，请等待完成后再补全古典信息。", "warning");
+            return;
+        }
+        var diffStore = _store.GetStagingDiffStore();
+        if (diffStore is null || string.IsNullOrWhiteSpace(_store.MusicRoot))
+        {
+            Notify("请先加载含 .tonewise/manifest.db 的音乐目录。", "warning");
+            return;
+        }
+        if (targets.Count == 0) return;
+
+        var token = BeginBusy(
+            $"正在多源补全 {targets.Count} 首古典曲目元数据 (L0/OpenOpus/MusicBrainz)...",
+            indeterminate: targets.Count <= 1,
+            cancellable: targets.Count > 1);
+
+        try
+        {
+            var service = new ClassicalMetadataLookupService();
+            var targetQueries = targets.Select(ToClassicalLookupQuery).ToList();
+            var fullClassicalContext = GetAllClassicalLibraryTracks().Select(ToClassicalLookupQuery).ToList();
+            var queryByUid = targetQueries.ToDictionary(q => q.TrackUid, StringComparer.Ordinal);
+
+            var progress = targets.Count > 1
+                ? new Progress<(int Done, int Total)>(p =>
+                    ReportBusyProgress(100.0 * p.Done / Math.Max(1, p.Total), $"正在补全古典元数据 ({p.Done}/{p.Total})..."))
+                : null;
+
+            var outcomes = await service.EnrichBatchAsync(
+                targetQueries,
+                fullLibraryContext: fullClassicalContext.Count > targetQueries.Count ? fullClassicalContext : targetQueries,
+                enableOnlineLookup: true,
+                progress: progress,
+                ct: token);
+
+            var proposals = new List<TagDiffProposal>();
+            int matchedTracks = 0;
+            foreach (var outcome in outcomes)
+            {
+                if (!queryByUid.TryGetValue(outcome.TrackUid, out var q)) continue;
+                var trackProps = ClassicalMetadataLookupService.ToFillMissingProposals(q, outcome);
+                if (trackProps.Count > 0)
+                {
+                    matchedTracks++;
+                    proposals.AddRange(trackProps);
+                }
+            }
+
+            int enqueued = proposals.Count > 0
+                ? await Task.Run(() => diffStore.EnqueueProposals(proposals, forceOverwriteUnlocked: false), token)
+                : 0;
+
+            RefreshStagingProposals();
+            if (enqueued > 0)
+            {
+                Notify($"已为 {matchedTracks} 首古典曲目生成 {enqueued} 条补缺提案，请前往「待审队列」审阅应用。", "success");
+            }
+            else
+            {
+                Notify($"已检索 {targets.Count} 首古典曲目，未找到可补充的新字段。", "warning");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            Notify("已取消古典元数据补全。", "warning");
+        }
+        catch (Exception ex)
+        {
+            Notify($"古典元数据补全失败：{ex.Message}", "warning");
+        }
+        finally
+        {
+            EndBusy();
+        }
+    }
+
+    public async Task RenumberClassicalWorkMovementsAsync(IReadOnlyList<TrackItem> workTracks)
+    {
+        if (IsBusy)
+        {
+            Notify("当前有正在进行的任务，请等待完成后再重排乐章。", "warning");
+            return;
+        }
+        var diffStore = _store.GetStagingDiffStore();
+        if (diffStore is null || string.IsNullOrWhiteSpace(_store.MusicRoot))
+        {
+            Notify("请先加载含 .tonewise/manifest.db 的音乐目录。", "warning");
+            return;
+        }
+        if (workTracks.Count == 0) return;
+
+        var edits = ClassicalAuditAndMaintenanceService.BuildSequentialMovementRenumberEdits(
+            workTracks.Select(ToClassicalLookupQuery).ToList());
+        if (edits.Count == 0)
+        {
+            Notify("该作品的乐章序号已按 1..N 顺序排列，无需修改。", "success");
+            return;
+        }
+
+        string root = _store.MusicRoot;
+        var uids = edits.Select(e => e.TrackUid).ToList();
+        var batchIds = new List<string>(edits.Count);
+        var fwd = new Dictionary<string, Dictionary<string, string?>>(edits.Count, StringComparer.Ordinal);
+        var physicalFailures = new List<string>();
+        int updatedTotal = 0;
+        Exception? loopError = null;
+        IReadOnlyDictionary<string, TrackItem> refreshedMap = new Dictionary<string, TrackItem>();
+
+        await _curationWriteGate.WaitAsync();
+        Interlocked.Increment(ref _curationWriteInProgress);
+        try
+        {
+            var suspendPaths = GetPlayingPathsToSuspend(uids);
+            var uidSet = uids.ToHashSet(StringComparer.Ordinal);
+            var watchPaths = _allTracks
+                .Where(t => uidSet.Contains(t.TrackUid) && !string.IsNullOrWhiteSpace(t.FullPath))
+                .Select(t => t.FullPath)
+                .ToList();
+            _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
+            using (SuppressWatcherForUids(uids))
+            {
+                try
+                {
+                    refreshedMap = await Task.Run(() =>
+                    {
+                        using (_engine.SuspendIfPlayingFile(suspendPaths))
+                        {
+                            foreach (var (uid, updates) in edits)
+                            {
+                                try
+                                {
+                                    var res = diffStore.ApplyDirectCuratedEdits([uid], updates);
+                                    if (res.CommittedCount > 0)
+                                    {
+                                        batchIds.Add(res.BatchId);
+                                        fwd[uid] = new Dictionary<string, string?>(updates, StringComparer.OrdinalIgnoreCase);
+                                        updatedTotal += res.CommittedCount;
+                                    }
+                                    if (res.PhysicalWriteFailures is { Count: > 0 })
+                                    {
+                                        physicalFailures.AddRange(res.PhysicalWriteFailures);
+                                    }
+                                }
+                                catch (Exception ex)
+                                {
+                                    loopError = ex;
+                                    break;
+                                }
+                            }
+                            return updatedTotal > 0
+                                ? _store.LoadTracksByUids(root, fwd.Keys.ToList())
+                                : new Dictionary<string, TrackItem>();
+                        }
+                    });
+                }
+                finally
+                {
+                    _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _curationWriteInProgress);
+            _curationWriteGate.Release();
+        }
+
+        if (updatedTotal > 0)
+        {
+            LastCommittedBatchId = batchIds[^1];
+            PushUndoRecord(new CurationUndoRecord(batchIds, fwd.Keys.ToList(), fwd, $"重排古典乐章序号 1..{workTracks.Count}"));
+            if (refreshedMap.Count > 0)
+            {
+                ApplyRefreshedTracksInPlace(refreshedMap, ["movement_number"]);
+            }
+            RebuildClassicalHierarchyIndex(force: true);
+        }
+
+        if (loopError is not null || physicalFailures.Count > 0)
+        {
+            string reason = loopError?.Message ?? physicalFailures[0];
+            Notify($"部分乐章重排失败（已更新 {updatedTotal} 个，支持 Ctrl+Z 撤回）：{reason}", "warning");
+        }
+        else if (updatedTotal > 0)
+        {
+            Notify($"已重排 {updatedTotal} 个乐章的序号 (1..{workTracks.Count})，支持 Ctrl+Z 撤回。", "success");
         }
     }
 }

@@ -374,8 +374,18 @@ public sealed class BiquadFilter64
         }
 
         double y = _b0 * x + _z1[channel];
-        _z1[channel] = _b1 * x - _a1 * y + _z2[channel];
-        _z2[channel] = _b2 * x - _a2 * y;
+        double z1 = _b1 * x - _a1 * y + _z2[channel];
+        double z2 = _b2 * x - _a2 * y;
+        if (Math.Abs(z1) < 1e-25 && Math.Abs(z2) < 1e-25)
+        {
+            _z1[channel] = 0.0;
+            _z2[channel] = 0.0;
+        }
+        else
+        {
+            _z1[channel] = z1;
+            _z2[channel] = z2;
+        }
         return y;
     }
 
@@ -476,24 +486,35 @@ public sealed class DualChannelBiquadNode
         _rightChain.Clear();
         _extraChain.Clear();
 
-        foreach (var s in leftSpecs) _leftChain.Add(new BiquadFilter64(s, sampleRateHz, channels));
-        foreach (var s in rightSpecs) _rightChain.Add(new BiquadFilter64(s, sampleRateHz, channels));
+        foreach (var s in leftSpecs) _leftChain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
+        foreach (var s in rightSpecs) _rightChain.Add(new BiquadFilter64(s, sampleRateHz, channels: 1));
         foreach (var s in extraSpecs) _extraChain.Add(new BiquadFilter64(s, sampleRateHz, channels));
     }
 
     public double ProcessSample(double x, int channel)
     {
-        List<BiquadFilter64> chain = channel switch
+        List<BiquadFilter64> chain;
+        int filterChannel;
+        switch (channel)
         {
-            0 => _leftChain,
-            1 => _rightChain,
-            _ => _extraChain,
-        };
+            case 0:
+                chain = _leftChain;
+                filterChannel = 0;
+                break;
+            case 1:
+                chain = _rightChain;
+                filterChannel = 0;
+                break;
+            default:
+                chain = _extraChain;
+                filterChannel = channel;
+                break;
+        }
 
         double sample = x;
         for (int i = 0; i < chain.Count; i++)
         {
-            sample = chain[i].ProcessSample(sample, channel);
+            sample = chain[i].ProcessSample(sample, filterChannel);
         }
         return sample;
     }

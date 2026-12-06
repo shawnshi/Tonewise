@@ -19,9 +19,9 @@ namespace Tonewise.Desktop.ViewModels;
 public sealed partial class MainViewModel
 {
     private readonly ClassicalSessionShuffleLock _sessionShuffleLock = new();
+    private readonly AsyncPlaybackOpenCoordinator _openCoordinator = new();
     private readonly SemaphoreSlim _playbackWorkerLock = new(1, 1);
     private readonly SemaphoreSlim _waveformLoadLock = new(1, 1);
-    private long _playbackRequestGen;
 
     public bool IsSessionShuffleLockActive => _sessionShuffleLock.IsLocked;
 
@@ -134,8 +134,7 @@ public sealed partial class MainViewModel
     public void PlayQueueItem(TrackItem track)
     {
         if (track is null) return;
-        bool shouldPause = !IsPlaying && RememberPauseOnSkip;
-        PlayTrack(track, startPaused: shouldPause);
+        PlayTrack(track);
     }
 
     public void RemoveQueueItem(TrackItem track)
@@ -162,6 +161,7 @@ public sealed partial class MainViewModel
         bool stoppedCurrent = CurrentTrack is not null && uidSet.Contains(CurrentTrack.TrackUid);
         if (stoppedCurrent)
         {
+            _openCoordinator.CancelPending();
             _engine.Stop();
             IsPlaying = false;
             _pausedSinceUtc = null;
@@ -201,6 +201,7 @@ public sealed partial class MainViewModel
         if (stoppedCurrent)
         {
             RefreshProgress();
+            PlaybackTimelineSynced?.Invoke();
         }
         else if (CurrentTrack is not null)
         {
@@ -444,7 +445,7 @@ public sealed partial class MainViewModel
         PushEnginePreferences();
         if (!LongPathHelper.FileExists(track.FullPath))
         {
-            Interlocked.Increment(ref _playbackRequestGen);
+            _openCoordinator.CancelPending();
             _engine.Stop();
             IsPlaying = false;
             StatusMessage = string.IsNullOrWhiteSpace(track.FullPath)
@@ -455,10 +456,13 @@ public sealed partial class MainViewModel
 
         if (_uiContext is null)
         {
+            _openCoordinator.CancelPending();
             try
             {
                 _engine.PlayFile(track.FullPath, initialSeekFraction: initialSeekFraction, startPaused: startPaused);
-                CompleteTrackOpenUi(track, previousTrack, startPaused);
+                CompleteTrackOpenUi(track, previousTrack, startPaused, initialSeekFraction);
+                RefreshProgress();
+                PlaybackTimelineSynced?.Invoke();
             }
             catch (Exception ex)
             {
@@ -470,25 +474,53 @@ public sealed partial class MainViewModel
             return true;
         }
 
-        long reqGen = Interlocked.Increment(ref _playbackRequestGen);
-        string fullPath = track.FullPath;
-        CompleteTrackOpenUi(track, previousTrack, startPaused, pendingOpen: true);
+        var pendingOpen = _openCoordinator.BeginTrackOpen(
+            track.TrackUid,
+            track.FullPath,
+            track.DurationMs,
+            initialSeekFraction,
+            startPaused);
+        long reqGen = pendingOpen.RequestGen;
+        CompleteTrackOpenUi(track, previousTrack, startPaused, initialSeekFraction, pendingOpen: true);
+        ApplyPendingOpenProgressUi(pendingOpen);
+        PlaybackTimelineSynced?.Invoke();
         ScheduleOnDemandWaveformLoad(track);
 
         _ = Task.Run(async () =>
         {
-            if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+            if (!_openCoordinator.TryCaptureExecutionState(reqGen, out _) || Volatile.Read(ref _disposed) != 0) return;
             await _playbackWorkerLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
-                _engine.PlayFile(fullPath, initialSeekFraction: initialSeekFraction, startPaused: startPaused);
+                if (!_openCoordinator.TryCaptureExecutionState(reqGen, out var execState) || Volatile.Read(ref _disposed) != 0) return;
+                _engine.PlayFile(
+                    execState.FullPath,
+                    initialSeekFraction: execState.UseExplicitPosition ? 0.0 : execState.TargetSeekFraction,
+                    startPaused: execState.StartPaused,
+                    initialPosition: execState.UseExplicitPosition && execState.TargetPositionSeconds > 0
+                        ? TimeSpan.FromSeconds(execState.TargetPositionSeconds)
+                        : null);
                 _uiContext.Post(_ =>
                 {
-                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
-                    if (!startPaused)
+                    if (Volatile.Read(ref _disposed) != 0 || !_openCoordinator.TryComplete(reqGen, out var finalState)) return;
+                    ReconcilePostOpenEngineIntent(execState, finalState);
+                    bool nowPlaying = _engine.IsPlaying;
+                    IsPlaying = nowPlaying;
+                    _pausedSinceUtc = nowPlaying ? null : DateTime.UtcNow;
+                    if (_scrobbleTrack is not null
+                        && string.Equals(_scrobbleTrack.TrackUid, track.TrackUid, StringComparison.Ordinal))
+                    {
+                        _lastProgressSampleUtc = nowPlaying ? DateTime.UtcNow : null;
+                    }
+                    RefreshProgress();
+                    PlaybackTimelineSynced?.Invoke();
+                    if (nowPlaying)
                     {
                         StatusMessage = $"正在播放：{track.Title}";
+                    }
+                    else if (finalState.StartPaused)
+                    {
+                        StatusMessage = $"已暂停：{track.Title}";
                     }
                     PreloadNextGaplessTrack();
                     PersistPlaybackSessionSnapshot(force: true);
@@ -498,8 +530,9 @@ public sealed partial class MainViewModel
             {
                 _uiContext.Post(_ =>
                 {
-                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    if (Volatile.Read(ref _disposed) != 0 || !_openCoordinator.TryComplete(reqGen, out var _)) return;
                     IsPlaying = false;
+                    _pausedSinceUtc = DateTime.UtcNow;
                     StatusMessage = $"播放失败 ({track.Title}): {ex.Message}";
                 }, null);
             }
@@ -511,7 +544,12 @@ public sealed partial class MainViewModel
         return true;
     }
 
-    private void CompleteTrackOpenUi(TrackItem track, TrackItem? previousTrack, bool startPaused, bool pendingOpen = false)
+    private void CompleteTrackOpenUi(
+        TrackItem track,
+        TrackItem? previousTrack,
+        bool startPaused,
+        double initialSeekFraction = 0.0,
+        bool pendingOpen = false)
     {
         if (startPaused)
         {
@@ -524,7 +562,7 @@ public sealed partial class MainViewModel
             _pausedSinceUtc = null;
         }
 
-        ResetScrobbleSession(track);
+        ResetScrobbleSession(track, pendingOpen);
         if (previousTrack is not null
             && !string.Equals(previousTrack.TrackUid, track.TrackUid, StringComparison.Ordinal)
             && (_playbackHistory.Count == 0 || !string.Equals(_playbackHistory[^1].TrackUid, previousTrack.TrackUid, StringComparison.Ordinal)))
@@ -545,6 +583,43 @@ public sealed partial class MainViewModel
             PreloadNextGaplessTrack();
             PersistPlaybackSessionSnapshot(force: true);
         }
+    }
+
+    private void ReconcilePostOpenEngineIntent(PendingPlaybackOpenState execState, PendingPlaybackOpenState finalState)
+    {
+        if (finalState.SeekGeneration != execState.SeekGeneration)
+        {
+            _engine.Seek(Math.Clamp(finalState.ProgressFraction, 0.0, 0.995));
+        }
+
+        if (finalState.StartPaused != execState.StartPaused)
+        {
+            if (finalState.StartPaused && _engine.IsPlaying)
+            {
+                _engine.Pause();
+            }
+            else if (!finalState.StartPaused && !_engine.IsPlaying)
+            {
+                _engine.TogglePlayPause();
+            }
+        }
+    }
+
+    private void ApplyPendingOpenProgressUi(PendingPlaybackOpenState pending)
+    {
+        double totalSec = pending.DurationSeconds;
+        double posSec = pending.ClampedPositionSeconds;
+        PlaybackDurationSeconds = totalSec;
+        PlaybackPositionSeconds = posSec;
+        PlaybackProgress = pending.ProgressFraction;
+        var pTs = TimeSpan.FromSeconds(posSec);
+        var dTs = TimeSpan.FromSeconds(totalSec);
+        TimeDisplay = totalSec > 0
+            ? $"{(int)pTs.TotalMinutes}:{pTs.Seconds:D2} / {(int)dTs.TotalMinutes}:{dTs.Seconds:D2}"
+            : "";
+        string rg = CurrentTrack?.ReplayGainBadge ?? "";
+        string queueInfo = PlaybackQueue.Count > 0 ? $" · 队列 {PlaybackQueue.Count} 首" : "";
+        CurrentTrackSpecsSubline = $"{TimeDisplay}{(string.IsNullOrEmpty(rg) || rg == "RG2 --" ? "" : $" · {rg}")}{queueInfo}";
     }
 
     private void ScheduleOnDemandWaveformLoad(TrackItem track)
@@ -605,9 +680,24 @@ public sealed partial class MainViewModel
 
     private void ReopenCurrentOutputAtCurrentPosition()
     {
-        if (_engine.CurrentFilePath is null || CurrentTrack is null) return;
-        bool wasPlaying = _engine.IsPlaying || IsPlaying;
-        TimeSpan pos = _engine.Position;
+        if (CurrentTrack is null) return;
+        bool wasPlaying;
+        TimeSpan pos;
+        if (_openCoordinator.TryGetPendingForTrack(CurrentTrack.TrackUid, out var pendingBeforeReopen))
+        {
+            wasPlaying = pendingBeforeReopen.ExpectedIsPlaying;
+            pos = TimeSpan.FromSeconds(pendingBeforeReopen.ClampedPositionSeconds);
+        }
+        else if (_engine.CurrentFilePath is not null)
+        {
+            wasPlaying = _engine.IsPlaying || IsPlaying;
+            pos = _engine.Position;
+        }
+        else
+        {
+            return;
+        }
+
         if (pos < TimeSpan.Zero) pos = TimeSpan.Zero;
         if (!LongPathHelper.FileExists(CurrentTrack.FullPath)) return;
 
@@ -615,14 +705,17 @@ public sealed partial class MainViewModel
         string fullPath = targetTrack.FullPath;
         if (_uiContext is null)
         {
+            _openCoordinator.CancelPending();
             try
             {
                 _engine.PlayFile(
                     fullPath,
                     initialPosition: pos > TimeSpan.Zero ? pos : null,
                     startPaused: !wasPlaying);
-                IsPlaying = wasPlaying;
-                _pausedSinceUtc = wasPlaying ? null : DateTime.UtcNow;
+                IsPlaying = _engine.IsPlaying;
+                _pausedSinceUtc = IsPlaying ? null : DateTime.UtcNow;
+                RefreshProgress();
+                PlaybackTimelineSynced?.Invoke();
                 PreloadNextGaplessTrack();
             }
             catch (Exception ex)
@@ -633,25 +726,47 @@ public sealed partial class MainViewModel
             return;
         }
 
-        long reqGen = Interlocked.Increment(ref _playbackRequestGen);
+        double durSec = PlaybackDurationSeconds > 0
+            ? PlaybackDurationSeconds
+            : Math.Max(0.0, targetTrack.DurationMs / 1000.0);
+        var reopenPending = _openCoordinator.BeginOutputReopen(
+            targetTrack.TrackUid,
+            fullPath,
+            durSec,
+            pos,
+            startPaused: !wasPlaying);
+        long reqGen = reopenPending.RequestGen;
+        ApplyPendingOpenProgressUi(reopenPending);
         StatusMessage = "正在切换音频输出通道...";
         _ = Task.Run(async () =>
         {
-            if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+            if (!_openCoordinator.TryCaptureExecutionState(reqGen, out _) || Volatile.Read(ref _disposed) != 0) return;
             await _playbackWorkerLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (Volatile.Read(ref _playbackRequestGen) != reqGen || Volatile.Read(ref _disposed) != 0) return;
+                if (!_openCoordinator.TryCaptureExecutionState(reqGen, out var execState) || Volatile.Read(ref _disposed) != 0) return;
                 _engine.PlayFile(
-                    fullPath,
-                    initialPosition: pos > TimeSpan.Zero ? pos : null,
-                    startPaused: !wasPlaying);
+                    execState.FullPath,
+                    initialSeekFraction: execState.UseExplicitPosition ? 0.0 : execState.TargetSeekFraction,
+                    initialPosition: execState.UseExplicitPosition && execState.TargetPositionSeconds > 0
+                        ? TimeSpan.FromSeconds(execState.TargetPositionSeconds)
+                        : null,
+                    startPaused: execState.StartPaused);
                 _uiContext.Post(_ =>
                 {
-                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
-                    IsPlaying = wasPlaying;
-                    _pausedSinceUtc = wasPlaying ? null : DateTime.UtcNow;
-                    StatusMessage = wasPlaying ? $"正在播放：{targetTrack.Title}" : $"已切换输出通道：{targetTrack.Title}";
+                    if (Volatile.Read(ref _disposed) != 0 || !_openCoordinator.TryComplete(reqGen, out var finalState)) return;
+                    ReconcilePostOpenEngineIntent(execState, finalState);
+                    bool nowPlaying = _engine.IsPlaying;
+                    IsPlaying = nowPlaying;
+                    _pausedSinceUtc = nowPlaying ? null : DateTime.UtcNow;
+                    if (_scrobbleTrack is not null
+                        && string.Equals(_scrobbleTrack.TrackUid, targetTrack.TrackUid, StringComparison.Ordinal))
+                    {
+                        _lastProgressSampleUtc = nowPlaying ? DateTime.UtcNow : null;
+                    }
+                    RefreshProgress();
+                    PlaybackTimelineSynced?.Invoke();
+                    StatusMessage = nowPlaying ? $"正在播放：{targetTrack.Title}" : $"已切换输出通道：{targetTrack.Title}";
                     PreloadNextGaplessTrack();
                 }, null);
             }
@@ -659,8 +774,9 @@ public sealed partial class MainViewModel
             {
                 _uiContext.Post(_ =>
                 {
-                    if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _playbackRequestGen) != reqGen) return;
+                    if (Volatile.Read(ref _disposed) != 0 || !_openCoordinator.TryComplete(reqGen, out var _)) return;
                     IsPlaying = false;
+                    _pausedSinceUtc = DateTime.UtcNow;
                     StatusMessage = $"切换输出设备失败 ({targetTrack.Title}): {ex.Message}";
                 }, null);
             }
@@ -813,11 +929,24 @@ public sealed partial class MainViewModel
         CancelPendingPlaybackRecovery(releasePowerKeepAlive: wasRecovering);
         if (wasRecovering)
         {
+            _openCoordinator.CancelPending();
             IsPlaying = false;
             _lastProgressSampleUtc = null;
             _pausedSinceUtc = DateTime.UtcNow;
             PersistPlaybackSessionSnapshot(force: true);
             StatusMessage = "已取消自动重连并暂停播放。";
+            return;
+        }
+
+        if (_openCoordinator.TryTogglePendingPause(CurrentTrack?.TrackUid, out var toggledPending))
+        {
+            bool wantPlay = toggledPending.ExpectedIsPlaying;
+            IsPlaying = wantPlay;
+            _lastProgressSampleUtc = null;
+            _pausedSinceUtc = wantPlay ? null : DateTime.UtcNow;
+            StatusMessage = wantPlay
+                ? $"正在打开：{CurrentTrack?.Title}..."
+                : $"已暂停：{CurrentTrack?.Title}";
             return;
         }
 
@@ -879,6 +1008,7 @@ public sealed partial class MainViewModel
 
     private void HandleGaplessTrackAdvanced(string nextPath)
     {
+        _openCoordinator.CancelPending();
         EvaluateAndCommitPlayCountIfQualified(completedNaturally: true);
 
         IList<TrackItem> source = PlaybackQueue.Count > 0 ? PlaybackQueue : FilteredTracks;
@@ -970,6 +1100,7 @@ public sealed partial class MainViewModel
             TrackItem? candidate = ResolveNextCandidate(source, autoAdvance, allowReshuffle: attempt == 0);
             if (candidate is null)
             {
+                _openCoordinator.CancelPending();
                 EvaluateAndCommitPlayCountIfQualified(completedNaturally: autoAdvance);
                 IsPlaying = false;
                 Interlocked.Increment(ref _gaplessPreloadGen);
@@ -992,6 +1123,7 @@ public sealed partial class MainViewModel
                 || (IsShuffleEnabled && PlaybackQueue.Count > 1 && prevIdx == source.Count - 1);
             if (autoAdvance && _sleepTimer.ShouldStopAtTrackTransition(BuildTrackWorkKey(CurrentTrack), BuildTrackWorkKey(candidate), isQueueWrapAround: isWrapAround))
             {
+                _openCoordinator.CancelPending();
                 EvaluateAndCommitPlayCountIfQualified(completedNaturally: true);
                 IsPlaying = false;
                 _pausedSinceUtc = DateTime.UtcNow;
@@ -1190,17 +1322,26 @@ public sealed partial class MainViewModel
     public void SeekFraction(double fraction)
     {
         CancelPendingPlaybackRecovery();
+        if (_openCoordinator.TryUpdatePendingSeekFraction(CurrentTrack?.TrackUid, fraction, out var pendingFrac))
+        {
+            ApplyPendingOpenProgressUi(pendingFrac);
+            PlaybackTimelineSynced?.Invoke();
+            WaveformUpdated?.Invoke();
+            return;
+        }
         if (_engine.CurrentFilePath is null && CurrentTrack is not null)
         {
             double durSec = CurrentTrack.DurationMs / 1000.0;
             _pendingRestorePositionSec = Math.Clamp(fraction, 0.0, 1.0) * durSec;
             PlaybackPositionSeconds = _pendingRestorePositionSec;
             PlaybackProgress = Math.Clamp(fraction, 0.0, 1.0);
+            PlaybackTimelineSynced?.Invoke();
             PersistPlaybackSessionSnapshot(force: true);
             return;
         }
         _engine.Seek(fraction);
         RefreshProgress();
+        PlaybackTimelineSynced?.Invoke();
     }
 
     public void PreviewSeekSeconds(double seconds)
@@ -1215,6 +1356,13 @@ public sealed partial class MainViewModel
     public void SeekToSeconds(double seconds)
     {
         CancelPendingPlaybackRecovery();
+        if (_openCoordinator.TryUpdatePendingSeekSeconds(CurrentTrack?.TrackUid, seconds, out var pendingSec))
+        {
+            ApplyPendingOpenProgressUi(pendingSec);
+            PlaybackTimelineSynced?.Invoke();
+            WaveformUpdated?.Invoke();
+            return;
+        }
         if (_engine.CurrentFilePath is null && CurrentTrack is not null)
         {
             double totalSec = CurrentTrack.DurationMs / 1000.0;
@@ -1223,6 +1371,7 @@ public sealed partial class MainViewModel
                 _pendingRestorePositionSec = Math.Clamp(seconds, 0.0, totalSec);
                 PlaybackPositionSeconds = _pendingRestorePositionSec;
                 PlaybackProgress = Math.Clamp(_pendingRestorePositionSec / totalSec, 0.0, 1.0);
+                PlaybackTimelineSynced?.Invoke();
                 PersistPlaybackSessionSnapshot(force: true);
             }
             return;
@@ -1231,6 +1380,7 @@ public sealed partial class MainViewModel
         if (dur <= 0) return;
         _engine.Seek(Math.Clamp(seconds / dur, 0.0, 0.995));
         RefreshProgress();
+        PlaybackTimelineSynced?.Invoke();
         WaveformUpdated?.Invoke();
     }
 
@@ -1301,6 +1451,13 @@ public sealed partial class MainViewModel
         if (tick.Expired)
         {
             CancelPendingPlaybackRecovery(releasePowerKeepAlive: true);
+            if (_openCoordinator.TryGetPendingForTrack(CurrentTrack?.TrackUid, out var pendingAtExpiry) && pendingAtExpiry.ExpectedIsPlaying)
+            {
+                _openCoordinator.TryTogglePendingPause(CurrentTrack?.TrackUid, out _);
+                IsPlaying = false;
+                _pausedSinceUtc = DateTime.UtcNow;
+                PersistPlaybackSessionSnapshot(force: true);
+            }
             if (_engine.IsPlaying || IsPlaying)
             {
                 _engine.Pause();
@@ -1317,6 +1474,15 @@ public sealed partial class MainViewModel
     public void RefreshProgress()
     {
         TickSleepTimer();
+        if (_openCoordinator.TryGetPendingForTrack(CurrentTrack?.TrackUid, out var pendingOpen))
+        {
+            ApplyPendingOpenProgressUi(pendingOpen);
+            if (!_isAutoRecoveringPlayback)
+            {
+                IsPlaying = pendingOpen.ExpectedIsPlaying;
+            }
+            return;
+        }
         if (_engine.CurrentFilePath is null && CurrentTrack is not null)
         {
             double totalSec = Math.Max(0.0, CurrentTrack.DurationMs / 1000.0);
@@ -1398,12 +1564,12 @@ public sealed partial class MainViewModel
         }
     }
 
-    private void ResetScrobbleSession(TrackItem track)
+    private void ResetScrobbleSession(TrackItem track, bool pendingOpen = false)
     {
         _scrobbleTrack = track;
         _scrobbleStartedUtcSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         _accumulatedPlayMs = 0.0;
-        _lastProgressSampleUtc = _engine.IsPlaying ? DateTime.UtcNow : null;
+        _lastProgressSampleUtc = !pendingOpen && _engine.IsPlaying ? DateTime.UtcNow : null;
         _scrobbledCurrentTrack = false;
     }
 
@@ -2061,6 +2227,7 @@ public sealed partial class MainViewModel
         CurrentTrackSpecsSubline = $"{TimeDisplay} · 已恢复队列 ({restoredQueue.Count} 首 · 点击播放续播)";
         CurrentWaveform = _store.LoadWaveform(curTrack);
         InspectTrack(curTrack);
+        PlaybackTimelineSynced?.Invoke();
         WaveformUpdated?.Invoke();
         ReloadQueueSlotChips();
     }
@@ -2210,6 +2377,7 @@ public sealed partial class MainViewModel
     private void HandlePlaybackInterrupted(AudioPlaybackInterruption interruption)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
+        _openCoordinator.CancelPending();
 
         double posSec = Math.Max(0.0, interruption.Position.TotalSeconds);
         _pendingRestorePositionSec = posSec;

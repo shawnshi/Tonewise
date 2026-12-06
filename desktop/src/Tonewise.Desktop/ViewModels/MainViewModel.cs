@@ -1138,6 +1138,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private readonly Queue<DateTime> _recentRecoveryTimestampsUtc = new();
 
     public event Action? WaveformUpdated;
+    public event Action? PlaybackTimelineSynced;
     public event Action<TrackItem?>? TrackChanged;
     public event Action? SubTabsChanged;
     public event Action? LibraryLoaded;

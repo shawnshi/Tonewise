@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -54,8 +55,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     init {
         clipChildren = true
         clipToPadding = true
+        clipToOutline = true
         val density = resources.displayMetrics.density
-        val startPad = (16f * density).toInt()
+        val startPad = 0
         val endPad = (16f * density).toInt()
         val topPad = (2f * density).toInt()
         val bottomPad = (6f * density).toInt()
@@ -99,7 +101,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     setPaddingRelative(0, 0, if (index < hubTitles.lastIndex) gap else 0, 0)
                     isClickable = true
                     isFocusable = true
-                    setOnClickListener { onSelectHub?.invoke(index) }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onSelectHub?.invoke(index)
+                    }
                 }
             itemViews.add(tv)
             strip.addView(tv)
@@ -116,7 +121,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
-        strip.layout(0, 0, strip.measuredWidth, strip.measuredHeight)
+        val isRtl = layoutDirection == LAYOUT_DIRECTION_RTL
+        val stripLeft = if (isRtl) width - strip.measuredWidth else 0
+        strip.layout(stripLeft, 0, stripLeft + strip.measuredWidth, strip.measuredHeight)
         applyParallaxAndAlpha()
     }
 
@@ -141,7 +148,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             strip.translationX = 0f
         } else {
             val denom = itemViews.lastIndex.coerceAtLeast(1).toFloat()
-            strip.translationX = -maxScroll * (continuousPos / denom)
+            val dir = if (layoutDirection == LAYOUT_DIRECTION_RTL) 1f else -1f
+            strip.translationX = dir * maxScroll * (continuousPos / denom)
         }
 
         val roundedPos = continuousPos.roundToInt().coerceIn(0, itemViews.lastIndex)
@@ -154,22 +162,28 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        super.dispatchDraw(canvas)
-        if (itemViews.isEmpty()) return
-        val idx0 = currentPosition.coerceIn(0, itemViews.lastIndex)
-        val idx1 = (idx0 + 1).coerceAtMost(itemViews.lastIndex)
-        val v0 = itemViews[idx0]
-        val v1 = itemViews[idx1]
-        val w0 = (v0.width - v0.paddingRight - v0.paddingLeft).coerceAtLeast(0).toFloat()
-        val w1 = (v1.width - v1.paddingRight - v1.paddingLeft).coerceAtLeast(0).toFloat()
-        val x0 = v0.left + v0.paddingLeft + strip.translationX
-        val x1 = v1.left + v1.paddingLeft + strip.translationX
-        val left = x0 + (x1 - x0) * currentOffset
-        val right = left + w0 + (w1 - w0) * currentOffset
-        val bottom = height.toFloat()
-        val top = (bottom - indicatorHeightPx).coerceAtLeast(0f)
-        if (right > left) {
-            canvas.drawRect(left, top, right, bottom, indicatorPaint)
+        val save = canvas.save()
+        canvas.clipRect(0, 0, width, height)
+        try {
+            super.dispatchDraw(canvas)
+            if (itemViews.isEmpty()) return
+            val idx0 = currentPosition.coerceIn(0, itemViews.lastIndex)
+            val idx1 = (idx0 + 1).coerceAtMost(itemViews.lastIndex)
+            val v0 = itemViews[idx0]
+            val v1 = itemViews[idx1]
+            val w0 = (v0.width - v0.paddingRight - v0.paddingLeft).coerceAtLeast(0).toFloat()
+            val w1 = (v1.width - v1.paddingRight - v1.paddingLeft).coerceAtLeast(0).toFloat()
+            val x0 = strip.left + v0.left + v0.paddingLeft + strip.translationX
+            val x1 = strip.left + v1.left + v1.paddingLeft + strip.translationX
+            val left = x0 + (x1 - x0) * currentOffset
+            val right = left + w0 + (w1 - w0) * currentOffset
+            val bottom = height.toFloat()
+            val top = (bottom - indicatorHeightPx).coerceAtLeast(0f)
+            if (right > left) {
+                canvas.drawRect(left, top, right, bottom, indicatorPaint)
+            }
+        } finally {
+            canvas.restoreToCount(save)
         }
     }
 }

@@ -43,7 +43,15 @@ public sealed record NativeAudioAnalysisDto(
     [property: JsonPropertyName("estimated_bpm")] float? EstimatedBpm,
     [property: JsonPropertyName("tempo_bucket")] string? TempoBucket,
     [property: JsonPropertyName("replaygain_track_db")] float? ReplayGainTrackDb,
-    [property: JsonPropertyName("peak_linear")] float PeakLinear
+    [property: JsonPropertyName("peak_linear")] float PeakLinear,
+    [property: JsonPropertyName("bpm_confidence")] float? BpmConfidence = null,
+    [property: JsonPropertyName("gated_lufs")] float? GatedLufs = null,
+    [property: JsonPropertyName("short_term_p95_lufs")] float? ShortTermP95Lufs = null,
+    [property: JsonPropertyName("dynamic_range_db")] float? DynamicRangeDb = null,
+    [property: JsonPropertyName("vocal_likelihood")] float? VocalLikelihood = null,
+    [property: JsonPropertyName("spectral_brightness")] float? SpectralBrightness = null,
+    [property: JsonPropertyName("onset_rate_hz")] float? OnsetRateHz = null,
+    [property: JsonPropertyName("tonal_stability")] float? TonalStability = null
 );
 
 public sealed record NativeTrackProbeDto(
@@ -82,7 +90,12 @@ public sealed record NativeTrackProbeDto(
     [property: JsonPropertyName("dj_energy")] string? DjEnergy,
     [property: JsonPropertyName("tempo_bpm")] float? TempoBpm,
     [property: JsonPropertyName("tempo_bucket")] string? TempoBucket,
-    [property: JsonPropertyName("moods")] List<string> Moods
+    [property: JsonPropertyName("moods")] List<string> Moods,
+    [property: JsonPropertyName("lyrics_hint")] string? LyricsHint = null,
+    [property: JsonPropertyName("isrc")] string? Isrc = null,
+    [property: JsonPropertyName("musicbrainz_recording_id")] string? MusicBrainzRecordingId = null,
+    [property: JsonPropertyName("musicbrainz_release_id")] string? MusicBrainzReleaseId = null,
+    [property: JsonPropertyName("catalog_number")] string? CatalogNumber = null
 );
 
 public sealed record AutoEqBiquadDto(

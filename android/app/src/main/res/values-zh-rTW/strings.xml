@@ -634,4 +634,13 @@
     <string name="lbl_search_empty_title">找不到相符的音樂</string>
     <string name="lbl_search_empty_subtitle">嘗試更換關鍵字，或調整上方的分類篩選條件。</string>
     <string name="lbl_search_clear">清除搜尋</string>
+    <string name="lbl_signal_health_title">即時音訊健康遙測</string>
+    <string name="lbl_signal_true_peak">4× 過取樣真峰值</string>
+    <string name="lbl_signal_limiter_gr">限幅衰減</string>
+    <string name="lbl_signal_dither">抖動與量化策略</string>
+    <string name="lbl_signal_underruns">緩衝欠載次數</string>
+    <string name="lbl_signal_underruns_clean">0 · 零中斷</string>
+    <string name="lbl_dsp_limiter_ceiling">真峰值保護上限</string>
+    <string name="lbl_dsp_noise_shaping">16-bit 心理聲學雜訊整形</string>
+    <string name="lbl_dsp_noise_shaping_desc">將 16-bit 量化噪底推移出人耳敏感頻段（24-bit 維持平坦 TPDF）</string>
 </resources>

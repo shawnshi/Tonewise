@@ -258,11 +258,16 @@ constructor(
                     fineScrubActive = true
                     lastTouchX = event.x
                     performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                } else if (fineScrubActive && dy < fineThresholdPx * 0.65f) {
+                    fineScrubActive = false
+                    lastTouchX = event.x
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 if (fineScrubActive && trackWidth > 0 && valueTo > valueFrom) {
                     val dx = event.x - lastTouchX
                     lastTouchX = event.x
-                    val deltaVal = (dx * 0.25f / trackWidth.toFloat()) * (valueTo - valueFrom)
+                    val signedDx = if (layoutDirection == LAYOUT_DIRECTION_RTL) -dx else dx
+                    val deltaVal = (signedDx * 0.25f / trackWidth.toFloat()) * (valueTo - valueFrom)
                     value = (value + deltaVal).coerceIn(valueFrom, valueTo)
                     invalidate()
                     return true
@@ -882,9 +887,24 @@ constructor(
             }
         }
 
-        // Crisp vertical playhead cursor matching Desktop's waveform scrubber
-        val playheadHalfW = 1.25f * density
+        // Crisp vertical playhead cursor matching Desktop's waveform scrubber (with scrub glow)
+        val playheadHalfW = if (isScrubbing) 1.75f * density else 1.25f * density
         val playheadHalfH = min((height - paddingTop - paddingBottom) * 0.48f, maxHalfH + 2f * density)
+        if (isScrubbing) {
+            waveformBarPaint.color = androidx.core.graphics.ColorUtils.setAlphaComponent(activeColor, 68)
+            val glowHalfW = playheadHalfW + 3f * density
+            patchRect.set(
+                thumbX - glowHalfW,
+                centerY - playheadHalfH,
+                thumbX + glowHalfW,
+                centerY + playheadHalfH,
+            )
+            if (rectilinearMode) {
+                canvas.drawRect(patchRect, waveformBarPaint)
+            } else {
+                canvas.drawRoundRect(patchRect, glowHalfW, glowHalfW, waveformBarPaint)
+            }
+        }
         waveformBarPaint.color = activeColor
         patchRect.set(
             thumbX - playheadHalfW,

@@ -27,6 +27,7 @@ import coil3.request.allowHardware
 import coil3.toBitmap
 import com.google.android.material.R as MaterialR
 import com.google.android.material.color.MaterialColors
+import com.shawnshi.tonewise.ui.ZuneColorMath
 import kotlin.math.max
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +61,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private val tilePaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val scrimPaint = Paint()
     private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ambientSecondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var lastScrimHeight = -1
     private var lastScrimBaseColor = 0
     private var cachedBaseColor: Int = Color.BLACK
@@ -270,15 +272,31 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 val midColor = ColorUtils.blendARGB(baseColor, seed or 0xFF000000.toInt(), midAlpha)
                 ambientPaint.shader =
                     RadialGradient(
-                        w * 0.5f,
-                        h * 0.34f,
-                        max(w, h) * 0.68f,
+                        w * 0.28f,
+                        h * 0.24f,
+                        max(w, h) * 0.66f,
                         intArrayOf(glowColor, midColor, baseColor),
                         floatArrayOf(0f, 0.55f, 1f),
                         Shader.TileMode.CLAMP,
                     )
+
+                val hsl = ZuneColorMath.rgbToHsl(seed or 0xFF000000.toInt())
+                val shiftedSeed = ZuneColorMath.hslToRgb((hsl[0] + 28f) % 360f, (hsl[1] * 0.85f).coerceIn(0f, 1f), hsl[2])
+                val secAlpha = if (isDarkSurface) 0.18f else 0.11f
+                val secColor = ColorUtils.setAlphaComponent(shiftedSeed, (secAlpha * 255f).toInt())
+                val secMid = ColorUtils.setAlphaComponent(shiftedSeed, (secAlpha * 0.35f * 255f).toInt())
+                ambientSecondaryPaint.shader =
+                    RadialGradient(
+                        w * 0.78f,
+                        h * 0.68f,
+                        max(w, h) * 0.62f,
+                        intArrayOf(secColor, secMid, Color.TRANSPARENT),
+                        floatArrayOf(0f, 0.52f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
             }
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), ambientPaint)
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), ambientSecondaryPaint)
             return
         }
 

@@ -461,6 +461,14 @@ fn process_single_track(
         tempo_bucket: None,
         replaygain_track_db: None,
         peak_linear: 0.0,
+        bpm_confidence: None,
+        gated_lufs: None,
+        short_term_p95_lufs: None,
+        dynamic_range_db: None,
+        vocal_likelihood: None,
+        spectral_brightness: None,
+        onset_rate_hz: None,
+        tonal_stability: None,
     };
 
     let analysis = if fast_mode {
@@ -477,6 +485,14 @@ fn process_single_track(
                 tempo_bucket: None,
                 replaygain_track_db: None,
                 peak_linear: 0.0,
+                bpm_confidence: None,
+                gated_lufs: None,
+                short_term_p95_lufs: None,
+                dynamic_range_db: None,
+                vocal_likelihood: None,
+                spectral_brightness: None,
+                onset_rate_hz: None,
+                tonal_stability: None,
             }
         } else {
             dsd_fallback_analysis(&ext_lower)

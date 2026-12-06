@@ -52,6 +52,8 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private double _targetGainMatchedBypassLinear = 1.0;
     private double _currentGainMatchedBypassLinear = 1.0;
     private bool _crossfeedEnabled;
+    private double _targetCrossfeedMix;
+    private double _currentCrossfeedMix;
     private double _lastCrossfeedCutoffHz = 700.0;
     private double _lastCrossfeedFeedDb = 4.5;
     private double _lastCrossfeedDelayMs = 0.28;
@@ -69,6 +71,8 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private double _balanceDb;
     private double _leftBalanceGain = 1.0;
     private double _rightBalanceGain = 1.0;
+    private double _currentLeftBalanceGain = 1.0;
+    private double _currentRightBalanceGain = 1.0;
     private bool _monoFold;
     private bool _limiterEnabled;
     private double _limiterCeilingDb = -0.2;
@@ -87,9 +91,17 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
     private double _limiterReleaseCoeff = 0.999;
     private double[] _frameWork = new double[8];
 
+    // 4x oversampled True Peak estimator (ITU-R BS.1770-4 style 12-tap x 3 fractional polyphase FIR)
+    private const int TruePeakTaps = 12;
+    private static readonly double[][] TruePeakSubPhases = BuildTruePeakPolyphaseTable();
+    private double[][] _tpHistory = [];
+    private int _tpPos;
+    private double _peakTruePeakLinear;
+
     public DspSampleProvider(ISampleProvider source)
     {
         _source = source;
+        _dither.NoiseShapingEnabled = true;
         int sr = Math.Max(source.WaveFormat.SampleRate, 8000);
         int ch = Math.Max(source.WaveFormat.Channels, 1);
         _iso226 = new Iso226LoudnessNode(sr, ch);
@@ -159,6 +171,21 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         _limiterAttackCoeff = Math.Exp(-Math.Log(20.0) / Math.Max(_limiterDelaySamples, 1));
         _limiterReleaseCoeff = Math.Exp(-1.0 / (0.08 * sampleRateHz));
         _limiterCeilingLinear = Math.Pow(10.0, Math.Clamp(limiterCeilingDb, -3.0, -0.05) / 20.0);
+
+        if (_tpHistory.Length != channels)
+        {
+            _tpHistory = new double[channels][];
+            for (int c = 0; c < channels; c++)
+            {
+                _tpHistory[c] = new double[TruePeakTaps];
+            }
+        }
+        else
+        {
+            for (int c = 0; c < channels; c++) Array.Clear(_tpHistory[c]);
+        }
+        _tpPos = 0;
+        _peakTruePeakLinear = 0.0;
     }
 
     private void UpdateGainMatchedBypassLinearUnlocked()
@@ -288,6 +315,28 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         set => _dither.IsEnabled = value;
     }
 
+    public bool IsNoiseShapingActive => _dither.IsNoiseShapingActive;
+
+    public bool NoiseShapingEnabled
+    {
+        get => _dither.NoiseShapingEnabled;
+        set => _dither.NoiseShapingEnabled = value;
+    }
+
+    /// <summary>
+    /// Returns the peak True Peak level (dBTP) observed since the last call and resets the accumulator.
+    /// </summary>
+    public double ReadAndResetPeakTruePeakDb()
+    {
+        double peak;
+        lock (_dspLock)
+        {
+            peak = _peakTruePeakLinear;
+            _peakTruePeakLinear = 0.0;
+        }
+        return peak > 1e-6 ? 20.0 * Math.Log10(peak) : -120.0;
+    }
+
     public int ActiveVst3Count
     {
         get
@@ -358,7 +407,10 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             EffectivePreampDb = effectiveDb;
             double linear = Math.Pow(10.0, effectiveDb / 20.0);
             _targetPreampLinear = linear;
-            _currentPreampLinear = linear;
+            if (!_hasProcessedSamples)
+            {
+                _currentPreampLinear = linear;
+            }
             UpdateGainMatchedBypassLinearUnlocked();
         }
     }
@@ -392,9 +444,19 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             bool crossTurnedOff = _crossfeedEnabled && !crossfeedEnabled;
 
             _crossfeedEnabled = crossfeedEnabled;
+            _targetCrossfeedMix = crossfeedEnabled ? 1.0 : 0.0;
+            if (!_hasProcessedSamples)
+            {
+                _currentCrossfeedMix = _targetCrossfeedMix;
+            }
             _balanceDb = Math.Clamp(balanceDb, -6.0, 6.0);
             _leftBalanceGain = _balanceDb > 0.0 ? Math.Pow(10.0, -_balanceDb / 20.0) : 1.0;
             _rightBalanceGain = _balanceDb < 0.0 ? Math.Pow(10.0, _balanceDb / 20.0) : 1.0;
+            if (!_hasProcessedSamples)
+            {
+                _currentLeftBalanceGain = _leftBalanceGain;
+                _currentRightBalanceGain = _rightBalanceGain;
+            }
             _monoFold = monoFold;
             _limiterEnabled = limiterEnabled;
             _limiterCeilingDb = limiterCeilingDb;
@@ -417,7 +479,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                 _crossDirectGain = norm;
                 _crossFeedGain = rawFeed * norm;
 
-                if (crossDelayChanged || crossTurnedOn || crossTurnedOff)
+                if (crossDelayChanged || (crossTurnedOn && !_hasProcessedSamples))
                 {
                     _crossDelaySamples = Math.Clamp((int)Math.Round(Math.Clamp(crossfeedDelayMs, 0.15, 0.45) / 1000.0 * sr), 1, 256);
                     if (_crossDelayBufL.Length < _crossDelaySamples)
@@ -538,9 +600,17 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         _limiterSampleClock = 0;
         _limiterDelayPos = 0;
         _limiterEnvelope = 1.0;
+        for (int c = 0; c < _tpHistory.Length; c++)
+        {
+            Array.Clear(_tpHistory[c]);
+        }
+        _tpPos = 0;
+        _dither.Reset();
         _currentPreampLinear = _targetPreampLinear;
         _currentMasterLinear = _targetMasterLinear;
         _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;
+        _currentLeftBalanceGain = _leftBalanceGain;
+        _currentRightBalanceGain = _rightBalanceGain;
     }
 
     public void ConfigureFirImpulse(double[]? leftIr, double[]? rightIr, double dryWetMix = 1.0, string? sourceLabel = null)
@@ -593,8 +663,11 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
         bool anyIso = !abBypass && _iso226.IsEnabled && _iso226.VolumeAttenuationDb < -0.5;
         bool anyFir = !abBypass && _firConvolver.IsEnabled && _firConvolver.LoadedTapCount > 0;
         bool anyVst3 = !abBypass && _vst3Bridge.ActiveSlotCount > 0 && _vst3Bridge.IsWorkerConnected;
-        bool anyCrossfeed = !abBypass && _crossfeedEnabled && channels == 2;
-        bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4 || _monoFold);
+        bool anyCrossfeed = !abBypass && channels == 2 && (_crossfeedEnabled || _currentCrossfeedMix > 1e-6);
+        bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4
+            || Math.Abs(_currentLeftBalanceGain - 1.0) > 1e-6
+            || Math.Abs(_currentRightBalanceGain - 1.0) > 1e-6
+            || _monoFold);
 
         double targetGain = abBypass ? _targetGainMatchedBypassLinear : _targetPreampLinear;
         double currentGain = abBypass ? _currentGainMatchedBypassLinear : _currentPreampLinear;
@@ -794,8 +867,11 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
             bool anyIso = !abBypass && _iso226.IsEnabled && _iso226.VolumeAttenuationDb < -0.5;
             bool anyFir = !abBypass && _firConvolver.IsEnabled && _firConvolver.LoadedTapCount > 0;
             bool anyVst3 = !abBypass && _vst3Bridge.ActiveSlotCount > 0 && _vst3Bridge.IsWorkerConnected;
-            bool anyCrossfeed = !abBypass && _crossfeedEnabled && channels == 2;
-            bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4 || _monoFold);
+            bool anyCrossfeed = !abBypass && channels == 2 && (_crossfeedEnabled || _currentCrossfeedMix > 1e-6);
+            bool anyBalanceMono = !abBypass && (Math.Abs(_balanceDb) > 1e-4
+                || Math.Abs(_currentLeftBalanceGain - 1.0) > 1e-6
+                || Math.Abs(_currentRightBalanceGain - 1.0) > 1e-6
+                || _monoFold);
 
             double targetGain = abBypass ? _targetGainMatchedBypassLinear : _targetPreampLinear;
             double targetMaster = _targetMasterLinear;
@@ -824,7 +900,9 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     if (anyFir) sample = _firConvolver.ProcessSample(sample, ch);
                     if (anyVst3) sample = _vst3Bridge.ProcessSample(sample, ch);
                     sample *= _currentMasterLinear;
-                    sample = _dither.ProcessSample(sample);
+                    double absS = Math.Abs(sample);
+                    if (absS > _peakTruePeakLinear) _peakTruePeakLinear = absS;
+                    sample = _dither.ProcessSample(sample, ch);
                     buffer[offset + i] = (float)sample;
                 }
                 return;
@@ -858,25 +936,37 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
 
                 if (anyCrossfeed)
                 {
+                    _currentCrossfeedMix += (_targetCrossfeedMix - _currentCrossfeedMix) * _gainRampCoeff;
+                    if (_currentCrossfeedMix < 1e-6 && _targetCrossfeedMix == 0.0) _currentCrossfeedMix = 0.0;
                     double inL = frameWork[0];
                     double inR = frameWork[1];
                     _crossLpL += _crossAlphaLp * (inL - _crossLpL);
                     _crossLpR += _crossAlphaLp * (inR - _crossLpR);
+                    if (Math.Abs(_crossLpL) < 1e-25) _crossLpL = 0.0;
+                    if (Math.Abs(_crossLpR) < 1e-25) _crossLpR = 0.0;
                     double delayedR = _crossDelayBufR[_crossDelayPos];
                     double delayedL = _crossDelayBufL[_crossDelayPos];
                     _crossDelayBufL[_crossDelayPos] = _crossLpL;
                     _crossDelayBufR[_crossDelayPos] = _crossLpR;
                     _crossDelayPos = (_crossDelayPos + 1) % _crossDelaySamples;
-                    frameWork[0] = inL * _crossDirectGain + delayedR * _crossFeedGain;
-                    frameWork[1] = inR * _crossDirectGain + delayedL * _crossFeedGain;
+                    double wetL = inL * _crossDirectGain + delayedR * _crossFeedGain;
+                    double wetR = inR * _crossDirectGain + delayedL * _crossFeedGain;
+                    double mix = _currentCrossfeedMix;
+                    frameWork[0] = inL + (wetL - inL) * mix;
+                    frameWork[1] = inR + (wetR - inR) * mix;
                 }
 
                 if (anyBalanceMono)
                 {
+                    _currentLeftBalanceGain += (_leftBalanceGain - _currentLeftBalanceGain) * _gainRampCoeff;
+                    _currentRightBalanceGain += (_rightBalanceGain - _currentRightBalanceGain) * _gainRampCoeff;
+                    if (Math.Abs(_currentLeftBalanceGain - _leftBalanceGain) < 1e-7) _currentLeftBalanceGain = _leftBalanceGain;
+                    if (Math.Abs(_currentRightBalanceGain - _rightBalanceGain) < 1e-7) _currentRightBalanceGain = _rightBalanceGain;
+
                     if (channels >= 2)
                     {
-                        double l = frameWork[0] * _leftBalanceGain;
-                        double r = frameWork[1] * _rightBalanceGain;
+                        double l = frameWork[0] * _currentLeftBalanceGain;
+                        double r = frameWork[1] * _currentRightBalanceGain;
                         if (_monoFold)
                         {
                             double m = 0.5 * (l + r);
@@ -888,7 +978,7 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                     }
                     else
                     {
-                        frameWork[0] *= _leftBalanceGain;
+                        frameWork[0] *= _currentLeftBalanceGain;
                     }
                 }
 
@@ -900,15 +990,19 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                 if (runLimiter)
                 {
                     double futurePeak = 0.0;
+                    int tpIdx = _tpPos;
                     for (int c = 0; c < channels; c++)
                     {
                         double s = frameWork[c];
                         double delayed = _limiterDelayBuf[c][_limiterDelayPos];
                         _limiterDelayBuf[c][_limiterDelayPos] = s;
                         double absS = Math.Abs(s);
-                        if (absS > futurePeak) futurePeak = absS;
+                        double tp = EstimateTruePeakUnlocked(s, c, tpIdx);
+                        double peak = tp > absS ? tp : absS;
+                        if (peak > futurePeak) futurePeak = peak;
                         frameWork[c] = delayed;
                     }
+                    _tpPos = (tpIdx + 1) % TruePeakTaps;
                     _limiterDelayPos = (_limiterDelayPos + 1) % _limiterDelaySamples;
 
                     long clock = _limiterSampleClock++;
@@ -954,27 +1048,102 @@ public sealed class DspSampleProvider : ISampleProvider, IDisposable
                         if (_limiterEnvelope > safeGain) _limiterEnvelope = safeGain;
                     }
 
+                    double postLimiterTp = maxPeak * _limiterEnvelope;
+                    if (postLimiterTp > _limiterCeilingLinear) postLimiterTp = _limiterCeilingLinear;
+                    if (postLimiterTp > _peakTruePeakLinear) _peakTruePeakLinear = postLimiterTp;
+
                     for (int c = 0; c < channels; c++)
                     {
                         double limited = SoftLimitSample(frameWork[c] * _limiterEnvelope, _limiterCeilingLinear);
-                        buffer[baseIdx + c] = (float)_dither.ProcessSample(limited);
+                        buffer[baseIdx + c] = (float)_dither.ProcessSample(limited, c);
                     }
                 }
                 else
                 {
                     for (int c = 0; c < channels; c++)
                     {
-                        buffer[baseIdx + c] = (float)_dither.ProcessSample(frameWork[c]);
+                        double absS = Math.Abs(frameWork[c]);
+                        if (absS > _peakTruePeakLinear) _peakTruePeakLinear = absS;
+                        buffer[baseIdx + c] = (float)_dither.ProcessSample(frameWork[c], c);
                     }
                 }
             }
         }
     }
 
+    private double EstimateTruePeakUnlocked(double sample, int channel, int writePos)
+    {
+        if (channel >= _tpHistory.Length) return Math.Abs(sample);
+        double[] hist = _tpHistory[channel];
+        hist[writePos] = sample;
+
+        double maxAbs = Math.Abs(sample);
+        for (int p = 0; p < 3; p++)
+        {
+            double[] taps = TruePeakSubPhases[p];
+            double acc = 0.0;
+            int idx = writePos;
+            for (int k = 0; k < TruePeakTaps; k++)
+            {
+                acc += hist[idx] * taps[k];
+                if (--idx < 0) idx = TruePeakTaps - 1;
+            }
+            double absAcc = Math.Abs(acc);
+            if (absAcc > maxAbs) maxAbs = absAcc;
+        }
+        return maxAbs;
+    }
+
+    private static double[][] BuildTruePeakPolyphaseTable()
+    {
+        // 3 fractional sub-phases (0.25, 0.50, 0.75) of a 12-tap Kaiser-windowed sinc (beta = 6.5)
+        // for ITU-R BS.1770-4 style 4x inter-sample True Peak detection.
+        const double beta = 6.5;
+        const int half = TruePeakTaps / 2;
+        double invI0 = 1.0 / BesselI0(beta);
+        double[][] table = new double[3][];
+        for (int p = 0; p < 3; p++)
+        {
+            double mu = (p + 1) * 0.25;
+            double[] taps = new double[TruePeakTaps];
+            double sum = 0.0;
+            for (int k = 0; k < TruePeakTaps; k++)
+            {
+                double x = (k - (half - 1)) - mu;
+                double sinc = Math.Abs(x) < 1e-12 ? 1.0 : Math.Sin(Math.PI * x) / (Math.PI * x);
+                double norm = (x + half) / TruePeakTaps * 2.0 - 1.0;
+                double arg = 1.0 - norm * norm;
+                double win = arg > 0.0 ? BesselI0(beta * Math.Sqrt(arg)) * invI0 : 0.0;
+                double w = sinc * win;
+                taps[k] = w;
+                sum += w;
+            }
+            double invSum = Math.Abs(sum) > 1e-12 ? 1.0 / sum : 1.0;
+            for (int k = 0; k < TruePeakTaps; k++) taps[k] *= invSum;
+            table[p] = taps;
+        }
+        return table;
+    }
+
+    private static double BesselI0(double x)
+    {
+        double sum = 1.0;
+        double term = 1.0;
+        double halfX = 0.5 * x;
+        for (int k = 1; k <= 24; k++)
+        {
+            double ratio = halfX / k;
+            term *= ratio * ratio;
+            sum += term;
+            if (term < 1e-15 * sum) break;
+        }
+        return sum;
+    }
+
     public static double SoftLimitSample(double normalized, double ceiling)
     {
         double c = Math.Clamp(ceiling, 0.1, 1.0);
-        double knee = c * 0.85;
+        double knee = c * 0.97;
         double absX = Math.Abs(normalized);
         if (absX <= knee) return normalized;
         double headroom = c - knee;

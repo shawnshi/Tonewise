@@ -79,13 +79,16 @@ public sealed class StagingDiffStore
             ["conductor"] = "conductors_json",
             ["conductors"] = "conductors_json",
             ["conductors_json"] = "conductors_json",
+            ["disc_number"] = "disc_number",
+            ["track_number"] = "track_number",
+            ["movement_number"] = "movement_number",
         };
 
     private static bool IsPhysicalTagColumn(string column) => column switch
     {
         "title" or "album_artist" or "artists_json" or "composers_json" or "conductors_json"
             or "album" or "genre" or "year" or "publisher"
-            or "work_name" or "movement_name"
+            or "work_name" or "movement_name" or "disc_number" or "track_number" or "movement_number"
             or "tempo_bpm" or "mood_json" or "dj_scene_json"
             or "dj_vocals" or "dj_energy" => true,
         _ => false,
@@ -151,6 +154,7 @@ public sealed class StagingDiffStore
     {
         if (string.IsNullOrWhiteSpace(suggestedValue)) return null;
         if (!forceOverwriteUnlocked && !IsFieldMissing(originalValue)) return null;
+        if (string.Equals(originalValue?.Trim(), suggestedValue.Trim(), StringComparison.OrdinalIgnoreCase)) return null;
 
         string normalizedField = ResolveColumnName(fieldName);
         return new TagDiffProposal(
@@ -969,12 +973,39 @@ public sealed class StagingDiffStore
         long lwwTsMs)
     {
         object dbVal = rawValue is null
-            ? (column.EndsWith("_json", StringComparison.Ordinal) ? "[]" : DBNull.Value)
+            ? (column.EndsWith("_json", StringComparison.Ordinal)
+                ? "[]"
+                : (column is "disc_number" or "track_number" or "rating"
+                    ? 0
+                    : (column == "title" ? "" : DBNull.Value)))
             : CoerceColumnValue(column, rawValue);
 
-        string sql = FieldToTimestampColumnMap.TryGetValue(column, out string? tsCol)
-            ? $"UPDATE tracks SET {column} = $val, {tsCol} = $ts WHERE track_uid = $uid;"
-            : $"UPDATE tracks SET {column} = $val WHERE track_uid = $uid;";
+        string? maskCol = null;
+        int maskVal = 0;
+        if (column == "dj_scene_json")
+        {
+            maskCol = "dj_scene_mask";
+            maskVal = ComputeMaskFromJson(dbVal as string, isScene: true);
+        }
+        else if (column == "mood_json")
+        {
+            maskCol = "mood_cluster_mask";
+            maskVal = ComputeMaskFromJson(dbVal as string, isScene: false);
+        }
+
+        string sql;
+        if (FieldToTimestampColumnMap.TryGetValue(column, out string? tsCol))
+        {
+            sql = maskCol is not null
+                ? $"UPDATE tracks SET {column} = $val, {tsCol} = $ts, {maskCol} = $mask WHERE track_uid = $uid;"
+                : $"UPDATE tracks SET {column} = $val, {tsCol} = $ts WHERE track_uid = $uid;";
+        }
+        else
+        {
+            sql = maskCol is not null
+                ? $"UPDATE tracks SET {column} = $val, {maskCol} = $mask WHERE track_uid = $uid;"
+                : $"UPDATE tracks SET {column} = $val WHERE track_uid = $uid;";
+        }
 
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -985,7 +1016,27 @@ public sealed class StagingDiffStore
         {
             cmd.Parameters.AddWithValue("$ts", lwwTsMs);
         }
+        if (maskCol is not null)
+        {
+            cmd.Parameters.AddWithValue("$mask", maskVal);
+        }
         cmd.ExecuteNonQuery();
+    }
+
+    private static int ComputeMaskFromJson(string? json, bool isScene)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]") return 0;
+        try
+        {
+            var items = JsonSerializer.Deserialize<List<string>>(json);
+            return isScene
+                ? FiveDimBitmasks.ComputeSceneMask(items)
+                : FiveDimBitmasks.ComputeMoodClusterMask(items);
+        }
+        catch
+        {
+            return 0;
+        }
     }
 
     private static object CoerceColumnValue(string column, string rawValue)
@@ -993,6 +1044,14 @@ public sealed class StagingDiffStore
         if (column == "year")
         {
             return int.TryParse(rawValue.Trim(), out int y) ? y : DBNull.Value;
+        }
+        if (column is "disc_number" or "track_number")
+        {
+            return int.TryParse(rawValue.Trim(), out int n) && n > 0 ? n : 0;
+        }
+        if (column == "movement_number")
+        {
+            return int.TryParse(rawValue.Trim(), out int n) && n > 0 ? n : DBNull.Value;
         }
         if (column == "rating")
         {
@@ -1068,11 +1127,13 @@ public sealed class StagingDiffStore
             var parts = trimmed.Split([';', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
             return JsonSerializer.Serialize(parts);
         }
-        return string.IsNullOrWhiteSpace(rawValue) ? DBNull.Value : rawValue.Trim();
+        return string.IsNullOrWhiteSpace(rawValue)
+            ? (column == "title" ? "" : DBNull.Value)
+            : rawValue.Trim();
     }
 
     private static void EnsureOptionalTrackColumns(SqliteConnection conn) =>
-        ManifestSchemaProvider.EnsureSchemaV2(conn);
+        ManifestSchemaProvider.EnsureSchemaV3(conn);
 
     private SqliteConnection OpenConnection() => TonewiseSqlite.OpenReadWrite(DbPath);
     private SqliteConnection OpenStateConnection() => TonewiseSqlite.OpenReadWrite(StateDbPath);

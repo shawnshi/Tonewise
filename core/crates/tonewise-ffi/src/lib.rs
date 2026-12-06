@@ -637,6 +637,13 @@ fn backfill_flac_vorbis_from_id3v2(primary: &mut lofty::tag::Tag, id3: &lofty::t
         ItemKey::ReplayGainTrackGain,
         ItemKey::ReplayGainAlbumGain,
         ItemKey::ReplayGainTrackPeak,
+        ItemKey::Lyrics,
+        ItemKey::Lyricist,
+        ItemKey::Isrc,
+        ItemKey::CatalogNumber,
+        ItemKey::Barcode,
+        ItemKey::MusicBrainzRecordingId,
+        ItemKey::MusicBrainzReleaseId,
     ] {
         if primary.get_strings(&key).next().is_none() {
             for val in id3.get_strings(&key) {
@@ -807,6 +814,79 @@ struct ProbeTrackResult {
     tempo_bpm: Option<f32>,
     tempo_bucket: Option<String>,
     moods: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lyrics_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isrc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    musicbrainz_recording_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    musicbrainz_release_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catalog_number: Option<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn classify_lyrics_text(raw: &str) -> Option<&'static str> {
+    let mut body = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let tag = after_open[..close_idx].trim();
+            let is_lrc_meta = tag.starts_with("ti:")
+                || tag.starts_with("ar:")
+                || tag.starts_with("al:")
+                || tag.starts_with("by:")
+                || tag.starts_with("offset:")
+                || tag.starts_with("re:")
+                || tag.starts_with("ve:");
+            if is_lrc_meta {
+                rest = "";
+                break;
+            }
+            let is_ts = tag
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | '-'));
+            if is_ts && !tag.is_empty() {
+                rest = after_open[close_idx + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            body.push_str(rest);
+            body.push(' ');
+        }
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let non_ws_chars = lower.chars().filter(|c| !c.is_whitespace()).count();
+    let inst_markers = [
+        "纯音乐",
+        "純音樂",
+        "instrumental",
+        "off vocal",
+        "no lyrics",
+        "伴奏",
+        "敬请欣赏",
+        "请欣赏",
+        "無歌詞",
+        "无歌词",
+    ];
+    if non_ws_chars <= 64 && inst_markers.iter().any(|m| lower.contains(m)) {
+        return Some("instrumental");
+    }
+    if non_ws_chars >= 24 {
+        return Some("vocal");
+    }
+    None
 }
 
 #[cfg(not(target_os = "android"))]
@@ -993,6 +1073,11 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
     let mut dj_energy = None;
     let mut tempo_bpm = None;
     let mut moods = Vec::new();
+    let mut lyrics_hint = None;
+    let mut isrc = None;
+    let mut musicbrainz_recording_id = None;
+    let mut musicbrainz_release_id = None;
+    let mut catalog_number = None;
 
     if let Some(tag) = primary_tag {
         album_artist = tag
@@ -1074,6 +1159,42 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
             moods.extend(split_multi_value(m));
         }
 
+        if let Some(lyr) = tag.get_string(&ItemKey::Lyrics) {
+            lyrics_hint = classify_lyrics_text(lyr).map(str::to_string);
+        }
+        if lyrics_hint.is_none()
+            && let Some(lyricist) = tag.get_string(&ItemKey::Lyricist).map(str::trim)
+            && !lyricist.is_empty()
+            && !lyricist.eq_ignore_ascii_case("none")
+            && !lyricist.eq_ignore_ascii_case("instrumental")
+            && !lyricist.contains("纯音乐")
+        {
+            lyrics_hint = Some("vocal".to_string());
+        }
+        isrc = tag
+            .get_string(&ItemKey::Isrc)
+            .map(str::trim)
+            .filter(|s| s.len() >= 10)
+            .map(str::to_string);
+        musicbrainz_recording_id = tag
+            .get_string(&ItemKey::MusicBrainzRecordingId)
+            .or_else(|| tag.get_string(&ItemKey::MusicBrainzTrackId))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        musicbrainz_release_id = tag
+            .get_string(&ItemKey::MusicBrainzReleaseId)
+            .or_else(|| tag.get_string(&ItemKey::MusicBrainzReleaseGroupId))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        catalog_number = tag
+            .get_string(&ItemKey::CatalogNumber)
+            .or_else(|| tag.get_string(&ItemKey::Barcode))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         for item in tag.items() {
             let desc = match item.key() {
                 ItemKey::Unknown(k) => k.to_ascii_uppercase(),
@@ -1129,6 +1250,39 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
                         publisher = Some(trimmed.to_string());
+                    }
+                }
+                "LYRICS" | "UNSYNCEDLYRICS" | "USLT" | "SYLT" if lyrics_hint.is_none() => {
+                    lyrics_hint = classify_lyrics_text(val).map(str::to_string);
+                }
+                "ISRC" | "TSRC" if isrc.is_none() => {
+                    let trimmed = val.trim();
+                    if trimmed.len() >= 10 {
+                        isrc = Some(trimmed.to_string());
+                    }
+                }
+                "MUSICBRAINZ_TRACKID"
+                | "MUSICBRAINZ TRACK ID"
+                | "MUSICBRAINZ_RELEASETRACKID"
+                    if musicbrainz_recording_id.is_none() =>
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        musicbrainz_recording_id = Some(trimmed.to_string());
+                    }
+                }
+                "MUSICBRAINZ_ALBUMID" | "MUSICBRAINZ ALBUM ID"
+                    if musicbrainz_release_id.is_none() =>
+                {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        musicbrainz_release_id = Some(trimmed.to_string());
+                    }
+                }
+                "CATALOGNUMBER" | "CATALOG" | "BARCODE" if catalog_number.is_none() => {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        catalog_number = Some(trimmed.to_string());
                     }
                 }
                 _ => {}
@@ -1222,6 +1376,11 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
         tempo_bpm,
         tempo_bucket,
         moods,
+        lyrics_hint,
+        isrc,
+        musicbrainz_recording_id,
+        musicbrainz_release_id,
+        catalog_number,
     })
 }
 
@@ -1441,6 +1600,22 @@ fn write_audio_tags_json_impl(request_json: &str) -> String {
                     None => {
                         tag.remove_key(&ItemKey::Movement);
                     }
+                },
+                "movement_number" => match clean_val.and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+                    Some(n) => {
+                        tag.insert_text(ItemKey::MovementNumber, n.to_string());
+                    }
+                    None => {
+                        tag.remove_key(&ItemKey::MovementNumber);
+                    }
+                },
+                "disc_number" => match clean_val.and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+                    Some(d) => tag.set_disk(d),
+                    None => tag.remove_disk(),
+                },
+                "track_number" => match clean_val.and_then(|v| v.parse::<u32>().ok()).filter(|&n| n > 0) {
+                    Some(t) => tag.set_track(t),
+                    None => tag.remove_track(),
                 },
                 "tempo_bpm" => match clean_val.and_then(|v| v.parse::<f32>().ok()) {
                     Some(bpm) if bpm.is_finite() && bpm > 0.0 => {
@@ -3136,5 +3311,20 @@ mod tests {
         assert_eq!(miss, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_embedded_lyrics_and_writes_disc_track_numbers() {
+        assert_eq!(
+            classify_lyrics_text("[00:00.00]纯音乐，请欣赏\n[00:05.00]Instrumental"),
+            Some("instrumental")
+        );
+        assert_eq!(
+            classify_lyrics_text(
+                "[ti:Test]\n[00:12.30]Walking down the boulevard tonight\n[00:18.50]Underneath the silver city lights"
+            ),
+            Some("vocal")
+        );
+        assert_eq!(classify_lyrics_text("[ti:OnlyHeader]"), None);
     }
 }

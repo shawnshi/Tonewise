@@ -113,6 +113,92 @@ public sealed class WasapiExclusivePcmTests
         Assert.Equal(expectedPollMs, pollMs);
     }
 
+    [Fact]
+    public void DualChannelBiquadNode_HotUpdateRampsBothLeftAndRightChannelsSymmetricallyAt96kHz()
+    {
+        var node = new DualChannelBiquadNode();
+        var flat = new EqualizerApoProfile(0.0, [new BiquadSpec(BiquadKind.Peaking, 2800.0, 0.0, 1.4, BiquadChannelScope.All)]);
+        var boosted = new EqualizerApoProfile(0.0, [new BiquadSpec(BiquadKind.Peaking, 2800.0, 4.0, 1.4, BiquadChannelScope.All)]);
+
+        node.Configure(flat, 96_000, 2);
+        // Feed initial stereo sine burst
+        for (int i = 0; i < 512; i++)
+        {
+            double x = 0.25 * Math.Sin(2.0 * Math.PI * 2800.0 * i / 96_000.0);
+            _ = node.ProcessSample(x, 0);
+            _ = node.ProcessSample(x, 1);
+        }
+
+        // Hot-update to +4 dB at 2.8 kHz and run through the 15ms ramp (1440 frames at 96kHz) + settle
+        node.Configure(boosted, 96_000, 2);
+        double maxChannelDiff = 0.0;
+        double peakL = 0.0, peakR = 0.0;
+        for (int i = 0; i < 4000; i++)
+        {
+            double x = 0.25 * Math.Sin(2.0 * Math.PI * 2800.0 * i / 96_000.0);
+            double yL = node.ProcessSample(x, 0);
+            double yR = node.ProcessSample(x, 1);
+            maxChannelDiff = Math.Max(maxChannelDiff, Math.Abs(yL - yR));
+            if (i >= 2500)
+            {
+                peakL = Math.Max(peakL, Math.Abs(yL));
+                peakR = Math.Max(peakR, Math.Abs(yR));
+            }
+        }
+
+        // Left and right channels must track identically during and after ramp (previously right stayed frozen at 0 dB)
+        Assert.True(maxChannelDiff < 1e-9, $"Expected symmetric L/R ramp, got maxDiff={maxChannelDiff}");
+        Assert.True(peakR > 0.35, $"Expected right channel to reach +4 dB boost (~0.396), got {peakR:F4}");
+        Assert.Equal(peakL, peakR, precision: 6);
+    }
+
+    [Fact]
+    public void DspSampleProvider_ReplayGainAndCrossfeedHotToggle_AreClicklessAt96kHz()
+    {
+        // Constant 0.5 DC-like slow sine (100Hz) at 96kHz stereo so any sudden step jump is immediately visible
+        float[] wave = new float[960 * 2];
+        for (int i = 0; i < 960; i++)
+        {
+            float v = 0.5f * MathF.Sin(2f * MathF.PI * 100f * i / 96_000f);
+            wave[i * 2] = v;
+            wave[i * 2 + 1] = -v;
+        }
+
+        var source = new RepeatingSampleProvider(wave, 96_000, 2);
+        using var dsp = new DspSampleProvider(source);
+        dsp.Configure(null, replayGainDb: 0.0);
+        dsp.ConfigureDither(false, 24);
+        dsp.ConfigureExtendedDsp(false, null, crossfeedEnabled: true, 700, 4.5, 0.28, 0.0, false, limiterEnabled: true, -0.2);
+
+        float[] buf = new float[4096];
+        _ = dsp.Read(buf, 0, buf.Length);
+        float prevL = buf[^2];
+        float prevR = buf[^1];
+
+        // Trigger both a -6 dB ReplayGain step and Crossfeed disable mid-stream
+        dsp.SetReplayGainDb(-6.0);
+        dsp.ConfigureExtendedDsp(false, null, crossfeedEnabled: false, 700, 4.5, 0.28, 0.0, false, limiterEnabled: true, -0.2);
+
+        _ = dsp.Read(buf, 0, buf.Length);
+        float firstJump = MathF.Max(MathF.Abs(buf[0] - prevL), MathF.Abs(buf[1] - prevR));
+        Assert.True(firstJump < 0.05f, $"Expected clickless ramp on ReplayGain+Crossfeed transition, got step jump {firstJump:F4}");
+    }
+
+    [Fact]
+    public void DecodeReadAheadSampleProvider_PrewarmInitialBuffer_PopulatesRingBeforeFirstPull()
+    {
+        float[] pattern = [0.2f, -0.2f, 0.4f, -0.4f];
+        var source = new RepeatingSampleProvider(pattern, 96_000, 2);
+        using var readAhead = new DecodeReadAheadSampleProvider(null, source, null);
+        readAhead.PrewarmInitialBuffer(targetMs: 50, maxWaitMs: 250);
+
+        float[] buf = new float[4096];
+        int read = readAhead.Read(buf, 0, buf.Length);
+        Assert.Equal(buf.Length, read);
+        Assert.Equal(0.2f, buf[0], precision: 5);
+        Assert.Equal(-0.2f, buf[1], precision: 5);
+    }
+
     private static int ReadInt24(byte[] buf, int offset)
     {
         int raw = buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16);

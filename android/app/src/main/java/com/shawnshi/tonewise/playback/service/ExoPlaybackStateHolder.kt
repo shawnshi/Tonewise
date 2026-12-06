@@ -120,6 +120,8 @@ class ExoPlaybackStateHolder(
     private var currentSaveJob: Job? = null
     private var shuffleBuildJob: Job? = null
     private val shuffleGen = AtomicLong(0L)
+    private val audioUnderrunCount = AtomicLong(0L)
+    @Volatile private var released = false
     private var openAudioEffectSession = false
     private var activePlaySong: Song? = null
     private var accumulatedPlayMs = 0L
@@ -149,6 +151,17 @@ class ExoPlaybackStateHolder(
                 decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
             ) {
                 syncSignalPath(player.currentMediaItem?.song)
+            }
+
+            override fun onAudioUnderrun(
+                eventTime: AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedSinceLastFeedMs: Long,
+            ) {
+                val count = audioUnderrunCount.incrementAndGet()
+                val snap = audioOutputManager.signalPath.value
+                audioOutputManager.updateAudioHealth(snap.peakTruePeakDb, snap.limiterGrDb, count)
             }
         }
 
@@ -198,11 +211,24 @@ class ExoPlaybackStateHolder(
                 }
             }
         }
+        mainScope.launch {
+            while (!released) {
+                delay(900L)
+                if (!released && player.isPlaying) {
+                    val fSnap = ffmpegReplayGainProcessor.readAndResetTelemetry()
+                    val mSnap = mediaCodecReplayGainProcessor.readAndResetTelemetry()
+                    val peakDb = maxOf(fSnap.peakTruePeakDb, mSnap.peakTruePeakDb)
+                    val grDb = minOf(fSnap.limiterGrDb, mSnap.limiterGrDb)
+                    audioOutputManager.updateAudioHealth(peakDb, grDb, audioUnderrunCount.get())
+                }
+            }
+        }
         playbackSettings.registerListener(this)
         imageSettings.registerListener(this)
     }
 
     fun release() {
+        released = true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
         flushActivePlayTime()
@@ -358,6 +384,10 @@ class ExoPlaybackStateHolder(
 
     override fun seekTo(positionMs: Long) {
         consecutiveErrorCount = 0
+        if (player.isPlaying) {
+            ffmpegReplayGainProcessor.requestSmoothFadeIn()
+            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        }
         player.seekTo(positionMs)
         deferSave()
         // Ack handled w/ExoPlayer events
@@ -904,8 +934,11 @@ class ExoPlaybackStateHolder(
     }
 
     private fun reconcileAudioEffectSession(bitPerfect: Boolean) {
+        if (released) return
         if (Looper.myLooper() != player.applicationLooper) {
-            Handler(player.applicationLooper).post { reconcileAudioEffectSession(bitPerfect) }
+            Handler(player.applicationLooper).post {
+                if (!released) reconcileAudioEffectSession(bitPerfect)
+            }
             return
         }
         val shouldOpen =

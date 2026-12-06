@@ -28,7 +28,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -37,7 +39,9 @@ import com.shawnshi.tonewise.music.ClassicalWorkKey
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.dsp.DspChainConfig
 import com.shawnshi.tonewise.playback.dsp.DspConfigSource
+import com.shawnshi.tonewise.playback.dsp.DspTelemetrySnapshot
 import com.shawnshi.tonewise.playback.dsp.TonewiseDspEngine
+import com.shawnshi.tonewise.playback.dsp.TpdfDitherProcessor
 import com.shawnshi.tonewise.playback.dsp.softLimitSample
 import com.shawnshi.tonewise.playback.state.PlaybackStateManager
 import com.shawnshi.tonewise.playback.state.QueueChange
@@ -67,11 +71,18 @@ constructor(
     private data class GainState(val volume: Float, val adjustmentDb: Float)
 
     private val dspEngine = TonewiseDspEngine()
+    private val ditherProcessor = TpdfDitherProcessor()
     private val defaultDspConfig = DspChainConfig()
     @Volatile private var lastObservedDspConfig: DspChainConfig? = null
     @Volatile private var lastObservedNonIdentityDsp: Boolean = false
     private var workBuffer = DoubleArray(0)
     private val pendingDspReset = AtomicBoolean(false)
+    private val pendingSmoothFadeIn = AtomicBoolean(false)
+    private var fadeInPosFrames: Int = 0
+    private var fadeInTotalFrames: Int = 0
+    private var currentFastGain: Double = 1.0
+    private var hasFastGainInitialized: Boolean = false
+    @Volatile private var hasProcessedAnyFrames: Boolean = false
     @Volatile private var gainState = GainState(1f, 0f)
 
     @Volatile
@@ -89,8 +100,17 @@ constructor(
         if (isBypassed != bypassed) {
             isBypassed = bypassed
             pendingDspReset.set(true)
+            if (!bypassed && hasProcessedAnyFrames) {
+                pendingSmoothFadeIn.set(true)
+            }
         }
     }
+
+    fun requestSmoothFadeIn() {
+        pendingSmoothFadeIn.set(true)
+    }
+
+    fun readAndResetTelemetry(): DspTelemetrySnapshot = dspEngine.readAndResetTelemetry()
 
     fun attach() {
         playbackManager.addListener(this)
@@ -227,6 +247,15 @@ constructor(
             C.ENCODING_PCM_32BIT,
             C.ENCODING_PCM_FLOAT -> {
                 configuredEncoding = inputAudioFormat.encoding
+                ditherProcessor.targetBitDepth =
+                    when (inputAudioFormat.encoding) {
+                        C.ENCODING_PCM_16BIT -> 16
+                        else -> 24
+                    }
+                ditherProcessor.reset()
+                hasFastGainInitialized = false
+                fadeInTotalFrames = 0
+                fadeInPosFrames = 0
                 dspEngine.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
                 inputAudioFormat
             }
@@ -236,10 +265,18 @@ constructor(
 
     override fun onFlush() {
         dspEngine.resetState()
+        ditherProcessor.reset()
+        hasFastGainInitialized = false
+        fadeInTotalFrames = 0
+        fadeInPosFrames = 0
     }
 
     override fun onReset() {
         dspEngine.resetState()
+        ditherProcessor.reset()
+        hasFastGainInitialized = false
+        fadeInTotalFrames = 0
+        fadeInPosFrames = 0
         workBuffer = DoubleArray(0)
     }
 
@@ -254,6 +291,7 @@ constructor(
         try {
             if (pendingDspReset.getAndSet(false)) {
                 dspEngine.resetState()
+                ditherProcessor.reset()
             }
             val dspCfg = dspConfigSource?.config?.value ?: defaultDspConfig
             if (dspCfg !== lastObservedDspConfig) {
@@ -261,15 +299,31 @@ constructor(
                 lastObservedNonIdentityDsp = dspCfg.hasNonIdentityProcessing()
                 lastObservedDspConfig = dspCfg
             }
+            ditherProcessor.noiseShapingEnabled = dspCfg.noiseShapingEnabled
             val nonIdentityDsp = lastObservedNonIdentityDsp
+            val chCount = inputAudioFormat.channelCount.coerceAtLeast(1)
+            val sr = inputAudioFormat.sampleRate.coerceAtLeast(8000)
 
             val gs = gainState
             val volume = gs.volume
             val adjustmentDb = gs.adjustmentDb
             if (isBypassed || (!nonIdentityDsp && volume == 1f)) {
+                pendingSmoothFadeIn.set(false)
+                fadeInTotalFrames = 0
+                fadeInPosFrames = 0
                 buffer.put(inputBuffer.slice())
             } else if (!nonIdentityDsp) {
+                hasProcessedAnyFrames = true
+                if (pendingSmoothFadeIn.getAndSet(false)) {
+                    fadeInTotalFrames = (0.010 * sr).roundToInt().coerceAtLeast(16)
+                    fadeInPosFrames = 0
+                }
                 val scale = volume.toDouble()
+                if (!hasFastGainInitialized) {
+                    currentFastGain = scale
+                    hasFastGainInitialized = true
+                }
+                val gainRamp = 1.0 - kotlin.math.exp(-1.0 / (0.012 * sr))
                 val useSoftLimiter = volume > 1f && dspCfg.limiterEnabled
                 val ceiling =
                     if (useSoftLimiter) {
@@ -277,89 +331,75 @@ constructor(
                     } else {
                         1.0
                     }
+                var sampleIdx = 0
                 when (inputAudioFormat.encoding) {
                     C.ENCODING_PCM_16BIT -> {
-                        if (useSoftLimiter) {
-                            for (i in pos until limit step 2) {
-                                val limited = softLimit((inputBuffer.getShort(i) / 32768.0) * scale, ceiling)
-                                val sample =
-                                    (limited * 32768.0)
-                                        .roundToInt()
-                                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                        .toShort()
-                                buffer.putShort(sample)
-                            }
-                        } else {
-                            for (i in pos until limit step 2) {
-                                val sample =
-                                    (inputBuffer.getShort(i) * scale)
-                                        .toInt()
-                                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                        .toShort()
-                                buffer.putShort(sample)
-                            }
+                        for (i in pos until limit step 2) {
+                            val ch = sampleIdx % chCount
+                            val g = nextFastSampleGain(ch, scale, gainRamp)
+                            var norm = (inputBuffer.getShort(i) / 32768.0) * g
+                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            val dithered = ditherProcessor.processSample(norm, ch)
+                            val sample =
+                                (dithered * 32768.0)
+                                    .roundToInt()
+                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    .toShort()
+                            buffer.putShort(sample)
+                            sampleIdx++
                         }
                     }
                     C.ENCODING_PCM_24BIT -> {
-                        if (useSoftLimiter) {
-                            for (i in pos until limit step 3) {
-                                val limited = softLimit((inputBuffer.getLeInt24(i) / 8388608.0) * scale, ceiling)
-                                val sample =
-                                    (limited * 8388608.0)
-                                        .roundToInt()
-                                        .coerceIn(MIN_INT24, MAX_INT24)
-                                buffer.putLeInt24(sample)
-                            }
-                        } else {
-                            for (i in pos until limit step 3) {
-                                val sample =
-                                    (inputBuffer.getLeInt24(i) * scale)
-                                        .toInt()
-                                        .coerceIn(MIN_INT24, MAX_INT24)
-                                buffer.putLeInt24(sample)
-                            }
+                        for (i in pos until limit step 3) {
+                            val ch = sampleIdx % chCount
+                            val g = nextFastSampleGain(ch, scale, gainRamp)
+                            var norm = (inputBuffer.getLeInt24(i) / 8388608.0) * g
+                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            val dithered = ditherProcessor.processSample(norm, ch)
+                            val sample =
+                                (dithered * 8388608.0)
+                                    .roundToInt()
+                                    .coerceIn(MIN_INT24, MAX_INT24)
+                            buffer.putLeInt24(sample)
+                            sampleIdx++
                         }
                     }
                     C.ENCODING_PCM_32BIT -> {
-                        if (useSoftLimiter) {
-                            for (i in pos until limit step 4) {
-                                val limited = softLimit((inputBuffer.getInt(i) / 2147483648.0) * scale, ceiling)
-                                val sample =
-                                    (limited * 2147483648.0)
-                                        .roundToLong()
-                                        .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
-                                        .toInt()
-                                buffer.putInt(sample)
-                            }
-                        } else {
-                            for (i in pos until limit step 4) {
-                                val sample =
-                                    (inputBuffer.getInt(i) * scale)
-                                        .coerceIn(Int.MIN_VALUE.toDouble(), Int.MAX_VALUE.toDouble())
-                                        .toInt()
-                                buffer.putInt(sample)
-                            }
+                        for (i in pos until limit step 4) {
+                            val ch = sampleIdx % chCount
+                            val g = nextFastSampleGain(ch, scale, gainRamp)
+                            var norm = (inputBuffer.getInt(i) / 2147483648.0) * g
+                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            val dithered = ditherProcessor.processSample(norm, ch)
+                            val sample =
+                                (dithered * 2147483648.0)
+                                    .roundToLong()
+                                    .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                                    .toInt()
+                            buffer.putInt(sample)
+                            sampleIdx++
                         }
                     }
                     C.ENCODING_PCM_FLOAT -> {
-                        if (useSoftLimiter) {
-                            for (i in pos until limit step 4) {
-                                val bits = inputBuffer.getInt(i)
-                                val limited = softLimit(Float.fromBits(bits).toDouble() * scale, ceiling)
-                                buffer.putInt(limited.toFloat().toRawBits())
-                            }
-                        } else {
-                            for (i in pos until limit step 4) {
-                                val bits = inputBuffer.getInt(i)
-                                val sample = Float.fromBits(bits)
-                                val scaled = (sample * scale).toFloat()
-                                buffer.putInt(scaled.toRawBits())
-                            }
+                        for (i in pos until limit step 4) {
+                            val ch = sampleIdx % chCount
+                            val g = nextFastSampleGain(ch, scale, gainRamp)
+                            val bits = inputBuffer.getInt(i)
+                            val raw = Float.fromBits(bits).toDouble()
+                            var norm = (if (raw.isFinite()) raw else 0.0) * g
+                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            buffer.putInt(norm.toFloat().toRawBits())
+                            sampleIdx++
                         }
                     }
                     else -> buffer.put(inputBuffer.slice())
                 }
             } else {
+                hasProcessedAnyFrames = true
+                if (pendingSmoothFadeIn.getAndSet(false)) {
+                    fadeInTotalFrames = (0.010 * sr).roundToInt().coerceAtLeast(16)
+                    fadeInPosFrames = 0
+                }
                 val bytesPerSample =
                     when (inputAudioFormat.encoding) {
                         C.ENCODING_PCM_16BIT -> 2
@@ -368,7 +408,7 @@ constructor(
                         C.ENCODING_PCM_FLOAT -> 4
                         else -> 0
                     }
-                val ch = inputAudioFormat.channelCount.coerceAtLeast(1)
+                val ch = chCount
                 val totalSamples = if (bytesPerSample > 0) size / bytesPerSample else 0
                 val frameCount = totalSamples / ch
                 if (frameCount <= 0) {
@@ -403,7 +443,8 @@ constructor(
                         C.ENCODING_PCM_FLOAT -> {
                             var offset = pos
                             for (s in 0 until usedSamples) {
-                                workBuffer[s] = Float.fromBits(inputBuffer.getInt(offset)).toDouble()
+                                val raw = Float.fromBits(inputBuffer.getInt(offset)).toDouble()
+                                workBuffer[s] = if (raw.isFinite()) raw else 0.0
                                 offset += 4
                             }
                         }
@@ -414,8 +455,18 @@ constructor(
                         frameCount = frameCount,
                         replayGainDb = adjustmentDb.toDouble(),
                     )
+                    if (fadeInTotalFrames > 0) {
+                        for (f in 0 until frameCount) {
+                            val fade = nextFadeInGain(0)
+                            if (fade >= 1.0 && fadeInTotalFrames == 0) break
+                            val base = f * ch
+                            for (c in 0 until ch) {
+                                workBuffer[base + c] *= fade
+                            }
+                        }
+                    }
 
-                    encodeDoubleBufferToOutput(workBuffer, usedSamples, inputAudioFormat.encoding, buffer)
+                    encodeDoubleBufferToOutput(workBuffer, usedSamples, ch, inputAudioFormat.encoding, buffer)
                 }
             }
         } finally {
@@ -447,21 +498,47 @@ constructor(
             }
         if (bytesPerSample <= 0) return
         val buffer = replaceOutputBuffer(usedSamples * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
-        encodeDoubleBufferToOutput(workBuffer, usedSamples, inputAudioFormat.encoding, buffer)
+        encodeDoubleBufferToOutput(workBuffer, usedSamples, ch, inputAudioFormat.encoding, buffer)
         buffer.flip()
+    }
+
+    private inline fun nextFastSampleGain(frameCh: Int, targetScale: Double, gainRamp: Double): Double {
+        if (frameCh == 0) {
+            currentFastGain += (targetScale - currentFastGain) * gainRamp
+            if (abs(targetScale - currentFastGain) < 1e-7) currentFastGain = targetScale
+        }
+        return currentFastGain * nextFadeInGain(frameCh)
+    }
+
+    private fun nextFadeInGain(frameChannel: Int): Double {
+        if (fadeInTotalFrames <= 0) return 1.0
+        if (frameChannel != 0) {
+            val t = fadeInPosFrames / fadeInTotalFrames.toDouble()
+            return 0.5 * (1.0 - cos(PI * t))
+        }
+        fadeInPosFrames++
+        if (fadeInPosFrames >= fadeInTotalFrames) {
+            fadeInTotalFrames = 0
+            fadeInPosFrames = 0
+            return 1.0
+        }
+        val t = fadeInPosFrames / fadeInTotalFrames.toDouble()
+        return 0.5 * (1.0 - cos(PI * t))
     }
 
     private fun encodeDoubleBufferToOutput(
         src: DoubleArray,
         usedSamples: Int,
+        channels: Int,
         encoding: Int,
         buffer: ByteBuffer,
     ) {
         when (encoding) {
             C.ENCODING_PCM_16BIT -> {
                 for (s in 0 until usedSamples) {
+                    val dithered = ditherProcessor.processSample(src[s], s % channels)
                     val v =
-                        (src[s] * 32768.0)
+                        (dithered * 32768.0)
                             .roundToInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                             .toShort()
@@ -470,14 +547,16 @@ constructor(
             }
             C.ENCODING_PCM_24BIT -> {
                 for (s in 0 until usedSamples) {
-                    val v = (src[s] * 8388608.0).roundToInt().coerceIn(MIN_INT24, MAX_INT24)
+                    val dithered = ditherProcessor.processSample(src[s], s % channels)
+                    val v = (dithered * 8388608.0).roundToInt().coerceIn(MIN_INT24, MAX_INT24)
                     buffer.putLeInt24(v)
                 }
             }
             C.ENCODING_PCM_32BIT -> {
                 for (s in 0 until usedSamples) {
+                    val dithered = ditherProcessor.processSample(src[s], s % channels)
                     val v =
-                        (src[s] * 2147483648.0)
+                        (dithered * 2147483648.0)
                             .roundToLong()
                             .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
                             .toInt()
@@ -486,7 +565,8 @@ constructor(
             }
             C.ENCODING_PCM_FLOAT -> {
                 for (s in 0 until usedSamples) {
-                    buffer.putInt(src[s].toFloat().toRawBits())
+                    val v = if (src[s].isFinite()) src[s] else 0.0
+                    buffer.putInt(v.toFloat().toRawBits())
                 }
             }
         }

@@ -58,6 +58,8 @@
                     <AppBarButton.Icon><FontIcon Glyph="&#xE8EA;" /></AppBarButton.Icon>
                 </AppBarButton>
                 <CommandBarFlyout.SecondaryCommands>
+                    <AppBarButton Icon="Download" Label="补全古典信息 (OpenOpus/MB)" Click="OnContextEnrichClassicalWorkClick" />
+                    <AppBarButton Icon="List" Label="重排乐章序号 1..N" Click="OnContextRenumberClassicalWorkClick" />
                     <AppBarButton Icon="Add" Label="添加到歌单..." Click="OnContextAddToPlaylistClick" />
                     <AppBarButton Icon="Delete" Label="从曲库和磁盘删除..." Click="OnContextDeleteTracksClick" />
                 </CommandBarFlyout.SecondaryCommands>
@@ -1772,15 +1774,34 @@
                                                 </Button>
                                             </StackPanel>
                                         </StackPanel>
-                                        <Button
-                                            Grid.Column="1"
-                                            Background="Transparent"
-                                            BorderThickness="0"
-                                            Padding="8,4"
-                                            Click="OnOpenClassicalJumpMatrixClick"
-                                            AutomationProperties.Name="打开 Metro 时期与首字母跳转矩阵">
-                                            <TextBlock Text="{x:Bind ViewModel.ClassicalJumpButtonText, Mode=OneWay}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                        </Button>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                            <Button
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4"
+                                                Command="{x:Bind ViewModel.RunClassicalHealthAuditCommand}"
+                                                ToolTipService.ToolTip="扫描古典曲库 6 类健康问题并生成待审提案"
+                                                AutomationProperties.Name="古典健康审计">
+                                                <TextBlock Text="audit" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </Button>
+                                            <Button
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4"
+                                                Command="{x:Bind ViewModel.EnrichClassicalMetadataCommand}"
+                                                ToolTipService.ToolTip="多源补全缺失古典元数据 (L0/OpenOpus/MusicBrainz)"
+                                                AutomationProperties.Name="补全古典信息">
+                                                <TextBlock Text="enrich" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </Button>
+                                            <Button
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="8,4"
+                                                Click="OnOpenClassicalJumpMatrixClick"
+                                                AutomationProperties.Name="打开 Metro 时期与首字母跳转矩阵">
+                                                <TextBlock Text="{x:Bind ViewModel.ClassicalJumpButtonText, Mode=OneWay}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                            </Button>
+                                        </StackPanel>
                                     </Grid>
 
                                     <ListView
@@ -1865,6 +1886,7 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <Button
                                             Grid.Column="0"
@@ -1887,6 +1909,26 @@
                                                 Text="{x:Bind ViewModel.ClassicalDetailStatsLine, Mode=OneWay}"
                                                 FontSize="12"
                                                 Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                            <Button
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4"
+                                                Command="{x:Bind ViewModel.RunClassicalHealthAuditCommand}"
+                                                ToolTipService.ToolTip="审计当前作曲家古典元数据健康状态"
+                                                AutomationProperties.Name="审计当前作曲家">
+                                                <TextBlock Text="audit" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </Button>
+                                            <Button
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Padding="6,4"
+                                                Command="{x:Bind ViewModel.EnrichClassicalMetadataCommand}"
+                                                ToolTipService.ToolTip="补全当前作曲家缺失的古典元数据"
+                                                AutomationProperties.Name="补全当前作曲家古典信息">
+                                                <TextBlock Text="enrich" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                            </Button>
                                         </StackPanel>
                                     </Grid>
 

@@ -252,6 +252,7 @@ class PlaybackPanelFragment :
             onSwipePrev = { playbackModel.prev() }
             onDoubleTapSeek = ::seek
             onLongPress = { cycleVinylStyle() }
+            onTogglePlayPause = { playbackModel.togglePlaying() }
         }
         binding.playbackStageToggle.apply {
             setOnClickListener {
@@ -268,9 +269,14 @@ class PlaybackPanelFragment :
         applyVinylStyle()
 
         // Set up actions
-        // TODO: Add better playback button accessibility
-        binding.playbackRepeat.setOnClickListener { playbackModel.toggleRepeatMode() }
-        binding.playbackSkipPrev.setOnClickListener { playbackModel.prev() }
+        binding.playbackRepeat.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.toggleRepeatMode()
+        }
+        binding.playbackSkipPrev.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.prev()
+        }
         binding.playbackPlayPause.apply {
             @SuppressLint("RestrictedApi")
             setCornerSpringForce(
@@ -284,10 +290,26 @@ class PlaybackPanelFragment :
                 playbackModel.togglePlaying()
             }
         }
-        binding.playbackSkipNext.setOnClickListener { playbackModel.next() }
-        binding.playbackShuffle.setOnClickListener { playbackModel.toggleShuffled() }
+        binding.playbackSkipNext.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.next()
+        }
+        binding.playbackShuffle.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.toggleShuffled()
+        }
         binding.playbackLove?.setOnClickListener { v ->
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                v.animate().cancel()
+                v.scaleX = 0.82f
+                v.scaleY = 0.82f
+                v.animate().scaleX(1.16f).scaleY(1.16f).setDuration(110L).withEndAction {
+                    if (v.isAttachedToWindow) {
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                }.start()
+            }
             playbackModel.song.value?.let { current ->
                 val nextLoved = !lanSyncRepository.isLoved(current)
                 lanSyncRepository.enqueueTagMutation(
@@ -358,6 +380,18 @@ class PlaybackPanelFragment :
         accentSampleJob?.cancel()
         accentSampleJob = null
         equalizerLauncher = null
+        binding.playbackInfoContainer.animate().cancel()
+        binding.playbackLove?.animate()?.cancel()
+        binding.playbackVinylView.animate().cancel()
+        binding.playbackPager.animate().cancel()
+        binding.playbackVinylView.apply {
+            onSwipeNext = null
+            onSwipePrev = null
+            onDoubleTapSeek = null
+            onLongPress = null
+            onTogglePlayPause = null
+        }
+        binding.playbackSeekBar?.listener = null
         binding.playbackRepeat.clearPendingIcon()
         creditLayoutListener?.let { binding.playbackMeta.removeOnLayoutChangeListener(it) }
         creditLayoutListener = null
@@ -366,7 +400,9 @@ class PlaybackPanelFragment :
         binding.playbackArtist.isSelected = false
         binding.playbackAlbum.isSelected = false
         binding.playbackMeta.isSelected = false
+        binding.playbackToolbar.setNavigationOnClickListener {}
         binding.playbackToolbar.setOnMenuItemClickListener(null)
+        binding.root.setOnApplyWindowInsetsListener(null)
         userAwarePagerCallback?.release()
         binding.playbackPager.adapter = null
     }
@@ -382,27 +418,9 @@ class PlaybackPanelFragment :
         b.playbackBitPerfectBadge?.setBackgroundResource(bgRes)
         b.playbackShuffleLockBadge?.setBackgroundResource(bgRes)
         b.playbackActionRecordings?.setBackgroundResource(bgRes)
-        b.playbackStatusBadges?.let { container ->
-            container.post {
-                val minTouchPx = (48f * resources.displayMetrics.density).toInt()
-                val target =
-                    when {
-                        b.playbackActionRecordings?.isVisible == true -> b.playbackActionRecordings
-                        b.playbackBitPerfectBadge?.isVisible == true -> b.playbackBitPerfectBadge
-                        else -> null
-                    }
-                if (target != null && target.height < minTouchPx) {
-                    val rect = Rect()
-                    target.getHitRect(rect)
-                    val extraY = ((minTouchPx - rect.height()) / 2).coerceAtLeast(0)
-                    rect.top -= extraY
-                    rect.bottom += extraY
-                    container.touchDelegate = TouchDelegate(rect, target)
-                } else {
-                    container.touchDelegate = null
-                }
-            }
-        }
+        b.playbackActionBooklet?.setBackgroundResource(bgRes)
+        b.playbackActionDsp?.setBackgroundResource(bgRes)
+        b.playbackActionQueue?.setBackgroundResource(bgRes)
     }
 
     override fun onVinylStyleChanged() {
@@ -470,9 +488,24 @@ class PlaybackPanelFragment :
                 title = rawTitle,
             )
         val songUidStr = song.uid.toString()
+        val trackChanged = lastBoundSongUid != null && lastBoundSongUid != songUidStr
         if (lastBoundSongUid != songUidStr) {
             lastBoundSongUid = songUidStr
             isMovementTitleExpanded = false
+        }
+        if (trackChanged && binding.root.isShown && ValueAnimator.areAnimatorsEnabled()) {
+            val shiftPx = 10f * resources.displayMetrics.density
+            binding.playbackInfoContainer.apply {
+                animate().cancel()
+                alpha = 0.45f
+                translationY = shiftPx
+                animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(180L)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .start()
+            }
         }
         isCurrentSongClassical = isSongClassical
 
@@ -843,7 +876,12 @@ class PlaybackPanelFragment :
     }
 
     private fun updatePosition(positionDs: Long) {
-        requireBinding().playbackSeekBar?.positionDs = positionDs
+        val b = requireBinding()
+        b.playbackSeekBar?.positionDs = positionDs
+        val durDs = b.playbackSeekBar?.durationDs ?: 0L
+        if (durDs > 0L) {
+            b.playbackVinylView.setTrackProgress((positionDs.toFloat() / durDs.toFloat()).coerceIn(0f, 1f))
+        }
     }
 
     private fun updateLoveButton(song: Song?) {

@@ -22,19 +22,30 @@ public sealed record BasicMetadataQuery(
     string Publisher,
     int DurationMs,
     string AlbumDirectory,
-    string? CoverArtPath
+    string? CoverArtPath,
+    string AlbumArtist = "",
+    int DiscNumber = 0,
+    int TrackNumber = 0,
+    string? Isrc = null,
+    string? MusicBrainzRecordingId = null,
+    string? MusicBrainzReleaseId = null
 );
 
 /// <summary>
-/// Resolves missing basic track metadata (`Album`, `Artists`, `Composers`, `Work`, `Movement`,
-/// `Genre`, `Year`, `Publisher`, `CoverArt`) using filename/folder heuristics, audio analysis hints,
-/// iTunes Search API, MusicBrainz Recording Search, Douban Music (豆瓣音乐), and optional Last.fm `track.getInfo`.
+/// Resolves missing basic track metadata (`Album`, `AlbumArtist`, `Artists`, `Composers`, `Conductors`,
+/// `Work`, `Movement`, `Genre`, `Year`, `Publisher`, `DiscNumber`, `TrackNumber`, `CoverArt`) using a
+/// 4-tier consensus pipeline:
+/// L0: Multi-encoding .cue sheets, intra-directory Album Sibling Consensus, path/classical heuristics;
+/// L1: Optional AcoustID + MusicBrainz deep recording/work/artist relations;
+/// L2: Keyless Deezer API (ISRC/BPM/Label/HD Cover), strict-scored iTunes Search, NetEase Cloud Music,
+///     Douban Music (豆瓣音乐), and optional Last.fm track.getInfo;
+/// L3: Cross-source consensus voting with calibrated per-field confidence.
 /// Strictly adheres to Fill-Missing Only law (never proposes values for non-empty fields).
 /// </summary>
 public sealed partial class BasicMetadataLookupService
 {
     private static readonly HttpClient SharedHttp = CreateHttpClient();
-    private static readonly ConcurrentDictionary<string, (SemaphoreSlim Gate, long LastUtcTicks)> ProviderRateState = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, (SemaphoreSlim Gate, long LastTickMs)> ProviderRateState = new(StringComparer.Ordinal);
     private readonly HttpClient _http;
     private readonly bool _enableRateLimiting;
     private readonly CoverArtWaterfallService _coverService;
@@ -53,17 +64,18 @@ public sealed partial class BasicMetadataLookupService
         await state.Gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowMs = Environment.TickCount64;
             var current = ProviderRateState[provider];
-            long elapsedMs = current.LastUtcTicks == 0
+            long elapsedMs = current.LastTickMs == 0
                 ? long.MaxValue
-                : (nowTicks - current.LastUtcTicks) / TimeSpan.TicksPerMillisecond;
+                : Math.Max(0L, nowMs - current.LastTickMs);
             if (elapsedMs < minIntervalMs)
             {
-                await Task.Delay((int)(minIntervalMs - elapsedMs), ct).ConfigureAwait(false);
-                nowTicks = DateTime.UtcNow.Ticks;
+                int delayMs = (int)Math.Min(minIntervalMs - elapsedMs, minIntervalMs);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                nowMs = Environment.TickCount64;
             }
-            ProviderRateState[provider] = (state.Gate, nowTicks);
+            ProviderRateState[provider] = (state.Gate, nowMs);
         }
         finally
         {
@@ -76,156 +88,560 @@ public sealed partial class BasicMetadataLookupService
         string? lastFmApiKey = null,
         CancellationToken ct = default)
     {
+        var detailed = await ResolveMissingMetadataDetailedAsync(
+            q,
+            lastFmApiKey: lastFmApiKey,
+            acoustIdApiKey: null,
+            siblingConsensus: null,
+            ct: ct).ConfigureAwait(false);
+
         var updates = new Dictionary<string, string?>(StringComparer.Ordinal);
-        bool savedCover = false;
-
-        // 1) Local path & filename heuristics (instant, offline-safe)
-        var (pathArtist, pathAlbum, pathYear, pathTitle) = InferFromPath(q.RelPath, q.AlbumDirectory);
-
-        string effectiveArtist = !string.IsNullOrWhiteSpace(q.Artists) ? q.Artists.Trim() : (pathArtist ?? "");
-        string effectiveTitle = CleanTrackTitle(!string.IsNullOrWhiteSpace(q.Title) ? q.Title : (pathTitle ?? Path.GetFileNameWithoutExtension(q.RelPath)));
-        string effectiveAlbum = !string.IsNullOrWhiteSpace(q.Album) ? q.Album.Trim() : (pathAlbum ?? "");
-        int? effectiveYear = q.Year is > 1000 and <= 2100 ? q.Year : pathYear;
-        string? inferredGenre = InferClassicalGenreFromKeywords(effectiveTitle, effectiveAlbum, q.RelPath);
-        string? inferredWork = InferClassicalWorkFromTitle(effectiveTitle, effectiveAlbum);
-        string? inferredComposer = InferClassicalComposerFromPath(effectiveArtist, effectiveTitle, q.RelPath);
-
-        string? onlineArtist = null;
-        string? onlineAlbum = null;
-        int? onlineYear = null;
-        string? onlineGenre = null;
-        string? onlinePublisher = null;
-        string? onlineCoverUrl = null;
-
-        // 2) Online iTunes Search API (no API key required)
-        if (NeedOnlineLookup(q, effectiveAlbum, effectiveYear, q.Genre, q.Publisher, q.CoverArtPath))
+        foreach (var kv in detailed.Suggestions)
         {
-            string term = string.IsNullOrWhiteSpace(effectiveArtist)
-                ? effectiveTitle
-                : $"{PrimaryToken(effectiveArtist)} {effectiveTitle}".Trim();
+            updates[kv.Key] = kv.Value.Value;
+        }
+        return (updates, detailed.SavedCover);
+    }
 
-            if (!string.IsNullOrWhiteSpace(term))
+    public async Task<IReadOnlyList<BasicMetadataLookupOutcome>> ResolveBatchWithConsensusAsync(
+        IReadOnlyList<BasicMetadataQuery> targets,
+        IReadOnlyList<BasicMetadataQuery>? fullLibraryContext = null,
+        string? musicRoot = null,
+        string? lastFmApiKey = null,
+        string? acoustIdApiKey = null,
+        IProgress<(int Done, int Total)>? progress = null,
+        CancellationToken ct = default)
+    {
+        if (targets.Count == 0) return [];
+
+        var consensusMap = CueSheetAndSiblingResolver.BuildAlbumSiblingConsensus(
+            fullLibraryContext ?? targets,
+            musicRoot);
+
+        var results = new BasicMetadataLookupOutcome[targets.Count];
+        int completed = 0;
+
+        // Bounded parallelism (3 workers): maximizes album cache reuse while respecting provider rate gates.
+        using var gate = new SemaphoreSlim(3, 3);
+        var tasks = new Task[targets.Count];
+
+        for (int i = 0; i < targets.Count; i++)
+        {
+            int idx = i;
+            var q = targets[idx];
+            tasks[idx] = Task.Run(async () =>
             {
-                (onlineArtist, onlineAlbum, onlineYear, onlineGenre, onlineCoverUrl) =
-                    await QueryItunesTrackAsync(term, effectiveTitle, q.DurationMs, ct);
-            }
-        }
-
-        // 3) Online MusicBrainz fallback for publisher / year / genre / album
-        bool needPublisher = string.IsNullOrWhiteSpace(q.Publisher) && string.IsNullOrWhiteSpace(onlinePublisher);
-        if (needPublisher
-            || (string.IsNullOrWhiteSpace(q.Genre) && string.IsNullOrWhiteSpace(onlineGenre))
-            || (!effectiveYear.HasValue && !onlineYear.HasValue)
-            || (string.IsNullOrWhiteSpace(effectiveAlbum) && string.IsNullOrWhiteSpace(onlineAlbum)))
-        {
-            string queryTitle = effectiveTitle;
-            string queryArtist = !string.IsNullOrWhiteSpace(effectiveArtist)
-                ? PrimaryToken(effectiveArtist)
-                : (string.IsNullOrWhiteSpace(onlineArtist) ? "" : PrimaryToken(onlineArtist));
-            if (!string.IsNullOrWhiteSpace(queryTitle))
-            {
-                var mb = await QueryMusicBrainzRecordingAsync(queryArtist, queryTitle, q.DurationMs, ct);
-                onlineArtist ??= mb.Artist;
-                onlineAlbum ??= mb.Album;
-                onlineYear ??= mb.Year;
-                onlineGenre ??= mb.Genre;
-                onlinePublisher ??= mb.Publisher;
-            }
-        }
-
-        // 3.5) Online Douban Music (豆瓣音乐) fallback for publisher / genre / year / album / artist
-        bool needPublisherAfterMb = string.IsNullOrWhiteSpace(q.Publisher) && string.IsNullOrWhiteSpace(onlinePublisher);
-        if (needPublisherAfterMb
-            || (string.IsNullOrWhiteSpace(q.Genre) && string.IsNullOrWhiteSpace(onlineGenre))
-            || (!effectiveYear.HasValue && !onlineYear.HasValue)
-            || (string.IsNullOrWhiteSpace(effectiveAlbum) && string.IsNullOrWhiteSpace(onlineAlbum))
-            || (string.IsNullOrWhiteSpace(q.Artists) && string.IsNullOrWhiteSpace(onlineArtist)))
-        {
-            string? dbArtistQuery = !string.IsNullOrWhiteSpace(effectiveArtist)
-                ? PrimaryToken(effectiveArtist)
-                : (string.IsNullOrWhiteSpace(onlineArtist) ? null : PrimaryToken(onlineArtist));
-            string dbAlbumQuery = !string.IsNullOrWhiteSpace(effectiveAlbum) ? effectiveAlbum : (onlineAlbum ?? "");
-            var db = await QueryDoubanMusicAsync(dbArtistQuery ?? "", dbAlbumQuery, effectiveTitle, ct);
-            onlineArtist ??= db.Artist;
-            onlineAlbum ??= db.Album;
-            onlineYear ??= db.Year;
-            onlineGenre ??= db.Genre;
-            onlinePublisher ??= db.Publisher;
-            onlineCoverUrl ??= db.CoverUrl;
-        }
-
-        // 4) Optional Last.fm track.getInfo fallback for genre / album
-        if (!string.IsNullOrWhiteSpace(lastFmApiKey)
-            && !string.IsNullOrWhiteSpace(effectiveTitle)
-            && (!string.IsNullOrWhiteSpace(effectiveArtist) || !string.IsNullOrWhiteSpace(onlineArtist))
-            && (string.IsNullOrWhiteSpace(q.Genre) && string.IsNullOrWhiteSpace(onlineGenre)
-                || string.IsNullOrWhiteSpace(effectiveAlbum) && string.IsNullOrWhiteSpace(onlineAlbum)))
-        {
-            string lfmArtist = !string.IsNullOrWhiteSpace(effectiveArtist) ? PrimaryToken(effectiveArtist) : PrimaryToken(onlineArtist!);
-            var (lfmAlbum, lfmGenre) = await QueryLastFmTrackInfoAsync(lastFmApiKey, lfmArtist, effectiveTitle, ct);
-            onlineAlbum ??= lfmAlbum;
-            onlineGenre ??= lfmGenre;
-        }
-
-        // 5) Collect strictly Fill-Missing field updates (normalized)
-        IReadOnlyList<string> resolvedArtists = [];
-        if (string.IsNullOrWhiteSpace(q.Artists))
-        {
-            string? val = !string.IsNullOrWhiteSpace(onlineArtist) ? onlineArtist : pathArtist;
-            if (!string.IsNullOrWhiteSpace(val))
-            {
-                resolvedArtists = ArtistEntitySplitter.SplitPerformers(val);
-                if (resolvedArtists.Count > 0)
+                await gate.WaitAsync(ct).ConfigureAwait(false);
+                try
                 {
-                    updates["artists_json"] = JsonSerializer.Serialize(resolvedArtists);
+                    SiblingConsensusRecord? sib = null;
+                    if (!string.IsNullOrWhiteSpace(q.AlbumDirectory))
+                    {
+                        string dirKey = q.AlbumDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                        consensusMap.TryGetValue(dirKey, out sib);
+                    }
+                    results[idx] = await ResolveMissingMetadataDetailedAsync(
+                        q,
+                        lastFmApiKey: lastFmApiKey,
+                        acoustIdApiKey: acoustIdApiKey,
+                        siblingConsensus: sib,
+                        ct: ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    gate.Release();
+                    int done = Interlocked.Increment(ref completed);
+                    progress?.Report((done, targets.Count));
+                }
+            }, ct);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+        return results;
+    }
+
+    public async Task<BasicMetadataLookupOutcome> ResolveMissingMetadataDetailedAsync(
+        BasicMetadataQuery q,
+        string? lastFmApiKey = null,
+        string? acoustIdApiKey = null,
+        SiblingConsensusRecord? siblingConsensus = null,
+        CancellationToken ct = default)
+    {
+        var artistVotes = new List<FieldVote>();
+        var albumArtistVotes = new List<FieldVote>();
+        var albumVotes = new List<FieldVote>();
+        var yearVotes = new List<FieldVote>();
+        var genreVotes = new List<FieldVote>();
+        var publisherVotes = new List<FieldVote>();
+        var composerVotes = new List<FieldVote>();
+        var conductorVotes = new List<FieldVote>();
+        var workVotes = new List<FieldVote>();
+        var movementVotes = new List<FieldVote>();
+        var discVotes = new List<FieldVote>();
+        var trackVotes = new List<FieldVote>();
+        var onlineTags = new List<string>();
+        double? onlineBpm = null;
+        string? bestCoverUrl = null;
+        string? effectiveIsrc = q.Isrc;
+
+        // ---------------------------------------------------------------------
+        // TIER L0: Zero-network local precision sources (.cue, sibling consensus, path/classical)
+        // ---------------------------------------------------------------------
+        var cueMatch = CueSheetAndSiblingResolver.ResolveFromDirectoryCue(q.AlbumDirectory, q.FullPath, q.TrackNumber, q.Title);
+        if (cueMatch is { } cm)
+        {
+            var (sheet, trk) = cm;
+            if (!string.IsNullOrWhiteSpace(trk?.Performer))
+                artistVotes.Add(new FieldVote(trk.Performer, "cue:sheet", 0.95));
+            else if (!string.IsNullOrWhiteSpace(sheet.AlbumPerformer))
+                artistVotes.Add(new FieldVote(sheet.AlbumPerformer, "cue:sheet", 0.91));
+
+            if (!string.IsNullOrWhiteSpace(sheet.AlbumPerformer))
+                albumArtistVotes.Add(new FieldVote(sheet.AlbumPerformer, "cue:sheet", 0.95));
+            if (!string.IsNullOrWhiteSpace(sheet.AlbumTitle))
+                albumVotes.Add(new FieldVote(sheet.AlbumTitle, "cue:sheet", 0.95));
+            if (sheet.Year is >= 1900 and <= 2100)
+                yearVotes.Add(new FieldVote(sheet.Year.Value.ToString(), "cue:sheet", 0.95));
+            if (!string.IsNullOrWhiteSpace(sheet.Genre))
+                genreVotes.Add(new FieldVote(sheet.Genre, "cue:sheet", 0.92));
+
+            string? cueComp = !string.IsNullOrWhiteSpace(trk?.Songwriter) ? trk.Songwriter : sheet.AlbumSongwriter;
+            if (!string.IsNullOrWhiteSpace(cueComp))
+                composerVotes.Add(new FieldVote(cueComp, "cue:sheet", 0.93));
+            if (sheet.DiscNumber is > 0)
+                discVotes.Add(new FieldVote(sheet.DiscNumber.Value.ToString(), "cue:sheet", 0.95));
+            if (trk is { TrackNumber: > 0 })
+                trackVotes.Add(new FieldVote(trk.TrackNumber.ToString(), "cue:sheet", 0.95));
+            if (string.IsNullOrWhiteSpace(effectiveIsrc) && !string.IsNullOrWhiteSpace(trk?.Isrc))
+                effectiveIsrc = trk.Isrc;
+        }
+
+        if (siblingConsensus is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.Album))
+                albumVotes.Add(new FieldVote(siblingConsensus.Album, "local:sibling_consensus", 0.90));
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.AlbumArtist))
+            {
+                albumArtistVotes.Add(new FieldVote(siblingConsensus.AlbumArtist, "local:sibling_consensus", 0.90));
+                artistVotes.Add(new FieldVote(siblingConsensus.AlbumArtist, "local:sibling_consensus", 0.86));
+            }
+            if (siblingConsensus.Year is >= 1900 and <= 2100)
+                yearVotes.Add(new FieldVote(siblingConsensus.Year.Value.ToString(), "local:sibling_consensus", 0.90));
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.Genre))
+                genreVotes.Add(new FieldVote(siblingConsensus.Genre, "local:sibling_consensus", 0.89));
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.Publisher))
+                publisherVotes.Add(new FieldVote(siblingConsensus.Publisher, "local:sibling_consensus", 0.90));
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.Composers))
+                composerVotes.Add(new FieldVote(siblingConsensus.Composers, "local:sibling_consensus", 0.88));
+            if (!string.IsNullOrWhiteSpace(siblingConsensus.Conductors))
+                conductorVotes.Add(new FieldVote(siblingConsensus.Conductors, "local:sibling_consensus", 0.88));
+        }
+
+        var (pathArtist, pathAlbum, pathYear, pathTitle) = InferFromPath(q.RelPath, q.AlbumDirectory);
+        if (!string.IsNullOrWhiteSpace(pathArtist))
+            artistVotes.Add(new FieldVote(pathArtist, "local:path", 0.68));
+        if (!string.IsNullOrWhiteSpace(pathAlbum))
+            albumVotes.Add(new FieldVote(pathAlbum, "local:path", 0.68));
+        if (pathYear is >= 1900 and <= 2100)
+            yearVotes.Add(new FieldVote(pathYear.Value.ToString(), "local:path", 0.68));
+
+        string effectiveArtist = !string.IsNullOrWhiteSpace(q.Artists)
+            ? q.Artists.Trim()
+            : (cueMatch?.Track?.Performer ?? cueMatch?.Sheet.AlbumPerformer ?? siblingConsensus?.AlbumArtist ?? pathArtist ?? "");
+        string effectiveTitle = CleanTrackTitle(!string.IsNullOrWhiteSpace(q.Title)
+            ? q.Title
+            : (cueMatch?.Track?.Title ?? pathTitle ?? Path.GetFileNameWithoutExtension(q.RelPath)));
+        string effectiveAlbum = !string.IsNullOrWhiteSpace(q.Album)
+            ? q.Album.Trim()
+            : (cueMatch?.Sheet.AlbumTitle ?? siblingConsensus?.Album ?? pathAlbum ?? "");
+        int? effectiveYear = q.Year is > 1000 and <= 2100
+            ? q.Year
+            : (cueMatch?.Sheet.Year ?? siblingConsensus?.Year ?? pathYear);
+
+        // Classical work/movement/composer/genre local extraction via ClassicalMetadataEngine
+        string? inferredGenre = InferClassicalGenreFromKeywords(effectiveTitle, effectiveAlbum, q.RelPath);
+        if (!string.IsNullOrWhiteSpace(inferredGenre))
+            genreVotes.Add(new FieldVote(inferredGenre, "local:classical", 0.78));
+
+        if (ClassicalKeywordRegex().IsMatch($"{effectiveTitle} {effectiveAlbum} {q.RelPath}"))
+        {
+            var splitWm = ClassicalMetadataEngine.SplitWorkAndMovement(effectiveTitle, q.WorkName, q.MovementName);
+            if (!string.IsNullOrWhiteSpace(splitWm.Work) && !string.Equals(splitWm.Work, effectiveTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                workVotes.Add(new FieldVote(splitWm.Work, "local:classical", 0.84));
+            }
+            else
+            {
+                string? fallbackWork = InferClassicalWorkFromTitle(effectiveTitle, effectiveAlbum);
+                if (!string.IsNullOrWhiteSpace(fallbackWork))
+                    workVotes.Add(new FieldVote(fallbackWork, "local:classical", 0.78));
+            }
+
+            if (!string.IsNullOrWhiteSpace(splitWm.Movement))
+            {
+                movementVotes.Add(new FieldVote(splitWm.Movement, "local:classical", 0.84));
+            }
+        }
+
+        string? inferredComposer = InferClassicalComposerFromPath(effectiveArtist, effectiveTitle, q.RelPath);
+        if (!string.IsNullOrWhiteSpace(inferredComposer))
+            composerVotes.Add(new FieldVote(inferredComposer, "local:classical", 0.82));
+
+        bool isClassicalCandidate = ClassicalKeywordRegex().IsMatch($"{effectiveTitle} {effectiveAlbum} {q.Genre} {q.RelPath}")
+            || !string.IsNullOrWhiteSpace(q.Composers)
+            || !string.IsNullOrWhiteSpace(inferredComposer);
+
+        // Helper to record provider hits into vote buckets
+        void RecordHit(ProviderTrackHit hit)
+        {
+            if (!string.IsNullOrWhiteSpace(hit.Artist))
+                artistVotes.Add(new FieldVote(hit.Artist, hit.Source, hit.BaseConfidence, !hit.IsCompilationOrRemaster));
+            if (!string.IsNullOrWhiteSpace(hit.AlbumArtist))
+                albumArtistVotes.Add(new FieldVote(hit.AlbumArtist, hit.Source, hit.BaseConfidence, !hit.IsCompilationOrRemaster));
+            if (!string.IsNullOrWhiteSpace(hit.Album))
+                albumVotes.Add(new FieldVote(hit.Album, hit.Source, hit.IsCompilationOrRemaster ? hit.BaseConfidence - 0.12 : hit.BaseConfidence, !hit.IsCompilationOrRemaster));
+            if (hit.Year is >= 1900 and <= 2100)
+                yearVotes.Add(new FieldVote(hit.Year.Value.ToString(), hit.Source, hit.IsCompilationOrRemaster ? hit.BaseConfidence - 0.12 : hit.BaseConfidence, !hit.IsCompilationOrRemaster));
+            if (!string.IsNullOrWhiteSpace(hit.Genre))
+                genreVotes.Add(new FieldVote(hit.Genre, hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.Publisher))
+                publisherVotes.Add(new FieldVote(hit.Publisher, hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.Composers))
+                composerVotes.Add(new FieldVote(hit.Composers, hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.Conductors))
+                conductorVotes.Add(new FieldVote(hit.Conductors, hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.WorkName))
+                workVotes.Add(new FieldVote(hit.WorkName, hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.MovementName))
+                movementVotes.Add(new FieldVote(hit.MovementName, hit.Source, hit.BaseConfidence));
+            if (hit.DiscNumber is > 0)
+                discVotes.Add(new FieldVote(hit.DiscNumber.Value.ToString(), hit.Source, hit.BaseConfidence));
+            if (hit.TrackNumber is > 0)
+                trackVotes.Add(new FieldVote(hit.TrackNumber.Value.ToString(), hit.Source, hit.BaseConfidence));
+            if (!string.IsNullOrWhiteSpace(hit.CoverUrl) && string.IsNullOrWhiteSpace(bestCoverUrl))
+                bestCoverUrl = hit.CoverUrl;
+            if (hit.Bpm is >= 40.0 and <= 240.0 && !onlineBpm.HasValue)
+                onlineBpm = hit.Bpm;
+            if (hit.Tags is { Count: > 0 })
+                onlineTags.AddRange(hit.Tags);
+        }
+
+        // Check whether online lookup is still needed after L0
+        bool needOnline = NeedOnlineLookup(
+            effectiveArtist: !string.IsNullOrWhiteSpace(q.Artists) ? q.Artists : (artistVotes.FirstOrDefault(v => v.Weight >= 0.86)?.Value ?? ""),
+            effectiveAlbum: !string.IsNullOrWhiteSpace(q.Album) ? q.Album : (albumVotes.FirstOrDefault(v => v.Weight >= 0.88)?.Value ?? ""),
+            effectiveYear: q.Year is > 1000 ? q.Year : (yearVotes.Any(v => v.Weight >= 0.88) ? effectiveYear : null),
+            genre: !string.IsNullOrWhiteSpace(q.Genre) ? q.Genre : (genreVotes.FirstOrDefault(v => v.Weight >= 0.88)?.Value ?? ""),
+            publisher: !string.IsNullOrWhiteSpace(q.Publisher) ? q.Publisher : (publisherVotes.FirstOrDefault(v => v.Weight >= 0.88)?.Value ?? ""),
+            coverArtPath: q.CoverArtPath);
+
+        // Only enforce strict artist hard-veto when artist comes from an authoritative tag/CUE/sibling source,
+        // not from a weak folder-name guess (e.g. composer folder "Bach/Unknown/01 - Violin Concerto.flac").
+        string strictExpectedArtist = !string.IsNullOrWhiteSpace(q.Artists)
+            ? PrimaryToken(q.Artists)
+            : (cueMatch is { Track.Performer: { Length: > 0 } cuePerf }
+                ? PrimaryToken(cuePerf)
+                : (!string.IsNullOrWhiteSpace(siblingConsensus?.AlbumArtist)
+                    ? PrimaryToken(siblingConsensus.AlbumArtist)
+                    : ""));
+
+        if (needOnline)
+        {
+            string primaryArtist = PrimaryToken(effectiveArtist);
+
+            // -----------------------------------------------------------------
+            // TIER L1a: Optional AcoustID (only when API key provided & local file exists)
+            // -----------------------------------------------------------------
+            if (!string.IsNullOrWhiteSpace(acoustIdApiKey)
+                && !string.IsNullOrWhiteSpace(q.FullPath)
+                && File.Exists(q.FullPath))
+            {
+                var acoustCands = await ReleaseDisambiguatorService.LookupAcoustIdCandidatesAsync(
+                    q.FullPath, acoustIdApiKey, _http, fpcalcExePath: null, ct: ct).ConfigureAwait(false);
+                var disamb = ReleaseDisambiguatorService.SelectCanonicalStudioRelease(acoustCands, q.DurationMs);
+                if (disamb is not null && !disamb.RequiresManualReview)
+                {
+                    var sel = disamb.SelectedRelease;
+                    RecordHit(new ProviderTrackHit(
+                        Source: "acoustid",
+                        MatchScore: 9.0,
+                        BaseConfidence: disamb.Confidence,
+                        Artist: sel.ArtistCredit,
+                        Album: sel.AlbumTitle,
+                        Year: sel.OriginalYear,
+                        Publisher: sel.Publisher,
+                        IsCompilationOrRemaster: false));
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L2a: iTunes Search API (Strict Artist + Duration + Anti-Karaoke Scoring)
+            // -----------------------------------------------------------------
+            string itunesTerm = string.IsNullOrWhiteSpace(primaryArtist)
+                ? effectiveTitle
+                : $"{primaryArtist} {effectiveTitle}".Trim();
+            if (!string.IsNullOrWhiteSpace(itunesTerm))
+            {
+                var itunesHit = await QueryItunesTrackAsync(itunesTerm, strictExpectedArtist, effectiveTitle, effectiveAlbum, q.DurationMs, ct).ConfigureAwait(false);
+                if (itunesHit is not null)
+                {
+                    RecordHit(itunesHit);
+                    if (string.IsNullOrWhiteSpace(primaryArtist) && !string.IsNullOrWhiteSpace(itunesHit.Artist))
+                        primaryArtist = PrimaryToken(itunesHit.Artist);
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L2b: Deezer Public API (Keyless: ISRC/BPM/Label/Year/Disc/Track/HD Cover)
+            // -----------------------------------------------------------------
+            var dzHit = await QueryDeezerTrackAsync(primaryArtist, strictExpectedArtist, effectiveTitle, effectiveAlbum, q.DurationMs, effectiveIsrc, ct).ConfigureAwait(false);
+            if (dzHit is not null)
+            {
+                RecordHit(dzHit);
+                if (string.IsNullOrWhiteSpace(primaryArtist) && !string.IsNullOrWhiteSpace(dzHit.Artist))
+                    primaryArtist = PrimaryToken(dzHit.Artist);
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L1b: MusicBrainz Recording + Deep Relations (Composer/Conductor/Work/Tags)
+            // -----------------------------------------------------------------
+            bool needMb = string.IsNullOrWhiteSpace(q.Publisher) && publisherVotes.Count == 0
+                || (string.IsNullOrWhiteSpace(q.Genre) && genreVotes.Count == 0)
+                || (q.Year is null or <= 0 && yearVotes.Count < 2)
+                || (string.IsNullOrWhiteSpace(q.Album) && albumVotes.Count < 2)
+                || (isClassicalCandidate && (string.IsNullOrWhiteSpace(q.Composers) || string.IsNullOrWhiteSpace(q.Conductors) || string.IsNullOrWhiteSpace(q.WorkName)))
+                || !string.IsNullOrWhiteSpace(q.MusicBrainzRecordingId)
+                || !string.IsNullOrWhiteSpace(effectiveIsrc);
+
+            if (needMb && (!string.IsNullOrWhiteSpace(effectiveTitle) || !string.IsNullOrWhiteSpace(q.MusicBrainzRecordingId) || !string.IsNullOrWhiteSpace(effectiveIsrc)))
+            {
+                var mbHit = await QueryMusicBrainzRecordingAsync(
+                    primaryArtist,
+                    strictExpectedArtist,
+                    effectiveTitle,
+                    effectiveAlbum,
+                    q.DurationMs,
+                    effectiveIsrc,
+                    q.MusicBrainzRecordingId,
+                    fetchDeepRelations: isClassicalCandidate || (string.IsNullOrWhiteSpace(q.Genre) && genreVotes.Count == 0),
+                    ct: ct).ConfigureAwait(false);
+                if (mbHit is not null)
+                {
+                    RecordHit(mbHit);
+                    if (string.IsNullOrWhiteSpace(primaryArtist) && !string.IsNullOrWhiteSpace(mbHit.Artist))
+                        primaryArtist = PrimaryToken(mbHit.Artist);
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L2c: NetEase Cloud Music (CJK Publisher/Company, Year, Album, TrackNo)
+            // -----------------------------------------------------------------
+            bool isCjkQuery = ContainsCjk(effectiveTitle) || ContainsCjk(primaryArtist) || ContainsCjk(effectiveAlbum);
+            bool needCjkOrMissing = (string.IsNullOrWhiteSpace(q.Publisher) && publisherVotes.Count == 0)
+                || (string.IsNullOrWhiteSpace(q.Album) && albumVotes.Count == 0)
+                || (q.Year is null or <= 0 && yearVotes.Count == 0);
+
+            if (isCjkQuery || needCjkOrMissing)
+            {
+                var neHit = await QueryNetEaseTrackAsync(primaryArtist, strictExpectedArtist, effectiveTitle, effectiveAlbum, q.DurationMs, ct).ConfigureAwait(false);
+                if (neHit is not null)
+                {
+                    RecordHit(neHit);
+                    if (string.IsNullOrWhiteSpace(primaryArtist) && !string.IsNullOrWhiteSpace(neHit.Artist))
+                        primaryArtist = PrimaryToken(neHit.Artist);
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L2d: Douban Music (豆瓣音乐 - Publisher/Genre/Year/Album/Artist)
+            // -----------------------------------------------------------------
+            bool needDouban = (string.IsNullOrWhiteSpace(q.Publisher) && publisherVotes.Count == 0)
+                || (string.IsNullOrWhiteSpace(q.Genre) && genreVotes.Count == 0)
+                || (q.Year is null or <= 0 && yearVotes.Count == 0)
+                || (string.IsNullOrWhiteSpace(q.Album) && albumVotes.Count == 0)
+                || (string.IsNullOrWhiteSpace(q.Artists) && artistVotes.Count == 0);
+
+            if (needDouban)
+            {
+                string dbAlbumQuery = !string.IsNullOrWhiteSpace(effectiveAlbum)
+                    ? effectiveAlbum
+                    : (albumVotes.FirstOrDefault()?.Value ?? "");
+                var dbHit = await QueryDoubanMusicAsync(primaryArtist, dbAlbumQuery, effectiveTitle, ct).ConfigureAwait(false);
+                if (dbHit is not null)
+                {
+                    RecordHit(dbHit);
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // TIER L2e: Optional Last.fm track.getInfo + toptags
+            // -----------------------------------------------------------------
+            if (!string.IsNullOrWhiteSpace(lastFmApiKey)
+                && !string.IsNullOrWhiteSpace(effectiveTitle)
+                && !string.IsNullOrWhiteSpace(primaryArtist))
+            {
+                var (lfmAlbum, lfmGenre, lfmTags) = await QueryLastFmTrackInfoAsync(lastFmApiKey, primaryArtist, effectiveTitle, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(lfmAlbum) || !string.IsNullOrWhiteSpace(lfmGenre) || lfmTags.Count > 0)
+                {
+                    RecordHit(new ProviderTrackHit(
+                        Source: "lastfm",
+                        MatchScore: 5.0,
+                        BaseConfidence: 0.78,
+                        Album: lfmAlbum,
+                        Genre: lfmGenre,
+                        Tags: lfmTags));
                 }
             }
         }
-        if (string.IsNullOrWhiteSpace(q.Album))
+
+        // ---------------------------------------------------------------------
+        // TIER L3: Cross-Source Consensus Voting (Strict Fill-Missing Only)
+        // ---------------------------------------------------------------------
+        var suggestions = new Dictionary<string, MetadataFieldSuggestion>(StringComparer.Ordinal);
+        IReadOnlyList<string> resolvedArtists = [];
+
+        if (string.IsNullOrWhiteSpace(q.Artists))
         {
-            string? val = !string.IsNullOrWhiteSpace(onlineAlbum) ? onlineAlbum : pathAlbum;
-            if (!string.IsNullOrWhiteSpace(val)) updates["album"] = val.Trim();
-        }
-        if (q.Year is null or <= 0)
-        {
-            int? y = onlineYear ?? pathYear;
-            if (y is >= 1900 and <= 2100) updates["year"] = y.Value.ToString();
-        }
-        if (string.IsNullOrWhiteSpace(q.Genre))
-        {
-            string? g = !string.IsNullOrWhiteSpace(onlineGenre) ? onlineGenre : inferredGenre;
-            string normalizedGenre = GenreCanonicalizer.NormalizeGenre(g);
-            if (!string.IsNullOrWhiteSpace(normalizedGenre)) updates["genre"] = normalizedGenre;
-        }
-        if (string.IsNullOrWhiteSpace(q.Publisher) && !string.IsNullOrWhiteSpace(onlinePublisher))
-        {
-            updates["publisher"] = onlinePublisher.Trim();
-        }
-        if (string.IsNullOrWhiteSpace(q.Composers) && !string.IsNullOrWhiteSpace(inferredComposer))
-        {
-            var splitComposers = ArtistEntitySplitter.SplitComposers(inferredComposer);
-            if (splitComposers.Count > 0)
+            var artistRes = ResolveStringConsensus(artistVotes);
+            if (artistRes is not null)
             {
-                updates["composers_json"] = JsonSerializer.Serialize(splitComposers);
+                resolvedArtists = ArtistEntitySplitter.SplitPerformers(artistRes.Value);
+                if (resolvedArtists.Count > 0)
+                {
+                    suggestions["artists_json"] = artistRes with { Value = JsonSerializer.Serialize(resolvedArtists) };
+                }
             }
         }
-        if (string.IsNullOrWhiteSpace(q.WorkName) && !string.IsNullOrWhiteSpace(inferredWork))
+
+        if (string.IsNullOrWhiteSpace(q.AlbumArtist))
         {
-            updates["work_name"] = inferredWork;
+            var aaRes = ResolveStringConsensus(albumArtistVotes);
+            if (aaRes is not null)
+            {
+                suggestions["album_artist"] = aaRes;
+            }
         }
 
-        // 6) Save folder cover.jpg if missing and directory is writable
+        if (string.IsNullOrWhiteSpace(q.Album))
+        {
+            var albRes = ResolveStringConsensus(albumVotes);
+            if (albRes is not null)
+            {
+                suggestions["album"] = albRes;
+            }
+        }
+
+        if (q.Year is null or <= 0)
+        {
+            var yearRes = ResolveYearConsensus(yearVotes);
+            if (yearRes is not null)
+            {
+                suggestions["year"] = yearRes;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.Genre))
+        {
+            var normalizedGenreVotes = genreVotes
+                .Select(v => v with { Value = GenreCanonicalizer.NormalizeGenre(v.Value) })
+                .Where(v => !string.IsNullOrWhiteSpace(v.Value))
+                .ToList();
+            var genreRes = ResolveStringConsensus(normalizedGenreVotes, s => s.ToLowerInvariant());
+            if (genreRes is not null)
+            {
+                suggestions["genre"] = genreRes;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.Publisher))
+        {
+            var pubRes = ResolveStringConsensus(publisherVotes);
+            if (pubRes is not null)
+            {
+                suggestions["publisher"] = pubRes;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.Composers))
+        {
+            var compRes = ResolveStringConsensus(composerVotes);
+            if (compRes is not null)
+            {
+                var splitComposers = ArtistEntitySplitter.SplitComposers(compRes.Value);
+                if (splitComposers.Count > 0)
+                {
+                    suggestions["composers_json"] = compRes with { Value = JsonSerializer.Serialize(splitComposers) };
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.Conductors))
+        {
+            var condRes = ResolveStringConsensus(conductorVotes);
+            if (condRes is not null)
+            {
+                var splitConductors = ArtistEntitySplitter.SplitPerformers(condRes.Value);
+                if (splitConductors.Count > 0)
+                {
+                    suggestions["conductors_json"] = condRes with { Value = JsonSerializer.Serialize(splitConductors) };
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.WorkName))
+        {
+            var workRes = ResolveStringConsensus(workVotes);
+            if (workRes is not null)
+            {
+                suggestions["work_name"] = workRes;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(q.MovementName))
+        {
+            var movRes = ResolveStringConsensus(movementVotes);
+            if (movRes is not null)
+            {
+                suggestions["movement_name"] = movRes;
+            }
+        }
+
+        if (q.DiscNumber <= 0)
+        {
+            var discRes = ResolveStringConsensus(discVotes, s => s);
+            if (discRes is not null && int.TryParse(discRes.Value, out int dVal) && dVal > 0)
+            {
+                suggestions["disc_number"] = discRes;
+            }
+        }
+
+        if (q.TrackNumber <= 0)
+        {
+            var trkRes = ResolveStringConsensus(trackVotes, s => s);
+            if (trkRes is not null && int.TryParse(trkRes.Value, out int tVal) && tVal > 0)
+            {
+                suggestions["track_number"] = trkRes;
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // Cover Art Save (if missing and directory is writable)
+        // ---------------------------------------------------------------------
+        bool savedCover = false;
         if (string.IsNullOrWhiteSpace(q.CoverArtPath) && !string.IsNullOrWhiteSpace(q.AlbumDirectory) && Directory.Exists(q.AlbumDirectory))
         {
             string coverArtist = !string.IsNullOrWhiteSpace(q.Artists)
                 ? PrimaryToken(q.Artists)
                 : (resolvedArtists.Count > 0 ? resolvedArtists[0] : "");
-            string coverAlbum = !string.IsNullOrWhiteSpace(q.Album) ? q.Album : (updates.GetValueOrDefault("album") ?? "");
-            if (!string.IsNullOrWhiteSpace(onlineCoverUrl))
+            string coverAlbum = !string.IsNullOrWhiteSpace(q.Album)
+                ? q.Album
+                : (suggestions.TryGetValue("album", out var albSug) ? albSug.Value : "");
+
+            if (!string.IsNullOrWhiteSpace(bestCoverUrl))
             {
                 try
                 {
-                    byte[] bytes = await _http.GetByteArrayAsync(onlineCoverUrl, ct);
+                    byte[] bytes = await _http.GetByteArrayAsync(bestCoverUrl, ct).ConfigureAwait(false);
                     var outcome = _coverService.SaveFolderCoverIfMissing(q.AlbumDirectory, bytes);
                     if (outcome.Saved) savedCover = true;
                 }
@@ -235,7 +651,7 @@ public sealed partial class BasicMetadataLookupService
             {
                 try
                 {
-                    var res = await _coverService.FetchBestCoverAsync(coverArtist, coverAlbum, null, lastFmApiKey, ct);
+                    var res = await _coverService.FetchBestCoverAsync(coverArtist, coverAlbum, null, lastFmApiKey, ct).ConfigureAwait(false);
                     if (res.Success && res.ImageBytes is not null)
                     {
                         var outcome = _coverService.SaveFolderCoverIfMissing(q.AlbumDirectory, res.ImageBytes);
@@ -246,17 +662,28 @@ public sealed partial class BasicMetadataLookupService
             }
         }
 
-        return (updates, savedCover);
+        var dedupTags = onlineTags
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        return new BasicMetadataLookupOutcome(
+            TrackUid: q.TrackUid,
+            Suggestions: suggestions,
+            SavedCover: savedCover,
+            OnlineBpm: onlineBpm,
+            OnlineTags: dedupTags.Count > 0 ? dedupTags : null);
     }
 
     private static bool NeedOnlineLookup(
-        BasicMetadataQuery q,
+        string effectiveArtist,
         string effectiveAlbum,
         int? effectiveYear,
         string? genre,
         string? publisher,
         string? coverArtPath) =>
-        string.IsNullOrWhiteSpace(q.Artists)
+        string.IsNullOrWhiteSpace(effectiveArtist)
         || string.IsNullOrWhiteSpace(effectiveAlbum)
         || !effectiveYear.HasValue
         || string.IsNullOrWhiteSpace(genre)
@@ -364,9 +791,11 @@ public sealed partial class BasicMetadataLookupService
         return null;
     }
 
-    private async Task<(string? Artist, string? Album, int? Year, string? Genre, string? CoverUrl)> QueryItunesTrackAsync(
+    private async Task<ProviderTrackHit?> QueryItunesTrackAsync(
         string term,
+        string expectedArtist,
         string expectedTitle,
+        string expectedAlbum,
         int expectedDurationMs,
         CancellationToken ct)
     {
@@ -376,125 +805,163 @@ public sealed partial class BasicMetadataLookupService
             try
             {
                 await WaitRateLimitAsync("itunes", 350, ct);
-                string url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(term)}&entity=song&limit=5&country={country}";
+                string url = $"https://itunes.apple.com/search?term={Uri.EscapeDataString(term)}&entity=song&limit=10&country={country}";
                 using var resp = await _http.GetAsync(url, ct);
                 if (!resp.IsSuccessStatusCode) continue;
                 await using var stream = await resp.Content.ReadAsStreamAsync(ct);
                 using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-                if (!doc.RootElement.TryGetProperty("results", out var arr)) continue;
+                if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array) continue;
 
                 JsonElement? best = null;
                 double bestScore = -1.0;
+                int? earliestStudioYear = null;
+
                 foreach (var item in arr.EnumerateArray())
                 {
                     string trackName = item.TryGetProperty("trackName", out var tn) ? (tn.GetString() ?? "") : "";
+                    string artistName = item.TryGetProperty("artistName", out var ar) ? (ar.GetString() ?? "") : "";
+                    string collectionName = item.TryGetProperty("collectionName", out var col) ? (col.GetString() ?? "") : "";
                     int durMs = item.TryGetProperty("trackTimeMillis", out var tm) && tm.TryGetInt32(out int d) ? d : 0;
-                    double titleScore = 0;
-                    if (trackName.Equals(expectedTitle, StringComparison.OrdinalIgnoreCase)) titleScore = 3.0;
-                    else if (!string.IsNullOrWhiteSpace(trackName) && !string.IsNullOrWhiteSpace(expectedTitle)
-                             && (trackName.Contains(expectedTitle, StringComparison.OrdinalIgnoreCase)
-                                 || expectedTitle.Contains(trackName, StringComparison.OrdinalIgnoreCase)))
-                    {
-                        titleScore = 1.5;
-                    }
-                    if (titleScore <= 0) continue;
 
-                    double score = titleScore;
-                    if (expectedDurationMs > 0 && durMs > 0)
+                    double score = ScoreCandidateTrack(
+                        expectedTitle,
+                        expectedArtist,
+                        expectedAlbum,
+                        expectedDurationMs,
+                        trackName,
+                        artistName,
+                        collectionName,
+                        durMs);
+                    if (score < 2.2) continue;
+
+                    // Track earliest non-compilation studio release year among valid matches
+                    int? itemYear = ParseYearPrefix(item.TryGetProperty("releaseDate", out var rdEl) ? rdEl.GetString() : null);
+                    bool itemIsComp = ReleaseDisambiguatorService.IsCompilationOrTributeAlbum(collectionName, artistName)
+                        || ReleaseDisambiguatorService.IsRemasterAnnotatedTitle(collectionName);
+                    if (itemYear.HasValue && !itemIsComp && (!earliestStudioYear.HasValue || itemYear.Value < earliestStudioYear.Value))
                     {
-                        int diffMs = Math.Abs(durMs - expectedDurationMs);
-                        if (diffMs <= 3000) score += 2.0;
-                        else if (diffMs <= 12000) score += 1.0;
-                        else score -= 1.0;
+                        earliestStudioYear = itemYear.Value;
                     }
+
                     if (score > bestScore)
                     {
                         bestScore = score;
-                        best = item;
+                        best = item.Clone();
                     }
                 }
 
-                if (best is { } hit && bestScore >= 1.5)
+                if (best is { } hit && bestScore >= 2.2)
                 {
                     string? artist = hit.TryGetProperty("artistName", out var ar) ? ar.GetString() : null;
                     string? album = hit.TryGetProperty("collectionName", out var col) ? col.GetString() : null;
+                    string? albumArtist = hit.TryGetProperty("collectionArtistName", out var car) ? car.GetString() : null;
                     string? genre = hit.TryGetProperty("primaryGenreName", out var gen) ? gen.GetString() : null;
-                    int? year = null;
-                    if (hit.TryGetProperty("releaseDate", out var rd) && rd.GetString() is { Length: >= 4 } rs && int.TryParse(rs[..4], out int py))
-                    {
-                        year = py;
-                    }
+                    int? hitYear = ParseYearPrefix(hit.TryGetProperty("releaseDate", out var rd) ? rd.GetString() : null);
+                    int? year = earliestStudioYear ?? hitYear;
+                    int? discNo = hit.TryGetProperty("discNumber", out var dn) && dn.TryGetInt32(out int dVal) && dVal > 0 ? dVal : null;
+                    int? trackNo = hit.TryGetProperty("trackNumber", out var trn) && trn.TryGetInt32(out int tVal) && tVal > 0 ? tVal : null;
+
                     string? art = hit.TryGetProperty("artworkUrl100", out var aw) ? aw.GetString() : null;
                     string? hiResArt = string.IsNullOrWhiteSpace(art)
                         ? null
                         : art.Replace("100x100bb", "1200x1200bb", StringComparison.OrdinalIgnoreCase)
                              .Replace("60x60bb", "1200x1200bb", StringComparison.OrdinalIgnoreCase);
-                    return (artist, album, year, genre, hiResArt);
+
+                    bool isComp = ReleaseDisambiguatorService.IsCompilationOrTributeAlbum(album, artist)
+                        || ReleaseDisambiguatorService.IsRemasterAnnotatedTitle(album);
+
+                    return new ProviderTrackHit(
+                        Source: "itunes",
+                        MatchScore: bestScore,
+                        BaseConfidence: bestScore >= 5.5 ? 0.85 : 0.80,
+                        Artist: artist,
+                        AlbumArtist: albumArtist,
+                        Album: album,
+                        Year: year,
+                        Genre: genre,
+                        DiscNumber: discNo,
+                        TrackNumber: trackNo,
+                        CoverUrl: hiResArt,
+                        IsCompilationOrRemaster: isComp);
                 }
             }
             catch (OperationCanceledException) { throw; }
             catch { /* Try next storefront */ }
         }
-        return (null, null, null, null, null);
+        return null;
     }
 
     private static string EscapeLucenePhrase(string raw) =>
         raw.Replace("\\", "\\\\").Replace("\"", "\\\"");
 
-    private static bool TitlesCompatible(string expectedTitle, string candidateTitle)
-    {
-        string a = expectedTitle.Trim();
-        string b = candidateTitle.Trim();
-        if (a.Length == 0 || b.Length == 0) return false;
-        if (b.Contains(a, StringComparison.OrdinalIgnoreCase) || a.Contains(b, StringComparison.OrdinalIgnoreCase))
-            return true;
-
-        var tokensA = a.Split([' ', '\t', '-', ':', '/', ',', '(', ')', '（', '）', '：', '·'], StringSplitOptions.RemoveEmptyEntries)
-            .Where(t => t.Length >= 2)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        if (tokensA.Count == 0) return false;
-
-        foreach (string tok in b.Split([' ', '\t', '-', ':', '/', ',', '(', ')', '（', '）', '：', '·'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            if (tok.Length >= 2 && tokensA.Contains(tok)) return true;
-        }
-        return false;
-    }
-
-    private async Task<(string? Artist, string? Album, int? Year, string? Genre, string? Publisher)> QueryMusicBrainzRecordingAsync(
-        string artist,
+    private async Task<ProviderTrackHit?> QueryMusicBrainzRecordingAsync(
+        string queryArtist,
+        string strictExpectedArtist,
         string title,
+        string expectedAlbum,
         int expectedDurationMs,
+        string? isrc,
+        string? recordingMbid,
+        bool fetchDeepRelations,
         CancellationToken ct)
     {
         try
         {
+            // Direct MBID path when recording MBID is already embedded in tags
+            if (!string.IsNullOrWhiteSpace(recordingMbid))
+            {
+                var rels = await QueryMusicBrainzRecordingRelationsAsync(recordingMbid.Trim(), ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(rels.Composer)
+                    || !string.IsNullOrWhiteSpace(rels.Conductor)
+                    || !string.IsNullOrWhiteSpace(rels.Work)
+                    || !string.IsNullOrWhiteSpace(rels.Genre)
+                    || rels.Tags.Count > 0)
+                {
+                    return new ProviderTrackHit(
+                        Source: "musicbrainz:mbid",
+                        MatchScore: 10.0,
+                        BaseConfidence: 0.92,
+                        Genre: rels.Genre,
+                        Composers: rels.Composer,
+                        Conductors: rels.Conductor,
+                        WorkName: rels.Work,
+                        Tags: rels.Tags);
+                }
+            }
+
             await WaitRateLimitAsync("musicbrainz", 1100, ct);
-            string escapedTitle = EscapeLucenePhrase(title);
-            string query = string.IsNullOrWhiteSpace(artist)
-                ? $"recording:\"{escapedTitle}\""
-                : $"recording:\"{escapedTitle}\" AND artist:\"{EscapeLucenePhrase(artist)}\"";
-            string url = $"https://musicbrainz.org/ws/2/recording/?query={Uri.EscapeDataString(query)}&fmt=json&limit=4";
+            string query;
+            if (!string.IsNullOrWhiteSpace(isrc))
+            {
+                query = $"isrc:\"{EscapeLucenePhrase(isrc.Trim())}\"";
+            }
+            else
+            {
+                string escapedTitle = EscapeLucenePhrase(title);
+                query = string.IsNullOrWhiteSpace(queryArtist)
+                    ? $"recording:\"{escapedTitle}\""
+                    : $"recording:\"{escapedTitle}\" AND artist:\"{EscapeLucenePhrase(queryArtist)}\"";
+            }
+
+            string url = $"https://musicbrainz.org/ws/2/recording/?query={Uri.EscapeDataString(query)}&fmt=json&limit=6";
             using var resp = await _http.GetAsync(url, ct);
-            if (!resp.IsSuccessStatusCode) return (null, null, null, null, null);
+            if (!resp.IsSuccessStatusCode) return null;
 
             await using var stream = await resp.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            if (!doc.RootElement.TryGetProperty("recordings", out var recs)) return (null, null, null, null, null);
+            if (!doc.RootElement.TryGetProperty("recordings", out var recs) || recs.ValueKind != JsonValueKind.Array)
+                return null;
+
+            JsonElement? bestRec = null;
+            double bestScore = -1.0;
 
             foreach (var rec in recs.EnumerateArray())
             {
                 if (rec.TryGetProperty("score", out var scEl) && scEl.TryGetInt32(out int mbScore) && mbScore < 60) continue;
-                if (rec.TryGetProperty("title", out var rtEl) && rtEl.ValueKind == JsonValueKind.String)
-                {
-                    string recTitle = rtEl.GetString() ?? "";
-                    if (!string.IsNullOrWhiteSpace(recTitle) && !TitlesCompatible(title, recTitle)) continue;
-                }
-
+                string recTitle = rec.TryGetProperty("title", out var rtEl) ? (rtEl.GetString() ?? "") : "";
                 int durMs = rec.TryGetProperty("length", out var len) && len.TryGetInt32(out int l) ? l : 0;
-                if (expectedDurationMs > 0 && durMs > 0 && Math.Abs(durMs - expectedDurationMs) > 15_000) continue;
 
-                string? mbArtist = null;
+                string recArtist = "";
                 if (rec.TryGetProperty("artist-credit", out var ac) && ac.ValueKind == JsonValueKind.Array)
                 {
                     var names = ac.EnumerateArray()
@@ -502,61 +969,155 @@ public sealed partial class BasicMetadataLookupService
                         .Where(n => !string.IsNullOrWhiteSpace(n))
                         .Cast<string>()
                         .ToList();
-                    if (names.Count > 0) mbArtist = string.Join(" / ", names);
+                    if (names.Count > 0) recArtist = string.Join(" / ", names);
                 }
 
-                string? mbAlbum = null;
-                int? mbYear = null;
-                string? mbPublisher = null;
-                if (rec.TryGetProperty("releases", out var rels) && rels.ValueKind == JsonValueKind.Array)
+                double sc = !string.IsNullOrWhiteSpace(isrc)
+                    ? 9.5
+                    : (string.IsNullOrWhiteSpace(recTitle)
+                        ? 3.0 // MB search already matched by Lucene query when recording omits title field
+                        : ScoreCandidateTrack(title, strictExpectedArtist, expectedAlbum, expectedDurationMs, recTitle, recArtist, "", durMs));
+                if (sc > bestScore)
                 {
-                    foreach (var rel in rels.EnumerateArray())
+                    bestScore = sc;
+                    bestRec = rec.Clone();
+                }
+            }
+
+            if (bestRec is not { } chosen || bestScore < 2.2) return null;
+
+            string? recId = chosen.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+            string? mbArtist = null;
+            if (chosen.TryGetProperty("artist-credit", out var ac2) && ac2.ValueKind == JsonValueKind.Array)
+            {
+                var names = ac2.EnumerateArray()
+                    .Select(a => a.TryGetProperty("name", out var n) ? n.GetString() : null)
+                    .Where(n => !string.IsNullOrWhiteSpace(n))
+                    .Cast<string>()
+                    .ToList();
+                if (names.Count > 0) mbArtist = string.Join(" / ", names);
+            }
+
+            // Pick earliest official non-compilation studio release
+            string? mbAlbum = null;
+            int? mbYear = null;
+            string? mbPublisher = null;
+            bool bestRelIsStudio = false;
+
+            if (chosen.TryGetProperty("releases", out var relsArr) && relsArr.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var rel in relsArr.EnumerateArray())
+                {
+                    string? relTitle = rel.TryGetProperty("title", out var rt) ? rt.GetString() : null;
+                    int? relYear = ParseYearPrefix(rel.TryGetProperty("date", out var dt) ? dt.GetString() : null);
+                    string relStatus = rel.TryGetProperty("status", out var stEl) ? (stEl.GetString() ?? "") : "";
+                    string primaryType = rel.TryGetProperty("release-group", out var rgEl) && rgEl.TryGetProperty("primary-type", out var ptEl)
+                        ? (ptEl.GetString() ?? "")
+                        : "";
+                    bool hasExcludedSecondary = false;
+                    if (rel.TryGetProperty("release-group", out var rgEl2)
+                        && rgEl2.TryGetProperty("secondary-types", out var secArr)
+                        && secArr.ValueKind == JsonValueKind.Array)
                     {
-                        string? relTitle = rel.TryGetProperty("title", out var rt) ? rt.GetString() : null;
-                        int? relYear = null;
-                        if (rel.TryGetProperty("date", out var dt) && dt.GetString() is { Length: >= 4 } ds && int.TryParse(ds[..4], out int ry))
+                        foreach (var s in secArr.EnumerateArray())
                         {
-                            relYear = ry;
-                        }
-                        string? relLabel = null;
-                        if (rel.TryGetProperty("label-info", out var li) && li.ValueKind == JsonValueKind.Array)
-                        {
-                            foreach (var linfo in li.EnumerateArray())
+                            string? sv = s.GetString();
+                            if (sv is not null && (sv.Equals("Compilation", StringComparison.OrdinalIgnoreCase)
+                                                   || sv.Equals("Live", StringComparison.OrdinalIgnoreCase)
+                                                   || sv.Equals("Remix", StringComparison.OrdinalIgnoreCase)))
                             {
-                                if (linfo.TryGetProperty("label", out var lbl) && lbl.TryGetProperty("name", out var ln))
-                                {
-                                    relLabel = ln.GetString();
-                                    if (!string.IsNullOrWhiteSpace(relLabel)) break;
-                                }
+                                hasExcludedSecondary = true;
+                                break;
                             }
                         }
+                    }
 
-                        if (!string.IsNullOrWhiteSpace(relTitle) && (mbAlbum is null || (relYear.HasValue && (!mbYear.HasValue || relYear.Value < mbYear.Value))))
+                    string? relLabel = null;
+                    if (rel.TryGetProperty("label-info", out var li) && li.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var linfo in li.EnumerateArray())
                         {
-                            mbAlbum = relTitle;
-                            mbYear = relYear ?? mbYear;
-                            mbPublisher = !string.IsNullOrWhiteSpace(relLabel) ? relLabel : mbPublisher;
+                            if (linfo.TryGetProperty("label", out var lbl) && lbl.TryGetProperty("name", out var ln))
+                            {
+                                relLabel = ln.GetString();
+                                if (!string.IsNullOrWhiteSpace(relLabel)) break;
+                            }
                         }
                     }
-                }
 
-                string? mbGenre = null;
-                if (rec.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
-                {
-                    mbGenre = tags.EnumerateArray()
-                        .Select(t => t.TryGetProperty("name", out var tn) ? tn.GetString() : null)
-                        .FirstOrDefault(n => !string.IsNullOrWhiteSpace(n));
-                }
+                    bool isStudio = !hasExcludedSecondary
+                        && !ReleaseDisambiguatorService.IsCompilationOrTributeAlbum(relTitle, mbArtist)
+                        && !ReleaseDisambiguatorService.IsRemasterAnnotatedTitle(relTitle)
+                        && (string.IsNullOrWhiteSpace(relStatus) || relStatus.Equals("Official", StringComparison.OrdinalIgnoreCase))
+                        && (string.IsNullOrWhiteSpace(primaryType) || primaryType.Equals("Album", StringComparison.OrdinalIgnoreCase) || primaryType.Equals("Single", StringComparison.OrdinalIgnoreCase));
 
-                return (mbArtist, mbAlbum, mbYear, mbGenre, mbPublisher);
+                    bool replace = mbAlbum is null
+                        || (isStudio && !bestRelIsStudio)
+                        || (isStudio == bestRelIsStudio && relYear.HasValue && (!mbYear.HasValue || relYear.Value < mbYear.Value));
+
+                    if (!string.IsNullOrWhiteSpace(relTitle) && replace)
+                    {
+                        mbAlbum = relTitle;
+                        mbYear = relYear ?? mbYear;
+                        mbPublisher = !string.IsNullOrWhiteSpace(relLabel) ? relLabel : mbPublisher;
+                        bestRelIsStudio = isStudio;
+                    }
+                    else if (string.IsNullOrWhiteSpace(mbPublisher) && !string.IsNullOrWhiteSpace(relLabel))
+                    {
+                        mbPublisher = relLabel;
+                    }
+                }
             }
+
+            var tagList = new List<string>();
+            string? mbGenre = null;
+            if (chosen.TryGetProperty("tags", out var tags) && tags.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var t in tags.EnumerateArray())
+                {
+                    string? tn = t.TryGetProperty("name", out var nEl) ? nEl.GetString()?.Trim() : null;
+                    if (!string.IsNullOrWhiteSpace(tn))
+                    {
+                        mbGenre ??= tn;
+                        tagList.Add(tn);
+                    }
+                }
+            }
+
+            string? mbComposer = null;
+            string? mbConductor = null;
+            string? mbWork = null;
+            if (fetchDeepRelations && !string.IsNullOrWhiteSpace(recId))
+            {
+                var deep = await QueryMusicBrainzRecordingRelationsAsync(recId, ct).ConfigureAwait(false);
+                mbComposer = deep.Composer;
+                mbConductor = deep.Conductor;
+                mbWork = deep.Work;
+                mbGenre ??= deep.Genre;
+                if (deep.Tags.Count > 0) tagList.AddRange(deep.Tags);
+            }
+
+            return new ProviderTrackHit(
+                Source: !string.IsNullOrWhiteSpace(isrc) ? "musicbrainz:isrc" : "musicbrainz",
+                MatchScore: bestScore,
+                BaseConfidence: !string.IsNullOrWhiteSpace(isrc) ? 0.92 : (bestScore >= 6.0 ? 0.87 : (bestScore >= 4.0 ? 0.82 : 0.78)),
+                Artist: mbArtist,
+                Album: mbAlbum,
+                Year: mbYear,
+                Genre: mbGenre,
+                Publisher: mbPublisher,
+                Composers: mbComposer,
+                Conductors: mbConductor,
+                WorkName: mbWork,
+                Tags: tagList.Count > 0 ? tagList.Distinct(StringComparer.OrdinalIgnoreCase).ToList() : null,
+                IsCompilationOrRemaster: !bestRelIsStudio && mbAlbum is not null);
         }
         catch (OperationCanceledException) { throw; }
         catch { /* Graceful offline/rate-limit fallback */ }
-        return (null, null, null, null, null);
+        return null;
     }
 
-    private async Task<(string? Artist, string? Album, int? Year, string? Genre, string? Publisher, string? CoverUrl)> QueryDoubanMusicAsync(
+    private async Task<ProviderTrackHit?> QueryDoubanMusicAsync(
         string artist,
         string album,
         string title,
@@ -564,16 +1125,35 @@ public sealed partial class BasicMetadataLookupService
     {
         string targetTerm = !string.IsNullOrWhiteSpace(album) ? album : title;
         string query = string.Join(" ", new[] { artist.Trim(), targetTerm.Trim() }.Where(s => !string.IsNullOrWhiteSpace(s)));
-        if (string.IsNullOrWhiteSpace(query)) return (null, null, null, null, null, null);
+        if (string.IsNullOrWhiteSpace(query)) return null;
 
-        await WaitRateLimitAsync("douban", 500, ct);
-        var subject = await DoubanMusicClient.LookupSubjectAsync(_http, query, artist, album, title, ct);
-        if (subject is null) return (null, null, null, null, null, null);
+        string cacheKey = $"{artist.Trim()}|{targetTerm.Trim()}";
+        if (!_doubanCache.TryGetValue(cacheKey, out var subject))
+        {
+            await WaitRateLimitAsync("douban", 500, ct);
+            subject = await DoubanMusicClient.LookupSubjectAsync(_http, query, artist, album, title, ct);
+            if (_doubanCache.Count > 512) _doubanCache.Clear();
+            _doubanCache[cacheKey] = subject;
+        }
+        if (subject is null) return null;
 
-        return (subject.Artist, subject.Album, subject.Year, subject.Genre, subject.Publisher, subject.CoverUrl);
+        bool isComp = ReleaseDisambiguatorService.IsCompilationOrTributeAlbum(subject.Album, subject.Artist)
+            || ReleaseDisambiguatorService.IsRemasterAnnotatedTitle(subject.Album);
+
+        return new ProviderTrackHit(
+            Source: "douban",
+            MatchScore: 6.0,
+            BaseConfidence: 0.84,
+            Artist: subject.Artist,
+            Album: subject.Album,
+            Year: subject.Year,
+            Genre: subject.Genre,
+            Publisher: subject.Publisher,
+            CoverUrl: subject.CoverUrl,
+            IsCompilationOrRemaster: isComp);
     }
 
-    private async Task<(string? Album, string? Genre)> QueryLastFmTrackInfoAsync(
+    private async Task<(string? Album, string? Genre, IReadOnlyList<string> Tags)> QueryLastFmTrackInfoAsync(
         string apiKey,
         string artist,
         string title,
@@ -583,25 +1163,28 @@ public sealed partial class BasicMetadataLookupService
         {
             string url = $"https://ws.audioscrobbler.com/2.0/?method=track.getInfo&api_key={Uri.EscapeDataString(apiKey)}&artist={Uri.EscapeDataString(artist)}&track={Uri.EscapeDataString(title)}&format=json";
             using var resp = await _http.GetAsync(url, ct);
-            if (!resp.IsSuccessStatusCode) return (null, null);
+            if (!resp.IsSuccessStatusCode) return (null, null, []);
             await using var stream = await resp.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            if (!doc.RootElement.TryGetProperty("track", out var tr)) return (null, null);
+            if (!doc.RootElement.TryGetProperty("track", out var tr)) return (null, null, []);
 
             string? album = tr.TryGetProperty("album", out var al) && al.TryGetProperty("title", out var at)
                 ? at.GetString()
                 : null;
-            string? genre = null;
+            var tags = new List<string>();
             if (tr.TryGetProperty("toptags", out var tt) && tt.TryGetProperty("tag", out var tarr) && tarr.ValueKind == JsonValueKind.Array)
             {
-                genre = tarr.EnumerateArray()
-                    .Select(t => t.TryGetProperty("name", out var n) ? n.GetString() : null)
-                    .FirstOrDefault(n => !string.IsNullOrWhiteSpace(n));
+                foreach (var t in tarr.EnumerateArray())
+                {
+                    string? name = t.TryGetProperty("name", out var n) ? n.GetString()?.Trim() : null;
+                    if (!string.IsNullOrWhiteSpace(name)) tags.Add(name);
+                }
             }
-            return (album, genre);
+            string? genre = tags.FirstOrDefault();
+            return (album, genre, tags);
         }
         catch (OperationCanceledException) { throw; }
-        catch { return (null, null); }
+        catch { return (null, null, []); }
     }
 
     private static bool ContainsCjk(string text)

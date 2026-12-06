@@ -18,6 +18,7 @@
 
 package com.shawnshi.tonewise.playback.dsp
 
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -39,13 +40,21 @@ import org.oxycblt.musikr.core.TonewiseCore
 
 internal fun softLimitSample(normalized: Double, ceiling: Double): Double {
     val c = ceiling.coerceIn(0.1, 1.0)
-    val knee = c * 0.85
+    val knee = c * 0.97
     val absX = abs(normalized)
     if (absX <= knee) return normalized
     val headroom = c - knee
-    val shaped = knee + headroom * tanh((absX - knee) / headroom)
+    val u = (absX - knee) / headroom
+    // C1 algebraic soft-knee u/(1+u): maintains exact transparency up to 0.97*c while staying
+    // strictly monotonic in IEEE-754 double (unlike tanh(u), which saturates to 1.0 around u > 19).
+    val shaped = knee + headroom * (u / (1.0 + u))
     return if (normalized >= 0.0) shaped else -shaped
 }
+
+data class DspTelemetrySnapshot(
+    val peakTruePeakDb: Double = -120.0,
+    val limiterGrDb: Double = 0.0,
+)
 
 enum class BiquadType {
     PEAKING,
@@ -95,6 +104,7 @@ data class DspChainConfig(
     val monoFold: Boolean = false,
     val limiterEnabled: Boolean = true,
     val limiterCeilingDb: Double = -0.2,
+    val noiseShapingEnabled: Boolean = true,
 ) {
     fun hasNonIdentityProcessing(): Boolean {
         if (!enabled) return false
@@ -127,6 +137,7 @@ data class DspChainConfig(
                 "mono_fold" to monoFold,
                 "limiter_enabled" to limiterEnabled,
                 "limiter_ceiling_db" to limiterCeilingDb,
+                "noise_shaping_enabled" to noiseShapingEnabled,
                 "bands" to
                     bands.map { b ->
                         linkedMapOf(
@@ -158,6 +169,7 @@ data class DspChainConfig(
             .put("mono_fold", monoFold)
             .put("limiter_enabled", limiterEnabled)
             .put("limiter_ceiling_db", limiterCeilingDb)
+            .put("noise_shaping_enabled", noiseShapingEnabled)
             .put(
                 "bands",
                 JSONArray().apply {
@@ -289,6 +301,7 @@ data class DspChainConfig(
                 monoFold = obj["mono_fold"] as? Boolean ?: false,
                 limiterEnabled = obj["limiter_enabled"] as? Boolean ?: true,
                 limiterCeilingDb = (obj["limiter_ceiling_db"] as? Number)?.toDouble() ?: -0.2,
+                noiseShapingEnabled = obj["noise_shaping_enabled"] as? Boolean ?: true,
             )
         }
 
@@ -331,6 +344,7 @@ data class DspChainConfig(
                 monoFold = obj.optBoolean("mono_fold", false),
                 limiterEnabled = obj.optBoolean("limiter_enabled", true),
                 limiterCeilingDb = obj.optDouble("limiter_ceiling_db", -0.2),
+                noiseShapingEnabled = obj.optBoolean("noise_shaping_enabled", true),
             )
         }
     }
@@ -515,10 +529,18 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
                 }
             }
         }
-        val y = b0 * x + z1[channel]
-        z1[channel] = b1 * x - a1 * y + z2[channel]
-        z2[channel] = b2 * x - a2 * y
-        return y
+        val cleanX = if (x.isFinite()) x else 0.0
+        val y = b0 * cleanX + z1[channel]
+        val nextZ1 = b1 * cleanX - a1 * y + z2[channel]
+        val nextZ2 = b2 * cleanX - a2 * y
+        if (!nextZ1.isFinite() || !nextZ2.isFinite() || (abs(nextZ1) < 1e-25 && abs(nextZ2) < 1e-25)) {
+            z1[channel] = 0.0
+            z2[channel] = 0.0
+        } else {
+            z1[channel] = nextZ1
+            z2[channel] = nextZ2
+        }
+        return if (y.isFinite()) y else 0.0
     }
 
     val isSteadyIdentity: Boolean
@@ -584,6 +606,10 @@ class TonewiseDspEngine {
     private var cachedMaxPositiveBoostDb: Double = 0.0
     private var cachedLeftGain: Double = 1.0
     private var cachedRightGain: Double = 1.0
+    private var currentLeftGain: Double = 1.0
+    private var currentRightGain: Double = 1.0
+    private var cachedInvertLeft: Boolean = false
+    private var cachedInvertRight: Boolean = false
     private var cachedRunBalancePhase: Boolean = false
     private var lastStage1ReplayGainDb: Double = Double.NaN
     private var cachedStage1LinearGain: Double = 1.0
@@ -602,8 +628,9 @@ class TonewiseDspEngine {
     private var crossDelayBufL = DoubleArray(64)
     private var crossDelayBufR = DoubleArray(64)
     private var crossDelayPos = 0
+    private var currentCrossfeedMix = 0.0
 
-    // Stage 5: 3ms Lookahead Limiter states (O(1) amortized monotonic peak deque)
+    // Stage 5: 3ms Lookahead True Peak Limiter states (O(1) amortized monotonic peak deque)
     private var limiterDelaySamples = 144
     private var prevLimiterDelaySamples = -1
     private var prevLimiterChannels = -1
@@ -621,6 +648,10 @@ class TonewiseDspEngine {
     private var limiterAttackCoeff = 0.98
     private var limiterReleaseCoeff = 0.999
     private var limiterCeiling = 10.0.pow(-0.2 / 20.0)
+    private var tpHistory = Array(2) { DoubleArray(TRUE_PEAK_TAPS) }
+    private var tpPos = 0
+    private val peakTruePeakBits = AtomicLong(0L)
+    private val minLimiterGainBits = AtomicLong(java.lang.Double.doubleToRawLongBits(1.0))
 
     fun configure(sampleRateHz: Int, channels: Int) =
         synchronized(stateLock) {
@@ -682,9 +713,14 @@ class TonewiseDspEngine {
         val af = activeFilters
         val runFilters = activeInternal && af.isNotEmpty()
         val runCrossfeed = activeInternal && config.crossfeedEnabled && chCount == 2
+        val targetCrossMix = if (runCrossfeed) 1.0 else 0.0
         val leftGain = if (activeInternal) cachedLeftGain else 1.0
         val rightGain = if (activeInternal) cachedRightGain else 1.0
-        val runBalancePhase = activeInternal && cachedRunBalancePhase
+        val runBalancePhase =
+            activeInternal &&
+                (cachedRunBalancePhase ||
+                    abs(currentLeftGain - leftGain) > 1e-6 ||
+                    abs(currentRightGain - rightGain) > 1e-6)
         val runLimiter =
             config.limiterEnabled && (!config.externalBridgeMode || config.enabled || abs(replayGainDb) > 1e-4)
 
@@ -695,6 +731,9 @@ class TonewiseDspEngine {
         val snapGain = !hasProcessedSamples
         if (snapGain) {
             currentStage1LinearGain = stage1Gain
+            currentLeftGain = leftGain
+            currentRightGain = rightGain
+            currentCrossfeedMix = targetCrossMix
             hasProcessedSamples = frameCount > 0
         }
         val ramp = stage1RampCoeff
@@ -704,7 +743,8 @@ class TonewiseDspEngine {
             val appliedGain = if (abs(stage1Gain - currentStage1LinearGain) < 1e-7) stage1Gain else currentStage1LinearGain
             // Stage 1 + Stage 2: Preamp + ReplayGain + 64-bit Biquad PEQ
             for (c in 0 until chCount) {
-                var x = samples[base + c] * appliedGain
+                val raw = samples[base + c]
+                var x = (if (raw.isFinite()) raw else 0.0) * appliedGain
                 if (runFilters) {
                     for (idx in af.indices) {
                         x = af[idx].processSample(x, c)
@@ -713,26 +753,40 @@ class TonewiseDspEngine {
                 frameWork[c] = x
             }
 
-            // Stage 3: Bauer Stereo-to-Binaural Crossfeed
-            if (runCrossfeed) {
+            // Stage 3: Bauer Stereo-to-Binaural Crossfeed (with smooth wet/dry ramp & denormal guard)
+            if ((runCrossfeed || currentCrossfeedMix > 1e-6) && chCount == 2) {
+                currentCrossfeedMix += (targetCrossMix - currentCrossfeedMix) * ramp
+                if (currentCrossfeedMix < 1e-6 && targetCrossMix == 0.0) {
+                    currentCrossfeedMix = 0.0
+                }
                 val inL = frameWork[0]
                 val inR = frameWork[1]
-                crossLpL += crossAlphaLp * (inL - crossLpL)
-                crossLpR += crossAlphaLp * (inR - crossLpR)
+                val nextLpL = crossLpL + crossAlphaLp * (inL - crossLpL)
+                val nextLpR = crossLpR + crossAlphaLp * (inR - crossLpR)
+                crossLpL = if (abs(nextLpL) < 1e-25) 0.0 else nextLpL
+                crossLpR = if (abs(nextLpR) < 1e-25) 0.0 else nextLpR
                 val delayedR = crossDelayBufR[crossDelayPos]
                 val delayedL = crossDelayBufL[crossDelayPos]
                 crossDelayBufL[crossDelayPos] = crossLpL
                 crossDelayBufR[crossDelayPos] = crossLpR
                 crossDelayPos = (crossDelayPos + 1) % crossDelaySamples
-                frameWork[0] = inL * crossDirectGain + delayedR * crossFeedGain
-                frameWork[1] = inR * crossDirectGain + delayedL * crossFeedGain
+                val wetL = inL * crossDirectGain + delayedR * crossFeedGain
+                val wetR = inR * crossDirectGain + delayedL * crossFeedGain
+                val mix = currentCrossfeedMix
+                frameWork[0] = inL + (wetL - inL) * mix
+                frameWork[1] = inR + (wetR - inR) * mix
             }
 
-            // Stage 4: Balance, Polarity Invert & Mono Fold
+            // Stage 4: Smooth L/R Balance, Polarity Invert & Mono Fold
             if (runBalancePhase) {
+                currentLeftGain += (leftGain - currentLeftGain) * ramp
+                currentRightGain += (rightGain - currentRightGain) * ramp
+                if (abs(currentLeftGain - leftGain) < 1e-7) currentLeftGain = leftGain
+                if (abs(currentRightGain - rightGain) < 1e-7) currentRightGain = rightGain
+
                 if (chCount >= 2) {
-                    var l = frameWork[0] * leftGain
-                    var r = frameWork[1] * rightGain
+                    var l = frameWork[0] * currentLeftGain
+                    var r = frameWork[1] * currentRightGain
                     if (config.monoFold) {
                         val m = 0.5 * (l + r)
                         l = m
@@ -741,20 +795,23 @@ class TonewiseDspEngine {
                     frameWork[0] = l
                     frameWork[1] = r
                 } else {
-                    frameWork[0] *= leftGain
+                    frameWork[0] *= currentLeftGain
                 }
             }
 
-            // Stage 5: 3ms Sliding-Window Lookahead Soft-Knee Limiter (-0.2 dBFS default)
+            // Stage 5: 3ms Sliding-Window 4x Oversampled True Peak Lookahead Soft-Knee Limiter
             if (runLimiter) {
                 var futurePeak = 0.0
+                val writePos = tpPos
                 for (c in 0 until chCount) {
                     val sample = frameWork[c]
                     val delayed = limiterDelayBuf[c][limiterDelayPos]
                     limiterDelayBuf[c][limiterDelayPos] = sample
-                    futurePeak = max(futurePeak, abs(sample))
+                    val tp = estimateTruePeak(sample, c, writePos)
+                    futurePeak = max(futurePeak, max(abs(sample), tp))
                     frameWork[c] = delayed
                 }
+                tpPos = (writePos + 1) % TRUE_PEAK_TAPS
                 limiterDelayPos = (limiterDelayPos + 1) % limiterDelaySamples
                 if (limiterBufferedFrames < limiterDelaySamples) {
                     limiterBufferedFrames++
@@ -781,14 +838,24 @@ class TonewiseDspEngine {
                     val safeGain = limiterCeiling / delayedPeak
                     if (limiterEnvelope > safeGain) limiterEnvelope = safeGain
                 }
+                if (limiterEnvelope < 1.0) {
+                    recordMinLimiterGain(limiterEnvelope)
+                }
+                val postTp = min(maxPeak * limiterEnvelope, limiterCeiling)
+                recordTruePeak(postTp)
                 for (c in 0 until chCount) {
                     val limited = frameWork[c] * limiterEnvelope
                     samples[base + c] = softLimitSample(limited, limiterCeiling)
                 }
             } else {
+                var frameAbsPeak = 0.0
                 for (c in 0 until chCount) {
-                    samples[base + c] = frameWork[c]
+                    val v = frameWork[c]
+                    val absV = abs(v)
+                    if (absV > frameAbsPeak) frameAbsPeak = absV
+                    samples[base + c] = v
                 }
+                recordTruePeak(frameAbsPeak)
             }
         }
         if (runFilters) {
@@ -882,6 +949,7 @@ class TonewiseDspEngine {
             crossDelayBufL.fill(0.0)
             crossDelayBufR.fill(0.0)
             crossDelayPos = 0
+            currentCrossfeedMix = if (config.enabled && !config.externalBridgeMode && !config.gainMatchedBypass && config.crossfeedEnabled) 1.0 else 0.0
             for (buf in limiterDelayBuf) buf.fill(0.0)
             limiterDelayPos = 0
             limiterBufferedFrames = 0
@@ -889,9 +957,63 @@ class TonewiseDspEngine {
             limiterDequeHead = 0
             limiterDequeTail = 0
             limiterEnvelope = 1.0
+            for (buf in tpHistory) buf.fill(0.0)
+            tpPos = 0
+            peakTruePeakBits.set(0L)
+            minLimiterGainBits.set(ONE_DOUBLE_BITS)
+            currentLeftGain = cachedLeftGain
+            currentRightGain = cachedRightGain
             hasProcessedSamples = false
             lastStage1ReplayGainDb = Double.NaN
         }
+
+    private fun recordTruePeak(peak: Double) {
+        if (!peak.isFinite() || peak <= 0.0) return
+        val newBits = java.lang.Double.doubleToRawLongBits(peak)
+        while (true) {
+            val curBits = peakTruePeakBits.get()
+            if (peak <= java.lang.Double.longBitsToDouble(curBits)) return
+            if (peakTruePeakBits.compareAndSet(curBits, newBits)) return
+        }
+    }
+
+    private fun recordMinLimiterGain(gain: Double) {
+        if (!gain.isFinite() || gain >= 1.0) return
+        val newBits = java.lang.Double.doubleToRawLongBits(gain)
+        while (true) {
+            val curBits = minLimiterGainBits.get()
+            if (gain >= java.lang.Double.longBitsToDouble(curBits)) return
+            if (minLimiterGainBits.compareAndSet(curBits, newBits)) return
+        }
+    }
+
+    fun readAndResetTelemetry(): DspTelemetrySnapshot {
+        val peak = java.lang.Double.longBitsToDouble(peakTruePeakBits.getAndSet(0L))
+        val minGain = java.lang.Double.longBitsToDouble(minLimiterGainBits.getAndSet(ONE_DOUBLE_BITS))
+        return DspTelemetrySnapshot(
+            peakTruePeakDb = if (peak > 1e-6) 20.0 * log10(peak) else -120.0,
+            limiterGrDb = if (minGain < 0.9999) 20.0 * log10(minGain) else 0.0,
+        )
+    }
+
+    private fun estimateTruePeak(sample: Double, channel: Int, writePos: Int): Double {
+        if (channel >= tpHistory.size) return abs(sample)
+        val hist = tpHistory[channel]
+        hist[writePos] = sample
+        var maxAbs = abs(sample)
+        for (p in 0 until 3) {
+            val taps = TRUE_PEAK_SUB_PHASES[p]
+            var acc = 0.0
+            var idx = writePos
+            for (k in 0 until TRUE_PEAK_TAPS) {
+                acc += hist[idx] * taps[k]
+                if (--idx < 0) idx = TRUE_PEAK_TAPS - 1
+            }
+            val a = abs(acc)
+            if (a > maxAbs) maxAbs = a
+        }
+        return maxAbs
+    }
 
     private fun rebuildStages() {
         val targetBands = config.bands.take(64)
@@ -961,6 +1083,10 @@ class TonewiseDspEngine {
             limiterBufferedFrames = 0
             limiterEnvelope = 1.0
         }
+        if (tpHistory.size != channels) {
+            tpHistory = Array(channels) { DoubleArray(TRUE_PEAK_TAPS) }
+            tpPos = 0
+        }
         prevLimiterDelaySamples = newLimiterDelaySamples
         prevLimiterChannels = channels
         limiterAttackCoeff = exp(-ln(20.0) / max(limiterDelaySamples, 1))
@@ -983,12 +1109,20 @@ class TonewiseDspEngine {
                 0.0
             }
         val balanceDb = config.balanceDb.coerceIn(-6.0, 6.0)
-        cachedLeftGain =
+        val newLeft =
             (if (balanceDb > 0.0) 10.0.pow(-balanceDb / 20.0) else 1.0) *
                 (if (config.invertLeftPhase) -1.0 else 1.0)
-        cachedRightGain =
+        val newRight =
             (if (balanceDb < 0.0) 10.0.pow(balanceDb / 20.0) else 1.0) *
                 (if (config.invertRightPhase) -1.0 else 1.0)
+        if (!hasProcessedSamples || cachedInvertLeft != config.invertLeftPhase || cachedInvertRight != config.invertRightPhase) {
+            currentLeftGain = newLeft
+            currentRightGain = newRight
+        }
+        cachedInvertLeft = config.invertLeftPhase
+        cachedInvertRight = config.invertRightPhase
+        cachedLeftGain = newLeft
+        cachedRightGain = newRight
         cachedRunBalancePhase =
             abs(balanceDb) > 1e-4 ||
                 config.invertLeftPhase ||
@@ -1141,5 +1275,46 @@ class TonewiseDspEngine {
 
         private val APO_FILTER_LINE_REGEX =
             Regex("^Filter(?:\\s+\\d+)?:\\s*(.*)$", RegexOption.IGNORE_CASE)
+
+        private const val TRUE_PEAK_TAPS = 12
+        private val ONE_DOUBLE_BITS = java.lang.Double.doubleToRawLongBits(1.0)
+        private val TRUE_PEAK_SUB_PHASES: Array<DoubleArray> = buildTruePeakPolyphaseTable()
+
+        private fun buildTruePeakPolyphaseTable(): Array<DoubleArray> {
+            val beta = 6.5
+            val half = TRUE_PEAK_TAPS / 2
+            val invI0 = 1.0 / besselI0(beta)
+            return Array(3) { p ->
+                val mu = (p + 1) * 0.25
+                val taps = DoubleArray(TRUE_PEAK_TAPS)
+                var sum = 0.0
+                for (k in 0 until TRUE_PEAK_TAPS) {
+                    val x = (k - (half - 1)) - mu
+                    val sinc = if (abs(x) < 1e-12) 1.0 else sin(PI * x) / (PI * x)
+                    val norm = (x + half) / TRUE_PEAK_TAPS * 2.0 - 1.0
+                    val arg = 1.0 - norm * norm
+                    val win = if (arg > 0.0) besselI0(beta * sqrt(arg)) * invI0 else 0.0
+                    val w = sinc * win
+                    taps[k] = w
+                    sum += w
+                }
+                val invSum = if (abs(sum) > 1e-12) 1.0 / sum else 1.0
+                for (k in 0 until TRUE_PEAK_TAPS) taps[k] *= invSum
+                taps
+            }
+        }
+
+        private fun besselI0(x: Double): Double {
+            var sum = 1.0
+            var term = 1.0
+            val halfX = 0.5 * x
+            for (k in 1..24) {
+                val ratio = halfX / k
+                term *= ratio * ratio
+                sum += term
+                if (term < 1e-15 * sum) break
+            }
+            return sum
+        }
     }
 }

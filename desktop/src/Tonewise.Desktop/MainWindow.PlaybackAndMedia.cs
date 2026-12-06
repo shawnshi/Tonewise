@@ -1426,14 +1426,33 @@ public sealed partial class MainWindow : Window
     private void SyncCurrentTrackVisuals()
     {
         string? uid = ViewModel.CurrentTrack?.TrackUid;
+        string? coverPath = ViewModel.CurrentTrack?.CoverArtPath;
         if (!string.Equals(_lastUiCurrentTrackUid, uid, StringComparison.Ordinal))
         {
             _lastUiCurrentTrackUid = uid;
-            UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
-            UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+            UpdateCoverArtImage(TransportCoverImage, coverPath);
+            UpdateCoverArtImage(NowPlayingCoverImage, coverPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+            if (ViewModel.IsNowPlayingViewVisible && NowPlayingCoverImage is not null)
+            {
+                ZuneMotionHelper.PlayCrossfadeSwap(NowPlayingCoverImage, durationMs: 180);
+            }
+            _vinylRenderer.UpdateCoverAsync(coverPath, () =>
+                DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+            RefreshQueuePlayingHighlights();
             RefreshTrackListPlayingHighlights();
-            _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
+            _ = ApplyDynamicAccentFromCoverAsync(coverPath);
+            _ = UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
             _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+            if (ViewModel.IsNowPlayingViewVisible)
+            {
+                NowPlayingMosaicCanvas?.Invalidate();
+                NowPlayingVinylCanvas?.Invalidate();
+            }
+        }
+        else
+        {
+            _vinylRenderer.UpdateCoverAsync(coverPath, () =>
+                DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
         }
     }
 
@@ -1481,6 +1500,11 @@ public sealed partial class MainWindow : Window
                 await ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
                 await UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
                 await LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+            }
+            else
+            {
+                _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
+                    DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
             }
             if (inspectedChanged)
             {
@@ -2025,5 +2049,39 @@ public sealed partial class MainWindow : Window
 
         DrawCurve(layerADb, layerAPaint);
         DrawCurve(combinedDb, combinedPaint);
+    }
+
+    private async void OnContextEnrichClassicalWorkClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var targets = ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender)?.SelectedRecordingTracks
+                ?? ViewModel.GetSelectedClassicalTracks();
+            if (targets.Count > 0)
+            {
+                await ViewModel.EnrichClassicalTracksAsync(targets);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.WriteCrashLog("OnContextEnrichClassicalWorkClick", ex);
+        }
+    }
+
+    private async void OnContextRenumberClassicalWorkClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var targets = ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender)?.SelectedRecordingTracks
+                ?? ViewModel.GetSelectedClassicalTracks();
+            if (targets.Count > 0)
+            {
+                await ViewModel.RenumberClassicalWorkMovementsAsync(targets);
+            }
+        }
+        catch (Exception ex)
+        {
+            App.WriteCrashLog("OnContextRenumberClassicalWorkClick", ex);
+        }
     }
 }

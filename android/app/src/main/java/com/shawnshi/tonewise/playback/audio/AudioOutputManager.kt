@@ -72,6 +72,11 @@ data class SignalPathState(
     val dspSummaryLabel: String = "Flat",
     val romConflictHint: String? = null,
     val usbVolumeProtectionNeeded: Boolean = false,
+    val peakTruePeakDb: Double = -120.0,
+    val limiterGrDb: Double = 0.0,
+    val underrunCount: Long = 0L,
+    val ditherModeLabel: String = "32-bit Float",
+    val truePeakLimiterActive: Boolean = false,
 )
 
 @Singleton
@@ -98,6 +103,9 @@ constructor(
     private var lastDecoderName: String? = null
     private var lastPcmEncoding: Int = C.ENCODING_INVALID
     private var lastReplayGainDb: Float = 0f
+    @Volatile private var lastPeakTruePeakDb: Double = -120.0
+    @Volatile private var lastLimiterGrDb: Double = 0.0
+    @Volatile private var lastUnderrunCount: Long = 0L
     private var routeListener: ((Boolean) -> Unit)? = null
 
     fun setActiveFloatPipeline(enabled: Boolean) {
@@ -134,6 +142,7 @@ constructor(
 
     fun stop() {
         routeListener = null
+        mainHandler.removeCallbacksAndMessages(null)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             activeUsbDevice?.let { clearBitPerfectMixer(it) }
@@ -154,6 +163,19 @@ constructor(
         }
         lastReplayGainDb = replayGainDb
         return refreshRoute()
+    }
+
+    @Synchronized
+    fun updateAudioHealth(peakTruePeakDb: Double, limiterGrDb: Double, underrunCount: Long) {
+        lastPeakTruePeakDb = peakTruePeakDb
+        lastLimiterGrDb = limiterGrDb
+        lastUnderrunCount = underrunCount
+        _signalPath.value =
+            _signalPath.value.copy(
+                peakTruePeakDb = peakTruePeakDb,
+                limiterGrDb = limiterGrDb,
+                underrunCount = underrunCount,
+            )
     }
 
     @Synchronized
@@ -225,7 +247,12 @@ constructor(
                     clearBitPerfectMixer(usbDevice)
                     lastUsbSampleRateHz = null
                     lastUsbEncoding = null
-                    mixerLabel = "AudioFlinger (USB DSP mode)"
+                    mixerLabel =
+                        if (activeFloatPipeline && actualTrackEncoding == C.ENCODING_PCM_FLOAT) {
+                            "AudioFlinger (请重启服务以启用 USB 整数直通)"
+                        } else {
+                            "AudioFlinger (USB DSP mode)"
+                        }
                 }
             } else if (usbDevice != null) {
                 clearBitPerfectMixer(usbDevice)
@@ -275,10 +302,22 @@ constructor(
                         append("64-bit ${deviceCfg.presetId.name}")
                         if (autoLabel != null) append(" + $autoLabel")
                         if (dspCfg.crossfeedEnabled) append(" + Crossfeed")
-                        if (dspCfg.limiterEnabled) append(" + Limiter")
+                        if (dspCfg.limiterEnabled) append(" + 4× True Peak")
                     }
                 else -> if (autoLabel != null) "64-bit Flat ($autoLabel)" else "64-bit Flat"
             }
+        val ditherModeLabel =
+            when {
+                isBitPerfectActive -> "Bypassed (Bit-Exact)"
+                actualTrackEncoding == C.ENCODING_PCM_16BIT && dspCfg.noiseShapingEnabled ->
+                    "16-bit Noise-Shaped TPDF"
+                actualTrackEncoding == C.ENCODING_PCM_16BIT -> "16-bit Flat TPDF"
+                actualTrackEncoding == C.ENCODING_PCM_24BIT ||
+                    actualTrackEncoding == C.ENCODING_PCM_32BIT -> "24-bit Flat TPDF"
+                else -> "32-bit Float (64-bit DSP)"
+            }
+        val truePeakLimiterActive =
+            !isBitPerfectActive && !dspCfg.externalBridgeMode && dspCfg.limiterEnabled
 
         val song = lastSong
         _signalPath.value =
@@ -303,6 +342,11 @@ constructor(
                         !isBitPerfectActive && !dspCfg.externalBridgeMode
                     },
                 usbVolumeProtectionNeeded = usbVolumeProtectionNeeded,
+                peakTruePeakDb = lastPeakTruePeakDb,
+                limiterGrDb = lastLimiterGrDb,
+                underrunCount = lastUnderrunCount,
+                ditherModeLabel = ditherModeLabel,
+                truePeakLimiterActive = truePeakLimiterActive,
             )
 
         val listener = routeListener

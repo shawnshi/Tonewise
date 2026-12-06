@@ -5,6 +5,8 @@
 
 package com.shawnshi.tonewise.playback.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
@@ -20,13 +22,14 @@ import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import androidx.annotation.ColorInt
 import androidx.core.graphics.withRotation
 import androidx.core.graphics.withSave
@@ -61,20 +64,27 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     var onSwipePrev: (() -> Unit)? = null
     var onDoubleTapSeek: ((Direction) -> Unit)? = null
     var onLongPress: (() -> Unit)? = null
+    var onTogglePlayPause: (() -> Unit)? = null
 
     private var vinylStyle: VinylStyle = VinylStyle.DEFAULT
     @ColorInt private var coverSeedArgb: Int? = null
 
     private var coverBitmap: Bitmap? = null
     private var centerShader: BitmapShader? = null
+    private var prevCoverBitmap: Bitmap? = null
+    private var prevCenterShader: BitmapShader? = null
+    private var labelCrossfadeAlpha: Float = 1f
+    private var labelFadeAnimator: ValueAnimator? = null
     private val shaderMatrix = Matrix()
     private var lastCoverId: String? = null
     private var loadJob: Job? = null
 
     private var isPlayingState = false
     private var isSheetExpanded = false
+    private var trackProgressFraction = 0f
     private var discAngleDeg = 0f
-    private var lastSpinFraction = 0f
+    private var angularVelocityDegPerSec = 0f
+    private var lastSpinFrameNanos = 0L
     private var spinAnimator: ValueAnimator? = null
 
     private var tonearmAngleDeg = TONEARM_PARKED_DEG
@@ -107,6 +117,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
     private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val centerLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val prevCenterLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val fallbackLabelPaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
@@ -186,6 +197,19 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     return false
                 }
 
+                override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    val toggle = onTogglePlayPause ?: return false
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    if (ValueAnimator.areAnimatorsEnabled()) {
+                        animate().cancel()
+                        scaleX = 0.975f
+                        scaleY = 0.975f
+                        animate().scaleX(1f).scaleY(1f).setDuration(160L).start()
+                    }
+                    toggle.invoke()
+                    return true
+                }
+
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (width <= 0) return false
                     val dir = if (e.x < width * 0.5f) Direction.BACKWARDS else Direction.FORWARDS
@@ -207,8 +231,12 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         lastCoverId = coverId
         loadJob?.cancel()
         if (cover == null) {
+            labelFadeAnimator?.cancel()
+            prevCoverBitmap = null
+            prevCenterShader = null
             coverBitmap = null
             centerShader = null
+            labelCrossfadeAlpha = 1f
             invalidate()
             return
         }
@@ -227,18 +255,57 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                             ?.image
                             ?.toBitmap()
                     }
+                val oldBmp = coverBitmap
+                val oldShader = centerShader
                 coverBitmap = bmp
                 centerShader =
                     bmp?.let { BitmapShader(it, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
-                invalidate()
+                labelFadeAnimator?.cancel()
+                if (oldBmp != null && oldShader != null && bmp != null && isAttachedToWindow && ValueAnimator.areAnimatorsEnabled()) {
+                    prevCoverBitmap = oldBmp
+                    prevCenterShader = oldShader
+                    labelCrossfadeAlpha = 0f
+                    labelFadeAnimator =
+                        ValueAnimator.ofFloat(0f, 1f).apply {
+                            duration = 240L
+                            interpolator = DecelerateInterpolator()
+                            addUpdateListener { anim ->
+                                labelCrossfadeAlpha = anim.animatedValue as Float
+                                if (labelCrossfadeAlpha >= 0.999f) {
+                                    prevCoverBitmap = null
+                                    prevCenterShader = null
+                                }
+                                invalidate()
+                            }
+                            start()
+                        }
+                } else {
+                    prevCoverBitmap = null
+                    prevCenterShader = null
+                    labelCrossfadeAlpha = 1f
+                    invalidate()
+                }
             }
     }
 
     fun setPlaying(playing: Boolean) {
         if (isPlayingState == playing) return
         isPlayingState = playing
+        if (playing && isAttachedToWindow && isShown) {
+            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
         updateTonearmTarget()
         updateSpinState()
+    }
+
+    fun setTrackProgress(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        if (abs(trackProgressFraction - clamped) < 0.005f) return
+        trackProgressFraction = clamped
+        if (isPlayingState && tonearmAnimator == null) {
+            tonearmAngleDeg = playingTonearmDeg()
+            invalidate()
+        }
     }
 
     fun setPlaybackSheetExpanded(expanded: Boolean) {
@@ -285,8 +352,12 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         spinAnimator = null
         tonearmAnimator?.cancel()
         tonearmAnimator = null
+        labelFadeAnimator?.cancel()
+        labelFadeAnimator = null
         loadJob?.cancel()
         loadJob = null
+        prevCoverBitmap = null
+        prevCenterShader = null
         platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
         platterCacheBitmap = null
         super.onDetachedFromWindow()
@@ -298,8 +369,11 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         return handled || super.onTouchEvent(event)
     }
 
+    private fun playingTonearmDeg(): Float =
+        TONEARM_PLAYING_OUTER_DEG + (TONEARM_PLAYING_INNER_DEG - TONEARM_PLAYING_OUTER_DEG) * trackProgressFraction
+
     private fun updateTonearmTarget() {
-        val target = if (isPlayingState) TONEARM_PLAYING_DEG else TONEARM_PARKED_DEG
+        val target = if (isPlayingState) playingTonearmDeg() else TONEARM_PARKED_DEG
         tonearmAnimator?.cancel()
         tonearmAnimator = null
         if (!ValueAnimator.areAnimatorsEnabled() || !isAttachedToWindow) {
@@ -307,45 +381,81 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             invalidate()
             return
         }
-        tonearmAnimator =
+        val animator =
             ValueAnimator.ofFloat(tonearmAngleDeg, target).apply {
-                duration = 380L
-                interpolator = DecelerateInterpolator()
+                duration = if (isPlayingState) 420L else 360L
+                interpolator =
+                    if (isPlayingState) OvershootInterpolator(0.85f) else DecelerateInterpolator()
                 addUpdateListener { anim ->
                     tonearmAngleDeg = anim.animatedValue as Float
                     invalidate()
                 }
+                addListener(
+                    object : AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: Animator) {
+                            if (tonearmAnimator === animation) {
+                                tonearmAnimator = null
+                            }
+                        }
+
+                        override fun onAnimationCancel(animation: Animator) {
+                            if (tonearmAnimator === animation) {
+                                tonearmAnimator = null
+                            }
+                        }
+                    }
+                )
                 start()
             }
+        tonearmAnimator = animator
     }
 
     private fun updateSpinState() {
-        val shouldSpin =
+        val canTick =
             isAttachedToWindow &&
                 isShown &&
                 windowVisibility == VISIBLE &&
-                isPlayingState &&
                 isSheetExpanded &&
                 ValueAnimator.areAnimatorsEnabled()
-        if (!shouldSpin) {
+        if (!canTick) {
             spinAnimator?.cancel()
             spinAnimator = null
+            angularVelocityDegPerSec = if (isPlayingState) TARGET_SPIN_DEG_PER_SEC else 0f
+            lastSpinFrameNanos = 0L
+            return
+        }
+        if (!isPlayingState && angularVelocityDegPerSec <= 0.05f) {
+            spinAnimator?.cancel()
+            spinAnimator = null
+            angularVelocityDegPerSec = 0f
+            lastSpinFrameNanos = 0L
             return
         }
         if (spinAnimator != null) return
-        lastSpinFraction = 0f
+        lastSpinFrameNanos = SystemClock.elapsedRealtimeNanos()
         spinAnimator =
             ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 18_000L // 33 1/3 RPM = 1.8s/rev visually slowed to graceful 18s/rev
+                duration = 10_000L
                 repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.RESTART
-                interpolator = LinearInterpolator()
-                addUpdateListener { anim ->
-                    val frac = anim.animatedValue as Float
-                    var delta = frac - lastSpinFraction
-                    if (delta < 0f) delta += 1f
-                    lastSpinFraction = frac
-                    discAngleDeg = (discAngleDeg + delta * 360f) % 360f
+                addUpdateListener {
+                    val now = SystemClock.elapsedRealtimeNanos()
+                    val dt =
+                        if (lastSpinFrameNanos == 0L) 0.016f
+                        else ((now - lastSpinFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    lastSpinFrameNanos = now
+
+                    val targetVel = if (isPlayingState) TARGET_SPIN_DEG_PER_SEC else 0f
+                    val rate = if (isPlayingState) 5.5f else 4.2f
+                    angularVelocityDegPerSec += (targetVel - angularVelocityDegPerSec) * (dt * rate).coerceIn(0f, 1f)
+                    if (!isPlayingState && angularVelocityDegPerSec < 0.05f) {
+                        angularVelocityDegPerSec = 0f
+                        spinAnimator?.cancel()
+                        spinAnimator = null
+                        invalidate()
+                        return@addUpdateListener
+                    }
+                    discAngleDeg = (discAngleDeg + angularVelocityDegPerSec * dt) % 360f
                     invalidate()
                 }
                 start()
@@ -425,6 +535,21 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
         // Rotating center label artwork (BitmapShader CLAMP already clips cleanly to circle radius)
         canvas.withRotation(discAngleDeg, cx, cy) {
+            val prevBmp = prevCoverBitmap
+            val prevSh = prevCenterShader
+            if (labelCrossfadeAlpha < 1f && prevBmp != null && prevSh != null && !prevBmp.isRecycled) {
+                val scale = (labelRadius * 2f) / min(prevBmp.width, prevBmp.height).toFloat()
+                shaderMatrix.reset()
+                shaderMatrix.setScale(scale, scale)
+                shaderMatrix.postTranslate(
+                    cx - (prevBmp.width * scale) / 2f,
+                    cy - (prevBmp.height * scale) / 2f,
+                )
+                prevSh.setLocalMatrix(shaderMatrix)
+                prevCenterLabelPaint.shader = prevSh
+                prevCenterLabelPaint.alpha = 255
+                drawCircle(cx, cy, labelRadius, prevCenterLabelPaint)
+            }
             val shader = centerShader
             val bmp = coverBitmap
             if (shader != null && bmp != null && !bmp.isRecycled) {
@@ -437,8 +562,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 )
                 shader.setLocalMatrix(shaderMatrix)
                 centerLabelPaint.shader = shader
+                centerLabelPaint.alpha = (labelCrossfadeAlpha.coerceIn(0f, 1f) * 255f).toInt()
                 drawCircle(cx, cy, labelRadius, centerLabelPaint)
-            } else {
+            } else if (prevBmp == null) {
                 drawCircle(cx, cy, labelRadius, fallbackLabelPaint)
             }
         }
@@ -725,8 +851,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     }
 
     private companion object {
-        const val TONEARM_PLAYING_DEG = 0f
+        const val TONEARM_PLAYING_OUTER_DEG = 0f
+        const val TONEARM_PLAYING_INNER_DEG = 14f
         const val TONEARM_PARKED_DEG = -22f
+        const val TARGET_SPIN_DEG_PER_SEC = 20f
         const val SWIPE_THRESHOLD_PX = 80
         const val SWIPE_VELOCITY_PX = 240
         val CLASSIC_GROOVE_FRACS = floatArrayOf(0.42f, 0.50f, 0.58f, 0.66f, 0.74f, 0.82f, 0.90f)

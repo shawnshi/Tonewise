@@ -876,7 +876,7 @@ public sealed partial class MainViewModel
             Notify("当前列表为空，无可补全曲目。", "warning");
             return;
         }
-        var targets = FilteredTracks.Take(40).ToList();
+        var targets = FilteredTracks.Take(200).ToList();
         await FetchMissingBasicInfoForTracksAsync(targets);
     }
 
@@ -888,9 +888,31 @@ public sealed partial class MainViewModel
             Notify("当前列表为空，无可分析曲目。", "warning");
             return;
         }
-        var targets = FilteredTracks.Take(40).ToList();
+        var targets = FilteredTracks.Take(200).ToList();
         await FetchMissing5DTagsForTracksAsync(targets);
     }
+
+    private static BasicMetadataQuery ToBasicMetadataQuery(TrackItem t) =>
+        new(
+            TrackUid: t.TrackUid,
+            FullPath: t.FullPath,
+            RelPath: t.RelPath,
+            Title: t.Title,
+            Artists: t.ArtistsDisplay,
+            Album: t.Album,
+            Composers: t.ComposersDisplay,
+            Conductors: t.ConductorsDisplay,
+            WorkName: t.WorkName,
+            MovementName: t.MovementName,
+            Genre: t.Genre,
+            Year: t.Year,
+            Publisher: t.Publisher,
+            DurationMs: t.DurationMs,
+            AlbumDirectory: t.AlbumDirectory,
+            CoverArtPath: t.CoverArtPath,
+            AlbumArtist: t.AlbumArtist,
+            DiscNumber: t.DiscNumber,
+            TrackNumber: t.TrackNumber);
 
     public async Task FetchMissingBasicInfoForTracksAsync(IReadOnlyList<TrackItem> targets)
     {
@@ -918,52 +940,47 @@ public sealed partial class MainViewModel
 
         try
         {
-            for (int i = 0; i < targets.Count; i++)
+            var targetQueries = targets.Select(ToBasicMetadataQuery).ToList();
+            var libraryContextQueries = _allTracks.Count > targets.Count
+                ? _allTracks.Select(ToBasicMetadataQuery).ToList()
+                : targetQueries;
+
+            var progress = targets.Count > 1
+                ? new Progress<(int Done, int Total)>(p =>
+                    ReportBusyProgress(100.0 * p.Done / Math.Max(1, p.Total), $"正在多源共识检索基础信息 ({p.Done}/{p.Total})..."))
+                : null;
+
+            var outcomes = await lookupService.ResolveBatchWithConsensusAsync(
+                targetQueries,
+                fullLibraryContext: libraryContextQueries,
+                musicRoot: _store.MusicRoot,
+                lastFmApiKey: lfmApiKey,
+                acoustIdApiKey: null,
+                progress: progress,
+                ct: token);
+
+            var trackByUid = targets.ToDictionary(t => t.TrackUid, StringComparer.Ordinal);
+            foreach (var outcome in outcomes)
             {
-                if (token.IsCancellationRequested) break;
-                var t = targets[i];
-                if (targets.Count > 1)
-                {
-                    ReportBusyProgress(100.0 * i / targets.Count, $"正在检索基础信息 ({i + 1}/{targets.Count})：{t.Title}");
-                }
-
-                var q = new BasicMetadataQuery(
-                    TrackUid: t.TrackUid,
-                    FullPath: t.FullPath,
-                    RelPath: t.RelPath,
-                    Title: t.Title,
-                    Artists: t.ArtistsDisplay,
-                    Album: t.Album,
-                    Composers: t.ComposersDisplay,
-                    Conductors: t.ConductorsDisplay,
-                    WorkName: t.WorkName,
-                    MovementName: t.MovementName,
-                    Genre: t.Genre,
-                    Year: t.Year,
-                    Publisher: t.Publisher,
-                    DurationMs: t.DurationMs,
-                    AlbumDirectory: t.AlbumDirectory,
-                    CoverArtPath: t.CoverArtPath);
-
-                var (updates, savedCover) = await lookupService.ResolveMissingMetadataAsync(q, lfmApiKey, token);
-                if (savedCover)
+                if (!trackByUid.TryGetValue(outcome.TrackUid, out var t)) continue;
+                if (outcome.SavedCover)
                 {
                     coversSaved++;
                     coverUpdatedUids.Add(t.TrackUid);
                 }
 
                 bool trackHasProposal = false;
-                foreach (var (field, suggested) in updates)
+                foreach (var (field, suggestion) in outcome.Suggestions)
                 {
-                    if (string.IsNullOrWhiteSpace(suggested)) continue;
+                    if (string.IsNullOrWhiteSpace(suggestion.Value)) continue;
                     string? originalValue = GetOriginalProposalValue(t, field);
                     var proposal = StagingDiffStore.TryCreateProposal(
                         trackUid: t.TrackUid,
                         fieldName: field,
                         originalValue: originalValue,
-                        suggestedValue: suggested,
-                        confidence: 0.75,
-                        sourceTag: "online:basic_metadata");
+                        suggestedValue: suggestion.Value,
+                        confidence: suggestion.Confidence,
+                        sourceTag: suggestion.SourceTag);
                     if (proposal is not null)
                     {
                         proposals.Add(proposal);
@@ -1028,112 +1045,142 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var token = BeginBusy($"正在分析 {targets.Count} 首曲目缺失的五维标签...", indeterminate: targets.Count <= 1, cancellable: targets.Count > 1);
+        var token = BeginBusy($"正在多核分析 {targets.Count} 首曲目缺失的五维标签...", indeterminate: targets.Count <= 1, cancellable: targets.Count > 1);
         int proposedTracks = 0;
         int enqueuedTotal = 0;
-        var proposals = new List<TagDiffProposal>();
+        var proposalBag = new System.Collections.Concurrent.ConcurrentBag<TagDiffProposal>();
 
         try
         {
+            int doneCount = 0;
+            int maxWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
+            using var gate = new SemaphoreSlim(maxWorkers, maxWorkers);
+            var tasks = new Task[targets.Count];
+
             for (int i = 0; i < targets.Count; i++)
             {
-                if (token.IsCancellationRequested) break;
                 var t = targets[i];
-                if (targets.Count > 1)
+                tasks[i] = Task.Run(async () =>
                 {
-                    ReportBusyProgress(100.0 * i / targets.Count, $"正在分析五维标签 ({i + 1}/{targets.Count})：{t.Title}");
-                }
-
-                Acoustic5DResult inferred;
-                bool decodedFromAudio = false;
-                bool isClassical = TrackItem.IsClassicalGenre(t.Genre) || t.IsClassical;
-                if (File.Exists(t.FullPath))
-                {
-                    (inferred, decodedFromAudio) = await Task.Run(() =>
+                    await gate.WaitAsync(token);
+                    try
                     {
-                        try
-                        {
-                            return (Acoustic5DInferenceService.AnalyzeFileAndInfer5D(t.TrackUid, t.FullPath, isClassical), true);
-                        }
-                        catch
-                        {
-                            return (Infer5DFromTrackMetadata(t, isClassical), false);
-                        }
-                    }, token);
-                }
-                else
-                {
-                    inferred = Infer5DFromTrackMetadata(t, isClassical);
-                }
+                        token.ThrowIfCancellationRequested();
+                        bool isClassical = TrackItem.IsClassicalGenre(t.Genre) || t.IsClassical;
+                        var ctx = new Track5DContext(
+                            TrackUid: t.TrackUid,
+                            AudioFilePath: t.FullPath,
+                            Title: t.Title,
+                            Artists: t.ArtistsDisplay,
+                            Album: t.Album,
+                            Genre: t.Genre,
+                            WorkName: t.WorkName,
+                            MovementName: t.MovementName,
+                            IsClassicalHint: isClassical,
+                            ExistingBpm: t.TempoBpm,
+                            ReplayGainTrackDb: t.ReplayGainTrackDb);
 
-                var updates = new Dictionary<string, string?>(StringComparer.Ordinal);
-                if (!t.TempoBpm.HasValue && inferred.TempoBpm is > 0)
-                {
-                    updates["tempo_bpm"] = inferred.TempoBpm.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
-                }
-                if (string.IsNullOrWhiteSpace(t.TempoBucket))
-                {
-                    string? bucket = inferred.TempoBucket ?? Acoustic5DInferenceService.MapBpmToTempoBucket(t.TempoBpm);
-                    if (!string.IsNullOrWhiteSpace(bucket)) updates["tempo_bucket"] = bucket;
-                }
-                if (string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!string.IsNullOrWhiteSpace(inferred.DjVocals)) updates["dj_vocals"] = inferred.DjVocals;
-                    else if (isClassical) updates["dj_vocals"] = "instrumental";
-                }
-                if (string.IsNullOrWhiteSpace(t.DjEnergy) && !string.IsNullOrWhiteSpace(inferred.DjEnergy))
-                {
-                    updates["dj_energy"] = inferred.DjEnergy;
-                }
-                if (t.Moods.Count == 0 && inferred.Moods.Count > 0)
-                {
-                    updates["mood_json"] = JsonSerializer.Serialize(inferred.Moods);
-                }
-                if (t.DjScene.Count == 0)
-                {
-                    var scenes = inferred.DjScenes.Count > 0
-                        ? inferred.DjScenes
-                        : Acoustic5DInferenceService.DeriveDjScenesDeterministic(
-                            updates.GetValueOrDefault("dj_vocals") ?? t.DjVocals,
-                            updates.GetValueOrDefault("dj_energy") ?? t.DjEnergy,
-                            updates.GetValueOrDefault("tempo_bucket") ?? t.TempoBucket,
-                            t.Moods.Count > 0 ? t.Moods : inferred.Moods);
-                    if (scenes.Count > 0) updates["dj_scene_json"] = JsonSerializer.Serialize(scenes);
-                }
+                        Acoustic5DResult inferred;
+                        bool decodedFromAudio = false;
+                        if (File.Exists(t.FullPath))
+                        {
+                            try
+                            {
+                                inferred = Acoustic5DInferenceService.AnalyzeAndInfer5D(ctx);
+                                decodedFromAudio = true;
+                            }
+                            catch
+                            {
+                                inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
+                            }
+                        }
+                        else
+                        {
+                            inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
+                        }
 
-                double confidence = decodedFromAudio ? 0.85 : 0.55;
-                string sourceTag = decodedFromAudio ? "acoustic:5d_analysis" : "prior:metadata_5d";
-                bool trackHasProposal = false;
-                foreach (var (field, suggested) in updates)
-                {
-                    if (string.IsNullOrWhiteSpace(suggested)) continue;
-                    string? originalValue = GetOriginalProposalValue(t, field);
-                    var proposal = StagingDiffStore.TryCreateProposal(
-                        trackUid: t.TrackUid,
-                        fieldName: field,
-                        originalValue: originalValue,
-                        suggestedValue: suggested,
-                        confidence: confidence,
-                        sourceTag: sourceTag);
-                    if (proposal is not null)
-                    {
-                        proposals.Add(proposal);
-                        trackHasProposal = true;
+                        var fieldProposals = new List<(string Field, string Value, double Conf, string Source)>();
+                        if (!t.TempoBpm.HasValue && inferred.TempoBpm is > 0)
+                        {
+                            fieldProposals.Add(("tempo_bpm", inferred.TempoBpm.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture), inferred.TempoConfidence, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
+                        }
+                        if (string.IsNullOrWhiteSpace(t.TempoBucket))
+                        {
+                            string? bucket = inferred.TempoBucket ?? Acoustic5DInferenceService.MapBpmToTempoBucket(t.TempoBpm);
+                            if (!string.IsNullOrWhiteSpace(bucket))
+                                fieldProposals.Add(("tempo_bucket", bucket, inferred.TempoConfidence > 0 ? inferred.TempoConfidence : 0.80, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
+                        }
+                        if (string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!string.IsNullOrWhiteSpace(inferred.DjVocals))
+                                fieldProposals.Add(("dj_vocals", inferred.DjVocals, inferred.VocalsConfidence, decodedFromAudio ? "acoustic:5d_vocals" : "prior:5d_vocals"));
+                        }
+                        if (string.IsNullOrWhiteSpace(t.DjEnergy) && !string.IsNullOrWhiteSpace(inferred.DjEnergy))
+                        {
+                            fieldProposals.Add(("dj_energy", inferred.DjEnergy, inferred.EnergyConfidence, decodedFromAudio ? "acoustic:5d_energy" : "prior:5d_energy"));
+                        }
+                        if (t.Moods.Count == 0 && inferred.Moods.Count > 0)
+                        {
+                            fieldProposals.Add(("mood_json", JsonSerializer.Serialize(inferred.Moods), inferred.MoodConfidence, decodedFromAudio ? "acoustic:5d_mood" : "prior:5d_mood"));
+                        }
+                        if (t.DjScene.Count == 0)
+                        {
+                            var scenes = inferred.DjScenes.Count > 0
+                                ? inferred.DjScenes
+                                : Acoustic5DInferenceService.DeriveDjScenesDeterministic(
+                                    fieldProposals.FirstOrDefault(x => x.Field == "dj_vocals").Value ?? t.DjVocals,
+                                    fieldProposals.FirstOrDefault(x => x.Field == "dj_energy").Value ?? t.DjEnergy,
+                                    fieldProposals.FirstOrDefault(x => x.Field == "tempo_bucket").Value ?? t.TempoBucket,
+                                    t.Moods.Count > 0 ? t.Moods : inferred.Moods);
+                            if (scenes.Count > 0)
+                                fieldProposals.Add(("dj_scene_json", JsonSerializer.Serialize(scenes), inferred.SceneConfidence > 0 ? inferred.SceneConfidence : 0.78, decodedFromAudio ? "acoustic:5d_scene" : "prior:5d_scene"));
+                        }
+
+                        bool trackHasProposal = false;
+                        foreach (var (field, suggested, conf, src) in fieldProposals)
+                        {
+                            if (string.IsNullOrWhiteSpace(suggested)) continue;
+                            string? originalValue = GetOriginalProposalValue(t, field);
+                            double finalConf = decodedFromAudio ? Math.Clamp(conf, 0.55, 0.97) : Math.Min(conf, 0.65);
+                            var proposal = StagingDiffStore.TryCreateProposal(
+                                trackUid: t.TrackUid,
+                                fieldName: field,
+                                originalValue: originalValue,
+                                suggestedValue: suggested,
+                                confidence: finalConf,
+                                sourceTag: src);
+                            if (proposal is not null)
+                            {
+                                proposalBag.Add(proposal);
+                                trackHasProposal = true;
+                            }
+                        }
+                        if (trackHasProposal) Interlocked.Increment(ref proposedTracks);
                     }
-                }
-                if (trackHasProposal) proposedTracks++;
+                    finally
+                    {
+                        gate.Release();
+                        int done = Interlocked.Increment(ref doneCount);
+                        if (targets.Count > 1)
+                        {
+                            ReportBusyProgress(100.0 * done / targets.Count, $"正在多核分析五维标签 ({done}/{targets.Count})：{t.Title}");
+                        }
+                    }
+                }, token);
             }
 
-            if (proposals.Count > 0)
+            await Task.WhenAll(tasks);
+
+            if (!proposalBag.IsEmpty)
             {
-                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposals), token);
+                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposalBag), token);
             }
         }
         catch (OperationCanceledException)
         {
-            if (proposals.Count > 0)
+            if (!proposalBag.IsEmpty)
             {
-                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposals));
+                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposalBag));
             }
             await RefreshStagingProposalsAsync();
             Notify($"已取消分析（已生成 {enqueuedTotal} 条五维待审建议）。", "warning");
@@ -1162,12 +1209,18 @@ public sealed partial class MainViewModel
     private static string? GetOriginalProposalValue(TrackItem t, string field) => field switch
     {
         "artists_json" => t.ArtistsDisplay,
+        "album_artist" => t.AlbumArtist,
         "album" => t.Album,
         "year" => t.Year?.ToString(),
         "genre" => t.Genre,
         "publisher" => t.Publisher,
         "composers_json" => t.ComposersDisplay,
+        "conductors_json" => t.ConductorsDisplay,
         "work_name" => t.WorkName,
+        "movement_name" => t.MovementName,
+        "disc_number" => t.DiscNumber > 0 ? t.DiscNumber.ToString() : null,
+        "track_number" => t.TrackNumber > 0 ? t.TrackNumber.ToString() : null,
+        "movement_number" => t.MovementNumber > 0 ? t.MovementNumber.ToString() : null,
         "tempo_bpm" => t.TempoBpm?.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
         "tempo_bucket" => t.TempoBucket,
         "dj_vocals" => t.DjVocals,
@@ -1177,24 +1230,20 @@ public sealed partial class MainViewModel
         _ => null,
     };
 
-    private static Acoustic5DResult Infer5DFromTrackMetadata(TrackItem t, bool isClassical)
-    {
-        double? instProb = isClassical ? 0.90 : null;
-        double? bpm = t.TempoBpm;
-        double arousal = string.Equals(t.DjEnergy, "high", StringComparison.OrdinalIgnoreCase) ? 0.78
-            : string.Equals(t.DjEnergy, "low", StringComparison.OrdinalIgnoreCase) ? 0.28 : 0.45;
-        var vec = new AcousticFeatureVector(
-            TrackUid: t.TrackUid,
-            InstrumentalProbability: instProb,
-            Bpm: bpm,
-            BpmConfidence: bpm.HasValue ? 0.80 : null,
-            Arousal: arousal,
-            Valence: 0.52,
-            IntegratedLufs: t.ReplayGainTrackDb.HasValue ? -18.0 - t.ReplayGainTrackDb.Value : -15.0,
-            TopGenre: string.IsNullOrWhiteSpace(t.Genre) && isClassical ? "Classical" : t.Genre,
-            MoodHeads: isClassical ? [("Contemplative", 0.80), ("Calm", 0.74)] : null);
-        return Acoustic5DInferenceService.InferTrack5D(vec);
-    }
+    private static Acoustic5DResult Infer5DFromTrackMetadata(TrackItem t, bool isClassical) =>
+        Acoustic5DInferenceService.Infer5DFromSignals(
+            new Track5DContext(
+                TrackUid: t.TrackUid,
+                Title: t.Title,
+                Artists: t.ArtistsDisplay,
+                Album: t.Album,
+                Genre: t.Genre,
+                WorkName: t.WorkName,
+                MovementName: t.MovementName,
+                IsClassicalHint: isClassical,
+                ExistingBpm: t.TempoBpm,
+                ReplayGainTrackDb: t.ReplayGainTrackDb),
+            analysis: null);
 
     public string ExportFilteredToUsb(string usbRootDir)
     {

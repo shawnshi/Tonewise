@@ -134,13 +134,28 @@ public sealed class VinylTurntableRenderer : IDisposable
             SKImage? decoded = null;
             try
             {
-                if (!File.Exists(normalized) || token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+                if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
                 {
                     return;
                 }
 
+                if (!File.Exists(normalized))
+                {
+                    SwapCoverSnapshot(null);
+                    onReady();
+                    return;
+                }
+
                 using var raw = ZuneMosaicRenderer.DecodeScaledBitmap(normalized, CoverDecodeSize);
-                if (raw is null || raw.Width <= 0 || raw.Height <= 0) return;
+                if (raw is null || raw.Width <= 0 || raw.Height <= 0)
+                {
+                    if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                    {
+                        SwapCoverSnapshot(null);
+                        onReady();
+                    }
+                    return;
+                }
 
                 using var target = new SKBitmap(CoverDecodeSize, CoverDecodeSize, SKColorType.Bgra8888, SKAlphaType.Premul);
                 using (var canvas = new SKCanvas(target))
@@ -161,7 +176,15 @@ public sealed class VinylTurntableRenderer : IDisposable
 
                 if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
                 decoded = SKImage.FromPixelCopy(target.Info, target.GetPixels(), target.RowBytes);
-                if (decoded is null) return;
+                if (decoded is null)
+                {
+                    if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                    {
+                        SwapCoverSnapshot(null);
+                        onReady();
+                    }
+                    return;
+                }
 
                 var snap = new CoverImageSnapshot(decoded);
                 decoded = null;
@@ -176,6 +199,11 @@ public sealed class VinylTurntableRenderer : IDisposable
             catch
             {
                 decoded?.Dispose();
+                if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+                {
+                    SwapCoverSnapshot(null);
+                    onReady();
+                }
             }
         }, token);
     }

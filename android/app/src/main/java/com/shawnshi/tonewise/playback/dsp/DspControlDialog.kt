@@ -63,11 +63,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,16 +89,25 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.android.material.bottomsheet.BackportBottomSheetBehavior
+import com.google.android.material.bottomsheet.BackportBottomSheetDialog
 import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.Locale
@@ -104,6 +115,7 @@ import javax.inject.Inject
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.playback.audio.SignalPathState
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
@@ -132,6 +144,22 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
         super.onCreate(savedInstanceState)
         equalizerLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val bsDialog = dialog as? BackportBottomSheetDialog ?: return
+        bsDialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        var ancestor = view?.parent
+        while (ancestor is View) {
+            ancestor.fitsSystemWindows = false
+            ancestor = ancestor.parent
+        }
+        view?.let { ViewCompat.requestApplyInsets(it) }
+        bsDialog.behavior.apply {
+            skipCollapsed = true
+            state = BackportBottomSheetBehavior.STATE_EXPANDED
+        }
     }
 
     override fun onDestroy() {
@@ -167,6 +195,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                         activeAutoEq = activeAutoEq,
                         profileLabel = profileLabel,
                         isBitPerfect = signalPath.dspBypassed,
+                        signalPath = signalPath,
                         romHint = romHint,
                         onDisableBitPerfect = { playbackSettings.setUsbBitPerfect(false) },
                         onUpdateConfig = { transform -> dspRepository.updateConfig(transform) },
@@ -218,6 +247,7 @@ private fun DspControlSheet(
     activeAutoEq: ResolvedAutoEq,
     profileLabel: String,
     isBitPerfect: Boolean,
+    signalPath: SignalPathState,
     romHint: String?,
     onDisableBitPerfect: () -> Unit,
     onUpdateConfig: ((DspChainConfig) -> DspChainConfig) -> Unit,
@@ -247,25 +277,98 @@ private fun DspControlSheet(
     val scrollState = rememberScrollState()
 
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {
-        Column(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .verticalScroll(scrollState, enabled = !isFaderDragging)
-                    .navigationBarsPadding()
-                    .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Box(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .verticalScroll(scrollState, enabled = !isFaderDragging)
+                        .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             Text(
                 text = stringResource(R.string.lbl_dsp_title),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.SemiBold,
             )
+            val haptics = LocalHapticFeedback.current
             Text(
                 text = stringResource(R.string.fmt_dsp_device_profile, profileLabel),
                 style = MaterialTheme.typography.bodySmall,
                 color = accentInk,
                 fontFamily = FontFamily.Monospace,
             )
+
+            val tpLabel =
+                if (signalPath.peakTruePeakDb <= -119.0) {
+                    "--"
+                } else {
+                    String.format(Locale.US, "%+.1f dBTP", signalPath.peakTruePeakDb)
+                }
+            val grLabel =
+                if (signalPath.limiterGrDb >= -0.05) {
+                    "0.0 dB"
+                } else {
+                    String.format(Locale.US, "%.1f dB", signalPath.limiterGrDb)
+                }
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (signalPath.truePeakLimiterActive) "4× True Peak" else "Limiter Off",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = accentInk,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "$tpLabel · GR $grLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.lbl_signal_dither),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = signalPath.ditherModeLabel,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.End,
+                    )
+                }
+            }
 
             if (isBitPerfect) {
                 ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
@@ -306,16 +409,34 @@ private fun DspControlSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilterChip(
+                    modifier = Modifier.weight(1f),
                     selected = !config.externalBridgeMode,
                     enabled = controlsEnabled,
                     onClick = { if (controlsEnabled) onUpdateConfig { it.copy(externalBridgeMode = false) } },
-                    label = { Text(stringResource(R.string.lbl_dsp_mode_internal)) },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_mode_internal),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                 )
                 FilterChip(
+                    modifier = Modifier.weight(1f),
                     selected = config.externalBridgeMode,
                     enabled = controlsEnabled,
                     onClick = { if (controlsEnabled) onUpdateConfig { it.copy(externalBridgeMode = true) } },
-                    label = { Text(stringResource(R.string.lbl_dsp_mode_external)) },
+                    label = {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_mode_external),
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                 )
             }
 
@@ -554,7 +675,7 @@ private fun DspControlSheet(
                                         }
                                     }
                                 },
-                                modifier = Modifier.width(44.dp).fillMaxHeight(),
+                                modifier = Modifier.width(48.dp).fillMaxHeight(),
                             )
                         }
                     }
@@ -681,7 +802,7 @@ private fun DspControlSheet(
                         )
                     }
 
-                    // Stage 5: Lookahead Limiter
+                    // Stage 5: 4x True Peak Lookahead Limiter & Psychoacoustic Noise Shaping
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -693,7 +814,67 @@ private fun DspControlSheet(
                             enabled = controlsEnabled,
                             onCheckedChange = { checked ->
                                 if (controlsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onUpdateConfig { it.copy(limiterEnabled = checked) }
+                                }
+                            },
+                        )
+                    }
+                    if (config.limiterEnabled) {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_limiter_ceiling),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (ceilingDb in listOf(-0.1, -0.2, -0.5, -1.0)) {
+                                val selected = abs(config.limiterCeilingDb - ceilingDb) < 0.03
+                                FilterChip(
+                                    selected = selected,
+                                    enabled = controlsEnabled,
+                                    onClick = {
+                                        if (controlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUpdateConfig { it.copy(limiterCeilingDb = ceilingDb) }
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = String.format(Locale.US, "%.1f dBTP", ceilingDb),
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_noise_shaping),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_noise_shaping_desc),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = config.noiseShapingEnabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                if (controlsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onUpdateConfig { it.copy(noiseShapingEnabled = checked) }
                                 }
                             },
                         )
@@ -1008,6 +1189,7 @@ private fun DspControlSheet(
             }
 
             Spacer(modifier = Modifier.height(6.dp))
+            }
         }
     }
 }
@@ -1029,8 +1211,18 @@ private fun VerticalEqFader(
     modifier: Modifier = Modifier,
 ) {
     var trackHeightPx by remember { mutableIntStateOf(1) }
-    var currentGain by remember(band.gainDb) { mutableFloatStateOf(band.gainDb.toFloat()) }
-    var lastSnappedGain by remember(band.gainDb) { mutableFloatStateOf(band.gainDb.toFloat()) }
+    val latestGainDb by rememberUpdatedState(band.gainDb)
+    val latestOnGainChange by rememberUpdatedState(onGainChange)
+    val latestOnDragStateChange by rememberUpdatedState(onDragStateChange)
+    var isDragging by remember { mutableStateOf(false) }
+    var currentGain by remember { mutableFloatStateOf(band.gainDb.toFloat()) }
+    var lastSnappedGain by remember { mutableFloatStateOf(band.gainDb.toFloat()) }
+    LaunchedEffect(band.gainDb, isDragging) {
+        if (!isDragging) {
+            currentGain = band.gainDb.toFloat()
+            lastSnappedGain = band.gainDb.toFloat()
+        }
+    }
     val haptic = LocalHapticFeedback.current
     val freqShort = remember(band.freqHz) { formatEqBandFreq(band.freqHz) }
     val gainLabel = String.format(Locale.US, "%+.0f", band.gainDb)
@@ -1060,14 +1252,28 @@ private fun VerticalEqFader(
                     .onSizeChanged { trackHeightPx = it.height.coerceAtLeast(1) }
                     .semantics {
                         contentDescription = "$freqShort Hz"
-                        stateDescription = String.format(Locale.US, "%+.1f dB", band.gainDb)
+                        stateDescription = String.format(Locale.US, "%+.1f dB", latestGainDb)
+                        progressBarRangeInfo =
+                            ProgressBarRangeInfo(
+                                current = latestGainDb.toFloat().coerceIn(-12f, 12f),
+                                range = -12f..12f,
+                            )
+                        if (enabled) {
+                            setProgress { targetValue ->
+                                val snapped = ((targetValue * 2f).roundToInt() / 2.0).coerceIn(-12.0, 12.0)
+                                latestOnGainChange(snapped)
+                                true
+                            }
+                        }
                     }
                     .pointerInput(enabled, band.freqHz) {
                         if (!enabled) return@pointerInput
                         detectTapGestures(
                             onDoubleTap = {
+                                currentGain = 0f
+                                lastSnappedGain = 0f
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onGainChange(0.0)
+                                latestOnGainChange(0.0)
                             },
                         )
                     }
@@ -1075,22 +1281,31 @@ private fun VerticalEqFader(
                         if (!enabled) return@pointerInput
                         detectVerticalDragGestures(
                             onDragStart = {
-                                currentGain = band.gainDb.toFloat()
-                                lastSnappedGain = band.gainDb.toFloat()
-                                onDragStateChange(true)
+                                isDragging = true
+                                currentGain = latestGainDb.toFloat()
+                                lastSnappedGain = latestGainDb.toFloat()
+                                latestOnDragStateChange(true)
                             },
-                            onDragEnd = { onDragStateChange(false) },
-                            onDragCancel = { onDragStateChange(false) },
+                            onDragEnd = {
+                                isDragging = false
+                                latestOnDragStateChange(false)
+                            },
+                            onDragCancel = {
+                                isDragging = false
+                                latestOnDragStateChange(false)
+                            },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
                                 val deltaDb = (-dragAmount / trackHeightPx.toFloat()) * 24f
                                 currentGain = (currentGain + deltaDb).coerceIn(-12f, 12f)
                                 val snapped = ((currentGain * 2f).roundToInt() / 2.0).coerceIn(-12.0, 12.0)
-                                if (lastSnappedGain != 0f && snapped == 0.0) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (abs(lastSnappedGain - snapped.toFloat()) > 1e-4f) {
+                                    if (lastSnappedGain != 0f && snapped == 0.0) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                    lastSnappedGain = snapped.toFloat()
+                                    latestOnGainChange(snapped)
                                 }
-                                lastSnappedGain = snapped.toFloat()
-                                onGainChange(snapped)
                             },
                         )
                     },

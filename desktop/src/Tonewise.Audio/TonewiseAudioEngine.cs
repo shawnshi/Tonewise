@@ -41,6 +41,8 @@ public sealed class TonewiseAudioEngine : IDisposable
     private IWavePlayer? _output;
     private WaveStream? _sourceWaveStream;
     private ISampleProvider? _sourceSamples;
+    private DecodeReadAheadSampleProvider? _activeReadAhead;
+    private HighPrecisionResamplerProvider? _sharedResampler;
     private GaplessSampleProvider? _gapless;
     private IDisposable? _sourceDisposable;
     private DspSampleProvider? _dsp;
@@ -368,6 +370,31 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     public void PlayFile(string filePath, double initialSeekFraction = 0.0, bool startPaused = false, TimeSpan? initialPosition = null, bool allowExclusive = true)
     {
+        // Smoothly fade out any currently playing output before detaching/stopping hardware DMA
+        // so track switches (especially across sample-rate changes like 44.1kHz -> 96kHz) never pop.
+        DspSampleProvider? fadingDsp = null;
+        int fadeWaitMs = 0;
+        int requiredFadeSilenceFrames = 0;
+        lock (_engineLock)
+        {
+            if (_output is not null && !_pausePending && _output.PlaybackState == PlaybackState.Playing && _dsp is not null)
+            {
+                fadingDsp = _dsp;
+                int sr = Math.Max(_dsp.WaveFormat.SampleRate, 8000);
+                requiredFadeSilenceFrames = (int)Math.Ceiling(sr * 0.008);
+                fadeWaitMs = 28;
+                _dsp.BeginTransportFadeOut(durationMs: 10.0);
+            }
+        }
+        if (fadingDsp is not null)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < fadeWaitMs && !fadingDsp.HasDrainedPauseSilence(requiredFadeSilenceFrames))
+            {
+                Thread.Sleep(2);
+            }
+        }
+
         DetachedPlaybackHandles oldHandles;
         Task? pendingTeardown;
         lock (_engineLock)
@@ -409,6 +436,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             GaplessSampleProvider? gapless = null;
             IDisposable? sourceDisposable = null;
             DspSampleProvider? dsp = null;
+            HighPrecisionResamplerProvider? sharedResampler = null;
             IWavePlayer? player = null;
             MMDevice? device = null;
             string? resolvedDeviceName = null;
@@ -510,6 +538,9 @@ public sealed class TonewiseAudioEngine : IDisposable
                 sourceDisposable = gapless;
                 dsp = new DspSampleProvider(gapless);
 
+                // Reset dither depth to 24-bit default before probing Exclusive 16-bit endpoints so
+                // a prior 16-bit Exclusive track never leaks 16-bit dither/shaping into Shared or ASIO.
+                _activeDitherBitDepth = 24;
                 ConfigureDspLocked(dsp, reloadFir: true);
 
                 _asioDriverName = null;
@@ -602,21 +633,57 @@ public sealed class TonewiseAudioEngine : IDisposable
 
                     if (player is null)
                     {
+                        int targetMixRate = 0;
+                        try
+                        {
+                            targetMixRate = device?.AudioClient?.MixFormat?.SampleRate ?? 0;
+                        }
+                        catch
+                        {
+                            targetMixRate = 0;
+                        }
+
+                        ISampleProvider sharedInput = dsp;
+                        if (targetMixRate >= 8000 && targetMixRate != dsp.WaveFormat.SampleRate)
+                        {
+                            sharedResampler = new HighPrecisionResamplerProvider(dsp, targetMixRate);
+                            sharedInput = sharedResampler;
+                        }
+
                         WasapiOut? shared = null;
                         try
                         {
                             shared = device is not null
-                                ? new WasapiOut(device, AudioClientShareMode.Shared, false, 150)
-                                : new WasapiOut(AudioClientShareMode.Shared, 150);
+                                ? new WasapiOut(device, AudioClientShareMode.Shared, true, 120)
+                                : new WasapiOut(AudioClientShareMode.Shared, true, 120);
                             _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(shared);
-                            shared.Init(dsp);
+                            shared.Init(sharedInput);
                             player = shared;
                             shared = null;
                         }
                         catch
                         {
                             try { shared?.Dispose(); } catch { }
-                            throw;
+                            shared = null;
+                        }
+
+                        if (player is null)
+                        {
+                            try
+                            {
+                                shared = device is not null
+                                    ? new WasapiOut(device, AudioClientShareMode.Shared, false, 150)
+                                    : new WasapiOut(AudioClientShareMode.Shared, 150);
+                                _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(shared);
+                                shared.Init(sharedInput);
+                                player = shared;
+                                shared = null;
+                            }
+                            catch
+                            {
+                                try { shared?.Dispose(); } catch { }
+                                throw;
+                            }
                         }
                     }
                     _outputLatencyMs = asioOk ? 40 : (exclusiveOk ? activeExclusiveLatencyMs : 150);
@@ -760,6 +827,8 @@ public sealed class TonewiseAudioEngine : IDisposable
                 CurrentFilePath = filePath;
                 _sourceWaveStream = sourceWaveStream;
                 _sourceSamples = sourceSamples;
+                _activeReadAhead = readAhead;
+                _sharedResampler = sharedResampler;
                 _gapless = gapless;
                 _sourceDisposable = sourceDisposable;
                 _dsp = dsp;
@@ -772,6 +841,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                 signalSnapshotToNotify = UpdateSignalPathSnapshotLocked(exclusiveOk);
                 if (!startPaused)
                 {
+                    readAhead.PrewarmInitialBuffer(targetMs: 80, maxWaitMs: 120);
                     dsp.BeginTransportFadeIn(durationMs: 10.0, startFromZero: true);
                     player.Play();
                     shouldAcquirePower = true;
@@ -789,6 +859,8 @@ public sealed class TonewiseAudioEngine : IDisposable
                 _gapless = null;
                 _sourceWaveStream = null;
                 _sourceSamples = null;
+                _activeReadAhead = null;
+                _sharedResampler = null;
                 _sourceDisposable = null;
                 _dsp = null;
                 _device = null;
@@ -884,6 +956,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             }
 
             var nextReadAhead = new DecodeReadAheadSampleProvider(ws, sp, disp);
+            nextReadAhead.PrewarmInitialBuffer(targetMs: 60, maxWaitMs: 80);
             lock (_engineLock)
             {
                 if (!ReferenceEquals(_gapless, activeGapless))
@@ -1022,6 +1095,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         bool extActive = _extendedDsp.Enabled;
         bool firLoaded = _hasFirWavFile || (_firLeftIr is not null && _firRightIr is not null);
         bool hasEq = _activeProfile is not null && _activeProfile.Filters.Any(HasNonIdentityFilter);
+        bool hasIso = _iso226Enabled && _volumeAttenuationDb < -0.5;
+        bool hasBoostOrGain = Math.Abs(_activeReplayGainDb) > 1e-4 || Math.Abs(_activeProfile?.PreampDb ?? 0.0) > 1e-4;
         dsp.ConfigureExtendedDsp(
             gainMatchedBypass: extActive && _extendedDsp.GainMatchedBypass,
             rmsShiftDbOverride: null,
@@ -1031,7 +1106,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             crossfeedDelayMs: _extendedDsp.CrossfeedDelayMs,
             balanceDb: extActive ? _extendedDsp.BalanceDb : 0.0,
             monoFold: extActive && _extendedDsp.MonoFold,
-            limiterEnabled: _extendedDsp.LimiterEnabled && (extActive || hasEq || firLoaded || Math.Abs(_activeReplayGainDb) > 1e-4),
+            limiterEnabled: _extendedDsp.LimiterEnabled && (extActive || hasEq || firLoaded || hasIso || hasBoostOrGain),
             limiterCeilingDb: _extendedDsp.LimiterCeilingDb);
         if (reloadFir)
         {
@@ -1217,6 +1292,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             {
                 dsd.SeekFraction(clamped);
             }
+            _sharedResampler?.Reset();
             if (resumeFadeIn)
             {
                 _dsp?.ResetFilterStatesAndBeginFadeIn(durationMs: 12.0, startFromZero: true);
@@ -1228,8 +1304,57 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
     }
 
+    public AudioHealthTelemetry GetHealthTelemetry()
+    {
+        lock (_engineLock)
+        {
+            var readAhead = _gapless?.CurrentReadAhead ?? _activeReadAhead;
+            var dsp = _dsp;
+            var resampler = _sharedResampler;
+            int inputRate = _sourceSamples?.WaveFormat.SampleRate ?? 0;
+            int outputRate = resampler?.WaveFormat.SampleRate
+                ?? _output?.OutputWaveFormat?.SampleRate
+                ?? inputRate;
+            return new AudioHealthTelemetry(
+                UnderrunCount: readAhead?.UnderrunCount ?? 0,
+                BufferedMs: readAhead?.BufferedMs ?? 0,
+                BufferFillRatio: readAhead?.BufferFillRatio ?? 0.0,
+                PeakTruePeakDb: dsp?.ReadAndResetPeakTruePeakDb() ?? -120.0,
+                IsHighPrecisionResampling: resampler is not null,
+                InputSampleRateHz: inputRate,
+                OutputSampleRateHz: outputRate,
+                IsProAudioMmcssActive: readAhead?.IsProAudioMmcssActive ?? false,
+                IsTruePeakLimiterActive: dsp is not null && !dsp.IsBypassed && dsp.IsLimiterActive,
+                IsNoiseShapingActive: dsp is not null && !dsp.IsBypassed && dsp.IsNoiseShapingActive);
+        }
+    }
+
     public void Stop()
     {
+        // Smooth 10 ms fade-out before detaching active playback so Stop() never clicks hardware DMA.
+        DspSampleProvider? fadingDsp = null;
+        int fadeWaitMs = 0;
+        int requiredFadeSilenceFrames = 0;
+        lock (_engineLock)
+        {
+            if (_output is not null && !_pausePending && _output.PlaybackState == PlaybackState.Playing && _dsp is not null)
+            {
+                fadingDsp = _dsp;
+                int sr = Math.Max(_dsp.WaveFormat.SampleRate, 8000);
+                requiredFadeSilenceFrames = (int)Math.Ceiling(sr * 0.008);
+                fadeWaitMs = 28;
+                _dsp.BeginTransportFadeOut(durationMs: 10.0);
+            }
+        }
+        if (fadingDsp is not null)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < fadeWaitMs && !fadingDsp.HasDrainedPauseSilence(requiredFadeSilenceFrames))
+            {
+                Thread.Sleep(2);
+            }
+        }
+
         DetachedPlaybackHandles detached;
         Task? pendingTeardown;
         DesktopSignalPathState standby;
@@ -1291,7 +1416,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         int sourceRate = source is DsdStreamReader dsdReader
             ? dsdReader.DsdSampleRateHz
             : (source?.WaveFormat.SampleRate ?? 0);
-        bool sharedResampled = !_isDsdSource && !isExclusive && !_isAsioActive && outFmt is not null && source is not null && outFmt.SampleRate != source.WaveFormat.SampleRate;
+        bool sincResampled = _sharedResampler is not null;
+        bool sharedResampled = sincResampled || (!_isDsdSource && !isExclusive && !_isAsioActive && outFmt is not null && source is not null && outFmt.SampleRate != source.WaveFormat.SampleRate);
 
         string badge;
         if (_isDsdSource)
@@ -1301,7 +1427,9 @@ public sealed class TonewiseAudioEngine : IDisposable
             else if (isExclusive)
                 badge = "DSD → 352.8kHz DXD PCM (WASAPI Exclusive)";
             else
-                badge = "DSD → 352.8kHz DXD PCM (WASAPI Shared · Resampled)";
+                badge = sincResampled
+                    ? "DSD → 352.8kHz DXD PCM (WASAPI Shared · 64-Bit Sinc Resampler)"
+                    : "DSD → 352.8kHz DXD PCM (WASAPI Shared · Resampled)";
         }
         else if (_isAsioActive)
         {
@@ -1319,19 +1447,25 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
         else if (apoStatus.HasConflict)
         {
-            badge = sharedResampled
-                ? "WASAPI Shared · 64-Bit DSP (APO Conflict Guard · Resampled)"
-                : "WASAPI Shared · 64-Bit DSP (APO Conflict Guard)";
+            badge = sincResampled
+                ? "WASAPI Shared · 64-Bit DSP + Sinc Resampler (APO Conflict Guard)"
+                : (sharedResampled
+                    ? "WASAPI Shared · 64-Bit DSP (APO Conflict Guard · Resampled)"
+                    : "WASAPI Shared · 64-Bit DSP (APO Conflict Guard)");
         }
         else
         {
-            badge = sharedResampled
-                ? "WASAPI Shared · 64-Bit DSP (Resampled)"
-                : "WASAPI Shared · 64-Bit DSP";
+            badge = sincResampled
+                ? "WASAPI Shared · 64-Bit DSP + Sinc Resampler"
+                : (sharedResampled
+                    ? "WASAPI Shared · 64-Bit DSP (Resampled)"
+                    : "WASAPI Shared · 64-Bit DSP");
         }
 
         int bitsPerSample = _isDsdSource ? 32 : (outFmt?.BitsPerSample ?? source?.WaveFormat.BitsPerSample ?? 0);
-        int sampleRate = _isDsdSource ? 352_800 : (sharedResampled ? outFmt!.SampleRate : (outFmt?.SampleRate ?? sourceRate));
+        int sampleRate = _isDsdSource
+            ? 352_800
+            : (outFmt?.SampleRate ?? _sharedResampler?.OutputSampleRateHz ?? sourceRate);
 
         CurrentSignalPath = new DesktopSignalPathState(
             OutputDeviceName: devName,
@@ -1376,6 +1510,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         _gapless = null;
         _sourceWaveStream = null;
         _sourceSamples = null;
+        _activeReadAhead = null;
+        _sharedResampler = null;
         _dsp = null;
         _device = null;
         _cachedDeviceName = null;

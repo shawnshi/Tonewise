@@ -1641,6 +1641,7 @@ public sealed class SyncHostServer : IAsyncDisposable
         var unmatched = new List<string>();
 
         using var conn = TonewiseSqlite.OpenReadWrite(dbPath);
+        ManifestSchemaProvider.EnsureSchemaV3(conn);
         var resolver = LastFmLedgerService.TrackUidResolver.Build(conn);
         using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
 
@@ -1702,12 +1703,41 @@ public sealed class SyncHostServer : IAsyncDisposable
 
             if (incomingTs > currentTs)
             {
+                string? maskCol = null;
+                int maskVal = 0;
+                if (mapping.ValCol == "dj_scene_json")
+                {
+                    maskCol = "dj_scene_mask";
+                    try
+                    {
+                        var items = dbVal is string s ? JsonSerializer.Deserialize<List<string>>(s) : null;
+                        maskVal = FiveDimBitmasks.ComputeSceneMask(items);
+                    }
+                    catch { maskVal = 0; }
+                }
+                else if (mapping.ValCol == "mood_json")
+                {
+                    maskCol = "mood_cluster_mask";
+                    try
+                    {
+                        var items = dbVal is string s ? JsonSerializer.Deserialize<List<string>>(s) : null;
+                        maskVal = FiveDimBitmasks.ComputeMoodClusterMask(items);
+                    }
+                    catch { maskVal = 0; }
+                }
+
                 using var updCmd = conn.CreateCommand();
                 updCmd.Transaction = tx;
-                updCmd.CommandText = $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts WHERE track_uid = $uid;";
+                updCmd.CommandText = maskCol is not null
+                    ? $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts, {maskCol} = $mask WHERE track_uid = $uid;"
+                    : $"UPDATE tracks SET {mapping.ValCol} = $val, {mapping.TsCol} = $ts WHERE track_uid = $uid;";
                 updCmd.Parameters.AddWithValue("$val", dbVal);
                 updCmd.Parameters.AddWithValue("$ts", incomingTs);
                 updCmd.Parameters.AddWithValue("$uid", resolvedUid);
+                if (maskCol is not null)
+                {
+                    updCmd.Parameters.AddWithValue("$mask", maskVal);
+                }
                 int rows = updCmd.ExecuteNonQuery();
                 applied += rows;
 

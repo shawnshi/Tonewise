@@ -788,4 +788,13 @@
     <string name="lbl_search_empty_title">No matching music</string>
     <string name="lbl_search_empty_subtitle">Try a different keyword or adjust the filter chips above.</string>
     <string name="lbl_search_clear">Clear search</string>
+    <string name="lbl_signal_health_title">Live Acoustic Telemetry</string>
+    <string name="lbl_signal_true_peak">4× True Peak</string>
+    <string name="lbl_signal_limiter_gr">Limiter GR</string>
+    <string name="lbl_signal_dither">Dither / Quantization</string>
+    <string name="lbl_signal_underruns">Buffer Underruns</string>
+    <string name="lbl_signal_underruns_clean">0 · Clean</string>
+    <string name="lbl_dsp_limiter_ceiling">True Peak Ceiling</string>
+    <string name="lbl_dsp_noise_shaping">16-bit Psychoacoustic Noise Shaping</string>
+    <string name="lbl_dsp_noise_shaping_desc">Shifts 16-bit quantization noise out of 2–5 kHz (24-bit remains flat TPDF)</string>
 </resources>

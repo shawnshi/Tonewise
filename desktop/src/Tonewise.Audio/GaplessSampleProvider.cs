@@ -33,6 +33,8 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
     private volatile bool _reachedEndOfStream;
 
+    internal DecodeReadAheadSampleProvider? CurrentReadAhead => _currentReadAhead;
+
     public GaplessSampleProvider(
         string initialPath,
         WaveStream? initialWaveStream,

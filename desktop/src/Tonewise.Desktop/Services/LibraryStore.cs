@@ -443,9 +443,9 @@ public sealed partial class LibraryStore
         var store = GetStagingDiffStore();
         if (store is null) return 0;
 
-        var proposals = new List<TagDiffProposal>();
-        int realAnalyzed = 0;
-        const int maxRealAnalysisPerBatch = 64;
+        const int maxRealAnalysisPerBatch = 256;
+        var audioTargets = new List<(TrackItem Track, TrackCurationSnapshot Snap)>();
+        var fallbackTargets = new List<(TrackItem Track, TrackCurationSnapshot Snap)>();
 
         foreach (var t in tracks)
         {
@@ -463,49 +463,78 @@ public sealed partial class LibraryStore
                 DjSceneJson: t.DjScene.Count > 0 ? JsonSerializer.Serialize(t.DjScene) : "[]"
             );
 
-            bool needsAcoustic = !t.TempoBpm.HasValue || t.DjScene.Count == 0 || string.IsNullOrWhiteSpace(t.DjVocals);
-            if (needsAcoustic && realAnalyzed < maxRealAnalysisPerBatch && File.Exists(t.FullPath))
+            bool needsAcoustic = !t.TempoBpm.HasValue
+                || t.DjScene.Count == 0
+                || string.IsNullOrWhiteSpace(t.DjVocals)
+                || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(t.DjEnergy)
+                || t.Moods.Count == 0;
+            if (needsAcoustic && audioTargets.Count < maxRealAnalysisPerBatch && File.Exists(t.FullPath))
             {
-                realAnalyzed++;
-                try
-                {
-                    var inferred = Acoustic5DInferenceService.AnalyzeFileAndInfer5D(t.TrackUid, t.FullPath, t.IsClassical);
-                    proposals.AddRange(Acoustic5DInferenceService.GenerateMissing5DProposalsFromResult(snap, inferred));
-                    continue;
-                }
-                catch
-                {
-                    // Fall back to metadata prior vector if decoder fails
-                }
+                audioTargets.Add((t, snap));
             }
-
-            // Fallback baseline priors when audio file is absent or beyond batch cap (capped below auto-approve threshold)
-            double? instProb = t.IsClassical ? 0.90 : null;
-            double? bpm = t.TempoBpm;
-            double? bpmConf = bpm.HasValue ? 0.80 : null;
-            double arousal = t.DjEnergy?.Equals("high", StringComparison.OrdinalIgnoreCase) == true ? 0.78
-                : t.DjEnergy?.Equals("low", StringComparison.OrdinalIgnoreCase) == true ? 0.28 : 0.45;
-
-            var vec = new AcousticFeatureVector(
-                TrackUid: t.TrackUid,
-                InstrumentalProbability: instProb,
-                Bpm: bpm,
-                BpmConfidence: bpmConf,
-                Arousal: arousal,
-                Valence: 0.52,
-                IntegratedLufs: t.ReplayGainTrackDb.HasValue ? -18.0 - t.ReplayGainTrackDb.Value : -15.0,
-                TopGenre: string.IsNullOrWhiteSpace(t.Genre) && t.IsClassical ? "Classical" : null,
-                MoodHeads: t.IsClassical ? [("Contemplative", 0.80), ("Calm", 0.74)] : null
-            );
-
-            proposals.AddRange(Acoustic5DInferenceService.GenerateMissing5DProposalsFromResult(
-                snap,
-                Acoustic5DInferenceService.InferTrack5D(vec),
-                confidenceCap: 0.55));
+            else
+            {
+                fallbackTargets.Add((t, snap));
+            }
         }
 
-        return store.EnqueueProposals(proposals);
+        var proposalBag = new System.Collections.Concurrent.ConcurrentBag<TagDiffProposal>();
+
+        if (audioTargets.Count > 0)
+        {
+            Parallel.ForEach(
+                audioTargets,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) },
+                item =>
+                {
+                    var (t, snap) = item;
+                    var ctx = BuildTrack5DContext(t);
+                    try
+                    {
+                        var inferred = Acoustic5DInferenceService.AnalyzeAndInfer5D(ctx);
+                        foreach (var p in Acoustic5DInferenceService.GenerateMissing5DProposalsFromResult(snap, inferred))
+                        {
+                            proposalBag.Add(p);
+                        }
+                    }
+                    catch
+                    {
+                        var inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
+                        foreach (var p in Acoustic5DInferenceService.GenerateMissing5DProposalsFromResult(snap, inferred, confidenceCap: 0.55))
+                        {
+                            proposalBag.Add(p);
+                        }
+                    }
+                });
+        }
+
+        foreach (var (t, snap) in fallbackTargets)
+        {
+            var ctx = BuildTrack5DContext(t);
+            var inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
+            foreach (var p in Acoustic5DInferenceService.GenerateMissing5DProposalsFromResult(snap, inferred, confidenceCap: 0.55))
+            {
+                proposalBag.Add(p);
+            }
+        }
+
+        return store.EnqueueProposals(proposalBag);
     }
+
+    private static Track5DContext BuildTrack5DContext(TrackItem t) =>
+        new(
+            TrackUid: t.TrackUid,
+            AudioFilePath: t.FullPath,
+            Title: t.Title,
+            Artists: t.ArtistsDisplay,
+            Album: t.Album,
+            Genre: t.Genre,
+            WorkName: t.WorkName,
+            MovementName: t.MovementName,
+            IsClassicalHint: t.IsClassical,
+            ExistingBpm: t.TempoBpm,
+            ReplayGainTrackDb: t.ReplayGainTrackDb);
 
     private static string? FindTonewiseCliExecutable()
     {
@@ -1017,6 +1046,11 @@ public sealed partial class LibraryStore
         byte[] targetAudioHash,
         LedgerAndLwwRow merged)
     {
+        int mergedSceneMask = 0;
+        int mergedMoodMask = 0;
+        try { mergedSceneMask = FiveDimBitmasks.ComputeSceneMask(JsonSerializer.Deserialize<List<string>>(merged.DjSceneJson)); } catch { }
+        try { mergedMoodMask = FiveDimBitmasks.ComputeMoodClusterMask(JsonSerializer.Deserialize<List<string>>(merged.MoodJson)); } catch { }
+
         using var upd = conn.CreateCommand();
         upd.Transaction = tx;
         upd.CommandText = """
@@ -1031,6 +1065,7 @@ public sealed partial class LibraryStore
                 lastfm_pulled_count = $lfc,
                 local_unsynced_expired_count = $luec,
                 dj_scene_json = $djs,
+                dj_scene_mask = $djsm,
                 dj_scene_ts = $djst,
                 dj_vocals = $djv,
                 dj_vocals_ts = $djvt,
@@ -1040,6 +1075,7 @@ public sealed partial class LibraryStore
                 tempo_bucket = $bkt,
                 tempo_ts = $bmpt,
                 mood_json = $md,
+                mood_cluster_mask = $mdm,
                 mood_ts = $mdt
             WHERE track_uid = $keeperUid;
             """;
@@ -1053,6 +1089,7 @@ public sealed partial class LibraryStore
         upd.Parameters.AddWithValue("$lfc", merged.LastfmPulledCount);
         upd.Parameters.AddWithValue("$luec", merged.LocalUnsyncedExpiredCount);
         upd.Parameters.AddWithValue("$djs", merged.DjSceneJson);
+        upd.Parameters.AddWithValue("$djsm", mergedSceneMask);
         upd.Parameters.AddWithValue("$djst", merged.DjSceneTs);
         upd.Parameters.AddWithValue("$djv", (object?)merged.DjVocals ?? DBNull.Value);
         upd.Parameters.AddWithValue("$djvt", merged.DjVocalsTs);
@@ -1062,6 +1099,7 @@ public sealed partial class LibraryStore
         upd.Parameters.AddWithValue("$bkt", (object?)merged.TempoBucket ?? DBNull.Value);
         upd.Parameters.AddWithValue("$bmpt", merged.TempoTs);
         upd.Parameters.AddWithValue("$md", merged.MoodJson);
+        upd.Parameters.AddWithValue("$mdm", mergedMoodMask);
         upd.Parameters.AddWithValue("$mdt", merged.MoodTs);
         upd.Parameters.AddWithValue("$keeperUid", keeperUid);
         upd.ExecuteNonQuery();

@@ -106,8 +106,14 @@ internal constructor(
     }
 
     fun applyPreset(presetId: DspPresetId) {
-        val currentExternal = _deviceConfig.value.externalBridgeMode
-        val next = DspChainConfig.preset(presetId).copy(externalBridgeMode = currentExternal)
+        val cur = _deviceConfig.value
+        val next =
+            DspChainConfig.preset(presetId).copy(
+                externalBridgeMode = cur.externalBridgeMode,
+                noiseShapingEnabled = cur.noiseShapingEnabled,
+                limiterCeilingDb = cur.limiterCeilingDb,
+                crossfeedDelayMs = cur.crossfeedDelayMs,
+            )
         _deviceConfig.value = next
         saveConfigForFingerprint(_activeDeviceFingerprint.value, next)
         recomputeEffectiveConfig()
@@ -122,11 +128,14 @@ internal constructor(
                 crossfeedEnabled = cur.crossfeedEnabled,
                 crossfeedCutoffHz = cur.crossfeedCutoffHz,
                 crossfeedFeedDb = cur.crossfeedFeedDb,
+                crossfeedDelayMs = cur.crossfeedDelayMs,
                 balanceDb = cur.balanceDb,
                 invertLeftPhase = cur.invertLeftPhase,
                 invertRightPhase = cur.invertRightPhase,
                 monoFold = cur.monoFold,
                 limiterEnabled = cur.limiterEnabled,
+                limiterCeilingDb = cur.limiterCeilingDb,
+                noiseShapingEnabled = cur.noiseShapingEnabled,
             )
         _deviceConfig.value = updated
         saveConfigForFingerprint(_activeDeviceFingerprint.value, updated)

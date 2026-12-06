@@ -334,6 +334,7 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.IsPlaying))
             {
+                SyncSeekSliderFromEngine();
                 SyncSmtcPlaybackState();
                 if (!ViewModel.IsPlaying) RestoreNowPlayingChrome();
                 UpdateMainWindowTimers();
@@ -341,6 +342,7 @@ public sealed partial class MainWindow : Window
             else if (args.PropertyName == nameof(MainViewModel.CurrentTrack))
             {
                 SyncCurrentTrackVisuals();
+                SyncSeekSliderFromEngine();
             }
             else if (args.PropertyName is nameof(MainViewModel.IsNowPlayingViewVisible))
             {
@@ -443,6 +445,18 @@ public sealed partial class MainWindow : Window
             _lastWaveformProgress = -1.0;
             WaveformCanvas.Invalidate();
         };
+        ViewModel.PlaybackTimelineSynced += () =>
+        {
+            SyncSeekSliderFromEngine();
+            SyncSmtcPlaybackState();
+            UpdateMainWindowTimers();
+            double progress = ViewModel.PlaybackProgress;
+            if (Math.Abs(progress - _lastWaveformProgress) >= 0.001)
+            {
+                _lastWaveformProgress = progress;
+                WaveformCanvas?.Invalidate();
+            }
+        };
         ViewModel.TracksUpdatingInPlace += BeginPreserveTrackListViewportAndSelection;
         ViewModel.TracksUpdatedInPlace += EndPreserveTrackListViewportAndSelection;
         TrackListView?.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(OnTrackListPointerPressed), handledEventsToo: true);
@@ -497,6 +511,7 @@ public sealed partial class MainWindow : Window
             _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
                 DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
             SyncInlineInspectorTargets(ViewModel.InspectedTrack is null ? [] : [ViewModel.InspectedTrack]);
+            SyncSeekSliderFromEngine();
             _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
             _ = LoadBookletForTrackAsync(ViewModel.InspectedTrack);
             _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);

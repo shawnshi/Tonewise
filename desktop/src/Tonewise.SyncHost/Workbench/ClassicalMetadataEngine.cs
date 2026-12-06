@@ -19,7 +19,9 @@ public static class ClassicalMetadataEngine
 {
     private sealed record MetadataTables(
         IReadOnlyDictionary<string, string> ComposerEras,
-        IReadOnlyDictionary<string, string> EnsembleAbbreviations
+        IReadOnlyDictionary<string, string> EnsembleAbbreviations,
+        IReadOnlyDictionary<string, string> KnownConductors,
+        IReadOnlyDictionary<string, string> EnsembleRepairs
     );
 
     private static readonly Lazy<MetadataTables> LazyTables = new(() =>
@@ -58,7 +60,35 @@ public static class ClassicalMetadataEngine
             }
         }
 
-        return new MetadataTables(eras, abbrs);
+        var conductors = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (doc.RootElement.TryGetProperty("known_conductors", out var condObj) && condObj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in condObj.EnumerateObject())
+            {
+                string key = prop.Name.Trim().ToLowerInvariant();
+                string val = (prop.Value.GetString() ?? "").Trim();
+                if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(val))
+                {
+                    conductors[key] = val;
+                }
+            }
+        }
+
+        var repairs = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (doc.RootElement.TryGetProperty("ensemble_repairs", out var repObj) && repObj.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in repObj.EnumerateObject())
+            {
+                string key = prop.Name.Trim().ToLowerInvariant();
+                string val = (prop.Value.GetString() ?? "").Trim();
+                if (!string.IsNullOrEmpty(key) && !string.IsNullOrEmpty(val))
+                {
+                    repairs[key] = val;
+                }
+            }
+        }
+
+        return new MetadataTables(eras, abbrs, conductors, repairs);
     });
 
     private static readonly string[] ClassicalGenreTokens =
@@ -82,7 +112,8 @@ public static class ClassicalMetadataEngine
         "trio", "variation", "prelude", "prélude", "nocturne", "etude", "étude", "fugue", "toccata",
         "suite", "partita", "requiem", "cantata", "oratorio", "overture", "ouvertüre", "rhapsody in ",
         "rhapsody on ", "serenade", "divertimento", "scherzo", "chaconne", "passacaglia", "mass in",
-        "op.", "bwv", "kv", "k.", "hob.", "rv ", "woo", "交响", "协奏", "奏鸣", "四重奏", "变奏曲",
+        "op.", "bwv", "kv", "k.", "hob.", "rv ", "woo", "wab ", "hwv", "twv", "zwv", "wq.", "trv", "wwv", "cnw",
+        "交响", "协奏", "奏鸣", "四重奏", "变奏曲",
         "前奏曲", "夜曲", "练习曲", "组曲", "弥撒", "安魂曲", "歌剧",
     ];
 
@@ -97,6 +128,8 @@ public static class ClassicalMetadataEngine
     private static readonly string[] CatalogMarkers =
     [
         "hob.", "hob", "op.", "op", "bwv", "k.", "kv", "rv", "woo",
+        "d.", "s.", "wab", "l.", "hwv", "twv", "zwv", "wq.", "sz.",
+        "b.", "trv", "wwv", "fp", "m.", "th", "jw", "cnw", "h.", "anh.", "p.", "g.", "ms",
     ];
 
     public static bool IsClassicalGenre(string? genre)
@@ -179,10 +212,155 @@ public static class ClassicalMetadataEngine
         return tens[n / 10] + ones[n % 10];
     }
 
+    public static string NormalizeClassicalPunctuation(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new System.Text.StringBuilder(text.Length);
+        bool prevSpace = true;
+        foreach (char ch in text)
+        {
+            char mapped = ch switch
+            {
+                '\u2010' or '\u2011' or '\u2012' or '\u2013' or '\u2014' or '\u2015' or '\u2212' => '-',
+                '\u2018' or '\u2019' => '\'',
+                '\u201C' or '\u201D' => '"',
+                '\u00A0' or '\t' or '\r' or '\n' => ' ',
+                _ => ch,
+            };
+            if (mapped == ' ')
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(mapped);
+                prevSpace = false;
+            }
+        }
+        if (sb.Length > 0 && sb[^1] == ' ')
+        {
+            sb.Length--;
+        }
+        return sb.ToString();
+    }
+
+    public static string BuildCanonicalWorkMatchKey(string? work)
+    {
+        if (string.IsNullOrWhiteSpace(work)) return "";
+        string norm = NormalizeClassicalPunctuation(work).ToLowerInvariant();
+        var sb = new System.Text.StringBuilder(norm.Length);
+        bool prevSpace = true;
+        foreach (char ch in norm)
+        {
+            bool isSep = ch is ',' or '.' or '-' or ':' or '：' or ';' or '(' or ')' or '[' or ']' or '/' or '\'' or '"';
+            if (isSep || char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                prevSpace = false;
+            }
+        }
+        if (sb.Length > 0 && sb[^1] == ' ')
+        {
+            sb.Length--;
+        }
+        string[] tokens = sb.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            if (tokens[i] == "nr") tokens[i] = "no";
+        }
+        return string.Join(' ', tokens);
+    }
+
+    private static int? ParseChineseMovementOrdinal(string raw)
+    {
+        string s = raw.Trim();
+        if (s.Length == 0) return null;
+        if (int.TryParse(s, out int n) && n is > 0 and <= 99) return n;
+        return s switch
+        {
+            "一" => 1, "二" => 2, "三" => 3, "四" => 4, "五" => 5,
+            "六" => 6, "七" => 7, "八" => 8, "九" => 9, "十" => 10,
+            "十一" => 11, "十二" => 12, "十三" => 13, "十四" => 14, "十五" => 15,
+            "十六" => 16, "十七" => 17, "十八" => 18, "十九" => 19, "二十" => 20,
+            _ => null,
+        };
+    }
+
+    private static (int Number, string Remaining)? ParseLabeledMovementPrefix(string trimmed)
+    {
+        if (trimmed.StartsWith('第'))
+        {
+            string afterDi = trimmed[1..];
+            int idx = afterDi.IndexOf("乐章", StringComparison.Ordinal);
+            if (idx > 0)
+            {
+                string numPart = afterDi[..idx].Trim();
+                if (ParseChineseMovementOrdinal(numPart) is int num)
+                {
+                    string rest = afterDi[(idx + 2)..].TrimStart('.', ':', '：', '-', '–', '—', '\u2010', '\u2011', ' ').Trim();
+                    return (num, rest);
+                }
+            }
+        }
+
+        string lower = trimmed.ToLowerInvariant();
+        string[] prefixes = ["no.", "nr.", "var.", "variation ", "variatio ", "act ", "atto ", "part ", "book "];
+        foreach (string p in prefixes)
+        {
+            if (!lower.StartsWith(p, StringComparison.Ordinal)) continue;
+            string afterLabel = trimmed[p.Length..].TrimStart();
+            int tokenEnd = 0;
+            while (tokenEnd < afterLabel.Length && char.IsAsciiLetterOrDigit(afterLabel[tokenEnd]))
+            {
+                tokenEnd++;
+            }
+            if (tokenEnd == 0 || tokenEnd >= afterLabel.Length) continue;
+            string numToken = afterLabel[..tokenEnd];
+            string rest = afterLabel[tokenEnd..];
+            bool delimited = rest.StartsWith('.')
+                || rest.StartsWith(':')
+                || rest.StartsWith('：')
+                || rest.StartsWith(" - ", StringComparison.Ordinal)
+                || rest.StartsWith(" – ", StringComparison.Ordinal)
+                || rest.StartsWith(" — ", StringComparison.Ordinal);
+            if (!delimited) continue;
+
+            int? parsedNum = int.TryParse(numToken, out int arabic) && arabic is > 0 and <= 99
+                ? arabic
+                : ParseRomanNumeral(numToken);
+            if (parsedNum is int num)
+            {
+                string after = rest.TrimStart('.', ':', '：', '-', '–', '—', ' ').Trim();
+                if (!string.IsNullOrEmpty(after))
+                {
+                    return (num, after);
+                }
+            }
+        }
+        return null;
+    }
+
     public static (int? Number, string RemainingTitle) ParseMovementPrefix(string? raw)
     {
         string trimmed = (raw ?? "").Trim();
         if (trimmed.Length == 0) return (null, "");
+
+        if (ParseLabeledMovementPrefix(trimmed) is { } labeled)
+        {
+            return (labeled.Number, labeled.Remaining);
+        }
 
         int firstNonRoman = 0;
         while (firstNonRoman < trimmed.Length && char.ToUpperInvariant(trimmed[firstNonRoman]) is 'I' or 'V' or 'X' or 'L' or 'C')
@@ -199,10 +377,11 @@ public static class ClassicalMetadataEngine
                 || rest.StartsWith('：')
                 || rest.StartsWith(" - ", StringComparison.Ordinal)
                 || rest.StartsWith(" – ", StringComparison.Ordinal)
-                || rest.StartsWith(" — ", StringComparison.Ordinal);
+                || rest.StartsWith(" — ", StringComparison.Ordinal)
+                || rest.StartsWith(" \u2010 ", StringComparison.Ordinal);
             if (delimited && ParseRomanNumeral(token) is int rnum)
             {
-                string after = rest.TrimStart('.', ':', '：', '-', '–', '—', ' ').Trim();
+                string after = rest.TrimStart('.', ':', '：', '-', '–', '—', '\u2010', ' ').Trim();
                 return (rnum, after);
             }
         }
@@ -217,11 +396,16 @@ public static class ClassicalMetadataEngine
         {
             string digits = trimmed[..firstNonDigit];
             string rest = trimmed[firstNonDigit..];
-            if ((rest.StartsWith('.') || rest.StartsWith(" - ", StringComparison.Ordinal) || rest.StartsWith(" – ", StringComparison.Ordinal))
+            if ((rest.StartsWith('.')
+                    || rest.StartsWith(": ", StringComparison.Ordinal)
+                    || rest.StartsWith('：')
+                    || rest.StartsWith(" - ", StringComparison.Ordinal)
+                    || rest.StartsWith(" – ", StringComparison.Ordinal)
+                    || rest.StartsWith(" — ", StringComparison.Ordinal))
                 && int.TryParse(digits, out int num)
                 && num is > 0 and <= 99)
             {
-                string after = rest.TrimStart('.', '-', '–', ' ').Trim();
+                string after = rest.TrimStart('.', ':', '：', '-', '–', '—', ' ').Trim();
                 if (!string.IsNullOrEmpty(after))
                 {
                     return (num, after);
@@ -232,13 +416,29 @@ public static class ClassicalMetadataEngine
         return (null, trimmed);
     }
 
+    private static bool ContainsWordBoundedMarker(string haystack, string marker)
+    {
+        int start = 0;
+        while (start <= haystack.Length - marker.Length)
+        {
+            int idx = haystack.IndexOf(marker, start, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            bool beforeOk = idx == 0 || !char.IsAsciiLetterOrDigit(haystack[idx - 1]);
+            int afterIdx = idx + marker.Length;
+            bool afterOk = afterIdx >= haystack.Length || !char.IsAsciiLetter(haystack[afterIdx]);
+            if (beforeOk && afterOk) return true;
+            start = idx + 1;
+        }
+        return false;
+    }
+
     private static bool IsProtectedCatalogColon(string s, int colonIdx)
     {
         if (colonIdx + 1 >= s.Length || !char.IsAsciiDigit(s[colonIdx + 1])) return false;
         string before = s[..colonIdx].TrimEnd().ToLowerInvariant();
         int windowStart = Math.Max(0, before.Length - 24);
         string tail = before[windowStart..];
-        return CatalogMarkers.Any(tail.Contains);
+        return CatalogMarkers.Any(m => ContainsWordBoundedMarker(tail, m));
     }
 
     private static (string Work, string Movement)? FindWorkMovementSplit(string title)
@@ -432,7 +632,63 @@ public static class ClassicalMetadataEngine
     {
         if (string.IsNullOrWhiteSpace(name)) return false;
         string lower = name.Trim().ToLowerInvariant();
-        return EnsembleTokens.Any(lower.Contains);
+        return EnsembleTokens.Any(lower.Contains) || LazyTables.Value.EnsembleRepairs.ContainsKey(lower);
+    }
+
+    public static string? RepairEnsembleName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string lower = name.Trim().ToLowerInvariant();
+        return LazyTables.Value.EnsembleRepairs.TryGetValue(lower, out string? repaired) ? repaired : null;
+    }
+
+    public static string? ResolveKnownConductor(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return null;
+        string lower = name.Trim().ToLowerInvariant();
+        return LazyTables.Value.KnownConductors.TryGetValue(lower, out string? canon) ? canon : null;
+    }
+
+    public static IReadOnlyList<string> ExtractKnownConductors(IEnumerable<string> candidates)
+    {
+        var found = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in candidates)
+        {
+            if (ResolveKnownConductor(raw) is { } canon && seen.Add(canon))
+            {
+                found.Add(canon);
+            }
+        }
+        return found;
+    }
+
+    public static IReadOnlyList<string> StripComposerLeakFromPerformers(
+        IEnumerable<string> performers,
+        IEnumerable<string> composers)
+    {
+        var perfList = performers.Select(p => (p ?? "").Trim()).Where(p => p.Length > 0).ToList();
+        var compNorms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string raw in composers)
+        {
+            string trimmed = (raw ?? "").Trim();
+            if (trimmed.Length == 0) continue;
+            compNorms.Add(trimmed);
+            string norm = ArtistEntitySplitter.NormalizeComposerName(trimmed);
+            if (norm.Length > 0) compNorms.Add(norm);
+            string surname = ShortSurname(trimmed);
+            if (surname.Length > 0) compNorms.Add(surname);
+        }
+        if (compNorms.Count == 0) return perfList;
+
+        var filtered = perfList
+            .Where(p =>
+            {
+                string norm = ArtistEntitySplitter.NormalizeComposerName(p);
+                return !compNorms.Contains(p) && (norm.Length == 0 || !compNorms.Contains(norm));
+            })
+            .ToList();
+        return filtered.Count > 0 ? filtered : perfList;
     }
 
     public static SeparatedPerformers SeparatePerformers(

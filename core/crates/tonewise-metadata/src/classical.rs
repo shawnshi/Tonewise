@@ -12,11 +12,17 @@ struct ComposerMetadataFile {
     composer_eras: HashMap<String, String>,
     #[serde(default)]
     ensemble_abbreviations: HashMap<String, String>,
+    #[serde(default)]
+    known_conductors: HashMap<String, String>,
+    #[serde(default)]
+    ensemble_repairs: HashMap<String, String>,
 }
 
 struct ComposerMetadataTables {
     composer_eras: HashMap<String, &'static str>,
     ensemble_abbreviations: HashMap<String, String>,
+    known_conductors: HashMap<String, String>,
+    ensemble_repairs: HashMap<String, String>,
 }
 
 static METADATA_TABLES: OnceLock<ComposerMetadataTables> = OnceLock::new();
@@ -44,9 +50,27 @@ fn metadata_tables() -> &'static ComposerMetadataTables {
                 ensemble_abbreviations.insert(clean_k, clean_v);
             }
         }
+        let mut known_conductors = HashMap::with_capacity(parsed.known_conductors.len());
+        for (k, v) in parsed.known_conductors {
+            let clean_k = k.trim().to_lowercase();
+            let clean_v = v.trim().to_string();
+            if !clean_k.is_empty() && !clean_v.is_empty() {
+                known_conductors.insert(clean_k, clean_v);
+            }
+        }
+        let mut ensemble_repairs = HashMap::with_capacity(parsed.ensemble_repairs.len());
+        for (k, v) in parsed.ensemble_repairs {
+            let clean_k = k.trim().to_lowercase();
+            let clean_v = v.trim().to_string();
+            if !clean_k.is_empty() && !clean_v.is_empty() {
+                ensemble_repairs.insert(clean_k, clean_v);
+            }
+        }
         ComposerMetadataTables {
             composer_eras,
             ensemble_abbreviations,
+            known_conductors,
+            ensemble_repairs,
         }
     })
 }
@@ -162,6 +186,14 @@ const CLASSICAL_WORK_SIGNAL_TOKENS: &[&str] = &[
     "hob.",
     "rv ",
     "woo",
+    "wab ",
+    "hwv",
+    "twv",
+    "zwv",
+    "wq.",
+    "trv",
+    "wwv",
+    "cnw",
     "交响",
     "协奏",
     "奏鸣",
@@ -304,15 +336,170 @@ pub fn format_roman_numeral(n: u32) -> String {
     format!("{}{}", tens[(n / 10) as usize], ones[(n % 10) as usize])
 }
 
-/// Parses a leading movement ordinal such as `I. Allegro`, `IV - Presto`, or `2. Adagio`
-/// into `(Some(number), remaining_title)`.
+/// Normalizes Unicode dashes, curly quotes, NBSP, and repeated whitespace.
+pub fn normalize_classical_punctuation(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.chars() {
+        let mapped = match ch {
+            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{00A0}' | '\t' | '\r' | '\n' => ' ',
+            other => other,
+        };
+        if mapped == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Builds a normalized match key for detecting fragmented work titles across punctuation/case/catalog spacing.
+pub fn build_canonical_work_match_key(work: &str) -> String {
+    let norm = normalize_classical_punctuation(work).to_lowercase();
+    let mut cleaned = String::with_capacity(norm.len());
+    let mut prev_space = true;
+    for ch in norm.chars() {
+        let is_sep = matches!(ch, ',' | '.' | '-' | ':' | '：' | ';' | '(' | ')' | '[' | ']' | '/' | '\'' | '"');
+        if is_sep || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    if cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    let tokens: Vec<&str> = cleaned
+        .split_whitespace()
+        .map(|t| if t == "nr" { "no" } else { t })
+        .collect();
+    tokens.join(" ")
+}
+
+fn parse_chinese_movement_ordinal(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u32>()
+        && n > 0
+        && n <= 99
+    {
+        return Some(n);
+    }
+    match s {
+        "一" => Some(1),
+        "二" => Some(2),
+        "三" => Some(3),
+        "四" => Some(4),
+        "五" => Some(5),
+        "六" => Some(6),
+        "七" => Some(7),
+        "八" => Some(8),
+        "九" => Some(9),
+        "十" => Some(10),
+        "十一" => Some(11),
+        "十二" => Some(12),
+        "十三" => Some(13),
+        "十四" => Some(14),
+        "十五" => Some(15),
+        "十六" => Some(16),
+        "十七" => Some(17),
+        "十八" => Some(18),
+        "十九" => Some(19),
+        "二十" => Some(20),
+        _ => None,
+    }
+}
+
+fn parse_labeled_movement_prefix(trimmed: &str) -> Option<(u32, String)> {
+    // Chinese: "第1乐章：快板" / "第一乐章 快板"
+    if let Some(after_di) = trimmed.strip_prefix('第')
+        && let Some(idx) = after_di.find("乐章")
+    {
+        let num_part = after_di[..idx].trim();
+        if let Some(num) = parse_chinese_movement_ordinal(num_part) {
+            let rest = after_di[idx + "乐章".len()..]
+                .trim_start_matches(['.', ':', '：', '-', '–', '—', '\u{2010}', '\u{2011}', ' '])
+                .trim();
+            return Some((num, rest.to_string()));
+        }
+    }
+
+    // Labeled prefixes requiring an explicit delimiter after the ordinal:
+    // "No. 2: Allegro", "Nr. 3 - Adagio", "Var. IV. ...", "Variation 3: ...", "Act II: ...", "Part II - ..."
+    let lower = trimmed.to_ascii_lowercase();
+    let prefixes = [
+        "no.", "nr.", "var.", "variation ", "variatio ", "act ", "atto ", "part ", "book ",
+    ];
+    for p in prefixes {
+        if lower.starts_with(p) {
+            let after_label = trimmed[p.len()..].trim_start();
+            let token_end = after_label
+                .char_indices()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric()))
+                .map(|(i, _)| i)
+                .unwrap_or(after_label.len());
+            if token_end == 0 || token_end >= after_label.len() {
+                continue;
+            }
+            let num_token = &after_label[..token_end];
+            let rest = &after_label[token_end..];
+            let is_delimited = rest.starts_with('.')
+                || rest.starts_with(':')
+                || rest.starts_with('：')
+                || rest.starts_with(" - ")
+                || rest.starts_with(" – ")
+                || rest.starts_with(" — ");
+            if !is_delimited {
+                continue;
+            }
+            let parsed_num = num_token
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n > 0 && n <= 99)
+                .or_else(|| parse_roman_numeral(num_token));
+            if let Some(num) = parsed_num {
+                let after = rest
+                    .trim_start_matches(['.', ':', '：', '-', '–', '—', ' '])
+                    .trim();
+                if !after.is_empty() {
+                    return Some((num, after.to_string()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses a leading movement ordinal such as `I. Allegro`, `IV - Presto`, `2. Adagio`,
+/// `第1乐章: 快板`, `No. 2: Allegro`, or `Var. IV - ...` into `(Some(number), remaining_title)`.
 pub fn parse_movement_prefix(raw: &str) -> (Option<u32>, String) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return (None, String::new());
     }
 
-    // Try Roman numeral prefix: e.g., "I. Allegro", "II - Adagio", "IV: Presto", "III Allegro"
+    if let Some((num, rest)) = parse_labeled_movement_prefix(trimmed) {
+        return (Some(num), rest);
+    }
+
+    // Try Roman numeral prefix: e.g., "I. Allegro", "II - Adagio", "IV: Presto"
     let first_non_roman = trimmed
         .char_indices()
         .find(|(_, c)| !matches!(c.to_ascii_uppercase(), 'I' | 'V' | 'X' | 'L' | 'C'))
@@ -327,16 +514,17 @@ pub fn parse_movement_prefix(raw: &str) -> (Option<u32>, String) {
             || rest.starts_with('：')
             || rest.starts_with(" - ")
             || rest.starts_with(" – ")
-            || rest.starts_with(" — ");
+            || rest.starts_with(" — ")
+            || rest.starts_with(" \u{2010} ");
         if is_delimited && let Some(num) = parse_roman_numeral(token) {
             let after = rest
-                .trim_start_matches(['.', ':', '：', '-', '–', '—'])
+                .trim_start_matches(['.', ':', '：', '-', '–', '—', '\u{2010}', ' '])
                 .trim();
             return (Some(num), after.to_string());
         }
     }
 
-    // Try Arabic numeral prefix: e.g., "1. Allegro", "02 - Adagio"
+    // Try Arabic numeral prefix: e.g., "1. Allegro", "02 - Adagio", "3: Presto"
     let first_non_digit = trimmed
         .char_indices()
         .find(|(_, c)| !c.is_ascii_digit())
@@ -345,12 +533,17 @@ pub fn parse_movement_prefix(raw: &str) -> (Option<u32>, String) {
     if first_non_digit > 0 && first_non_digit < trimmed.len() {
         let digits = &trimmed[..first_non_digit];
         let rest = &trimmed[first_non_digit..];
-        if (rest.starts_with('.') || rest.starts_with(" - ") || rest.starts_with(" – "))
+        if (rest.starts_with('.')
+            || rest.starts_with(": ")
+            || rest.starts_with('：')
+            || rest.starts_with(" - ")
+            || rest.starts_with(" – ")
+            || rest.starts_with(" — "))
             && let Ok(num) = digits.parse::<u32>()
             && num > 0
             && num <= 99
         {
-            let after = rest.trim_start_matches(['.', '-', '–']).trim();
+            let after = rest.trim_start_matches(['.', ':', '：', '-', '–', '—', ' ']).trim();
             if !after.is_empty() {
                 return (Some(num), after.to_string());
             }
@@ -358,6 +551,30 @@ pub fn parse_movement_prefix(raw: &str) -> (Option<u32>, String) {
     }
 
     (None, trimmed.to_string())
+}
+
+const CATALOG_MARKERS: &[&str] = &[
+    "hob.", "hob", "op.", "op", "bwv", "k.", "kv", "rv", "woo",
+    "d.", "s.", "wab", "l.", "hwv", "twv", "zwv", "wq.", "sz.",
+    "b.", "trv", "wwv", "fp", "m.", "th", "jw", "cnw", "h.", "anh.", "p.", "g.", "ms",
+];
+
+fn contains_word_bounded_marker(haystack: &str, marker: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mlen = marker.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(marker) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_idx = idx + mlen;
+        let after_ok = after_idx >= bytes.len()
+            || !bytes[after_idx].is_ascii_alphabetic();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 fn is_protected_catalog_colon(s: &str, colon_byte: usize) -> bool {
@@ -371,16 +588,14 @@ fn is_protected_catalog_colon(s: &str, colon_byte: usize) -> bool {
     }
     let before = s[..colon_byte].trim_end();
     let lower_before = before.to_ascii_lowercase();
-    let catalog_markers = ["hob.", "hob", "op.", "op", "bwv", "k.", "kv", "rv", "woo"];
-    // Check last ~24 bytes before colon for catalog prefix like "Hob. XVI" or "Op. 27"
     let window_start = lower_before
         .char_indices()
         .rev()
-        .nth(24)
+        .nth(23)
         .map(|(i, _)| i)
         .unwrap_or(0);
     let tail = &lower_before[window_start..];
-    catalog_markers.iter().any(|m| tail.contains(m))
+    CATALOG_MARKERS.iter().any(|m| contains_word_bounded_marker(tail, m))
 }
 
 fn find_work_movement_split(title: &str) -> Option<(String, String)> {
@@ -599,7 +814,68 @@ pub fn classify_work_form(work_title: &str, raw_genre: &str) -> &'static str {
 
 pub fn is_ensemble_name(name: &str) -> bool {
     let lower = name.trim().to_lowercase();
-    !lower.is_empty() && ENSEMBLE_TOKENS.iter().any(|t| lower.contains(t))
+    !lower.is_empty()
+        && (ENSEMBLE_TOKENS.iter().any(|t| lower.contains(t))
+            || metadata_tables().ensemble_repairs.contains_key(&lower))
+}
+
+pub fn repair_ensemble_name(name: &str) -> Option<String> {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    metadata_tables().ensemble_repairs.get(&lower).cloned()
+}
+
+pub fn is_known_conductor(name: &str) -> Option<String> {
+    let lower = name.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    metadata_tables().known_conductors.get(&lower).cloned()
+}
+
+pub fn extract_known_conductors(candidates: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw in candidates {
+        if let Some(canon) = is_known_conductor(raw)
+            && !found.iter().any(|f: &String| f.eq_ignore_ascii_case(&canon))
+        {
+            found.push(canon);
+        }
+    }
+    found
+}
+
+pub fn strip_composer_leak_from_performers(performers: &[String], composers: &[String]) -> Vec<String> {
+    let comp_norms: Vec<String> = composers
+        .iter()
+        .flat_map(|c| {
+            let trimmed = c.trim();
+            let norm = normalize_composer_name(trimmed).to_lowercase();
+            let surname = short_surname(trimmed).to_lowercase();
+            vec![trimmed.to_lowercase(), norm, surname]
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if comp_norms.is_empty() {
+        return performers.to_vec();
+    }
+    let filtered: Vec<String> = performers
+        .iter()
+        .filter(|p| {
+            let trimmed = p.trim();
+            let low = trimmed.to_lowercase();
+            let norm = normalize_composer_name(trimmed).to_lowercase();
+            !comp_norms.iter().any(|c| c == &low || c == &norm)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        performers.to_vec()
+    } else {
+        filtered
+    }
 }
 
 pub fn separate_performers(
@@ -998,5 +1274,86 @@ mod tests {
         assert_eq!(short_surname("Beethoven, Ludwig van"), "Beethoven");
         assert_eq!(short_surname("谭盾"), "谭盾");
         assert_eq!(short_surname("陈 其钢"), "陈其钢");
+    }
+
+    #[test]
+    fn supports_extended_catalogs_movement_prefixes_and_entity_repairs() {
+        assert_eq!(
+            parse_movement_prefix("第1乐章：快板"),
+            (Some(1), "快板".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("第三乐章 - 如歌的慢板"),
+            (Some(3), "如歌的慢板".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("No. 2: Allegretto"),
+            (Some(2), "Allegretto".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("Var. IV - Molto espressivo"),
+            (Some(4), "Molto espressivo".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("Act II: Overture"),
+            (Some(2), "Overture".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("II - Adagio"),
+            (Some(2), "Adagio".to_string())
+        );
+        assert_eq!(
+            parse_movement_prefix("02 - Adagio"),
+            (Some(2), "Adagio".to_string())
+        );
+        // Word-boundary guard on catalog colons: "Chopin:1. Nocturne" must still split
+        let chopin = split_work_and_movement("Chopin:1. Nocturne", None, None, None);
+        assert_eq!(chopin.work, "Chopin");
+        assert_eq!(chopin.movement, "Nocturne");
+        assert_eq!(chopin.movement_number, Some(1));
+
+        assert_eq!(
+            normalize_classical_punctuation("Carmen\u{2010}Fantasie,  Op. 25"),
+            "Carmen-Fantasie, Op. 25"
+        );
+        assert_eq!(
+            build_canonical_work_match_key("Carmen\u{2010}Fantasie, Op. 25"),
+            build_canonical_work_match_key("Carmen-Fantasie, Op.25")
+        );
+        assert_eq!(
+            build_canonical_work_match_key("Symphony Nr. 7"),
+            build_canonical_work_match_key("Symphony No. 7")
+        );
+
+        assert!(is_ensemble_name("Vienna Philharmoni"));
+        assert_eq!(
+            repair_ensemble_name("Vienna Philharmoni"),
+            Some("Vienna Philharmonic".to_string())
+        );
+        assert_eq!(
+            extract_known_conductors(&[
+                "Anne-Sophie Mutter".to_string(),
+                "Karajan".to_string(),
+                "Vienna Philharmonic".to_string()
+            ]),
+            vec!["Herbert von Karajan".to_string()]
+        );
+        assert_eq!(
+            strip_composer_leak_from_performers(
+                &["Anton Bruckner".to_string(), "Vienna Philharmonic".to_string()],
+                &["Anton Bruckner".to_string()]
+            ),
+            vec!["Vienna Philharmonic".to_string()]
+        );
+
+        // Protected catalog colons for extended catalogs
+        let wab = split_work_and_movement("Symphony No. 7, WAB 107: I. Allegro moderato", None, None, None);
+        assert_eq!(wab.work, "Symphony No. 7, WAB 107");
+        assert_eq!(wab.movement, "Allegro moderato");
+        assert_eq!(wab.movement_number, Some(1));
+
+        let hwv = split_work_and_movement("Messiah, HWV 56:12: Chorus", None, None, None);
+        assert_eq!(hwv.work, "Messiah, HWV 56:12");
+        assert_eq!(hwv.movement, "Chorus");
     }
 }

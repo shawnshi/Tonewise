@@ -35,8 +35,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
@@ -56,9 +58,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.C
+import com.google.android.material.bottomsheet.BackportBottomSheetBehavior
+import com.google.android.material.bottomsheet.BackportBottomSheetDialog
 import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.Locale
@@ -78,6 +84,22 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
     @Inject lateinit var audioOutputManager: AudioOutputManager
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
+
+    override fun onStart() {
+        super.onStart()
+        val bsDialog = dialog as? BackportBottomSheetDialog ?: return
+        bsDialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        var ancestor = view?.parent
+        while (ancestor is View) {
+            ancestor.fitsSystemWindows = false
+            ancestor = ancestor.parent
+        }
+        view?.let { ViewCompat.requestApplyInsets(it) }
+        bsDialog.behavior.apply {
+            skipCollapsed = true
+            state = BackportBottomSheetBehavior.STATE_EXPANDED
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -128,13 +150,14 @@ private fun SignalPathSheet(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
     ) {
-        Column(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        Box(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -214,7 +237,10 @@ private fun SignalPathSheet(
                         append(" · ")
                         append(state.activeProfileName)
                     },
+                isLastStep = true,
             )
+
+            AudioHealthAuditCard(state = state)
 
             if (state.usbVolumeProtectionNeeded) {
                 ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
@@ -258,6 +284,7 @@ private fun SignalPathSheet(
             }
 
             Spacer(modifier = Modifier.height(4.dp))
+            }
         }
     }
 }
@@ -295,6 +322,7 @@ private fun SignalStageCard(
     title: String,
     headline: String,
     detail: String,
+    isLastStep: Boolean = false,
 ) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -304,20 +332,34 @@ private fun SignalStageCard(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier =
-                    Modifier.size(28.dp)
-                        .clip(MaterialTheme.shapes.small)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center,
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
             ) {
-                Text(
-                    text = step,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
+                Box(
+                    modifier =
+                        Modifier.size(28.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = step,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                if (!isLastStep) {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Box(
+                        modifier =
+                            Modifier.width(2.dp)
+                                .height(10.dp)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.42f))
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -339,6 +381,108 @@ private fun SignalStageCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun AudioHealthAuditCard(state: SignalPathState) {
+    val peakText =
+        if (state.peakTruePeakDb <= -119.0) {
+            "--"
+        } else {
+            String.format(Locale.US, "%+.1f dBTP", state.peakTruePeakDb)
+        }
+    val grText =
+        if (state.limiterGrDb >= -0.05) {
+            "0.0 dB"
+        } else {
+            String.format(Locale.US, "%.1f dB", state.limiterGrDb)
+        }
+    val underrunClean = state.underrunCount == 0L
+    val underrunText =
+        if (underrunClean) {
+            stringResource(R.string.lbl_signal_underruns_clean)
+        } else {
+            state.underrunCount.toString()
+        }
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val isDarkSurface =
+        (0.2126f * surfaceColor.red + 0.7152f * surfaceColor.green + 0.0722f * surfaceColor.blue) < 0.5f
+    val underrunColor =
+        if (underrunClean) {
+            if (isDarkSurface) Color(0xFF34D399) else Color(0xFF046C4E)
+        } else {
+            if (isDarkSurface) Color(0xFFFBBF24) else Color(0xFF92400E)
+        }
+
+    ElevatedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.lbl_signal_health_title),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                HealthMetricCell(
+                    modifier = Modifier.weight(1f),
+                    label = stringResource(R.string.lbl_signal_true_peak),
+                    value = peakText,
+                )
+                HealthMetricCell(
+                    modifier = Modifier.weight(1f),
+                    label = stringResource(R.string.lbl_signal_limiter_gr),
+                    value = grText,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                HealthMetricCell(
+                    modifier = Modifier.weight(1f),
+                    label = stringResource(R.string.lbl_signal_dither),
+                    value = state.ditherModeLabel,
+                )
+                HealthMetricCell(
+                    modifier = Modifier.weight(1f),
+                    label = stringResource(R.string.lbl_signal_underruns),
+                    value = underrunText,
+                    valueColor = underrunColor,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthMetricCell(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = valueColor,
+        )
     }
 }
 

@@ -16,6 +16,7 @@ import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -73,9 +74,10 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         super.onBindingCreated(binding, savedInstanceState)
 
         binding.collectionPivotScroll.setOnTouchListener { v, event ->
+            val canScroll = v.canScrollHorizontally(1) || v.canScrollHorizontally(-1)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
-                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                    if (canScroll) v.parent?.requestDisallowInterceptTouchEvent(true)
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
                     v.parent?.requestDisallowInterceptTouchEvent(false)
             }
@@ -127,7 +129,10 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
                         )
                     isClickable = true
                     isFocusable = true
-                    setOnClickListener { homeModel.selectCollectionPivot(pivot) }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        homeModel.selectCollectionPivot(pivot)
+                    }
                 }
             ViewCompat.setAccessibilityDelegate(
                 tv,
@@ -214,9 +219,10 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         val selectedView = pivotViews[pivot]
         if (selectedView != null) {
             binding.collectionPivotScroll.post {
-                val scrollX =
-                    (selectedView.left - binding.collectionPivotScroll.width / 3).coerceAtLeast(0)
-                binding.collectionPivotScroll.smoothScrollTo(scrollX, 0)
+                val scrollWidth = binding.collectionPivotScroll.width
+                val centerTarget =
+                    selectedView.left - (scrollWidth - selectedView.width) / 2
+                binding.collectionPivotScroll.smoothScrollTo(centerTarget.coerceAtLeast(0), 0)
             }
         }
 

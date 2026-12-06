@@ -49,7 +49,7 @@ public sealed record TrackCurationSnapshot(
 /// Infers 5D extended metadata from local acoustic feature vectors and computes
 /// `DJ_SCENE` deterministically from `(DJ_VOCALS, DJ_ENERGY, TempoBucket, Mood)` rather than black-box guessing.
 /// </summary>
-public static class Acoustic5DInferenceService
+public static partial class Acoustic5DInferenceService
 {
     private static readonly HashSet<string> CalmOrFocusMoods = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -325,41 +325,18 @@ public static class Acoustic5DInferenceService
     }
 
     /// <summary>
-    /// Decodes a real audio file via Rust `tonewise-dsp-core` (`symphonia`) to extract BPM,
-    /// ReplayGain LUFS proxy, and 150-point waveform dynamics before running 5D inference.
+    /// Decodes a real audio file via Rust `tonewise-dsp-core` (`symphonia`) to extract multi-feature
+    /// BS.1770-4 loudness, LRA, harmonic-comb BPM + confidence, 3-band formant/M-S vocal likelihood,
+    /// spectral brightness, onset rate, and tonal stability, fused with embedded lyrics &amp; sidecar .lrc.
     /// </summary>
     public static Acoustic5DResult AnalyzeFileAndInfer5D(
         string trackUid,
         string audioFilePath,
         bool isClassicalHint = false)
     {
-        var analysis = TonewiseCoreClient.AnalyzeAudioFile(audioFilePath);
-        double rgDb = analysis.ReplayGainTrackDb ?? 0.0;
-        double lufs = Math.Clamp(-18.0 - rgDb, -30.0, -4.0);
-
-        double crestVariance = 0.0;
-        if (analysis.Waveform150.Count > 2)
-        {
-            double mean = analysis.Waveform150.Average(b => b / 255.0);
-            double variance = analysis.Waveform150.Average(b => Math.Pow(b / 255.0 - mean, 2.0));
-            crestVariance = Math.Sqrt(variance);
-        }
-
-        double arousal = Math.Clamp(0.45 + (lufs + 15.0) * 0.035 + crestVariance * 0.6, 0.15, 0.95);
-        double? instProb = isClassicalHint ? 0.90 : null;
-        double? bpmConf = analysis.EstimatedBpm.HasValue ? 0.85 : null;
-        string? topGenre = isClassicalHint ? "Classical" : null;
-
-        var vec = new AcousticFeatureVector(
+        return AnalyzeAndInfer5D(new Track5DContext(
             TrackUid: trackUid,
-            InstrumentalProbability: instProb,
-            Bpm: analysis.EstimatedBpm,
-            BpmConfidence: bpmConf,
-            Arousal: arousal,
-            Valence: 0.52,
-            IntegratedLufs: lufs,
-            TopGenre: topGenre
-        );
-        return InferTrack5D(vec);
+            AudioFilePath: audioFilePath,
+            IsClassicalHint: isClassicalHint));
     }
 }

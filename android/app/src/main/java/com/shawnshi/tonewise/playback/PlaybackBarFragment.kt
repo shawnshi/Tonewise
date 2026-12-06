@@ -18,18 +18,24 @@
  
 package com.shawnshi.tonewise.playback
 
+import android.animation.ValueAnimator
+import android.graphics.Color
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.widget.Toast
 import androidx.appcompat.widget.TooltipCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.R as MaterialR
+import com.google.android.material.color.MaterialColors
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlin.math.abs
@@ -83,6 +89,26 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
 
         // --- UI SETUP ---
         var suppressNextClick = false
+        var downX = 0f
+        var downY = 0f
+        var isHorizontalDragging = false
+        val touchSlop = ViewConfiguration.get(requireContext()).scaledTouchSlop.toFloat()
+        val maxVisualDragPx = 42f * resources.displayMetrics.density
+
+        fun setSwipeVisualOffset(offsetPx: Float, animate: Boolean) {
+            val targets = arrayOf(binding.playbackCover, binding.playbackSong, binding.playbackInfo)
+            val targetAlpha = 1f - (abs(offsetPx) / maxVisualDragPx).coerceIn(0f, 1f) * 0.28f
+            for (v in targets) {
+                v.animate().cancel()
+                if (animate && ValueAnimator.areAnimatorsEnabled()) {
+                    v.animate().translationX(offsetPx).alpha(targetAlpha).setDuration(180L).start()
+                } else {
+                    v.translationX = offsetPx
+                    v.alpha = targetAlpha
+                }
+            }
+        }
+
         val swipeDetector =
             GestureDetector(
                 requireContext(),
@@ -99,6 +125,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                         if (abs(dx) > 96f && abs(dx) > abs(dy) * 1.4f && abs(velocityX) > 220f) {
                             suppressNextClick = true
                             binding.root.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            setSwipeVisualOffset(0f, animate = true)
                             if (dx < 0f) playbackModel.next() else playbackModel.prev()
                             return true
                         }
@@ -118,9 +145,43 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                 playbackModel.song.value?.let(detailModel::showAlbum)
                 true
             }
-            setOnTouchListener { _, event ->
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    suppressNextClick = false
+            setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        suppressNextClick = false
+                        isHorizontalDragging = false
+                        downX = event.x
+                        downY = event.y
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.x - downX
+                        val dy = event.y - downY
+                        if (!isHorizontalDragging && abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.35f) {
+                            isHorizontalDragging = true
+                            suppressNextClick = true
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        if (isHorizontalDragging) {
+                            val clamped = (dx * 0.35f).coerceIn(-maxVisualDragPx, maxVisualDragPx)
+                            setSwipeVisualOffset(clamped, animate = false)
+                        }
+                    }
+                    MotionEvent.ACTION_UP,
+                    MotionEvent.ACTION_CANCEL -> {
+                        if (isHorizontalDragging) {
+                            isHorizontalDragging = false
+                            suppressNextClick = true
+                            v.parent?.requestDisallowInterceptTouchEvent(false)
+                            setSwipeVisualOffset(0f, animate = true)
+                            swipeDetector.onTouchEvent(event)
+                            val cancelEvent = MotionEvent.obtain(event).apply {
+                                action = MotionEvent.ACTION_CANCEL
+                            }
+                            v.onTouchEvent(cancelEvent)
+                            cancelEvent.recycle()
+                            return@setOnTouchListener true
+                        }
+                    }
                 }
                 swipeDetector.onTouchEvent(event)
                 false
@@ -178,11 +239,32 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                         .defaultColor
                 }
             binding.playbackProgressBar.setIndicatorColor(tint)
+            val surfaceBase =
+                MaterialColors.getColor(
+                    binding.root,
+                    MaterialR.attr.colorSurfaceContainer,
+                    if (requireContext().isNight) Color.BLACK else Color.WHITE,
+                )
+            if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
+                binding.root.setBackgroundColor(ColorUtils.blendARGB(surfaceBase, tint, 0.05f))
+            } else {
+                binding.root.setBackgroundColor(surfaceBase)
+            }
         }
     }
 
     override fun onDestroyBinding(binding: FragmentPlaybackBarBinding) {
         super.onDestroyBinding(binding)
+        binding.playbackCover.animate().cancel()
+        binding.playbackSong.animate().cancel()
+        binding.playbackInfo.animate().cancel()
+        binding.root.setOnTouchListener(null)
+        binding.root.setOnClickListener(null)
+        binding.root.setOnLongClickListener(null)
+        binding.playbackPlayPause.setOnClickListener(null)
+        binding.playbackAppbarMore.setOnClickListener(null)
+        binding.playbackAppbarMore.setOnLongClickListener(null)
+        binding.playbackSecondaryAction.setOnClickListener(null)
         binding.playbackSecondaryAction.clearPendingIcon()
         // Marquee elements leak if they are not disabled when the views are destroyed.
         binding.playbackSong.isSelected = false
