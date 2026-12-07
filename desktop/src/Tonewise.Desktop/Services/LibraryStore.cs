@@ -307,6 +307,7 @@ public sealed partial class LibraryStore
         bool hasTrackNumber = cols.Contains("track_number");
         bool hasAlbumArtist = cols.Contains("album_artist");
         bool hasMtimeMs = cols.Contains("mtime_ms");
+        bool hasReplayGainPeak = cols.Contains("replaygain_peak");
         bool hasLedgerCols = cols.Contains("legacy_play_count")
                              && cols.Contains("lastfm_pulled_count")
                              && cols.Contains("local_unsynced_expired_count");
@@ -328,7 +329,8 @@ public sealed partial class LibraryStore
                 {(hasDiscNumber ? "disc_number" : "0")} AS disc_number,
                 {(hasTrackNumber ? "track_number" : "0")} AS track_number,
                 {(hasAlbumArtist ? "album_artist" : "NULL")} AS album_artist,
-                {(hasMtimeMs ? "mtime_ms" : "0")} AS mtime_ms
+                {(hasMtimeMs ? "mtime_ms" : "0")} AS mtime_ms,
+                {(hasReplayGainPeak ? "replaygain_peak" : "NULL")} AS replaygain_peak
             FROM tracks
             {tailClause}
             """;
@@ -384,6 +386,7 @@ public sealed partial class LibraryStore
             int dbTrack = reader.IsDBNull(31) ? 0 : reader.GetInt32(31);
             string albumArtist = reader.IsDBNull(32) ? "" : reader.GetString(32);
             long mtimeMs = reader.IsDBNull(33) ? 0 : reader.GetInt64(33);
+            double? rgPeak = reader.IsDBNull(34) ? null : reader.GetDouble(34);
             int discNumber = dbDisc;
             int trackNumber = dbTrack;
             if (dbDisc <= 0 || dbTrack <= 0)
@@ -430,7 +433,8 @@ public sealed partial class LibraryStore
                     DiscNumber: discNumber,
                     TrackNumber: trackNumber,
                     AlbumArtist: albumArtist,
-                    MtimeMs: mtimeMs
+                    MtimeMs: mtimeMs,
+                    ReplayGainPeak: rgPeak
                 )
             );
         }

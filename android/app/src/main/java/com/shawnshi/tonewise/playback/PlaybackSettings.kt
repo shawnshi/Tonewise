@@ -68,6 +68,13 @@ interface PlaybackSettings : Settings<PlaybackSettings.Listener> {
     /** Update whether USB DAC hardware bit-perfect mode is requested. */
     fun setUsbBitPerfect(enabled: Boolean) {}
 
+    /** Whether positive ReplayGain is clamped using REPLAYGAIN_*_PEAK tags to prevent clipping. */
+    val replayGainPreventClipping: Boolean
+        get() = true
+
+    /** Update whether peak-aware ReplayGain anti-clipping is enabled. */
+    fun setReplayGainPreventClipping(enabled: Boolean) {}
+
     interface Listener {
         /** Called when one of the ReplayGain configurations have changed. */
         fun onReplayGainSettingsChanged() {}
@@ -159,6 +166,15 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
         }
     }
 
+    override val replayGainPreventClipping: Boolean
+        get() = sharedPreferences.getBoolean(KEY_REPLAY_GAIN_PREVENT_CLIPPING, true)
+
+    override fun setReplayGainPreventClipping(enabled: Boolean) {
+        sharedPreferences.edit {
+            putBoolean(KEY_REPLAY_GAIN_PREVENT_CLIPPING, enabled)
+        }
+    }
+
     override fun migrate() {
         // MusicMode was converted to PlaySong in 3.2.0
         fun Int.migrateMusicMode() =
@@ -211,7 +227,8 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
         when (key) {
             getString(R.string.set_key_replay_gain),
             getString(R.string.set_key_pre_amp_with),
-            getString(R.string.set_key_pre_amp_without) -> {
+            getString(R.string.set_key_pre_amp_without),
+            KEY_REPLAY_GAIN_PREVENT_CLIPPING -> {
                 L.d("Dispatching ReplayGain setting change")
                 listener.onReplayGainSettingsChanged()
             }
@@ -232,6 +249,7 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
     }
 
     private companion object {
+        const val KEY_REPLAY_GAIN_PREVENT_CLIPPING = "tonewise_replay_gain_prevent_clipping"
         const val OLD_KEY_LIB_MUSIC_PLAYBACK_MODE = "auxio_library_playback_mode"
         const val OLD_KEY_DETAIL_MUSIC_PLAYBACK_MODE = "auxio_detail_playback_mode"
     }

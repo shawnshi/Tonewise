@@ -24,5 +24,12 @@ package org.oxycblt.musikr.tag
  * @param track The track-specific adjustment that should be applied. Null if not available.
  * @param album A more general album-specific adjustment that should be applied. Null if not
  *   available.
+ * @param trackPeak The track linear sample/true peak (1.0 = 0 dBFS), if present in tags.
+ * @param albumPeak The album linear sample/true peak (1.0 = 0 dBFS), if present in tags.
  */
-data class ReplayGainAdjustment(val track: Float?, val album: Float?)
+data class ReplayGainAdjustment(
+    val track: Float?,
+    val album: Float?,
+    val trackPeak: Float? = null,
+    val albumPeak: Float? = null,
+)

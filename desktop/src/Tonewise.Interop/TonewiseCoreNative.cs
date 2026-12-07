@@ -85,6 +85,32 @@ internal static class TonewiseCoreNative
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_default_auto_eq_catalog_json();
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe IntPtr tonewise_decoder_open(
+        IntPtr pathUtf8,
+        uint* outSampleRate,
+        uint* outChannels,
+        uint* outBitsPerSample,
+        ulong* outDurationMs
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe nint tonewise_decoder_read_f32(
+        IntPtr handle,
+        float* outBuf,
+        nuint maxSamples
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_decoder_seek_ms(
+        IntPtr handle,
+        ulong targetMs,
+        ulong* outActualMs
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_decoder_close(IntPtr handle);
+
     internal static IntPtr AllocUtf8(string value)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(value);

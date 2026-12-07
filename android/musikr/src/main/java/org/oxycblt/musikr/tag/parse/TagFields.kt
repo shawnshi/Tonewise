@@ -442,6 +442,28 @@ internal fun Metadata.replayGainAlbumAdjustment() =
         ?: mp4["----:COM.APPLE.ITUNES:REPLAYGAIN_ALBUM_GAIN"]?.parseReplayGainAdjustment()
         ?: id3v2["TXXX:REPLAYGAIN_ALBUM_GAIN"]?.parseReplayGainAdjustment())
 
+internal fun Metadata.replayGainTrackPeak(): Float? =
+    (xiph["REPLAYGAIN_TRACK_PEAK"]
+        ?: mp4["----:COM.APPLE.ITUNES:REPLAYGAIN_TRACK_PEAK"]
+        ?: mp4["----:com.apple.itunes:replaygain_track_peak"]
+        ?: id3v2["TXXX:REPLAYGAIN_TRACK_PEAK"]
+        ?: id3v2["TXXX:replaygain_track_peak"])
+        ?.parseReplayGainPeak()
+
+internal fun Metadata.replayGainAlbumPeak(): Float? =
+    (xiph["REPLAYGAIN_ALBUM_PEAK"]
+        ?: mp4["----:COM.APPLE.ITUNES:REPLAYGAIN_ALBUM_PEAK"]
+        ?: mp4["----:com.apple.itunes:replaygain_album_peak"]
+        ?: id3v2["TXXX:REPLAYGAIN_ALBUM_PEAK"]
+        ?: id3v2["TXXX:replaygain_album_peak"])
+        ?.parseReplayGainPeak()
+
+private fun List<String>.parseReplayGainPeak(): Float? =
+    firstOrNull()
+        ?.trim()
+        ?.toFloatOrNull()
+        ?.takeIf { it.isFinite() && it > 1e-6f && it <= 10.0f }
+
 private fun List<String>.parseR128Adjustment() =
     first().replace(REPLAYGAIN_ADJUSTMENT_FILTER_REGEX, "").toFloatOrNull()?.run {
         // Convert to fixed-point and adjust to LUFS 18 to match the ReplayGain scale

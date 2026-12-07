@@ -1143,7 +1143,21 @@ public sealed record DesktopUserSettings(
     bool MainWindowMaximized = false,
     string NowPlayingStageMode = "gallery",
     string VinylFinishStyle = "classic",
-    bool VinylUseAmbientBackdrop = true
+    bool VinylUseAmbientBackdrop = true,
+    bool ReplayGainPreventClipping = true,
+    double HeadroomDb = 0.0,
+    string ResamplerPhaseMode = "LinearPhase",
+    string UpsamplingMode = "Off",
+    string DsdPlaybackMode = "PcmDxd",
+    int DsdLowPassCutoffKhz = 30,
+    string CrossfeedModel = "Bauer",
+    double LeftDelayUs = 0.0,
+    double RightDelayUs = 0.0,
+    int NightDrcStrength = 0,
+    string NoiseShapingMode = "Ath5th",
+    int SampleRateResyncDelayMs = 0,
+    bool UseHardwareEndpointVolume = false,
+    bool IncludeLfeInDownmix = false
 );
 
 public static class DesktopSettingsStore
@@ -2212,7 +2226,9 @@ public static class ReplayGainResolver
         double? albumDb,
         bool isAlbumContext,
         double preAmpWithTagDb = 0.0,
-        double preAmpWithoutTagDb = 0.0)
+        double preAmpWithoutTagDb = 0.0,
+        double? peakLinear = null,
+        bool preventClipping = true)
     {
         string normalized = (mode ?? "dynamic").Trim().ToLowerInvariant();
         if (normalized == "off") return 0.0;
@@ -2229,8 +2245,16 @@ public static class ReplayGainResolver
             _ => isAlbumContext ? (safeAlbum ?? safeTrack) : (safeTrack ?? safeAlbum),
         };
 
-        return resolved.HasValue
+        double targetDb = resolved.HasValue
             ? resolved.Value + safeWithTag
             : safeWithoutTag;
+
+        if (preventClipping && peakLinear is { } p && double.IsFinite(p) && p > 1e-6)
+        {
+            double maxNoClipGainDb = -20.0 * Math.Log10(p);
+            targetDb = Math.Min(targetDb, maxNoClipGainDb);
+        }
+
+        return targetDb;
     }
 }

@@ -165,6 +165,8 @@ private class TagInterpreterImpl(private val interpretation: Interpretation) : T
                 ReplayGainAdjustment(
                     song.tags.replayGainTrackAdjustment,
                     song.tags.replayGainAlbumAdjustment,
+                    song.tags.replayGainTrackPeak,
+                    song.tags.replayGainAlbumPeak,
                 ),
             preAlbum = preAlbum,
             preArtists = rawArtists,

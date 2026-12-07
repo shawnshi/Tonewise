@@ -1528,6 +1528,11 @@ public sealed partial class MainViewModel
         {
             IsPlaying = _engine.IsPlaying;
         }
+        long ispClips = _engine.GetHealthTelemetry().TruePeakClipCount;
+        if (ispClips != TruePeakClipCount)
+        {
+            TruePeakClipCount = ispClips;
+        }
         AccumulateListeningTime();
         if (IsPlaying && _scrobbleTrack is not null && !_scrobbledCurrentTrack)
         {

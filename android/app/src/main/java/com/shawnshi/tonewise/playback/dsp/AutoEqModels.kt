@@ -226,6 +226,7 @@ internal fun biquadTypeToRustKind(type: BiquadType): String =
         BiquadType.HIGH_SHELF -> "HighShelf"
         BiquadType.LOW_PASS -> "LowPass"
         BiquadType.HIGH_PASS -> "HighPass"
+        BiquadType.NOTCH -> "Notch"
     }
 
 internal fun rustKindToBiquadType(kind: String): BiquadType =
@@ -234,6 +235,7 @@ internal fun rustKindToBiquadType(kind: String): BiquadType =
         "highshelf", "high_shelf", "hsc", "hs" -> BiquadType.HIGH_SHELF
         "lowpass", "low_pass", "lp", "lpq" -> BiquadType.LOW_PASS
         "highpass", "high_pass", "hp", "hpq" -> BiquadType.HIGH_PASS
+        "notch", "no" -> BiquadType.NOTCH
         else -> BiquadType.PEAKING
     }
 
@@ -387,7 +389,12 @@ object AutoEqResolverBridge {
             val preamp = custom.preampDb.coerceIn(-15.0, 6.0)
             val nonZero =
                 abs(preamp) > 1e-4 ||
-                    bands.any { abs(it.gainDb) > 1e-4 || it.type == BiquadType.LOW_PASS || it.type == BiquadType.HIGH_PASS }
+                    bands.any {
+                        abs(it.gainDb) > 1e-4 ||
+                            it.type == BiquadType.LOW_PASS ||
+                            it.type == BiquadType.HIGH_PASS ||
+                            it.type == BiquadType.NOTCH
+                    }
             return ResolvedAutoEq(
                 applied = true,
                 genreFamily = genre,
@@ -406,7 +413,12 @@ object AutoEqResolverBridge {
         }
         val bands = fallbackEntry.defaultBands
         val nonZero =
-            bands.any { abs(it.gainDb) > 1e-4 || it.type == BiquadType.LOW_PASS || it.type == BiquadType.HIGH_PASS }
+            bands.any {
+                abs(it.gainDb) > 1e-4 ||
+                    it.type == BiquadType.LOW_PASS ||
+                    it.type == BiquadType.HIGH_PASS ||
+                    it.type == BiquadType.NOTCH
+            }
         val autoCross =
             genre == AutoEqGenreFamily.CLASSICAL && vocal != AutoEqVocalClass.VOCAL && policy.classicalAutoCrossfeed
         return ResolvedAutoEq(
@@ -433,7 +445,10 @@ object AutoEqResolverBridge {
         val merged = (deviceBands + contentBands).take(64)
         val active =
             merged.filter {
-                abs(it.gainDb) > 1e-4 || it.type == BiquadType.LOW_PASS || it.type == BiquadType.HIGH_PASS
+                abs(it.gainDb) > 1e-4 ||
+                    it.type == BiquadType.LOW_PASS ||
+                    it.type == BiquadType.HIGH_PASS ||
+                    it.type == BiquadType.NOTCH
             }
         if (active.isEmpty()) {
             return (devicePreampDb + contentPreampDb).coerceIn(-24.0, 6.0) to merged

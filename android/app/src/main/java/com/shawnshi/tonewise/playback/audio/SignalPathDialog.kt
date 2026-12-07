@@ -386,11 +386,17 @@ private fun SignalStageCard(
 
 @Composable
 private fun AudioHealthAuditCard(state: SignalPathState) {
-    val peakText =
+    val basePeakText =
         if (state.peakTruePeakDb <= -119.0) {
             "--"
         } else {
             String.format(Locale.US, "%+.1f dBTP", state.peakTruePeakDb)
+        }
+    val peakText =
+        if (state.truePeakClipCount > 0) {
+            "$basePeakText · ISP ${state.truePeakClipCount}"
+        } else {
+            basePeakText
         }
     val grText =
         if (state.limiterGrDb >= -0.05) {
@@ -408,6 +414,12 @@ private fun AudioHealthAuditCard(state: SignalPathState) {
     val surfaceColor = MaterialTheme.colorScheme.surface
     val isDarkSurface =
         (0.2126f * surfaceColor.red + 0.7152f * surfaceColor.green + 0.0722f * surfaceColor.blue) < 0.5f
+    val peakColor =
+        if (state.truePeakClipCount > 0) {
+            if (isDarkSurface) Color(0xFFFBBF24) else Color(0xFF92400E)
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        }
     val underrunColor =
         if (underrunClean) {
             if (isDarkSurface) Color(0xFF34D399) else Color(0xFF046C4E)
@@ -436,6 +448,7 @@ private fun AudioHealthAuditCard(state: SignalPathState) {
                     modifier = Modifier.weight(1f),
                     label = stringResource(R.string.lbl_signal_true_peak),
                     value = peakText,
+                    valueColor = peakColor,
                 )
                 HealthMetricCell(
                     modifier = Modifier.weight(1f),

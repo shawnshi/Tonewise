@@ -188,6 +188,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                     roundMode = uiSettings.roundMode,
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
                 ) {
+                    val initiallyPreventClip = remember { mutableStateOf(playbackSettings.replayGainPreventClipping) }
                     DspControlSheet(
                         config = config,
                         effectiveConfig = effectiveConfig,
@@ -197,6 +198,11 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                         isBitPerfect = signalPath.dspBypassed,
                         signalPath = signalPath,
                         romHint = romHint,
+                        preventClipping = initiallyPreventClip.value,
+                        onTogglePreventClipping = { enabled ->
+                            initiallyPreventClip.value = enabled
+                            playbackSettings.setReplayGainPreventClipping(enabled)
+                        },
                         onDisableBitPerfect = { playbackSettings.setUsbBitPerfect(false) },
                         onUpdateConfig = { transform -> dspRepository.updateConfig(transform) },
                         onApplyPreset = { preset -> dspRepository.applyPreset(preset) },
@@ -249,6 +255,8 @@ private fun DspControlSheet(
     isBitPerfect: Boolean,
     signalPath: SignalPathState,
     romHint: String?,
+    preventClipping: Boolean,
+    onTogglePreventClipping: (Boolean) -> Unit,
     onDisableBitPerfect: () -> Unit,
     onUpdateConfig: ((DspChainConfig) -> DspChainConfig) -> Unit,
     onApplyPreset: (DspPresetId) -> Unit,
@@ -682,7 +690,105 @@ private fun DspControlSheet(
                 }
 
                 1 -> {
-                    // Stage 3: Bauer Crossfeed
+                    val stageControlsEnabled = controlsEnabled && !config.externalBridgeMode
+                    // Headroom Management (-6.0 .. 0.0 dB, works standalone even with PEQ off)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text =
+                                    String.format(
+                                        Locale.US,
+                                        "%s: %.1f dB",
+                                        stringResource(R.string.lbl_dsp_headroom),
+                                        config.headroomDb,
+                                    ),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            if (signalPath.truePeakClipCount > 0) {
+                                Text(
+                                    text = stringResource(R.string.fmt_dsp_isp_clip_count, signalPath.truePeakClipCount),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_headroom_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Slider(
+                            value = config.headroomDb.toFloat(),
+                            enabled = stageControlsEnabled,
+                            onValueChange = { v ->
+                                if (stageControlsEnabled) {
+                                    val snapped = ((v * 2f).roundToInt() / 2.0).coerceIn(-6.0, 0.0)
+                                    onUpdateConfig { it.copy(headroomDb = snapped) }
+                                }
+                            },
+                            valueRange = -6f..0f,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for (presetHr in listOf(0.0, -1.5, -3.0)) {
+                                FilterChip(
+                                    selected = abs(config.headroomDb - presetHr) < 0.05,
+                                    enabled = stageControlsEnabled,
+                                    onClick = {
+                                        if (stageControlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUpdateConfig { it.copy(headroomDb = presetHr) }
+                                        }
+                                    },
+                                    label = {
+                                        Text(
+                                            text = String.format(Locale.US, "%.1f dB", presetHr),
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    // Peak-Aware ReplayGain Anti-Clipping
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_rg_prevent_clip),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_rg_prevent_clip_desc),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = preventClipping,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                if (controlsEnabled) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onTogglePreventClipping(checked)
+                                }
+                            },
+                        )
+                    }
+
+                    // Stage 3: Bauer / BS2B / Linkwitz Crossfeed
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -706,37 +812,130 @@ private fun DspControlSheet(
                         )
                     }
                     if (config.crossfeedEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val models =
+                                listOf(
+                                    CrossfeedModel.BAUER to "Bauer",
+                                    CrossfeedModel.BS2B_CMOY to "BS2B Cmoy",
+                                    CrossfeedModel.BS2B_JMEIER to "BS2B Jmeier",
+                                    CrossfeedModel.LINKWITZ to "Linkwitz",
+                                )
+                            for ((model, label) in models) {
+                                FilterChip(
+                                    selected = config.crossfeedModel == model,
+                                    enabled = controlsEnabled,
+                                    onClick = {
+                                        if (controlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUpdateConfig {
+                                                it.copy(
+                                                    presetId = DspPresetId.CUSTOM,
+                                                    crossfeedModel = model,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        when (config.crossfeedModel) {
+                            CrossfeedModel.BAUER -> {
+                                Text(
+                                    text =
+                                        String.format(
+                                            Locale.US,
+                                            "fc = %.0f Hz · feed = %.1f dB",
+                                            config.crossfeedCutoffHz,
+                                            config.crossfeedFeedDb,
+                                        ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                Slider(
+                                    value = config.crossfeedCutoffHz.toFloat(),
+                                    enabled = controlsEnabled,
+                                    onValueChange = { v ->
+                                        if (controlsEnabled) {
+                                            onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
+                                        }
+                                    },
+                                    valueRange = 500f..900f,
+                                )
+                                Slider(
+                                    value = config.crossfeedFeedDb.toFloat(),
+                                    enabled = controlsEnabled,
+                                    onValueChange = { v ->
+                                        if (controlsEnabled) {
+                                            onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
+                                        }
+                                    },
+                                    valueRange = 1.5f..9.5f,
+                                )
+                            }
+                            CrossfeedModel.BS2B_CMOY ->
+                                Text(
+                                    text = "BS2B Cmoy · fc = 700 Hz · feed = 6.0 dB · delay = 0.28 ms",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            CrossfeedModel.BS2B_JMEIER ->
+                                Text(
+                                    text = "BS2B Jan Meier · fc = 650 Hz · feed = 9.5 dB · delay = 0.25 ms",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            CrossfeedModel.LINKWITZ ->
+                                Text(
+                                    text = "Linkwitz 2-Pole · fc = 700 Hz · feed = 4.5 dB · 12 dB/oct",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                        }
+                    }
+
+                    // Stage 4.5: Classical Night DRC
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text =
-                                String.format(
-                                    Locale.US,
-                                    "fc = %.0f Hz · feed = %.1f dB",
-                                    config.crossfeedCutoffHz,
-                                    config.crossfeedFeedDb,
-                                ),
+                            text = stringResource(R.string.lbl_dsp_night_drc),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_night_drc_desc),
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        Slider(
-                            value = config.crossfeedCutoffHz.toFloat(),
-                            enabled = controlsEnabled,
-                            onValueChange = { v ->
-                                if (controlsEnabled) {
-                                    onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
-                                }
-                            },
-                            valueRange = 500f..900f,
-                        )
-                        Slider(
-                            value = config.crossfeedFeedDb.toFloat(),
-                            enabled = controlsEnabled,
-                            onValueChange = { v ->
-                                if (controlsEnabled) {
-                                    onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
-                                }
-                            },
-                            valueRange = 1.5f..9.5f,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val drcLevels =
+                                listOf(
+                                    0 to stringResource(R.string.lbl_dsp_night_drc_off),
+                                    1 to stringResource(R.string.lbl_dsp_night_drc_gentle),
+                                    2 to stringResource(R.string.lbl_dsp_night_drc_medium),
+                                    3 to stringResource(R.string.lbl_dsp_night_drc_strong),
+                                )
+                            for ((lvl, label) in drcLevels) {
+                                FilterChip(
+                                    selected = config.nightDrcStrength == lvl,
+                                    enabled = stageControlsEnabled,
+                                    onClick = {
+                                        if (stageControlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUpdateConfig { it.copy(nightDrcStrength = lvl) }
+                                        }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
                     }
 
                     // Stage 4: Balance, Polarity & Mono Fold
@@ -852,32 +1051,46 @@ private fun DspControlSheet(
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.lbl_dsp_noise_shaping),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Text(
-                                text = stringResource(R.string.lbl_dsp_noise_shaping_desc),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = config.noiseShapingEnabled,
-                            enabled = controlsEnabled,
-                            onCheckedChange = { checked ->
-                                if (controlsEnabled) {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onUpdateConfig { it.copy(noiseShapingEnabled = checked) }
-                                }
-                            },
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_noise_shaping),
+                            style = MaterialTheme.typography.bodyMedium,
                         )
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_noise_shaping_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val activeNoiseMode = config.resolvedNoiseShapingMode()
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            val noiseModes =
+                                listOf(
+                                    NoiseShapingMode.OFF to stringResource(R.string.lbl_dsp_ns_off),
+                                    NoiseShapingMode.LIPSHITZ_2 to stringResource(R.string.lbl_dsp_ns_lipshitz),
+                                    NoiseShapingMode.ATH_5TH to stringResource(R.string.lbl_dsp_ns_ath5),
+                                )
+                            for ((mode, label) in noiseModes) {
+                                FilterChip(
+                                    selected = activeNoiseMode == mode,
+                                    enabled = controlsEnabled,
+                                    onClick = {
+                                        if (controlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onUpdateConfig {
+                                                it.copy(
+                                                    noiseShapingMode = mode,
+                                                    noiseShapingEnabled = mode != NoiseShapingMode.OFF,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1491,7 +1704,11 @@ private fun evaluateCompositeResponseDb(
     val activeCoeffs =
         bands.mapNotNull { b ->
             if (!b.enabled) return@mapNotNull null
-            if (b.type != BiquadType.LOW_PASS && b.type != BiquadType.HIGH_PASS && abs(b.gainDb) <= 1e-4) {
+            if (b.type != BiquadType.LOW_PASS &&
+                b.type != BiquadType.HIGH_PASS &&
+                b.type != BiquadType.NOTCH &&
+                abs(b.gainDb) <= 1e-4
+            ) {
                 return@mapNotNull null
             }
             computeRbjNormalizedCoeffs(b, sampleRateHz)
@@ -1576,6 +1793,14 @@ private fun computeRbjNormalizedCoeffs(band: BiquadBand, sampleRateHz: Double): 
             rb0 = (1.0 + cosW0) / 2.0
             rb1 = -(1.0 + cosW0)
             rb2 = (1.0 + cosW0) / 2.0
+            ra0 = 1.0 + alpha
+            ra1 = -2.0 * cosW0
+            ra2 = 1.0 - alpha
+        }
+        BiquadType.NOTCH -> {
+            rb0 = 1.0
+            rb1 = -2.0 * cosW0
+            rb2 = 1.0
             ra0 = 1.0 + alpha
             ra1 = -2.0 * cosW0
             ra2 = 1.0 - alpha

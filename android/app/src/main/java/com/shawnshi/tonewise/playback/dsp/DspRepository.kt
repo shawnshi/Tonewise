@@ -111,6 +111,10 @@ internal constructor(
             DspChainConfig.preset(presetId).copy(
                 externalBridgeMode = cur.externalBridgeMode,
                 noiseShapingEnabled = cur.noiseShapingEnabled,
+                noiseShapingMode = cur.resolvedNoiseShapingMode(),
+                headroomDb = cur.headroomDb,
+                crossfeedModel = cur.crossfeedModel,
+                nightDrcStrength = cur.nightDrcStrength,
                 limiterCeilingDb = cur.limiterCeilingDb,
                 crossfeedDelayMs = cur.crossfeedDelayMs,
             )
@@ -136,6 +140,10 @@ internal constructor(
                 limiterEnabled = cur.limiterEnabled,
                 limiterCeilingDb = cur.limiterCeilingDb,
                 noiseShapingEnabled = cur.noiseShapingEnabled,
+                noiseShapingMode = cur.resolvedNoiseShapingMode(),
+                headroomDb = cur.headroomDb,
+                crossfeedModel = cur.crossfeedModel,
+                nightDrcStrength = cur.nightDrcStrength,
             )
         _deviceConfig.value = updated
         saveConfigForFingerprint(_activeDeviceFingerprint.value, updated)

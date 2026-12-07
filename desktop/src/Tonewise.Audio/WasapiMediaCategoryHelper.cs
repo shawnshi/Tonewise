@@ -37,7 +37,31 @@ public static class WasapiMediaCategoryHelper
 
     public static bool TryConfigureMediaCategory(WasapiOut? wasapi)
     {
-        if (wasapi is null || WasapiAudioClientField is null || AudioClientInterfaceField is null)
+        if (wasapi is null || WasapiAudioClientField is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return TryConfigureAudioClientMediaCategory(WasapiAudioClientField.GetValue(wasapi) as AudioClient);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public static bool TryConfigureMediaCategory(IWavePlayer? player) => player switch
+    {
+        TonewiseWasapiOut tw => tw.TryConfigureMediaCategory(),
+        WasapiOut w => TryConfigureMediaCategory(w),
+        _ => false,
+    };
+
+    public static bool TryConfigureAudioClientMediaCategory(AudioClient? audioClient)
+    {
+        if (audioClient is null || AudioClientInterfaceField is null)
         {
             return false;
         }
@@ -46,10 +70,6 @@ public static class WasapiMediaCategoryHelper
         IntPtr pClient2 = IntPtr.Zero;
         try
         {
-            if (WasapiAudioClientField.GetValue(wasapi) is not AudioClient audioClient)
-            {
-                return false;
-            }
             object? rawCom = AudioClientInterfaceField.GetValue(audioClient);
             if (rawCom is null || !Marshal.IsComObject(rawCom))
             {

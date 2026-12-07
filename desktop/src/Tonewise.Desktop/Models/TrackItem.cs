@@ -88,7 +88,8 @@ public sealed record TrackItem(
     int DiscNumber = 0,
     int TrackNumber = 0,
     string AlbumArtist = "",
-    long MtimeMs = 0
+    long MtimeMs = 0,
+    double? ReplayGainPeak = null
 )
 {
     public bool IsLoved => Rating >= 5;

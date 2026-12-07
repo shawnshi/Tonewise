@@ -32,11 +32,14 @@ import androidx.media3.common.C
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackSettings
+import com.shawnshi.tonewise.playback.dsp.CrossfeedModel
 import com.shawnshi.tonewise.playback.dsp.DspRepository
+import com.shawnshi.tonewise.playback.dsp.NoiseShapingMode
 import org.oxycblt.musikr.Song
 import timber.log.Timber as L
 
@@ -77,6 +80,7 @@ data class SignalPathState(
     val underrunCount: Long = 0L,
     val ditherModeLabel: String = "32-bit Float",
     val truePeakLimiterActive: Boolean = false,
+    val truePeakClipCount: Long = 0L,
 )
 
 @Singleton
@@ -106,6 +110,7 @@ constructor(
     @Volatile private var lastPeakTruePeakDb: Double = -120.0
     @Volatile private var lastLimiterGrDb: Double = 0.0
     @Volatile private var lastUnderrunCount: Long = 0L
+    @Volatile private var lastTruePeakClipCount: Long = 0L
     private var routeListener: ((Boolean) -> Unit)? = null
 
     fun setActiveFloatPipeline(enabled: Boolean) {
@@ -166,15 +171,22 @@ constructor(
     }
 
     @Synchronized
-    fun updateAudioHealth(peakTruePeakDb: Double, limiterGrDb: Double, underrunCount: Long) {
+    fun updateAudioHealth(
+        peakTruePeakDb: Double,
+        limiterGrDb: Double,
+        underrunCount: Long,
+        truePeakClipCount: Long = lastTruePeakClipCount,
+    ) {
         lastPeakTruePeakDb = peakTruePeakDb
         lastLimiterGrDb = limiterGrDb
         lastUnderrunCount = underrunCount
+        lastTruePeakClipCount = truePeakClipCount
         _signalPath.value =
             _signalPath.value.copy(
                 peakTruePeakDb = peakTruePeakDb,
                 limiterGrDb = limiterGrDb,
                 underrunCount = underrunCount,
+                truePeakClipCount = truePeakClipCount,
             )
     }
 
@@ -301,7 +313,22 @@ constructor(
                     buildString {
                         append("64-bit ${deviceCfg.presetId.name}")
                         if (autoLabel != null) append(" + $autoLabel")
-                        if (dspCfg.crossfeedEnabled) append(" + Crossfeed")
+                        if (abs(dspCfg.headroomDb) > 1e-4) {
+                            append(String.format(java.util.Locale.US, " + Headroom %.1fdB", dspCfg.headroomDb))
+                        }
+                        if (dspCfg.enabled && dspCfg.crossfeedEnabled) {
+                            val modelName =
+                                when (dspCfg.crossfeedModel) {
+                                    CrossfeedModel.BAUER -> "Bauer"
+                                    CrossfeedModel.BS2B_CMOY -> "BS2B Cmoy"
+                                    CrossfeedModel.BS2B_JMEIER -> "BS2B Jmeier"
+                                    CrossfeedModel.LINKWITZ -> "Linkwitz"
+                                }
+                            append(" + $modelName")
+                        }
+                        if (dspCfg.nightDrcStrength in 1..3) {
+                            append(" + Night DRC")
+                        }
                         if (dspCfg.limiterEnabled) append(" + 4× True Peak")
                     }
                 else -> if (autoLabel != null) "64-bit Flat ($autoLabel)" else "64-bit Flat"
@@ -309,9 +336,12 @@ constructor(
         val ditherModeLabel =
             when {
                 isBitPerfectActive -> "Bypassed (Bit-Exact)"
-                actualTrackEncoding == C.ENCODING_PCM_16BIT && dspCfg.noiseShapingEnabled ->
-                    "16-bit Noise-Shaped TPDF"
-                actualTrackEncoding == C.ENCODING_PCM_16BIT -> "16-bit Flat TPDF"
+                actualTrackEncoding == C.ENCODING_PCM_16BIT ->
+                    when (dspCfg.resolvedNoiseShapingMode()) {
+                        NoiseShapingMode.ATH_5TH -> "16-bit TPDF + 5阶 ATH"
+                        NoiseShapingMode.LIPSHITZ_2 -> "16-bit TPDF + 2阶 Lipshitz"
+                        NoiseShapingMode.OFF -> "16-bit Flat TPDF"
+                    }
                 actualTrackEncoding == C.ENCODING_PCM_24BIT ||
                     actualTrackEncoding == C.ENCODING_PCM_32BIT -> "24-bit Flat TPDF"
                 else -> "32-bit Float (64-bit DSP)"
@@ -347,6 +377,7 @@ constructor(
                 underrunCount = lastUnderrunCount,
                 ditherModeLabel = ditherModeLabel,
                 truePeakLimiterActive = truePeakLimiterActive,
+                truePeakClipCount = lastTruePeakClipCount,
             )
 
         val listener = routeListener

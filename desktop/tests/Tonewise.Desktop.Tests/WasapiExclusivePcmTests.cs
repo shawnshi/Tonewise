@@ -101,11 +101,11 @@ public sealed class WasapiExclusivePcmTests
     }
 
     [Theory]
-    [InlineData(44_100, 120, 150)]
-    [InlineData(48_000, 120, 150)]
-    [InlineData(96_000, 80, 100)]
-    [InlineData(192_000, 50, 60)]
-    [InlineData(352_800, 50, 60)]
+    [InlineData(44_100, 30, 80)]
+    [InlineData(48_000, 30, 80)]
+    [InlineData(96_000, 30, 60)]
+    [InlineData(192_000, 30, 50)]
+    [InlineData(352_800, 30, 50)]
     public void ResolveExclusiveLatencyMs_ScalesDownForHighSampleRates(int sr, int expectedEventMs, int expectedPollMs)
     {
         var (evMs, pollMs) = TonewiseAudioEngine.ResolveExclusiveLatencyMs(sr);

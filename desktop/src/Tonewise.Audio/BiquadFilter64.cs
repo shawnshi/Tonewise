@@ -9,6 +9,7 @@ public enum BiquadKind
     HighShelf,
     LowPass,
     HighPass,
+    Notch,
 }
 
 public enum BiquadChannelScope
@@ -112,7 +113,7 @@ public sealed record EqualizerApoProfile(
         foreach (string rawLine in text.Split('\n'))
         {
             string line = rawLine.Trim().TrimStart('\uFEFF');
-            if (string.IsNullOrEmpty(line)) continue;
+            if (string.IsNullOrEmpty(line) || line.StartsWith('*')) continue;
 
             if (line.StartsWith('#'))
             {
@@ -156,11 +157,12 @@ public sealed record EqualizerApoProfile(
 
                 BiquadKind? kind = tokens[1].ToUpperInvariant() switch
                 {
-                    "PK" => BiquadKind.Peaking,
-                    "LSC" or "LS" => BiquadKind.LowShelf,
-                    "HSC" or "HS" => BiquadKind.HighShelf,
+                    "PK" or "PEQ" => BiquadKind.Peaking,
+                    "LSC" or "LS" or "LSQ" => BiquadKind.LowShelf,
+                    "HSC" or "HS" or "HSQ" => BiquadKind.HighShelf,
                     "LP" or "LPQ" => BiquadKind.LowPass,
                     "HP" or "HPQ" => BiquadKind.HighPass,
+                    "NO" or "NOTCH" => BiquadKind.Notch,
                     _ => null,
                 };
                 if (kind is null) continue;
@@ -170,16 +172,35 @@ public sealed record EqualizerApoProfile(
                 double q = 0.707;
                 for (int i = 2; i + 1 < tokens.Length;)
                 {
-                    switch (tokens[i])
+                    if (tokens[i].Equals("Fc", StringComparison.OrdinalIgnoreCase))
                     {
-                        case "Fc" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double f) && double.IsFinite(f) && f > 0.0:
-                            fc = f; i += 2; break;
-                        case "Gain" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double g) && double.IsFinite(g):
-                            gain = Math.Clamp(g, -48.0, 48.0); i += 2; break;
-                        case "Q" when double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double qv) && double.IsFinite(qv) && qv > 0.0:
-                            q = Math.Clamp(qv, 0.05, 30.0); i += 2; break;
-                        default:
-                            i++; break;
+                        string fcTok = tokens[i + 1].TrimEnd('H', 'h', 'Z', 'z');
+                        if (double.TryParse(fcTok, NumberStyles.Float, CultureInfo.InvariantCulture, out double f) && double.IsFinite(f) && f > 0.0)
+                        {
+                            fc = f;
+                        }
+                        i += 2;
+                    }
+                    else if (tokens[i].Equals("Gain", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string gTok = tokens[i + 1].Replace("dB", "", StringComparison.OrdinalIgnoreCase);
+                        if (double.TryParse(gTok, NumberStyles.Float, CultureInfo.InvariantCulture, out double g) && double.IsFinite(g))
+                        {
+                            gain = Math.Clamp(g, -48.0, 48.0);
+                        }
+                        i += 2;
+                    }
+                    else if (tokens[i].Equals("Q", StringComparison.OrdinalIgnoreCase)
+                        && double.TryParse(tokens[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out double qv)
+                        && double.IsFinite(qv)
+                        && qv > 0.0)
+                    {
+                        q = Math.Clamp(qv, 0.05, 30.0);
+                        i += 2;
+                    }
+                    else
+                    {
+                        i++;
                     }
                 }
                 if (fc is > 0 && double.IsFinite(fc.Value) && double.IsFinite(gain) && double.IsFinite(q))
@@ -339,6 +360,14 @@ public sealed class BiquadFilter64
                 b0 = (1.0 + cosW0) / 2.0;
                 b1 = -(1.0 + cosW0);
                 b2 = (1.0 + cosW0) / 2.0;
+                a0 = 1.0 + alpha;
+                a1 = -2.0 * cosW0;
+                a2 = 1.0 - alpha;
+                break;
+            case BiquadKind.Notch:
+                b0 = 1.0;
+                b1 = -2.0 * cosW0;
+                b2 = 1.0;
                 a0 = 1.0 + alpha;
                 a1 = -2.0 * cosW0;
                 a2 = 1.0 - alpha;
@@ -585,7 +614,8 @@ public sealed class DualChannelBiquadNode
 
         foreach (var spec in profile.Filters)
         {
-            if ((double.IsFinite(spec.GainDb) && Math.Abs(spec.GainDb) > 1e-4) || spec.Kind is BiquadKind.LowPass or BiquadKind.HighPass)
+            if ((double.IsFinite(spec.GainDb) && Math.Abs(spec.GainDb) > 1e-4)
+                || spec.Kind is BiquadKind.LowPass or BiquadKind.HighPass or BiquadKind.Notch)
             {
                 anyActive = true;
             }
@@ -647,7 +677,8 @@ public sealed class DualChannelBiquadNode
 
     private static void ReconcileChainSmooth(List<BiquadFilter64> chain, List<BiquadSpec> specs, int sampleRateHz)
     {
-        int common = Math.Min(chain.Count, specs.Count);
+        int oldCount = chain.Count;
+        int common = Math.Min(oldCount, specs.Count);
         for (int i = 0; i < common; i++)
         {
             chain[i].UpdateCoefficients(specs[i], sampleRateHz);
@@ -658,7 +689,7 @@ public sealed class DualChannelBiquadNode
             filter.UpdateCoefficients(specs[i], sampleRateHz);
             chain.Add(filter);
         }
-        for (int i = common; i < chain.Count; i++)
+        for (int i = specs.Count; i < oldCount; i++)
         {
             chain[i].RampToIdentity(sampleRateHz);
         }

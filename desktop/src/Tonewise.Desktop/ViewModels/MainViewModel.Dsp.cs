@@ -257,6 +257,10 @@ public sealed partial class MainViewModel
                     b0 = (1.0 + cosW0) / 2.0; b1 = -(1.0 + cosW0); b2 = b0;
                     a0 = 1.0 + alpha; a1 = -2.0 * cosW0; a2 = 1.0 - alpha;
                     break;
+                case BiquadKind.Notch:
+                    b0 = 1.0; b1 = -2.0 * cosW0; b2 = 1.0;
+                    a0 = 1.0 + alpha; a1 = -2.0 * cosW0; a2 = 1.0 - alpha;
+                    break;
                 default:
                     b0 = 1.0; b1 = 0.0; b2 = 0.0; a0 = 1.0; a1 = 0.0; a2 = 0.0;
                     break;
@@ -419,6 +423,11 @@ public sealed partial class MainViewModel
         DspBalanceDb = cfg.BalanceDb;
         IsMonoFoldEnabled = cfg.MonoFold;
         IsLimiterEnabled = cfg.LimiterEnabled;
+        HeadroomDb = Math.Clamp(cfg.HeadroomDb, -6.0, 0.0);
+        LeftDelayUs = Math.Clamp(cfg.LeftDelayUs, 0.0, 2000.0);
+        RightDelayUs = Math.Clamp(cfg.RightDelayUs, 0.0, 2000.0);
+        CrossfeedModel = cfg.CrossfeedModel.ToString();
+        NightDrcStrength = Math.Clamp(cfg.NightDrcStrength, 0, 3);
 
         var bands = cfg.EffectiveBands;
         _activeBandTemplates = [.. bands];
@@ -463,7 +472,12 @@ public sealed partial class MainViewModel
             BalanceDb: Math.Clamp(DspBalanceDb, -6.0, 6.0),
             MonoFold: IsMonoFoldEnabled,
             LimiterEnabled: IsLimiterEnabled,
-            LimiterCeilingDb: -0.2);
+            LimiterCeilingDb: -0.2,
+            HeadroomDb: Math.Clamp(HeadroomDb, -6.0, 0.0),
+            LeftDelayUs: Math.Clamp(LeftDelayUs, 0.0, 2000.0),
+            RightDelayUs: Math.Clamp(RightDelayUs, 0.0, 2000.0),
+            CrossfeedModel: Enum.TryParse<Tonewise.Audio.CrossfeedModel>(CrossfeedModel, true, out var cfModel) ? cfModel : Tonewise.Audio.CrossfeedModel.Bauer,
+            NightDrcStrength: Math.Clamp(NightDrcStrength, 0, 3));
     }
 
     private void LoadDspConfigForCurrentEndpoint(string? fallbackAutoFileRoot)
@@ -577,7 +591,9 @@ public sealed partial class MainViewModel
             track.ReplayGainAlbumDb,
             ShouldUseAlbumGainForTrack(track),
             ReplayGainPreAmpWithTagDb,
-            ReplayGainPreAmpWithoutTagDb);
+            ReplayGainPreAmpWithoutTagDb,
+            track.ReplayGainPeak,
+            ReplayGainPreventClipping);
     }
 
     private void PushEnginePreferences(bool applyToActiveStream = true)
@@ -593,6 +609,10 @@ public sealed partial class MainViewModel
             _activeAutoEqResolution);
 
         _appliedEngineEndpointId = SelectedEndpoint?.Id;
+        var resamplerPhase = Enum.TryParse<Tonewise.Audio.ResamplerPhaseMode>(ResamplerPhaseMode, true, out var rpm) ? rpm : Tonewise.Audio.ResamplerPhaseMode.LinearPhase;
+        var upsampling = Enum.TryParse<Tonewise.Audio.UpsamplingMode>(UpsamplingMode, true, out var um) ? um : Tonewise.Audio.UpsamplingMode.Off;
+        var dsdMode = Enum.TryParse<Tonewise.Audio.DsdPlaybackMode>(DsdPlaybackMode, true, out var dpm) ? dpm : Tonewise.Audio.DsdPlaybackMode.PcmDxd;
+        var noiseShaping = Enum.TryParse<Tonewise.Audio.NoiseShapingMode>(NoiseShapingMode, true, out var nsm) ? nsm : Tonewise.Audio.NoiseShapingMode.Ath5th;
         _engine.SetPreferencesBatch(
             preferExclusive: PreferWasapiExclusive,
             deviceId: SelectedEndpoint?.Id,
@@ -608,7 +628,15 @@ public sealed partial class MainViewModel
             volumeAttenuationDb: VolumeAttenuationDb,
             tpdfDitherEnabled: IsTpdfDitherEnabled,
             firDryWetMix: FirDryWetMix,
-            applyToActiveStream: applyToActiveStream
+            applyToActiveStream: applyToActiveStream,
+            resamplerPhaseMode: resamplerPhase,
+            upsamplingMode: upsampling,
+            dsdPlaybackMode: dsdMode,
+            dsdLowPassCutoffKhz: DsdLowPassCutoffKhz,
+            noiseShapingMode: noiseShaping,
+            sampleRateResyncDelayMs: SampleRateResyncDelayMs,
+            useHardwareEndpointVolume: UseHardwareEndpointVolume,
+            includeLfeInDownmix: IncludeLfeInDownmix
         );
         UpdateAutoEqBadge();
         DspCurveChanged?.Invoke();

@@ -31,6 +31,7 @@ import javax.inject.Inject
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -176,24 +177,32 @@ constructor(
         val preAmp = playbackSettings.replayGainPreAmp
 
         // ReplayGain is configurable, so determine what to do based off of the mode.
-        val resolvedAdjustment =
+        val (resolvedAdjustment, resolvedPeak) =
             when (playbackSettings.replayGainMode) {
                 // User wants no adjustment.
                 ReplayGainMode.OFF -> {
                     L.d("ReplayGain is off")
-                    null
+                    null to null
                 }
                 // User wants track gain to be preferred. Default to album gain only if
                 // there is no track gain.
                 ReplayGainMode.TRACK -> {
                     L.d("Using track strategy")
-                    gain.track ?: gain.album
+                    if (gain.track != null) {
+                        gain.track to (gain.trackPeak ?: gain.albumPeak)
+                    } else {
+                        gain.album to (gain.albumPeak ?: gain.trackPeak)
+                    }
                 }
                 // User wants album gain to be preferred. Default to track gain only if
                 // here is no album gain.
                 ReplayGainMode.ALBUM -> {
                     L.d("Using album strategy")
-                    gain.album ?: gain.track
+                    if (gain.album != null) {
+                        gain.album to (gain.albumPeak ?: gain.trackPeak)
+                    } else {
+                        gain.track to (gain.trackPeak ?: gain.albumPeak)
+                    }
                 }
                 // User wants album gain to be used when in an album, track gain otherwise.
                 ReplayGainMode.DYNAMIC -> {
@@ -212,9 +221,17 @@ constructor(
                             hasExplicitNonMatchingParent = hasExplicitNonMatchingParent,
                         )
                     if (useAlbum) {
-                        gain.album ?: gain.track
+                        if (gain.album != null) {
+                            gain.album to (gain.albumPeak ?: gain.trackPeak)
+                        } else {
+                            gain.track to (gain.trackPeak ?: gain.albumPeak)
+                        }
                     } else {
-                        gain.track ?: gain.album
+                        if (gain.track != null) {
+                            gain.track to (gain.trackPeak ?: gain.albumPeak)
+                        } else {
+                            gain.album to (gain.albumPeak ?: gain.trackPeak)
+                        }
                     }
                 }
             }
@@ -230,8 +247,20 @@ constructor(
                 preAmp.without
             }
 
-        val safeAdjustment =
-            if (amplifiedAdjustment.isFinite()) amplifiedAdjustment.coerceIn(-48f, 48f) else 0f
+        var safeAdjustment =
+            if (amplifiedAdjustment.isFinite()) amplifiedAdjustment.coerceIn(-36f, 24f) else 0f
+        val effectivePeak = resolvedPeak ?: gain.trackPeak ?: gain.albumPeak
+        if (playbackSettings.replayGainPreventClipping &&
+            effectivePeak != null &&
+            effectivePeak.isFinite() &&
+            effectivePeak > 1e-6f
+        ) {
+            val maxSafeDb = (-20.0 * log10(effectivePeak.toDouble())).toFloat()
+            if (maxSafeDb.isFinite() && safeAdjustment > maxSafeDb) {
+                L.d("Peak-aware ReplayGain clamp: ${safeAdjustment}dB -> ${maxSafeDb}dB (peak=$effectivePeak)")
+                safeAdjustment = maxSafeDb.coerceIn(-36f, 24f)
+            }
+        }
         L.d("Applying ReplayGain adjustment ${safeAdjustment}db")
 
         // Final adjustment published atomically alongside dB adjustment.
@@ -254,6 +283,7 @@ constructor(
                         C.ENCODING_PCM_16BIT -> 16
                         else -> 24
                     }
+                ditherProcessor.sampleRateHz = inputAudioFormat.sampleRate.coerceAtLeast(8000)
                 ditherProcessor.reset()
                 hasFastGainInitialized = false
                 fadeInTotalFrames = 0
@@ -301,7 +331,7 @@ constructor(
                 lastObservedNonIdentityDsp = dspCfg.hasNonIdentityProcessing()
                 lastObservedDspConfig = dspCfg
             }
-            ditherProcessor.noiseShapingEnabled = dspCfg.noiseShapingEnabled
+            ditherProcessor.noiseShapingMode = dspCfg.resolvedNoiseShapingMode()
             val nonIdentityDsp = lastObservedNonIdentityDsp
             val chCount = inputAudioFormat.channelCount.coerceAtLeast(1)
             val sr = inputAudioFormat.sampleRate.coerceAtLeast(8000)

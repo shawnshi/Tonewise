@@ -46,7 +46,7 @@ class DatabaseArchitectureAuditTest {
                 "android/app/schemas/com.shawnshi.tonewise.playback.persist.PersistenceDatabase/38.json",
             )
         val cacheSchema =
-            File(repoRoot, "android/musikr/schemas/org.oxycblt.musikr.cache.db.CacheDatabase/75.json")
+            File(repoRoot, "android/musikr/schemas/org.oxycblt.musikr.cache.db.CacheDatabase/76.json")
         val playlistSchema =
             File(
                 repoRoot,
@@ -60,7 +60,7 @@ class DatabaseArchitectureAuditTest {
 
         assertEquals(7, readExportedSchemaVersion(syncSchema))
         assertEquals(38, readExportedSchemaVersion(persistSchema))
-        assertEquals(75, readExportedSchemaVersion(cacheSchema))
+        assertEquals(76, readExportedSchemaVersion(cacheSchema))
         assertEquals(75, readExportedSchemaVersion(playlistSchema))
 
         val syncSchemaText = syncSchema.readText(Charsets.UTF_8)

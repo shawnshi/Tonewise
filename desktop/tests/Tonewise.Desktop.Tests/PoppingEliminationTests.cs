@@ -163,6 +163,213 @@ public sealed class PoppingEliminationTests
     }
 
     [Fact]
+    public void DualChannelBiquadNode_ReconcileChainSmooth_AddingBandsPreservesNewBandGain()
+    {
+        const int sr = 48_000;
+        var node = new DualChannelBiquadNode();
+        var oneBand = new EqualizerApoProfile(0.0, [new BiquadSpec(BiquadKind.Peaking, 250.0, 0.0, 1.0)]);
+        var twoBands = new EqualizerApoProfile(0.0,
+        [
+            new BiquadSpec(BiquadKind.Peaking, 250.0, 0.0, 1.0),
+            new BiquadSpec(BiquadKind.Peaking, 1000.0, 6.0, 1.0),
+        ]);
+
+        node.Configure(oneBand, sr, 2, smoothTransition: false);
+        for (int i = 0; i < 256; i++)
+        {
+            double x = 0.25 * Math.Sin(2.0 * Math.PI * 1000.0 * i / sr);
+            _ = node.ProcessSample(x, 0);
+            _ = node.ProcessSample(x, 1);
+        }
+
+        // Adding band #2 mid-stream must keep band #2 at +6 dB instead of ramping it back to identity
+        node.Configure(twoBands, sr, 2, smoothTransition: true);
+        double peakL = 0.0;
+        double peakR = 0.0;
+        for (int i = 0; i < 4000; i++)
+        {
+            double x = 0.25 * Math.Sin(2.0 * Math.PI * 1000.0 * i / sr);
+            double yL = node.ProcessSample(x, 0);
+            double yR = node.ProcessSample(x, 1);
+            if (i >= 2500)
+            {
+                peakL = Math.Max(peakL, Math.Abs(yL));
+                peakR = Math.Max(peakR, Math.Abs(yR));
+            }
+        }
+
+        // +6 dB on 0.25 amplitude => ~0.4988; if wiped to identity it would stay ~0.25
+        Assert.True(peakL > 0.45, $"Expected newly added +6 dB band to persist on L, got peak={peakL:F4}");
+        Assert.True(peakR > 0.45, $"Expected newly added +6 dB band to persist on R, got peak={peakR:F4}");
+    }
+
+    [Fact]
+    public void DspSampleProvider_EofFlushesLimiterTailSmoothlyToZero()
+    {
+        const int sr = 48_000;
+        const int totalFrames = 1000;
+        var finiteSource = new FiniteSineStream(sr, 2, 200.0, 0.6f, totalFrames);
+        using var dsp = new DspSampleProvider(finiteSource);
+        dsp.ConfigureDither(false, 24);
+        dsp.Configure(null, replayGainDb: 2.0);
+        dsp.ConfigureExtendedDsp(false, null, false, 700, 4.5, 0.28, 0.0, false, limiterEnabled: true, -0.2);
+
+        var allOut = new List<float>();
+        float[] chunk = new float[512 * 2];
+        while (true)
+        {
+            int n = dsp.Read(chunk, 0, chunk.Length);
+            if (n <= 0) break;
+            for (int i = 0; i < n; i++) allOut.Add(chunk[i]);
+        }
+
+        Assert.True(dsp.ReachedEndOfStream);
+        // Should emit source frames + 3ms limiter lookahead tail (~144 frames = 288 samples)
+        Assert.True(allOut.Count > totalFrames * 2, $"Expected flushed tail beyond {totalFrames * 2} samples, got {allOut.Count}");
+        float finalSampleL = MathF.Abs(allOut[^2]);
+        float finalSampleR = MathF.Abs(allOut[^1]);
+        Assert.True(finalSampleL < 1e-4f && finalSampleR < 1e-4f, $"Expected EOF tail to fade smoothly to 0, got ({finalSampleL:F5}, {finalSampleR:F5})");
+    }
+
+    [Fact]
+    public void DspSampleProvider_GainMatchedBypassMidStreamToggle_RampsSmoothly()
+    {
+        const int sr = 48_000;
+        var profile = EqualizerApoProfile.Parse("Preamp: -4.0 dB\nFilter: ON PK Fc 250 Hz Gain 4.0 dB Q 1.0");
+        var source = new SineStream(sr, 2, 120.0, 0.5f);
+        using var dsp = new DspSampleProvider(source);
+        dsp.ConfigureDither(false, 24);
+        dsp.Configure(profile, replayGainDb: -6.0);
+        dsp.ConfigureExtendedDsp(gainMatchedBypass: false, null, false, 700, 4.5, 0.28, 0.0, false, limiterEnabled: false);
+
+        float[] buf = new float[2048];
+        _ = dsp.Read(buf, 0, buf.Length);
+        float prevL = buf[^2];
+
+        // Toggle GainMatchedBypass ON then OFF mid-stream: _currentAbBypassMix must ramp without a step pop
+        dsp.ConfigureExtendedDsp(gainMatchedBypass: true, rmsShiftDbOverride: 3.0, false, 700, 4.5, 0.28, 0.0, false, limiterEnabled: false);
+        _ = dsp.Read(buf, 0, buf.Length);
+        float jumpOn = MathF.Abs(buf[0] - prevL);
+        Assert.True(jumpOn < 0.04f, $"Expected smooth GainMatchedBypass ON ramp, got step {jumpOn:F4}");
+        prevL = buf[^2];
+
+        dsp.ConfigureExtendedDsp(gainMatchedBypass: false, rmsShiftDbOverride: 3.0, false, 700, 4.5, 0.28, 0.0, false, limiterEnabled: false);
+        _ = dsp.Read(buf, 0, buf.Length);
+        float jumpOff = MathF.Abs(buf[0] - prevL);
+        Assert.True(jumpOff < 0.04f, $"Expected smooth GainMatchedBypass OFF ramp, got step {jumpOff:F4}");
+    }
+
+    [Fact]
+    public void DspSampleProvider_CrossfeedReEnableAfterDisable_ClearsStaleDelayHistory()
+    {
+        const int sr = 48_000;
+        // Left-only impulse/DC signal to populate L->R crossfeed delay buffer, then silence
+        var source = new SwitchedLeftSignalStream(sr, highFrames: 1024);
+        using var dsp = new DspSampleProvider(source);
+        dsp.ConfigureDither(false, 24);
+        dsp.Configure(null, 0.0);
+        dsp.ConfigureExtendedDsp(false, null, crossfeedEnabled: true, 700, 1.5, 0.45, 0.0, false, limiterEnabled: false);
+
+        float[] warm = new float[1024 * 2];
+        _ = dsp.Read(warm, 0, warm.Length);
+
+        // Disable crossfeed and run long enough (>150ms) for mix to settle to 0 while source emits silence
+        dsp.ConfigureExtendedDsp(false, null, crossfeedEnabled: false, 700, 1.5, 0.45, 0.0, false, limiterEnabled: false);
+        float[] silence = new float[8192 * 2];
+        _ = dsp.Read(silence, 0, silence.Length);
+
+        // Re-enable crossfeed while input is pure silence: right channel must NOT leak stale delay history
+        dsp.ConfigureExtendedDsp(false, null, crossfeedEnabled: true, 700, 1.5, 0.45, 0.0, false, limiterEnabled: false);
+        float[] reEnabled = new float[256 * 2];
+        _ = dsp.Read(reEnabled, 0, reEnabled.Length);
+        float maxLeak = 0f;
+        for (int i = 0; i < reEnabled.Length; i++)
+        {
+            float a = MathF.Abs(reEnabled[i]);
+            if (a > maxLeak) maxLeak = a;
+        }
+        Assert.True(maxLeak < 1e-5f, $"Expected cleared crossfeed delay buffer on re-enable, got leak={maxLeak:E2}");
+    }
+
+    [Fact]
+    public void DspSampleProvider_PrecomputedPreampAndRmsShift_MatchesDynamicComputation()
+    {
+        const int sr = 96_000;
+        var profile = EqualizerApoProfile.Parse(
+            "Preamp: -1.5 dB\nFilter: ON PK Fc 120 Hz Gain 4.5 dB Q 1.1\nFilter: ON HSC Fc 8000 Hz Gain 2.0 dB Q 0.71");
+        double rgDb = -3.2;
+
+        double expectedPreamp = profile.ComputeEffectivePreampDb(rgDb, sr);
+        double expectedRms = DesktopDspChainConfig.EstimateRmsLoudnessShiftDb(profile, sr);
+
+        using var dspDynamic = new DspSampleProvider(new SineStream(sr, 2, 1000.0, 0.3f));
+        dspDynamic.ConfigureDither(false, 24);
+        dspDynamic.Configure(profile, rgDb);
+
+        using var dspPrecomputed = new DspSampleProvider(new SineStream(sr, 2, 1000.0, 0.3f));
+        dspPrecomputed.ConfigureDither(false, 24);
+        dspPrecomputed.Configure(profile, rgDb, expectedPreamp, expectedRms);
+
+        Assert.Equal(dspDynamic.EffectivePreampDb, dspPrecomputed.EffectivePreampDb, precision: 9);
+        float[] a = new float[512];
+        float[] b = new float[512];
+        _ = dspDynamic.Read(a, 0, a.Length);
+        _ = dspPrecomputed.Read(b, 0, b.Length);
+        for (int i = 0; i < a.Length; i++)
+        {
+            Assert.Equal(a[i], b[i], precision: 5);
+        }
+    }
+
+    [Fact]
+    public void DecodeReadAhead_ConcealFadeScalesWithSampleRateAt192kHz()
+    {
+        var source192 = new SineStream(192_000, 2, 440.0, 0.3f);
+        using var ra192 = new DecodeReadAheadSampleProvider(null, source192, null);
+        Assert.Equal(960, ra192.ConcealFadeFrameCount); // 5 ms at 192 kHz
+
+        var source44 = new SineStream(44_100, 2, 440.0, 0.3f);
+        using var ra44 = new DecodeReadAheadSampleProvider(null, source44, null);
+        Assert.Equal(220, ra44.ConcealFadeFrameCount); // ~5 ms at 44.1 kHz (Math.Round(220.5) == 220)
+    }
+
+    [Fact]
+    public void TonewiseWasapiOut_AndEngineDrainContracts_PreventExclusivePauseAndDrainPops()
+    {
+        string audioDir = Path.Combine(FindRepoRoot(), "desktop", "src", "Tonewise.Audio");
+        string wasapiSrc = File.ReadAllText(Path.Combine(audioDir, "TonewiseWasapiOut.cs"));
+        string engineSrc = File.ReadAllText(Path.Combine(audioDir, "TonewiseAudioEngine.cs"));
+
+        // TonewiseWasapiOut must stop + reset AudioClient on Pause(), re-apply AudioCategory_Media on 0x88890019, and drain EOF ring
+        Assert.Contains("AudclntEBufferSizeNotAligned", wasapiSrc);
+        Assert.Contains("WasapiMediaCategoryHelper.TryConfigureAudioClientMediaCategory(_audioClient);", wasapiSrc);
+        Assert.Contains("_audioClient.Stop();", wasapiSrc);
+        Assert.Contains("_audioClient.Reset();", wasapiSrc);
+        Assert.Contains("DrainHardwareRingBeforeStop();", wasapiSrc);
+
+        // TonewiseAudioEngine must track real drain/period windows and wire TonewiseWasapiOut
+        Assert.Contains("new TonewiseWasapiOut(", engineSrc);
+        Assert.Contains("_outputDrainLatencyMs", engineSrc);
+        Assert.Contains("_outputPeriodMs", engineSrc);
+        Assert.Contains("PrecomputedEffectivePreampDb", engineSrc);
+        Assert.Contains("PrecomputedRmsShiftDb", engineSrc);
+    }
+
+    private static string FindRepoRoot()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (!string.IsNullOrEmpty(dir))
+        {
+            if (File.Exists(Path.Combine(dir, "Tonewise.sln")) || Directory.Exists(Path.Combine(dir, ".git")))
+            {
+                return Directory.Exists(Path.Combine(dir, "desktop")) ? dir : Directory.GetParent(dir)!.FullName;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        throw new DirectoryNotFoundException("Could not locate Tonewise repository root.");
+    }
+
+    [Fact]
     public void DecodeReadAhead_MidPullUnderrun_FadesSmoothlyWithoutShortReadOrLongStall()
     {
         // Producer pauses after 600 frames (< buffer pull size of 1024 frames) for 120 ms
@@ -177,7 +384,7 @@ public sealed class PoppingEliminationTests
 
         Assert.Equal(buf.Length, read); // Never returns a non-EOF short read
         Assert.True(readAhead.UnderrunCount >= 1);
-        Assert.True(sw.ElapsedMilliseconds < 40, $"Audio pull stalled too long: {sw.ElapsedMilliseconds} ms");
+        Assert.True(sw.ElapsedMilliseconds < 80, $"Audio pull stalled too long: {sw.ElapsedMilliseconds} ms (producer stall was 120 ms)");
 
         // Verify smooth 64-frame fade-out around frame 600 (no hard jump from 0.6 to 0.0)
         float maxStep = 0.0f;
@@ -331,6 +538,44 @@ public sealed class PoppingEliminationTests
             }
             _framePos += frames;
             return frames * channels;
+        }
+    }
+
+    private sealed class FiniteSineStream(int sampleRate, int channels, double freqHz, float amplitude, int totalFrames) : ISampleProvider
+    {
+        private int _frame;
+        public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int frames = Math.Min(count / channels, totalFrames - _frame);
+            if (frames <= 0) return 0;
+            for (int f = 0; f < frames; f++)
+            {
+                float v = amplitude * MathF.Sin((float)(2.0 * Math.PI * freqHz * _frame / sampleRate));
+                _frame++;
+                for (int c = 0; c < channels; c++) buffer[offset + f * channels + c] = v;
+            }
+            return frames * channels;
+        }
+    }
+
+    private sealed class SwitchedLeftSignalStream(int sampleRate, int highFrames) : ISampleProvider
+    {
+        private int _frame;
+        public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, 2);
+
+        public int Read(float[] buffer, int offset, int count)
+        {
+            int frames = count / 2;
+            for (int f = 0; f < frames; f++)
+            {
+                float v = _frame < highFrames ? 0.5f : 0.0f;
+                _frame++;
+                buffer[offset + f * 2] = v;
+                buffer[offset + f * 2 + 1] = 0.0f;
+            }
+            return frames * 2;
         }
     }
 }

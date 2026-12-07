@@ -21,11 +21,18 @@ package com.shawnshi.tonewise.playback.dsp
 import kotlin.math.abs
 import kotlin.math.round
 
+enum class NoiseShapingMode {
+    OFF,
+    LIPSHITZ_2,
+    ATH_5TH,
+}
+
 /**
- * ±1 LSB Triangular Probability Density Function (TPDF) dither with optional 2nd-order
- * psychoacoustic noise shaping for 16-bit integer PCM quantization. Eliminates deterministic
- * harmonic truncation distortion when dropping from 64-bit DSP float to 16/24-bit integer sinks,
- * and pushes 16-bit quantization noise out of the 2–5 kHz ear-sensitive band.
+ * ±1 LSB Triangular Probability Density Function (TPDF) dither with sample-rate-adaptive
+ * 5th-order ATH or 2nd-order Lipshitz psychoacoustic noise shaping for 16-bit integer PCM
+ * quantization. Eliminates deterministic harmonic truncation distortion when dropping from
+ * 64-bit DSP float to 16/24-bit integer sinks, and pushes 16-bit quantization noise out of the
+ * 2–5 kHz ear-sensitive band.
  */
 class TpdfDitherProcessor(deterministicSeed: Int? = null) {
     private var rngState: Long =
@@ -40,7 +47,23 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         }
 
     @Volatile var isEnabled: Boolean = true
-    @Volatile var noiseShapingEnabled: Boolean = true
+    @Volatile var noiseShapingMode: NoiseShapingMode = NoiseShapingMode.ATH_5TH
+    @Volatile var sampleRateHz: Int = 44100
+
+    var noiseShapingEnabled: Boolean
+        get() = noiseShapingMode != NoiseShapingMode.OFF
+        set(value) {
+            noiseShapingMode =
+                if (value) {
+                    if (noiseShapingMode == NoiseShapingMode.OFF) {
+                        NoiseShapingMode.ATH_5TH
+                    } else {
+                        noiseShapingMode
+                    }
+                } else {
+                    NoiseShapingMode.OFF
+                }
+        }
 
     private var _targetBitDepth: Int = 24
     var targetBitDepth: Int
@@ -61,13 +84,22 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
     private var lsb: Double = 1.0 / quantScale
     private val err1 = DoubleArray(MAX_CHANNELS)
     private val err2 = DoubleArray(MAX_CHANNELS)
+    private val err3 = DoubleArray(MAX_CHANNELS)
+    private val err4 = DoubleArray(MAX_CHANNELS)
+    private val err5 = DoubleArray(MAX_CHANNELS)
+
+    val activeNoiseShapingMode: NoiseShapingMode
+        get() = if (!isEnabled || _targetBitDepth != 16) NoiseShapingMode.OFF else noiseShapingMode
 
     val isNoiseShapingActive: Boolean
-        get() = isEnabled && noiseShapingEnabled && _targetBitDepth == 16
+        get() = activeNoiseShapingMode != NoiseShapingMode.OFF
 
     fun reset() {
         err1.fill(0.0)
         err2.fill(0.0)
+        err3.fill(0.0)
+        err4.fill(0.0)
+        err5.fill(0.0)
     }
 
     fun processSample(sample: Double): Double = processSample(sample, 0)
@@ -82,11 +114,31 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         val u2 = ((nextLong() ushr 11) * INV_2_POW_53) - 0.5
         val dither = (u1 + u2) * lsb
 
-        if (noiseShapingEnabled && _targetBitDepth == 16 && channel in 0 until MAX_CHANNELS) {
-            val shaped = s + SHAPE_C1 * err1[channel] + SHAPE_C2 * err2[channel]
+        val mode = noiseShapingMode
+        if (mode != NoiseShapingMode.OFF && _targetBitDepth == 16 && channel in 0 until MAX_CHANNELS) {
+            val feedback =
+                when (mode) {
+                    NoiseShapingMode.LIPSHITZ_2 ->
+                        LIPSHITZ_C1 * err1[channel] + LIPSHITZ_C2 * err2[channel]
+                    NoiseShapingMode.ATH_5TH -> {
+                        val c =
+                            when {
+                                sampleRateHz <= 50_000 -> ATH_44_48K
+                                sampleRateHz <= 100_000 -> ATH_88_96K
+                                else -> ATH_176_192K
+                            }
+                        c[0] * err1[channel] +
+                            c[1] * err2[channel] +
+                            c[2] * err3[channel] +
+                            c[3] * err4[channel] +
+                            c[4] * err5[channel]
+                    }
+                    NoiseShapingMode.OFF -> 0.0
+                }
+            val shaped = s + feedback
             val quantized = round((shaped + dither) * quantScale) * lsb
             val rawErr = shaped - quantized
-            val maxErr = 2.0 * lsb
+            val maxErr = 2.5 * lsb
             val err =
                 when {
                     !rawErr.isFinite() || abs(rawErr) < 1e-25 -> 0.0
@@ -94,6 +146,9 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
                     rawErr < -maxErr -> -maxErr
                     else -> rawErr
                 }
+            err5[channel] = err4[channel]
+            err4[channel] = err3[channel]
+            err3[channel] = err2[channel]
             err2[channel] = err1[channel]
             err1[channel] = err
             return quantized.coerceIn(-1.0, 1.0 - lsb)
@@ -115,8 +170,11 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         const val SEED_MIX = -0x61c8864680b583ebL // 0x9E3779B97F4A7C15L
         const val RNG_MULT = 0x2545F4914F6CDD1DL
         const val INV_2_POW_53 = 1.0 / (1L shl 53).toDouble()
-        const val SHAPE_C1 = 1.623
-        const val SHAPE_C2 = -0.982
+        const val LIPSHITZ_C1 = 1.623
+        const val LIPSHITZ_C2 = -0.982
+        val ATH_44_48K = doubleArrayOf(2.2061, -2.5313, 1.8565, -0.8404, 0.2140)
+        val ATH_88_96K = doubleArrayOf(1.65, -1.05, 0.38, -0.08, 0.02)
+        val ATH_176_192K = doubleArrayOf(1.10, -0.38, 0.0, 0.0, 0.0)
         const val MAX_CHANNELS = 8
     }
 }

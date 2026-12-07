@@ -2005,6 +2005,123 @@ pub unsafe extern "C" fn tonewise_lookup_waveform_bin(
     }
 }
 
+/// Opens an audio file via the streaming Symphonia decoder (desktop only).
+/// Returns an opaque decoder pointer, or null on failure.
+///
+/// # Safety
+/// `path_utf8` must be a valid NUL-terminated UTF-8 file path.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_decoder_open(
+    path_utf8: *const c_char,
+    out_sample_rate: *mut u32,
+    out_channels: *mut u32,
+    out_bits_per_sample: *mut u32,
+    out_duration_ms: *mut u64,
+) -> *mut std::ffi::c_void {
+    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+        return std::ptr::null_mut();
+    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tonewise_dsp_core::SymphoniaStreamDecoder::open(path)
+    }));
+    match res {
+        Ok(Ok(dec)) => {
+            unsafe {
+                if !out_sample_rate.is_null() {
+                    *out_sample_rate = dec.sample_rate();
+                }
+                if !out_channels.is_null() {
+                    *out_channels = dec.channels();
+                }
+                if !out_bits_per_sample.is_null() {
+                    *out_bits_per_sample = dec.bits_per_sample();
+                }
+                if !out_duration_ms.is_null() {
+                    *out_duration_ms = dec.duration_ms();
+                }
+            }
+            Box::into_raw(Box::new(dec)) as *mut std::ffi::c_void
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Reads interleaved f32 samples from an open `SymphoniaStreamDecoder`.
+/// Returns `> 0` sample count read, `0` on EOF, or `-1` on error.
+///
+/// # Safety
+/// `handle` must come from `tonewise_decoder_open` and not be concurrently mutated or freed.
+/// `out_buf` must point to at least `max_samples` writable floats.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_decoder_read_f32(
+    handle: *mut std::ffi::c_void,
+    out_buf: *mut f32,
+    max_samples: usize,
+) -> isize {
+    if handle.is_null() || out_buf.is_null() || max_samples == 0 {
+        return if max_samples == 0 && !handle.is_null() { 0 } else { -1 };
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dec = unsafe { &mut *(handle as *mut tonewise_dsp_core::SymphoniaStreamDecoder) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, max_samples) };
+        dec.read_interleaved_f32(slice)
+    }));
+    match res {
+        Ok(Ok(n)) => n as isize,
+        _ => -1,
+    }
+}
+
+/// Seeks an open `SymphoniaStreamDecoder` to `target_ms`.
+/// Returns `0` on success, `-1` on error.
+///
+/// # Safety
+/// `handle` must come from `tonewise_decoder_open` and not be concurrently mutated or freed.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_decoder_seek_ms(
+    handle: *mut std::ffi::c_void,
+    target_ms: u64,
+    out_actual_ms: *mut u64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dec = unsafe { &mut *(handle as *mut tonewise_dsp_core::SymphoniaStreamDecoder) };
+        dec.seek_ms(target_ms)
+    }));
+    match res {
+        Ok(Ok(actual_ms)) => {
+            if !out_actual_ms.is_null() {
+                unsafe {
+                    *out_actual_ms = actual_ms;
+                }
+            }
+            0
+        }
+        _ => -1,
+    }
+}
+
+/// Closes and frees a `SymphoniaStreamDecoder` opened by `tonewise_decoder_open`.
+///
+/// # Safety
+/// `handle` must be either null or a valid pointer returned by `tonewise_decoder_open` not freed yet.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_decoder_close(handle: *mut std::ffi::c_void) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(
+                handle as *mut tonewise_dsp_core::SymphoniaStreamDecoder,
+            ));
+        }));
+    }
+}
+
 // -----------------------------------------------------------------------------
 // JNI exports for Android (:musikr -> org.oxycblt.musikr.core.TonewiseCoreJNI)
 // -----------------------------------------------------------------------------
@@ -3361,5 +3478,63 @@ mod tests {
             Some("vocal")
         );
         assert_eq!(classify_lyrics_text("[ti:OnlyHeader]"), None);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn ffi_streaming_decoder_open_read_seek_close_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("tw_ffi_dec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("stream.wav");
+
+        let frames = 44100usize;
+        let data_bytes = (frames * 2 * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&(44100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for f in 0..frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (f as f32) / 44100.0).sin() * 0.25;
+            let q = (s * 32767.0).round() as i16;
+            wav.extend_from_slice(&q.to_le_bytes());
+            wav.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let path_c = CString::new(wav_path.to_string_lossy().as_ref()).unwrap();
+        let mut sr = 0u32;
+        let mut ch = 0u32;
+        let mut bps = 0u32;
+        let mut dur = 0u64;
+        let handle = unsafe {
+            tonewise_decoder_open(path_c.as_ptr(), &mut sr, &mut ch, &mut bps, &mut dur)
+        };
+        assert!(!handle.is_null());
+        assert_eq!(sr, 44100);
+        assert_eq!(ch, 2);
+        assert_eq!(bps, 16);
+        assert_eq!(dur, 1000);
+
+        let mut buf = [0.0f32; 1024];
+        let n = unsafe { tonewise_decoder_read_f32(handle, buf.as_mut_ptr(), buf.len()) };
+        assert_eq!(n, 1024);
+
+        let mut actual_ms = 0u64;
+        let seek_rc = unsafe { tonewise_decoder_seek_ms(handle, 500, &mut actual_ms) };
+        assert_eq!(seek_rc, 0);
+        assert!(actual_ms.abs_diff(500) <= 50);
+
+        unsafe { tonewise_decoder_close(handle) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

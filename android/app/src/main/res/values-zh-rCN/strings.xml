@@ -643,4 +643,18 @@
     <string name="lbl_dsp_limiter_ceiling">真峰值保护上限</string>
     <string name="lbl_dsp_noise_shaping">16-bit 心理声学噪声整形</string>
     <string name="lbl_dsp_noise_shaping_desc">将 16-bit 量化噪底推移出人耳敏感频段（24-bit 保持平坦 TPDF）</string>
+    <string name="lbl_dsp_headroom">数字余量保护 (Headroom / 蓝牙防爆音)</string>
+    <string name="lbl_dsp_headroom_desc">蓝牙 AAC/LDAC 建议设为 -1.5 ~ -3.0 dB，消除编码器插间峰值 (ISP) 削波</string>
+    <string name="fmt_dsp_isp_clip_count">ISP 削波: %d 次</string>
+    <string name="lbl_dsp_rg_prevent_clip">Peak-Aware ReplayGain 防削波</string>
+    <string name="lbl_dsp_rg_prevent_clip_desc">读取标签中的音轨峰值，自动压低导致过载的正增益</string>
+    <string name="lbl_dsp_night_drc">古典夜间动态压缩 (Night DRC)</string>
+    <string name="lbl_dsp_night_drc_desc">透明软拐点压缩 (-24 dBFS)，深夜小音量下保留弱音细节并抑制强奏冲击</string>
+    <string name="lbl_dsp_night_drc_off">关闭</string>
+    <string name="lbl_dsp_night_drc_gentle">轻度 1.3:1</string>
+    <string name="lbl_dsp_night_drc_medium">中度 1.6:1</string>
+    <string name="lbl_dsp_night_drc_strong">夜间 2.0:1</string>
+    <string name="lbl_dsp_ns_off">关闭 (平坦 TPDF)</string>
+    <string name="lbl_dsp_ns_lipshitz">2阶 Lipshitz</string>
+    <string name="lbl_dsp_ns_ath5">5阶 ATH (自适应)</string>
 </resources>

@@ -5,40 +5,51 @@
 
 <p align="center"><img src="docs/assets/tonewise-banner.jpg" width="640" alt="Tonewise Banner"></p>
 
-## 定位与核心理念
+## 定位与设计原则
 
-流媒体时代不缺音乐入口，缺的是尊重专辑叙事与录音本貌的本地听音器物。通用播放器通常按流行单曲逻辑设计：交响曲的乐章被随机打散，爵士三重奏里的伴奏名家无处检索，精心抓轨的数百张无损专辑最终困在目录层级里吃灰。
+流媒体时代不缺音乐入口，缺的是尊重专辑叙事与录音本貌的本地听音器物。通用播放器常以流行单曲为默认单位：交响曲的乐章被洗牌拆散，三重奏里的独奏与指挥无从检索，精心抓轨的无损专辑最终沉睡在目录层级里。
 
-**Tonewise（知律）** 是一款面向古典、爵士与摇滚本地无损曲库打造的开源跨端音乐系统。项目以 **Rust 同源内核（`core/`）+ Windows 11 原生桌面端（`desktop/`）+ Android 移动端（`android/`，基于 [Auxio](https://github.com/OxygenCobalt/Auxio) 深度重构）+ `.tonewise/` 同步协议（`protocol/`）**，构成“PC 重算力策展与母带直通 + 手机随身零摩擦入景 + 局域网 / USB 无云同步”的本地听音体系。
+**Tonewise（知律）** 是一套面向古典、爵士与摇滚本地无损曲库构建的开源跨端音频系统。项目由 **Rust 同源内核（`core/`）+ Windows 11 原生桌面端（`desktop/`）+ Android 移动端（`android/`，基于 [Auxio](https://github.com/OxygenCobalt/Auxio) 深度重构）+ `.tonewise/` 同步协议（`protocol/`）** 组成，围绕“桌面端重算力策展与母带直通 + 手机端随身零摩擦入景 + 局域网 / USB 无云同步”三条主线演进。
 
 ---
 
 ## 核心能力
 
-### 1. 64-bit 声学引擎与双层串联 Auto-EQ
+### 1. 64-bit 声学引擎与发烧级音频管线
 
-* **双端同源浮点 DSP（`tonewise-dsp-core`）**：内置可热更新的 64-bit Biquad 参数均衡器（`15 ms` 系数平滑过渡，支持 L/R 分声道滤波掩码与级联多频段真实峰值防削波，动态增删/清空频段保留 IIR 状态并执行单位响应平滑过渡，Android 端压缩平直 0 dB / 禁用频段至紧凑活动数组）、循环单调双端队列均摊 O(1) 的 `3 ms` 前瞻滑动峰值与滑动均值平滑包络 `C¹` 软限幅（支持 3 ms 延迟线干湿交叉淡入淡出、`onQueueEndOfStream` 尾帧排空与 `NaN`/非有限值净化），以及 EqualizerAPO `Filter <n>:` 编号行跨端解析。
-* **双层串联 Auto-EQ（`auto_eq.rs`）**：将“Layer A 设备校准”与“Layer B 流派 / 人声内容自适应”自动叠加并执行防削波合成（支持禁用短路与 64 槽 LRU 档位缓存）；古典纯器乐默认保持 Flat `0 dB` 并支持可选自动联动 Bauer Crossfeed。
-* **Windows 11 母带直通（`Tonewise.Audio`）**：支持 Event-Driven WASAPI Exclusive（`24-in-32` / `24-bit` / `16-bit` / `32-bit float` 零分配 PCM 适配器）与 Shared 零分配浮点输出，配合 Windows `1 ms` 高精度定时器（`HighResolutionTimerGuard`）与渲染线程 MMCSS `Pro Audio` 调度（`MmcssThreadGuard`）；集成高精度 sinc 重采样（`HighPrecisionResamplerProvider` + 吉布斯过冲软削波保护）、`800–1500 ms` 异步预读解码环与 64 帧余弦欠载消隐（`DecodeReadAheadSampleProvider`）、基于真实硬件 DMA 缓冲时长的切曲/停止/Seek 排空与微淡入（`TonewiseAudioEngine`）及原子批量参数下发（`SetPreferencesBatch`）；同时支持 ASIO 输出、`.dsf` / `.dff` 原生 DSD→`352.8 kHz / 64-bit DXD`（127-tap FIR 抽取）、4× ITU-R BS.1770-4 True Peak 前瞻限幅与 16-bit 二阶心理声学噪声整形 / 24-bit TPDF 抖动（`TpdfDitherProcessor`）、IIR 非正规数归零保护、ISO 226 动态等响度平滑过渡、缓存级分区零延迟 FFT FIR / `.sofa` 双耳卷积、实时声学健康遥测（`AudioHealthTelemetry`）、Modern Standby 锁屏 / 息屏保活与设备热插拔自愈重连；默认启用双层音量安全护栏（`Bit-Perfect 0 dB` 锁定开关与按输出端点记忆音量 / `> -12 dB` 安全钳位及一键恢复条），并在桌面调音台提供 Skia 实时对数频率（`60 Hz–16 kHz`）与 dB 刻度 DSP 频响分析画布、Layer A 渐变填充及机架参数面板直达跳转。
-* **Android 无损直通与实时调音**：通过 `media-float-dsp-processors.patch` 打通 Media3 32-bit 浮点处理链并集成 FFmpeg FLAC / ALAC 软解，内置零分配音频热路径、64-bit Biquad（支持中流增删频段无爆音渐变）+ 4× ITU-R BS.1770-4 True Peak 滑动均值前瞻软拐点（`0.97`）限幅与浮点输出软削波保护、16-bit 二阶噪声整形 / 24-bit TPDF 抖动、IIR 非正规数与 `NaN`/非有限采样净化、Crossfeed / 声道平衡 / MonoFold / ReplayGain（含归零平滑过渡）斜坡渐变、Flat/RG=0 模式下同样生效的 `10 ms` 起播/切曲/Seek/恢复微淡入、USB DAC `BIT_PERFECT` 硬件直通、Mixer 位深一致性校验与等响度 A/B 盲听对比；真实信号链路面板（`SignalPathDialog`）与三分页 DSP 控制台（`PEQ / Stage / Auto-EQ`）集成无锁实时 `dBTP / Limiter GR / Underruns` 声学遥测、True Peak 限幅天花板档位、噪声整形开关、实时频响曲线、48 dp TalkBack 无障碍兼容 10 段垂直推子（支持防误触垂直滑动锁、`0.0 dB` 归零触觉反馈）与 `BIT_PERFECT` 硬件直通硬锁提示。
+项目基于统一 Rust DSP 内核与双端 64-bit IEEE-754 浮点热路径，完整覆盖**传输直通、无损解码、多相重采样、物理与耳放校准、心理声学整形及实时遥测**：
+
+| 能力域 | Windows 11 桌面端（`Tonewise.Audio` + `tonewise-dsp-core`） | Android 移动端（`Media3 Float` + `TonewiseDspEngine`） |
+| :--- | :--- | :--- |
+| **硬件直通与独占传输** | Event-Driven **WASAPI Exclusive**（`TonewiseWasapiOut` 30 ms 周期对齐、`24-in-32`/`24-bit`/`16-bit`/`32-bit float` 零分配适配器）+ **`AUDCLNT_STREAMOPTIONS_RAW`** 绕过系统 APO + 系统音效冲突检测（`SystemApoConflictDetector`）+ 原生 **ASIO**（`TonewiseAsioOutput`）；双层音量安全护栏与 **`IAudioEndpointVolume`** 硬件步进音量 | 定制 `media-float-dsp-processors.patch` 打通 **Media3 32-bit 浮点链路** + Android 14+ **USB DAC `MIXER_BEHAVIOR_BIT_PERFECT`** 硬件直通（Mixer 位深/采样率精确校验、耳保音量确认与 ROM 音效冲突提示） |
+| **多格式解码与无缝衔接** | Rust **`symphonia`** 纯解码引擎（`stream_decoder.rs` / `SymphoniaStreamReader` 解码 ALAC/FLAC/AAC/MP3/Vorbis/Opus 等）+ **DSD64/128/256** 原生 **DoP**（`DoPStreamProvider`）与 127-tap FIR DXD 抽取（`352.8 kHz / 64-bit`）+ **`GaplessSampleProvider`** 跨曲无隙拼接 + `800–1500 ms` 异步预读与余弦欠载消隐 | MediaCodec + **FFmpeg FLAC / ALAC** 软解，支持 `onQueueEndOfStream` 3 ms 限幅器尾帧排空 |
+| **重采样与滤波校准** | Rust **128-tap 多相 Kaiser-Sinc 重采样器**（**Linear Phase** 线性相位 / **Minimum Phase** Hilbert 倒谱双模式、`2×/4×/整数倍`目标倍数升频、`-132 dB` 阻带）；**Notch** 陷波 + 增强 **REW / AutoEQ** 解析；**分区零延迟 FFT FIR / `.sofa` 双耳卷积**；双层串联 **Auto-EQ** | 同源 **64-bit RBJ Biquad**（支持 L/R 掩码、15 ms 无爆音系数斜坡、**`NOTCH` 陷波**）+ 增强 **EqualizerAPO / REW** 解析（`*` 注释、`NO`/`PEQ`/`LSQ`/`HSQ`/`LSC 6 dB` 与紧贴单位）+ 双层串联 **Auto-EQ**（64 槽 LRU + 实时对数频响绘布） |
+| **余量、增益与防削波** | **Peak-Aware ReplayGain**（读取 `REPLAYGAIN_*_PEAK` 钳位正增益）+ **`-6.0 ~ 0.0 dB` 数字 Headroom**（独立于 PEQ 生效，防重采样/蓝牙编码插间削波）+ 3 ms 前瞻 **4× True Peak `C¹` 软限幅** | `musikr` 解析 Xiph/MP4/ID3v2 音轨峰值 + Room `CacheDatabase v76` 持久化 + **Peak-Aware ReplayGain**（默认开启防削波开关）+ **`-6.0 ~ 0.0 dB` 独立 Headroom**（蓝牙 AAC/LDAC 推荐 `-1.5 ~ -3.0 dB`）+ 4× True Peak 限幅 |
+| **心理声学与声场** | **Bauer / BS2B（Cmoy、Jan Meier）/ Linkwitz（12 dB/oct 二阶）Crossfeed** + **古典夜间模式 Night DRC**（`-24 dBFS` / 12 dB 软拐点 / 30 ms attack / 400 ms release，轻/中/强三档）+ **自适应采样率 5 阶 ATH 噪声整形**（`44.1-48k / 88.2-96k / 176.4-192k` 三档 BIBO 稳定系数）+ **ISO 226 动态等响度** | 完整同步 **Bauer / BS2B Cmoy / BS2B Jmeier / Linkwitz 四模型 Crossfeed**、**古典夜间模式 Night DRC** 三档与 **自适应 5 阶 ATH / 2 阶 Lipshitz / 平坦 TPDF** 三档 16-bit 心理声学噪声整形（2–5 kHz 噪底降低 ≥ 11.5 dB） |
+| **零爆音与健康遥测** | `1 ms` 定时器与 MMCSS `Pro Audio` 调度、硬件 DMA 排空微淡入、IIR 非正规数归零、锁屏 Modern Standby 保活，以及 Skia 对数频响与实时 **`dBTP / Limiter GR / ISP Clips / Underruns`** 遥测（`AudioHealthTelemetry`） | Flat/RG=0 模式下仍生效的 `10 ms` 微淡入、`NaN`/非正规数净化，以及 `SignalPathDialog` / `DspControlDialog` 实时 **`4× True Peak / Limiter GR / ISP Clips / Underruns / Dither`** 链路审计与等响度 A/B 盲听 |
+
+---
 
 ### 2. 古典与专辑一等公民索引
 
-* **多维度古典元数据建模与 Schema v3 加速**：`manifest.db` 升级至 Schema v3（内置 `tracks_fts` SQLite FTS5 全文检索触发器、`dj_scene_mask` / `mood_cluster_mask` 位掩码与复合索引），Rust FFI 提供批处理场景求值、轨道探测与零 JSON 二进制波形查表；Android `:musikr` 启用 `JNI_OnLoad` 全局缓存与 32 KB `pread()` 文件描述符直读扫描。深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合西文 / 中文姓氏规整；双端统一采用 `normalizedComposer::rawWork` 作品聚合主键策略（避免乐章级 `MUSICBRAINZ_WORKID` 导致同作品在移动端拆裂），并在 Rust / C# / Kotlin 三栈实现一致的脏 `WORK` 乐章后缀剥离（`protocol/fixtures/classical_golden.json` 黄金用例校验）；支持“作曲家 → 作品 → 录音版本”三级联动检索，并在播放与洗牌时自动按作品整部展开、按指挥维度隔离合辑同作品录音。
-* **版本对比与数码画册**：支持同一作品多个演绎版本之间一键比对与按比例进度切曲；内置基于原生 `PdfRenderer` 的专辑 `booklet.pdf` 阅读器（Android 支持 `1×–4×` 缩放平移、Warm Paper 底色与页面位图自动回收，桌面端解耦正在播放与编辑态 Booklet）。
-* **安全原子标签策展**：桌面端审校台基于 Rust `lofty` 实现原地事务写回（保留纯音频 `audio_frame_blake3` 不变、规避 ID3v1 30 字节截断异常，并支持自动将 FLAC 非标准前置 `ID3v2` 标签回填至 `VorbisComments` 后原子剥离修复）与写前日志事务化目录整理（`organize_journal.json`），结合多源基础元数据检索、增强型 `.cue` 解析与发行版消歧（`BasicMetadataLookupService` / `ReleaseDisambiguatorService` / `CueSheetAndSiblingResolver`）、多模态五维声学特征推理（`Acoustic5DInferenceService`）与古典元数据巡检维护（`ClassicalMetadataLookupService` / `ClassicalAuditAndMaintenanceService`）；在 `protocol/` 与 `android/` 间同步共享多语种 `composer_metadata.json` 等作曲家 / 艺人 / 流派规整词典与 ICU 汉字拼音映射表，跨端统一支持多值标签解析、增量自愈重扫与重复音频指纹跳过缓存。
+* **多维度古典建模与 Schema v3 加速**：`manifest.db` 采用 Schema v3（内置 `tracks_fts` SQLite FTS5 全文检索触发器、`dj_scene_mask` / `mood_cluster_mask` 位掩码与复合索引）；Rust FFI 提供批处理场景求值与零 JSON 二进制波形查表；Android `:musikr` 启用 `JNI_OnLoad` 全局缓存与 `32 KB pread()` 文件描述符直读扫描。
+* **三栈一致的作品归并规则**：深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合姓氏规整；Rust / C# / Kotlin 统一以 `normalizedComposer::rawWork` 作为作品聚合主键（通过 `protocol/fixtures/classical_golden.json` 黄金用例校验），避免乐章级 ID 拆裂同部作品；播放与洗牌时自动按作品整部展开，并按指挥维度隔离合辑中的同作品录音。
+* **版本对比与数码画册**：同一作品的多版本演绎可一键对比、按比例进度切换；内置原生 `PdfRenderer` 专辑 `booklet.pdf` 阅读器（Android 支持 `1×–4×` 缩放平移与 Warm Paper 底色，桌面端支持播放态与编辑态解耦）。
+* **安全原子标签策展**：桌面端审校台基于 Rust `lofty` 原地事务写回标签（维持纯音频 `audio_frame_blake3` 指纹不变，规避 ID3v1 30 字节截断，并可将 FLAC 非标准前置 ID3v2 回填为 `VorbisComments` 后剥离），配合写前日志事务目录整理（`organize_journal.json`）、多源基础元数据消歧、五维声学特征推理与多语种共享词典同步。
+
+---
 
 ### 3. 双端 Zune / Metro 界面体系（`v1.0.13`）
 
-* **Windows 11 桌面端**：基于 WinUI 3（`.NET 11`）无边框壳层与 `ZuneTokens` / `ZuneMotionHelper` 动效体系构建纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台（支持启动首帧持久化主题预载、DWM 标题栏与 Win32 任务栏图标双重绑定、双场语义令牌与暗色高对比强调色 `#FF5C9E`、枢纽切换连续位移动效与黑胶唱盘弹簧物理转场），顶部设 **`quickplay · collection · now playing · studio`** 四大枢纽与 9 维馆藏子视图（`playlists · scenes · genres · albums · tracks · artists · classical · conductors · folder`，默认曲目列表按`艺人 → 作品/专辑 → 乐章/曲目序`聚合排序，支持专辑多维排序、零结果一键清空筛选、`Ctrl+M` 多选、`Ctrl+A` 全选、`Ctrl+Shift+P` 异步添加到歌单、`Delete / Shift+Delete` 回收站/永久删除与 `Ctrl+Shift+Backspace` 清空筛选等全键盘工作流），集成歌单/百科缓存索引与后台预物化 `quickplay` 切换、三行自适应古典 / 流行播放舞台、两段式 `Composer → Work → Recording → Movement` 树、`up next | booklet | recordings` 默认收起的可展开队列面板、黑胶唱盘 / 半抽出封套双态播放舞台（`SKCodec` 降采样、支持`经典纯黑 / 封面同色 / 透明彩胶`三质感切换与可交互唱针 / 唱片控制）、五维场景兜底推理矩阵、SMTC 古典元数据时间线与 Windows 11 壳层应用身份自注册（`AUMID` + 开始菜单快捷方式），以及 `F11` 纯黑 OLED 黑胶壁挂钟。
-* **Android 移动端**：
-  * **双端 L1/L2 归一、Zune 视觉令牌与冷启瞬显**：统一 Material 3 / Jetpack Compose 与 XML 视图体系的 `TonewiseComposeTheme`、`ZuneColorMath` 色彩对比引擎与规范化排版层级；顶部 **`quickplay · collection · autodj`** 三大枢纽集成严格视口裁切与 RTL 视差适配的 `ZunePanoramaHeaderView` 及触觉反馈（`quickplay` 启用 `sync_kv` 快照首帧直出与 O(N) 堆顶 Top-K 预热，展示主题色边缘线编辑风卡片与 90 天未播重温卡，并内置 5 槽位预设场景接力条 `Relay Slots`）；`autodj` 集成内联五维 Focus 漏斗与实时预览队列；`collection` 收敛为 **`albums · tracks · artists · genres · classical · conductors · playlists`** 七维常驻二级视图（`classical` 保留两段式结构、后台生成大队列作品洗牌并保存选中作曲家状态），搜索页采用预归一化 NFKD 索引、120 ms 输入防抖与空结果“清空搜索”引导，支持古典 `Composers` / `Conductors` 与 `workName` 检索维度。
-  * **Option B 播放控制台与同步抽屉**：采用双瓣 `+28°` 大气光影背景与 `ZuneMosaicBackdropView` 离屏缓存、`VinylTurntableView` 角速度惯性启停黑胶唱盘（随进度跟踪摆动唱臂、单击播放/暂停与中心封面交叉淡入），搭配整洁的三行自适应固定高度信息区（主舞台歌曲信息下方直连波形进度条，完整编解码与链路遥测收敛于 `SignalPathDialog` 菜单入口）；自定义 `WavySlider` 支持 RTL 方向感知的 `0.25×` 精细拖拽与触觉光晕，迷你播放条 `PlaybackBarFragment` 支持跟手横向切歌与动态强调色渲染，且 `SignalPathDialog` / `DspControlDialog` 均针对三键系统导航栏完成全面边到边（Edge-to-Edge）避让与滚动防遮挡；默认收起播放队列抽屉，底部采用单排工具胶囊栏（`Booklet · DSP · Queue (N)` + `BIT_PERFECT` 硬件直通 / `SHUFFLE LOCK` / 多版本徽标）；精简 `Sync & Last.fm` 抽屉并支持大批量镜像清理应用内确认交互。
+* **Windows 11 桌面端（WinUI 3 / `.NET 11`）**：纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台，集成启动首帧主题预载、DWM / 任务栏双图标绑定、`ZuneTokens` 语义令牌与弹簧动效；顶部 **`quickplay · collection · now playing · studio`** 四大枢纽及 9 维馆藏子视图（支持默认`艺人 → 作品/专辑 → 乐章`排序、全键盘多选与异步歌单编辑），内置三行自适应古典舞台、黑胶唱盘 / 半抽出封套双态切换（`纯黑 / 封面同色 / 透明彩胶`）、SMTC 古典时间线、`F11` OLED 黑胶壁挂钟，以及带实时 Skia 频响画布的发烧机架面板（重采样 / DoP / 卷积 / 等响度 / Headroom / Crossfeed / Night DRC / PEQ）。
+* **Android 移动端（Kotlin / Jetpack Compose + Material 3）**：顶部 **`quickplay · collection · autodj`** 三大枢纽（`quickplay` 启用 `sync_kv` 快照首帧直出与 5 槽位场景接力条 `Relay Slots`，`collection` 涵盖 `albums · tracks · artists · genres · classical · conductors · playlists` 七维视图）；播放页采用双瓣 `+28°` 光影背景与离屏缓存黑胶唱盘（三质感切换与可摆动唱臂）、三行自适应信息区直连波形条与精细拖拽 `WavySlider`；`SignalPathDialog` 与三分页 `DspControlDialog`（`PEQ / Stage / Auto-EQ`）全面适配三键系统导航栏 Edge-to-Edge 避让与 48 dp TalkBack 无障碍交互。
+
+---
 
 ### 4. 无云双端同步（LAN Sync v2 & USB ADB）
 
-* **双通道近场发现与直推**：通过 `_tonewise._tcp` mDNS + 6 位配对码建立安全连接，支持局域网 `Range` 断点传输（`/api/v2/report` 单趟状态快照、头尾 160B 页脚快检与按需 WAL checkpoint）与插线 USB ADB 自动直推隧道（单次 `stat` 批量封面查漏与多并发上传，内置有界重连超时收敛、`PARTIAL_WAKE_LOCK` 保活、90s 停滞看门狗与 45s 僵尸会话自动接管）。
-* **职责明确的双向账本**：PC→手机执行单向防污染歌单与音频镜像，内置五道清理熔断保护与双端对齐护栏（SAF 目录与 URI LRU 缓存及 `(1)` 自动重命名副本拦截、跨平台 Unicode `NFC/NFD` 相对路径 O(N) 索引、并发 BLAKE3 指纹预检与本地已有封面免重复下载、大批量清理双端确认与 USB 本机直连信任路径、fail-safe `managed_only` 默认策略与 POSIX 安全引用 ADB 批量清理、仅含封面残留空目录回收、桌面端同步范围 / ADB 回退显式开关，以及失效歌单订阅自动清理与`清理失效订阅`快捷操作）；手机⇄PC 双向同步播放次数 / Last.fm 账本、基于设备维 `*_device` 可交换决胜与 FFI panic 隔离的 LWW 五维标签与评分、Auto-EQ 规则及 5 槽位场景接力，并内置跨语种拼音 / 繁简 / 日文新字体 / 别名歌单精准匹配引擎。
+* **双通道近场直连**：基于 `_tonewise._tcp` mDNS + 6 位配对码建立局域网传输（`Range` 断点续传、`/api/v2/report` 状态快照与页脚快检），并支持 USB ADB 自动隧道直推（批量 `stat` 封面查漏、`PARTIAL_WAKE_LOCK` 保活、90 s 停滞看门狗与 45 s 僵尸会话接管）。
+* **双向清晰账本**：PC → 手机执行单向防污染歌单与音频镜像（SAF/URI 缓存、`(1)` 副本拦截、`NFC/NFD` O(N) 对齐、BLAKE3 指纹免重复传、五道清理熔断开关与失效歌单自动剪除）；手机 ⇄ PC 双向同步播放次数 / Last.fm 账本、基于 `*_device` 的 LWW 五维标签、Auto-EQ 规则及 5 槽位场景接力。
 
 ---
 
@@ -46,13 +57,13 @@
 
 | 目录 | 技术栈 | 核心职责 |
 | :--- | :--- | :--- |
-| [core/](core) | Rust 2024 | `tonewise-metadata`、`tonewise-rules`、`tonewise-dsp-core`、`tonewise-sync`、`tonewise-ffi`、`tonewise-cli` 六大共享 crate |
-| [desktop/](desktop) | .NET 11 / C# / WinUI 3 | Windows 11 桌面工作台、WASAPI / ASIO 声学引擎、LAN / USB 同步宿主与桌面端单测 |
+| [core/](core) | Rust 2024 | `tonewise-metadata`、`tonewise-rules`、`tonewise-dsp-core`（128-tap 重采样 / 5 阶 ATH / Crossfeed / DRC / `symphonia` 解码）、`tonewise-sync`、`tonewise-ffi`、`tonewise-cli` |
+| [desktop/](desktop) | .NET 11 / C# / WinUI 3 | Windows 11 工作台、WASAPI Exclusive / ASIO / DoP / 卷积声学引擎、LAN / USB 同步宿主与测试集 |
 | [android/](android) | Kotlin / Jetpack Compose / Media3 | Android 客户端（`:app`、`:musikr` 标签引擎、定制 `media/` 与 `patches/`） |
-| [protocol/](protocol) | SQL / JSON / Fixture | `manifest.db` DDL、五维场景 Schema、共享词典（拼音 / 艺人白名单 / 别名 / 流派）与黄金测试夹具 |
+| [protocol/](protocol) | SQL / JSON / Fixture | `manifest.db` Schema v3 DDL、五维场景定义、共享词典与古典归并黄金夹具 |
 | [scripts/](scripts) | PowerShell 7 | Media3 补丁应用与 Rust 双端产物（`.dll` / `.so`）编译分发脚本 |
-| [releases/](releases) | APK / ZIP | 已构建校验的 Android APK 与 Windows x64 发行归档 |
-| [docs/assets/](docs/assets) | Assets | 品牌图标、横幅与双端界面视觉资产 |
+| [releases/](releases) | APK / ZIP | 已校验的 Android APK 与 Windows x64 发行归档 |
+| [docs/assets/](docs/assets) | Assets | 品牌图标、横幅与双端界面预览图 |
 
 ---
 
@@ -62,17 +73,15 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,115,455` bytes（~16.32 MiB） | `e14459dd27016ee36ba6a21b5ef54cc99b6a27a3a0543e9651fcf913886b2bdd` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `49,644,298` bytes（~47.34 MiB） | `4330478287a920756e857c678778526f515d0821b11809917fe83bd124df3180` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,123,455` bytes（~`16.33` MiB） | `a657cc534330ee73618ae24dc4a76dc275229555ae8ddd38e25ec6e7d62a1917` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `49,696,821` bytes（~`47.39` MiB） | `a830b0cda40551dcb13c29d141d27bd001cfd6ccbd38dcbe1994821ed6b3784f` |
 
-* **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 4 字节对齐与 `apksigner` 校验（覆盖 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64`）；当前仓库发行包使用调试签名密钥封装以保持本地覆盖升级一致，正式构建可通过 `TONEWISE_RELEASE_*` 环境变量与 `-PrequireReleaseSigning` 启用独立发布签名。
-* **Windows x64 运行说明**：解压 `tonewise-windows-x64-release.zip` 后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已自包含打包；USB 自动同步支持自动探测 `adb.exe`）。
+* **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
+* **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
 
 ---
 
 ## 界面预览
-
-> 以下预览图展示 Zune / Metro 视觉基线与桌面 / 移动核心布局；`v1.0.13` 已完成 Wave 1 & Wave 2 Zune / Metro 2.0 双端体验与交互细节打磨（`ZuneTokens` / `ZuneMotionHelper` / `TonewiseComposeTheme` / 实时频响与三分页 DSP 控制台 / `WavySlider` 与触觉微交互）、双端 L1/L2 信息架构归一、双端三质感彩胶唱盘与 `Now Playing` / OLED 黑胶时钟重排、古典作品双端归并一致、Windows 11 SMTC 身份修复，以及镜像清理双端护栏与 Last.fm 同步升级。
 
 ### Android 移动端
 
@@ -94,18 +103,18 @@
 
 ## Android 权限说明
 
-Tonewise 不包含任何商业分析、崩溃遥测或云端账号服务，所有权限仅用于本地音频与近场同步：
+Tonewise 不包含商业分析、崩溃上传或云端账号，所有权限仅用于本地音频与近场同步：
 
 | 权限组 | 具体权限 | 用途说明 |
 | :--- | :--- | :--- |
-| 本地存储 | `READ_MEDIA_AUDIO`、`READ_EXTERNAL_STORAGE`（`maxSdk 32`） | 读取本地音乐目录、嵌入式封面与 `booklet.pdf` 数码画册 |
-| 后台与保活 | `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK` | 保障息屏播放与局域网 / USB 同步传输不中断 |
-| 通知栏 | `POST_NOTIFICATIONS` | 展示媒体播控通知与曲库索引进度 |
-| 本地网络 | `INTERNET`、`ACCESS_NETWORK_STATE`、`CHANGE_WIFI_MULTICAST_STATE` | 仅用于 `_tonewise._tcp` 局域网同步发现、文件分发与可选联网元数据查询 |
+| 本地存储 | `READ_MEDIA_AUDIO`、`READ_EXTERNAL_STORAGE`（`maxSdk 32`） | 读取本地音乐文件、嵌入式封面与 `booklet.pdf` 数码画册 |
+| 后台与保活 | `FOREGROUND_SERVICE`、`FOREGROUND_SERVICE_MEDIA_PLAYBACK`、`FOREGROUND_SERVICE_DATA_SYNC`、`WAKE_LOCK` | 保障息屏播放与局域网 / USB 同步传输稳定 |
+| 通知栏 | `POST_NOTIFICATIONS` | 展示媒体播控通知与曲库扫描进度 |
+| 本地网络 | `INTERNET`、`ACCESS_NETWORK_STATE`、`CHANGE_WIFI_MULTICAST_STATE` | 仅用于 `_tonewise._tcp` 局域网同步发现、文件分发与可选元数据查询 |
 
 ---
 
-## 从源码构建（Windows 11）
+## 从源码构建与测试（Windows 11）
 
 构建环境要求：Windows 11、PowerShell 7、JDK 21、CMake 3.22.1+、Ninja、Android NDK `28.2.13676358`、Rust stable 工具链，以及 .NET 11 SDK。
 
@@ -121,7 +130,7 @@ cd Tonewise
 
 ### 2. 编译 Android FFmpeg 静态库（MSYS2 UCRT64，首次构建执行一次）
 
-`:musikr` 会自动通过 CMake 编译四架构 TagLib；Media3 FFmpeg 解码器静态库需在 MSYS2 UCRT64 终端执行一次编译：
+`:musikr` 自动通过 CMake 编译四架构 TagLib；Media3 FFmpeg 解码静态库需在 MSYS2 UCRT64 终端执行一次编译：
 
 ```bash
 pacman -Syu
@@ -133,36 +142,28 @@ ndk="$sdk/ndk/28.2.13676358"
 bash "$module/jni/build_ffmpeg.sh" "$module" "$ndk" windows-x86_64 21 flac alac
 ```
 
-### 3. 构建与测试 Android 端
-
-```powershell
-Set-Location android
-.\gradlew.bat :musikr:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
-
-# 使用独立发布密钥签名（未配置环境变量时将在 -PrequireReleaseSigning 下快速失败）
-.\gradlew.bat :app:assembleRelease -PrequireReleaseSigning
-
-# 本地冒烟验证（使用调试密钥签名）
-.\gradlew.bat :app:assembleRelease -PuseDebugSigning
-```
-
-### 4. 安装至 Android 真机
-
-```powershell
-adb devices
-Set-Location android
-.\gradlew.bat installDebug
-# 或直接覆盖安装 Release APK：
-adb install -r ..\releases\tonewise-android-release.apk
-```
-
-### 5. 构建与测试 Rust 内核及 Windows 桌面端
+### 3. 测试与打包 Rust 内核及 Windows 桌面端
 
 ```powershell
 cargo test --manifest-path core\Cargo.toml --workspace
 cargo build --manifest-path core\Cargo.toml --release -p tonewise-ffi -p tonewise-cli
 dotnet build desktop\Tonewise.sln -c Release -p:Platform=x64
 dotnet test desktop\Tonewise.sln -p:Platform=x64
+dotnet publish desktop\src\Tonewise.Desktop\Tonewise.Desktop.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained false -o <publish-dir>
+```
+
+### 4. 测试、构建与真机部署 Android 端
+
+```powershell
+Set-Location android
+.\gradlew.bat :musikr:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug
+
+# 独立发布签名（需配置 TONEWISE_RELEASE_* 环境变量）
+.\gradlew.bat :app:assembleRelease -PrequireReleaseSigning
+
+# 本地开发/覆盖升级签名（使用调试密钥）
+.\gradlew.bat :app:assembleRelease -PuseDebugSigning
+adb install -r -d ..\releases\tonewise-android-release.apk
 ```
 
 ---

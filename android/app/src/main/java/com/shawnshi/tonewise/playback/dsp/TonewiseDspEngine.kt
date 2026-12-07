@@ -56,7 +56,15 @@ internal fun softLimitSample(normalized: Double, ceiling: Double): Double {
 data class DspTelemetrySnapshot(
     val peakTruePeakDb: Double = -120.0,
     val limiterGrDb: Double = 0.0,
+    val truePeakClipCount: Long = 0L,
 )
+
+enum class CrossfeedModel {
+    BAUER,
+    BS2B_CMOY,
+    BS2B_JMEIER,
+    LINKWITZ,
+}
 
 enum class BiquadType {
     PEAKING,
@@ -64,6 +72,7 @@ enum class BiquadType {
     HIGH_SHELF,
     LOW_PASS,
     HIGH_PASS,
+    NOTCH,
 }
 
 data class BiquadBand(
@@ -107,13 +116,29 @@ data class DspChainConfig(
     val limiterEnabled: Boolean = true,
     val limiterCeilingDb: Double = -0.2,
     val noiseShapingEnabled: Boolean = true,
+    val headroomDb: Double = 0.0,
+    val crossfeedModel: CrossfeedModel = CrossfeedModel.BAUER,
+    val nightDrcStrength: Int = 0,
+    val noiseShapingMode: NoiseShapingMode =
+        if (noiseShapingEnabled) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF,
 ) {
+    fun resolvedNoiseShapingMode(): NoiseShapingMode =
+        if (!noiseShapingEnabled) NoiseShapingMode.OFF else noiseShapingMode
+
     fun hasNonIdentityProcessing(): Boolean {
-        if (!enabled) return false
         if (externalBridgeMode) return false
+        if (abs(headroomDb) > 1e-4 || nightDrcStrength > 0) return true
+        if (!enabled) return false
         if (gainMatchedBypass) return true
         if (abs(preampDb) > 1e-4) return true
-        if (bands.any { it.enabled && (abs(it.gainDb) > 1e-4 || it.type == BiquadType.LOW_PASS || it.type == BiquadType.HIGH_PASS) }) {
+        if (bands.any {
+                it.enabled &&
+                    (abs(it.gainDb) > 1e-4 ||
+                        it.type == BiquadType.LOW_PASS ||
+                        it.type == BiquadType.HIGH_PASS ||
+                        it.type == BiquadType.NOTCH)
+            }
+        ) {
             return true
         }
         if (crossfeedEnabled) return true
@@ -121,8 +146,9 @@ data class DspChainConfig(
         return false
     }
 
-    fun toJsonString(): String =
-        TonewiseCore.stringifyJson(
+    fun toJsonString(): String {
+        val effectiveMode = resolvedNoiseShapingMode()
+        return TonewiseCore.stringifyJson(
             linkedMapOf(
                 "preset_id" to presetId.name,
                 "enabled" to enabled,
@@ -130,6 +156,7 @@ data class DspChainConfig(
                 "gain_matched_bypass" to gainMatchedBypass,
                 "preamp_db" to preampDb,
                 "crossfeed_enabled" to crossfeedEnabled,
+                "crossfeed_model" to crossfeedModel.name,
                 "crossfeed_cutoff_hz" to crossfeedCutoffHz,
                 "crossfeed_feed_db" to crossfeedFeedDb,
                 "crossfeed_delay_ms" to crossfeedDelayMs,
@@ -139,7 +166,10 @@ data class DspChainConfig(
                 "mono_fold" to monoFold,
                 "limiter_enabled" to limiterEnabled,
                 "limiter_ceiling_db" to limiterCeilingDb,
-                "noise_shaping_enabled" to noiseShapingEnabled,
+                "headroom_db" to headroomDb.coerceIn(-6.0, 0.0),
+                "night_drc_strength" to nightDrcStrength.coerceIn(0, 3),
+                "noise_shaping_mode" to effectiveMode.name,
+                "noise_shaping_enabled" to (effectiveMode != NoiseShapingMode.OFF),
                 "bands" to
                     bands.map { b ->
                         linkedMapOf(
@@ -153,15 +183,18 @@ data class DspChainConfig(
                     },
             )
         )
+    }
 
-    fun toJson(): JSONObject =
-        JSONObject()
+    fun toJson(): JSONObject {
+        val effectiveMode = resolvedNoiseShapingMode()
+        return JSONObject()
             .put("preset_id", presetId.name)
             .put("enabled", enabled)
             .put("external_bridge_mode", externalBridgeMode)
             .put("gain_matched_bypass", gainMatchedBypass)
             .put("preamp_db", preampDb)
             .put("crossfeed_enabled", crossfeedEnabled)
+            .put("crossfeed_model", crossfeedModel.name)
             .put("crossfeed_cutoff_hz", crossfeedCutoffHz)
             .put("crossfeed_feed_db", crossfeedFeedDb)
             .put("crossfeed_delay_ms", crossfeedDelayMs)
@@ -171,7 +204,10 @@ data class DspChainConfig(
             .put("mono_fold", monoFold)
             .put("limiter_enabled", limiterEnabled)
             .put("limiter_ceiling_db", limiterCeilingDb)
-            .put("noise_shaping_enabled", noiseShapingEnabled)
+            .put("headroom_db", headroomDb.coerceIn(-6.0, 0.0))
+            .put("night_drc_strength", nightDrcStrength.coerceIn(0, 3))
+            .put("noise_shaping_mode", effectiveMode.name)
+            .put("noise_shaping_enabled", effectiveMode != NoiseShapingMode.OFF)
             .put(
                 "bands",
                 JSONArray().apply {
@@ -188,6 +224,7 @@ data class DspChainConfig(
                     }
                 },
             )
+    }
 
     companion object {
         fun defaultTenBands(): List<BiquadBand> =
@@ -284,6 +321,15 @@ data class DspChainConfig(
                 } else {
                     defaultTenBands()
                 }
+            val legacyNoiseShaping = obj["noise_shaping_enabled"] as? Boolean ?: true
+            val rawMode = obj["noise_shaping_mode"]?.toString()
+            val resolvedMode =
+                if (rawMode != null) {
+                    runCatching { NoiseShapingMode.valueOf(rawMode) }
+                        .getOrDefault(if (legacyNoiseShaping) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF)
+                } else {
+                    if (legacyNoiseShaping) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF
+                }
             return DspChainConfig(
                 presetId =
                     runCatching { DspPresetId.valueOf(obj["preset_id"]?.toString() ?: "FLAT") }
@@ -303,7 +349,13 @@ data class DspChainConfig(
                 monoFold = obj["mono_fold"] as? Boolean ?: false,
                 limiterEnabled = obj["limiter_enabled"] as? Boolean ?: true,
                 limiterCeilingDb = (obj["limiter_ceiling_db"] as? Number)?.toDouble() ?: -0.2,
-                noiseShapingEnabled = obj["noise_shaping_enabled"] as? Boolean ?: true,
+                noiseShapingEnabled = resolvedMode != NoiseShapingMode.OFF,
+                headroomDb = ((obj["headroom_db"] as? Number)?.toDouble() ?: 0.0).coerceIn(-6.0, 0.0),
+                crossfeedModel =
+                    runCatching { CrossfeedModel.valueOf(obj["crossfeed_model"]?.toString() ?: "BAUER") }
+                        .getOrDefault(CrossfeedModel.BAUER),
+                nightDrcStrength = ((obj["night_drc_strength"] as? Number)?.toInt() ?: 0).coerceIn(0, 3),
+                noiseShapingMode = resolvedMode,
             )
         }
 
@@ -327,6 +379,14 @@ data class DspChainConfig(
                 } else {
                     defaultTenBands()
                 }
+            val legacyNoiseShaping = obj.optBoolean("noise_shaping_enabled", true)
+            val resolvedMode =
+                if (obj.has("noise_shaping_mode")) {
+                    runCatching { NoiseShapingMode.valueOf(obj.optString("noise_shaping_mode", "ATH_5TH")) }
+                        .getOrDefault(if (legacyNoiseShaping) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF)
+                } else {
+                    if (legacyNoiseShaping) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF
+                }
             return DspChainConfig(
                 presetId =
                     runCatching { DspPresetId.valueOf(obj.optString("preset_id", "FLAT")) }
@@ -346,7 +406,13 @@ data class DspChainConfig(
                 monoFold = obj.optBoolean("mono_fold", false),
                 limiterEnabled = obj.optBoolean("limiter_enabled", true),
                 limiterCeilingDb = obj.optDouble("limiter_ceiling_db", -0.2),
-                noiseShapingEnabled = obj.optBoolean("noise_shaping_enabled", true),
+                noiseShapingEnabled = resolvedMode != NoiseShapingMode.OFF,
+                headroomDb = obj.optDouble("headroom_db", 0.0).coerceIn(-6.0, 0.0),
+                crossfeedModel =
+                    runCatching { CrossfeedModel.valueOf(obj.optString("crossfeed_model", "BAUER")) }
+                        .getOrDefault(CrossfeedModel.BAUER),
+                nightDrcStrength = obj.optInt("night_drc_strength", 0).coerceIn(0, 3),
+                noiseShapingMode = resolvedMode,
             )
         }
     }
@@ -400,6 +466,7 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
             band.gainDb.isFinite() &&
             (band.type == BiquadType.LOW_PASS ||
                 band.type == BiquadType.HIGH_PASS ||
+                band.type == BiquadType.NOTCH ||
                 abs(band.gainDb) > 1e-4)
         ) {
             val fs = max(sampleRateHz, 8000).toDouble()
@@ -457,6 +524,14 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
                     rb0 = (1.0 + cosW0) / 2.0
                     rb1 = -(1.0 + cosW0)
                     rb2 = (1.0 + cosW0) / 2.0
+                    ra0 = 1.0 + alpha
+                    ra1 = -2.0 * cosW0
+                    ra2 = 1.0 - alpha
+                }
+                BiquadType.NOTCH -> {
+                    rb0 = 1.0
+                    rb1 = -2.0 * cosW0
+                    rb2 = 1.0
                     ra0 = 1.0 + alpha
                     ra1 = -2.0 * cosW0
                     ra2 = 1.0 - alpha
@@ -663,9 +738,12 @@ class TonewiseDspEngine {
     private var hasProcessedSamples: Boolean = false
     private var stage1RampCoeff: Double = 0.0017
 
-    // Stage 3: Bauer Crossfeed states (stereo only)
+    // Stage 3: Bauer / BS2B / Linkwitz Crossfeed states (stereo only)
     private var crossLpL = 0.0
     private var crossLpR = 0.0
+    private var crossLpL2 = 0.0
+    private var crossLpR2 = 0.0
+    private var crossTwoPole = false
     private var crossAlphaLp = 0.0
     private var crossDirectGain = 1.0
     private var crossFeedGain = 0.0
@@ -677,6 +755,13 @@ class TonewiseDspEngine {
     private var currentCrossfeedMix = 0.0
     private var currentMonoMix = 0.0
     private var currentLimiterMix = 0.0
+
+    // Stage 4.5: Classical Night DRC states (30 ms attack / 400 ms release, -24 dBFS soft-knee)
+    private var drcEnvelope = 0.0
+    private var drcAttackCoeff = 0.001
+    private var drcReleaseCoeff = 0.0001
+    private var drcRatio = 1.0
+    private var drcMakeupDb = 0.0
 
     // Stage 5: 3ms Lookahead True Peak Limiter states (O(1) amortized monotonic peak deque)
     private var limiterDelaySamples = 144
@@ -703,6 +788,11 @@ class TonewiseDspEngine {
     private var tpPos = 0
     private val peakTruePeakBits = AtomicLong(0L)
     private val minLimiterGainBits = AtomicLong(java.lang.Double.doubleToRawLongBits(1.0))
+    private val truePeakClipCount = AtomicLong(0L)
+
+    fun resetTruePeakClipCount() {
+        truePeakClipCount.set(0L)
+    }
 
     fun configure(sampleRateHz: Int, channels: Int) =
         synchronized(stateLock) {
@@ -772,15 +862,18 @@ class TonewiseDspEngine {
         if (replayGainDb == lastStage1ReplayGainDb) {
             return cachedStage1LinearGain
         }
+        val headroom = if (config.externalBridgeMode) 0.0 else config.headroomDb.coerceIn(-6.0, 0.0)
         val gain =
             when {
-                !config.enabled || config.externalBridgeMode -> 10.0.pow(replayGainDb / 20.0)
+                !config.enabled || config.externalBridgeMode ->
+                    10.0.pow((replayGainDb + headroom).coerceIn(-36.0, 24.0) / 20.0)
                 config.gainMatchedBypass ->
-                    10.0.pow((replayGainDb + cachedRmsShiftDb).coerceIn(-24.0, 12.0) / 20.0)
+                    10.0.pow((replayGainDb + headroom + cachedRmsShiftDb).coerceIn(-36.0, 24.0) / 20.0)
                 else -> {
                     val effectiveDb =
-                        min(replayGainDb - cachedMaxPositiveBoostDb, replayGainDb + config.preampDb)
-                    10.0.pow(effectiveDb.coerceIn(-24.0, 12.0) / 20.0)
+                        min(replayGainDb - cachedMaxPositiveBoostDb, replayGainDb + config.preampDb) +
+                            headroom
+                    10.0.pow(effectiveDb.coerceIn(-36.0, 24.0) / 20.0)
                 }
             }
         lastStage1ReplayGainDb = replayGainDb
@@ -812,8 +905,15 @@ class TonewiseDspEngine {
                 abs(currentMonoMix - targetMonoMix) > 1e-6 ||
                 currentMonoMix > 1e-6
         val runBalancePhase = (activeInternal && cachedRunBalancePhase) || balanceSettling
+        val runNightDrc =
+            !config.externalBridgeMode && !config.gainMatchedBypass && config.nightDrcStrength in 1..3
         val runLimiter =
-            config.limiterEnabled && (!config.externalBridgeMode || config.enabled || abs(replayGainDb) > 1e-4)
+            config.limiterEnabled &&
+                (!config.externalBridgeMode ||
+                    config.enabled ||
+                    abs(replayGainDb) > 1e-4 ||
+                    abs(config.headroomDb) > 1e-4 ||
+                    runNightDrc)
 
         if (frameWork.size < chCount) {
             frameWork = DoubleArray(chCount)
@@ -851,7 +951,7 @@ class TonewiseDspEngine {
                 frameWork[c] = x
             }
 
-            // Stage 3: Bauer Stereo-to-Binaural Crossfeed (with smooth wet/dry ramp & denormal guard)
+            // Stage 3: Bauer / BS2B / Linkwitz Stereo-to-Binaural Crossfeed (with smooth wet/dry ramp)
             if ((runCrossfeed || currentCrossfeedMix > 1e-6) && chCount == 2) {
                 currentCrossfeedMix += (targetCrossMix - currentCrossfeedMix) * ramp
                 if (currentCrossfeedMix < 1e-6 && targetCrossMix == 0.0) {
@@ -863,10 +963,25 @@ class TonewiseDspEngine {
                 val nextLpR = crossLpR + crossAlphaLp * (inR - crossLpR)
                 crossLpL = if (abs(nextLpL) < 1e-25) 0.0 else nextLpL
                 crossLpR = if (abs(nextLpR) < 1e-25) 0.0 else nextLpR
+                val filteredL: Double
+                val filteredR: Double
+                if (crossTwoPole) {
+                    val nextLpL2 = crossLpL2 + crossAlphaLp * (crossLpL - crossLpL2)
+                    val nextLpR2 = crossLpR2 + crossAlphaLp * (crossLpR - crossLpR2)
+                    crossLpL2 = if (abs(nextLpL2) < 1e-25) 0.0 else nextLpL2
+                    crossLpR2 = if (abs(nextLpR2) < 1e-25) 0.0 else nextLpR2
+                    filteredL = crossLpL2
+                    filteredR = crossLpR2
+                } else {
+                    crossLpL2 = crossLpL
+                    crossLpR2 = crossLpR
+                    filteredL = crossLpL
+                    filteredR = crossLpR
+                }
                 val delayedR = crossDelayBufR[crossDelayPos]
                 val delayedL = crossDelayBufL[crossDelayPos]
-                crossDelayBufL[crossDelayPos] = crossLpL
-                crossDelayBufR[crossDelayPos] = crossLpR
+                crossDelayBufL[crossDelayPos] = filteredL
+                crossDelayBufR[crossDelayPos] = filteredR
                 crossDelayPos = (crossDelayPos + 1) % crossDelaySamples
                 val wetL = inL * crossDirectGain + delayedR * crossFeedGain
                 val wetR = inR * crossDirectGain + delayedL * crossFeedGain
@@ -900,6 +1015,34 @@ class TonewiseDspEngine {
                 }
             }
 
+            // Stage 4.5: Classical Night DRC (-24 dBFS threshold, 12 dB soft-knee, 30ms/400ms envelope)
+            if (runNightDrc) {
+                var framePeak = 0.0
+                for (c in 0 until chCount) {
+                    val a = abs(frameWork[c])
+                    if (a > framePeak) framePeak = a
+                }
+                val coeff = if (framePeak > drcEnvelope) drcAttackCoeff else drcReleaseCoeff
+                drcEnvelope += (framePeak - drcEnvelope) * coeff
+                if (drcEnvelope < 1e-25) drcEnvelope = 0.0
+                val envDb = if (drcEnvelope > 1e-6) 20.0 * log10(drcEnvelope) else -120.0
+                val slope = 1.0 - 1.0 / drcRatio
+                val overDb = envDb - (-24.0)
+                val grDb =
+                    when {
+                        overDb <= -6.0 -> 0.0
+                        overDb >= 6.0 -> -slope * overDb
+                        else -> {
+                            val x = overDb + 6.0
+                            -slope * (x * x) / 24.0
+                        }
+                    }
+                val drcGain = 10.0.pow((grDb + drcMakeupDb) / 20.0)
+                for (c in 0 until chCount) {
+                    frameWork[c] *= drcGain
+                }
+            }
+
             // Stage 5: 3ms Sliding-Window 4x Oversampled True Peak Lookahead Soft-Knee Limiter
             if (needLimiterLoop) {
                 var futurePeak = 0.0
@@ -912,6 +1055,9 @@ class TonewiseDspEngine {
                     val tp = estimateTruePeak(sample, c, writePos)
                     futurePeak = max(futurePeak, max(abs(sample), tp))
                     frameWork[c] = delayed
+                }
+                if (futurePeak > 1.0) {
+                    truePeakClipCount.incrementAndGet()
                 }
                 tpPos = (writePos + 1) % TRUE_PEAK_TAPS
                 limiterDelayPos = (limiterDelayPos + 1) % limiterDelaySamples
@@ -979,14 +1125,20 @@ class TonewiseDspEngine {
                         }
                 }
             } else {
-                var frameAbsPeak = 0.0
+                var frameTruePeak = 0.0
+                val writePos = tpPos
                 for (c in 0 until chCount) {
                     val v = frameWork[c]
-                    val absV = abs(v)
-                    if (absV > frameAbsPeak) frameAbsPeak = absV
+                    val tp = estimateTruePeak(v, c, writePos)
+                    val combinedPeak = max(abs(v), tp)
+                    if (combinedPeak > frameTruePeak) frameTruePeak = combinedPeak
                     samples[base + c] = v
                 }
-                recordTruePeak(frameAbsPeak)
+                tpPos = (writePos + 1) % TRUE_PEAK_TAPS
+                if (frameTruePeak > 1.0) {
+                    truePeakClipCount.incrementAndGet()
+                }
+                recordTruePeak(frameTruePeak)
             }
         }
         if (!runLimiter && currentLimiterMix <= 1e-6 && limiterBufferedFrames > 0) {
@@ -1099,6 +1251,9 @@ class TonewiseDspEngine {
             for (f in filters) f.reset()
             crossLpL = 0.0
             crossLpR = 0.0
+            crossLpL2 = 0.0
+            crossLpR2 = 0.0
+            drcEnvelope = 0.0
             crossDelayBufL.fill(0.0)
             crossDelayBufR.fill(0.0)
             crossDelayPos = 0
@@ -1153,6 +1308,7 @@ class TonewiseDspEngine {
         return DspTelemetrySnapshot(
             peakTruePeakDb = if (peak > 1e-6) 20.0 * log10(peak) else -120.0,
             limiterGrDb = if (minGain < 0.9999) 20.0 * log10(minGain) else 0.0,
+            truePeakClipCount = truePeakClipCount.get(),
         )
     }
 
@@ -1211,15 +1367,27 @@ class TonewiseDspEngine {
         }
         activeFilters = filters.filter { !it.isSteadyIdentity }.toTypedArray()
 
-        val cutoff = config.crossfeedCutoffHz.coerceIn(450.0, 950.0)
-        crossAlphaLp = (1.0 - exp(-2.0 * PI * cutoff / sampleRateHz)).coerceIn(0.001, 0.999)
-        val feedDb = config.crossfeedFeedDb.coerceIn(1.5, 9.5)
-        val rawFeed = 10.0.pow(-feedDb / 20.0)
+        val (effCutoff, effFeedDb, effDelayMs, isTwoPole) =
+            when (config.crossfeedModel) {
+                CrossfeedModel.BAUER ->
+                    CrossfeedModelParams(
+                        cutoffHz = config.crossfeedCutoffHz.coerceIn(300.0, 1500.0),
+                        feedDb = config.crossfeedFeedDb.coerceIn(1.0, 12.0),
+                        delayMs = config.crossfeedDelayMs.coerceIn(0.05, 0.50),
+                        twoPole = false,
+                    )
+                CrossfeedModel.BS2B_CMOY -> CrossfeedModelParams(700.0, 6.0, 0.28, false)
+                CrossfeedModel.BS2B_JMEIER -> CrossfeedModelParams(650.0, 9.5, 0.25, false)
+                CrossfeedModel.LINKWITZ -> CrossfeedModelParams(700.0, 4.5, 0.30, true)
+            }
+        crossTwoPole = isTwoPole
+        crossAlphaLp = (1.0 - exp(-2.0 * PI * effCutoff / sampleRateHz)).coerceIn(0.001, 0.999)
+        val rawFeed = 10.0.pow(-effFeedDb / 20.0)
         val norm = 1.0 / sqrt(1.0 + rawFeed * rawFeed)
         crossDirectGain = norm
         crossFeedGain = rawFeed * norm
         val newCrossDelaySamples =
-            ((config.crossfeedDelayMs.coerceIn(0.15, 0.45) / 1000.0) * sampleRateHz)
+            ((effDelayMs / 1000.0) * sampleRateHz)
                 .roundToInt()
                 .coerceIn(1, 256)
         crossDelaySamples = newCrossDelaySamples
@@ -1229,14 +1397,39 @@ class TonewiseDspEngine {
             crossDelayPos = 0
             crossLpL = 0.0
             crossLpR = 0.0
+            crossLpL2 = 0.0
+            crossLpR2 = 0.0
         } else if (prevCrossDelaySamples != newCrossDelaySamples) {
             crossDelayBufL.fill(0.0)
             crossDelayBufR.fill(0.0)
             crossDelayPos = 0
             crossLpL = 0.0
             crossLpR = 0.0
+            crossLpL2 = 0.0
+            crossLpR2 = 0.0
         }
         prevCrossDelaySamples = newCrossDelaySamples
+
+        drcAttackCoeff = 1.0 - exp(-1.0 / (0.030 * sampleRateHz))
+        drcReleaseCoeff = 1.0 - exp(-1.0 / (0.400 * sampleRateHz))
+        when (config.nightDrcStrength.coerceIn(0, 3)) {
+            1 -> {
+                drcRatio = 1.3
+                drcMakeupDb = 2.0
+            }
+            2 -> {
+                drcRatio = 1.6
+                drcMakeupDb = 3.5
+            }
+            3 -> {
+                drcRatio = 2.0
+                drcMakeupDb = 5.0
+            }
+            else -> {
+                drcRatio = 1.0
+                drcMakeupDb = 0.0
+            }
+        }
 
         val newLimiterDelaySamples = ((0.003) * sampleRateHz).roundToInt().coerceIn(8, 2048)
         limiterDelaySamples = newLimiterDelaySamples
@@ -1323,6 +1516,7 @@ class TonewiseDspEngine {
                         it.gainDb.isFinite() &&
                         (it.type == BiquadType.LOW_PASS ||
                             it.type == BiquadType.HIGH_PASS ||
+                            it.type == BiquadType.NOTCH ||
                             abs(it.gainDb) > 1e-4)
                 }
             if (active.isEmpty()) return 0.0
@@ -1370,7 +1564,8 @@ class TonewiseDspEngine {
                         it.enabled &&
                             (abs(it.gainDb) > 1e-4 ||
                                 it.type == BiquadType.LOW_PASS ||
-                                it.type == BiquadType.HIGH_PASS)
+                                it.type == BiquadType.HIGH_PASS ||
+                                it.type == BiquadType.NOTCH)
                     }
                     .map { BiquadFilter64(it, sampleRateHz, 1) }
             if (activeFilters.isEmpty()) {
@@ -1394,13 +1589,30 @@ class TonewiseDspEngine {
             return (preAmpShift + rmsGainDb).coerceIn(-15.0, 6.0)
         }
 
+        private data class CrossfeedModelParams(
+            val cutoffHz: Double,
+            val feedDb: Double,
+            val delayMs: Double,
+            val twoPole: Boolean,
+        )
+
+        private fun parseApoNumericToken(token: String, suffixRegex: Regex): Double? =
+            token.replace(suffixRegex, "").trim().toDoubleOrNull()
+
         fun parseEqualizerApo(text: String): DspChainConfig {
             var preampDb = 0.0
             var currentChannelMask = BiquadBand.CHANNEL_ALL
             val parsedBands = mutableListOf<BiquadBand>()
             for (rawLine in text.lines()) {
                 val line = rawLine.trim().trimStart('\uFEFF')
-                if (line.isEmpty() || line.startsWith('#')) continue
+                if (line.isEmpty() ||
+                    line.startsWith('#') ||
+                    line.startsWith(';') ||
+                    line.startsWith("//") ||
+                    line.startsWith('*')
+                ) {
+                    continue
+                }
                 if (line.startsWith("Channel:", ignoreCase = true)) {
                     val chTokens =
                         line.substringAfter(':')
@@ -1433,34 +1645,43 @@ class TonewiseDspEngine {
                             ?: continue
                     val tokens = filterPayload.trim().split(Regex("\\s+"))
                     if (tokens.size < 4 || !tokens[0].equals("ON", ignoreCase = true)) continue
+                    val typeToken = tokens[1].uppercase()
+                    if (typeToken == "NONE" || typeToken == "OFF") continue
                     val kind =
-                        when (tokens[1].uppercase()) {
-                            "PK" -> BiquadType.PEAKING
+                        when (typeToken) {
+                            "PK",
+                            "PEQ",
+                            "PKQ" -> BiquadType.PEAKING
                             "LSC",
+                            "LSQ",
                             "LS" -> BiquadType.LOW_SHELF
                             "HSC",
+                            "HSQ",
                             "HS" -> BiquadType.HIGH_SHELF
                             "LP",
                             "LPQ" -> BiquadType.LOW_PASS
                             "HP",
                             "HPQ" -> BiquadType.HIGH_PASS
+                            "NO",
+                            "NOTCH" -> BiquadType.NOTCH
                             else -> null
                         } ?: continue
                     var fc: Double? = null
                     var gain = 0.0
-                    var q = 0.707
+                    var q = if (kind == BiquadType.NOTCH) 4.0 else 0.707
                     var i = 2
-                    while (i + 1 < tokens.size) {
-                        when (tokens[i].uppercase()) {
-                            "FC" -> {
-                                fc = tokens[i + 1].toDoubleOrNull()
+                    while (i < tokens.size) {
+                        val key = tokens[i].uppercase()
+                        when {
+                            key == "FC" && i + 1 < tokens.size -> {
+                                fc = parseApoNumericToken(tokens[i + 1], HZ_SUFFIX_REGEX)
                                 i += 2
                             }
-                            "GAIN" -> {
-                                gain = tokens[i + 1].toDoubleOrNull() ?: gain
+                            key == "GAIN" && i + 1 < tokens.size -> {
+                                gain = parseApoNumericToken(tokens[i + 1], DB_SUFFIX_REGEX) ?: gain
                                 i += 2
                             }
-                            "Q" -> {
+                            key == "Q" && i + 1 < tokens.size -> {
                                 q = tokens[i + 1].toDoubleOrNull() ?: q
                                 i += 2
                             }
@@ -1489,6 +1710,9 @@ class TonewiseDspEngine {
                 limiterEnabled = true,
             )
         }
+
+        private val HZ_SUFFIX_REGEX = Regex("hz$", RegexOption.IGNORE_CASE)
+        private val DB_SUFFIX_REGEX = Regex("db$", RegexOption.IGNORE_CASE)
 
         private val APO_FILTER_LINE_REGEX =
             Regex("^Filter(?:\\s+\\d+)?:\\s*(.*)$", RegexOption.IGNORE_CASE)

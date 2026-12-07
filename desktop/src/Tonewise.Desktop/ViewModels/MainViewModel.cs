@@ -96,6 +96,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private double _replayGainPreAmpWithoutTagDb;
 
     [ObservableProperty]
+    private bool _replayGainPreventClipping = true;
+
+    [ObservableProperty]
     private string _dspPresetId = "Flat";
 
     [ObservableProperty]
@@ -124,6 +127,48 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private double _dspPreampDb;
+
+    [ObservableProperty]
+    private double _headroomDb;
+
+    [ObservableProperty]
+    private double _leftDelayUs;
+
+    [ObservableProperty]
+    private double _rightDelayUs;
+
+    [ObservableProperty]
+    private string _crossfeedModel = "Bauer";
+
+    [ObservableProperty]
+    private int _nightDrcStrength;
+
+    [ObservableProperty]
+    private string _resamplerPhaseMode = "LinearPhase";
+
+    [ObservableProperty]
+    private string _upsamplingMode = "Off";
+
+    [ObservableProperty]
+    private string _dsdPlaybackMode = "PcmDxd";
+
+    [ObservableProperty]
+    private int _dsdLowPassCutoffKhz = 30;
+
+    [ObservableProperty]
+    private string _noiseShapingMode = "Ath5th";
+
+    [ObservableProperty]
+    private int _sampleRateResyncDelayMs;
+
+    [ObservableProperty]
+    private bool _useHardwareEndpointVolume;
+
+    [ObservableProperty]
+    private bool _includeLfeInDownmix;
+
+    [ObservableProperty]
+    private long _truePeakClipCount;
 
     [ObservableProperty]
     private double _eqBand0Db;
@@ -1273,6 +1318,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ReplayGainMode = saved.ReplayGainMode is "off" or "track" or "album" or "dynamic" ? saved.ReplayGainMode : "dynamic";
             ReplayGainPreAmpWithTagDb = Math.Clamp(saved.ReplayGainPreAmpWithTagDb, -15.0, 15.0);
             ReplayGainPreAmpWithoutTagDb = Math.Clamp(saved.ReplayGainPreAmpWithoutTagDb, -15.0, 15.0);
+            ReplayGainPreventClipping = saved.ReplayGainPreventClipping;
+            HeadroomDb = Math.Clamp(saved.HeadroomDb, -6.0, 0.0);
+            ResamplerPhaseMode = Enum.TryParse<Tonewise.Audio.ResamplerPhaseMode>(saved.ResamplerPhaseMode, true, out var rpm) ? rpm.ToString() : "LinearPhase";
+            UpsamplingMode = Enum.TryParse<Tonewise.Audio.UpsamplingMode>(saved.UpsamplingMode, true, out var um) ? um.ToString() : "Off";
+            DsdPlaybackMode = Enum.TryParse<Tonewise.Audio.DsdPlaybackMode>(saved.DsdPlaybackMode, true, out var dpm) ? dpm.ToString() : "PcmDxd";
+            DsdLowPassCutoffKhz = saved.DsdLowPassCutoffKhz >= 45 ? 50 : 30;
+            CrossfeedModel = Enum.TryParse<Tonewise.Audio.CrossfeedModel>(saved.CrossfeedModel, true, out var cfm) ? cfm.ToString() : "Bauer";
+            LeftDelayUs = Math.Clamp(saved.LeftDelayUs, 0.0, 2000.0);
+            RightDelayUs = Math.Clamp(saved.RightDelayUs, 0.0, 2000.0);
+            NightDrcStrength = Math.Clamp(saved.NightDrcStrength, 0, 3);
+            NoiseShapingMode = Enum.TryParse<Tonewise.Audio.NoiseShapingMode>(saved.NoiseShapingMode, true, out var nsm) ? nsm.ToString() : "Ath5th";
+            SampleRateResyncDelayMs = Math.Clamp(saved.SampleRateResyncDelayMs, 0, 500);
+            UseHardwareEndpointVolume = saved.UseHardwareEndpointVolume;
+            IncludeLfeInDownmix = saved.IncludeLfeInDownmix;
             RewindOnPrevious = saved.RewindOnPrevious;
             RememberPauseOnSkip = saved.RememberPauseOnSkip;
             PauseOnSingleRepeat = saved.PauseOnSingleRepeat;
@@ -1439,7 +1498,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             MainWindowMaximized: _mainWindowMaximized,
             NowPlayingStageMode: NowPlayingStageMode,
             VinylFinishStyle: VinylFinishStyle,
-            VinylUseAmbientBackdrop: VinylUseAmbientBackdrop);
+            VinylUseAmbientBackdrop: VinylUseAmbientBackdrop,
+            ReplayGainPreventClipping: ReplayGainPreventClipping,
+            HeadroomDb: HeadroomDb,
+            ResamplerPhaseMode: ResamplerPhaseMode,
+            UpsamplingMode: UpsamplingMode,
+            DsdPlaybackMode: DsdPlaybackMode,
+            DsdLowPassCutoffKhz: DsdLowPassCutoffKhz,
+            CrossfeedModel: CrossfeedModel,
+            LeftDelayUs: LeftDelayUs,
+            RightDelayUs: RightDelayUs,
+            NightDrcStrength: NightDrcStrength,
+            NoiseShapingMode: NoiseShapingMode,
+            SampleRateResyncDelayMs: SampleRateResyncDelayMs,
+            UseHardwareEndpointVolume: UseHardwareEndpointVolume,
+            IncludeLfeInDownmix: IncludeLfeInDownmix);
 
         lock (_settingsSaveLock)
         {
@@ -1798,6 +1871,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         PushEnginePreferences();
         SaveUserSettings();
     }
+    partial void OnReplayGainPreventClippingChanged(bool value)
+    {
+        if (_suppressSettingsSave) return;
+        PushEnginePreferences();
+        PreloadNextGaplessTrack();
+        SaveUserSettings();
+    }
     partial void OnRewindOnPreviousChanged(bool value) => SaveUserSettings();
     partial void OnRememberPauseOnSkipChanged(bool value) => SaveUserSettings();
     partial void OnPauseOnSingleRepeatChanged(bool value) => SaveUserSettings();
@@ -2146,6 +2226,105 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public string FirDryWetPercentDisplay => $"{Math.Round(FirDryWetMix * 100.0):0}%";
     public bool HasFirImpulse => !string.IsNullOrWhiteSpace(_firImpulseFilePath);
+    public bool HasTruePeakClips => TruePeakClipCount > 0;
+    public string HeadroomDbDisplay => $"{HeadroomDb:+0.0;-0.0;0.0} dB";
+    public string LeftDelayUsDisplay => $"{LeftDelayUs:0.#} μs";
+    public string RightDelayUsDisplay => $"{RightDelayUs:0.#} μs";
+    public string SampleRateResyncDelayMsDisplay => $"{SampleRateResyncDelayMs} ms";
+
+    public string DsdLowPassCutoffKhzTag
+    {
+        get => DsdLowPassCutoffKhz >= 45 ? "50" : "30";
+        set
+        {
+            int parsed = value == "50" ? 50 : 30;
+            if (DsdLowPassCutoffKhz != parsed)
+            {
+                DsdLowPassCutoffKhz = parsed;
+            }
+        }
+    }
+
+    public string NightDrcStrengthTag
+    {
+        get => Math.Clamp(NightDrcStrength, 0, 3).ToString();
+        set
+        {
+            if (int.TryParse(value, out int parsed))
+            {
+                parsed = Math.Clamp(parsed, 0, 3);
+                if (NightDrcStrength != parsed) NightDrcStrength = parsed;
+            }
+        }
+    }
+
+    partial void OnHeadroomDbChanged(double value) { OnPropertyChanged(nameof(HeadroomDbDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
+    partial void OnLeftDelayUsChanged(double value) { OnPropertyChanged(nameof(LeftDelayUsDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
+    partial void OnRightDelayUsChanged(double value) { OnPropertyChanged(nameof(RightDelayUsDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
+    partial void OnCrossfeedModelChanged(string value) => OnBuiltInDspChanged(markCustomEq: false);
+    partial void OnNightDrcStrengthChanged(int value)
+    {
+        OnPropertyChanged(nameof(NightDrcStrengthTag));
+        OnBuiltInDspChanged(markCustomEq: false);
+    }
+    partial void OnResamplerPhaseModeChanged(string value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnUpsamplingModeChanged(string value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnDsdPlaybackModeChanged(string value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnDsdLowPassCutoffKhzChanged(int value)
+    {
+        OnPropertyChanged(nameof(DsdLowPassCutoffKhzTag));
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnNoiseShapingModeChanged(string value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnSampleRateResyncDelayMsChanged(int value)
+    {
+        OnPropertyChanged(nameof(SampleRateResyncDelayMsDisplay));
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnUseHardwareEndpointVolumeChanged(bool value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnIncludeLfeInDownmixChanged(bool value)
+    {
+        if (_suppressSettingsSave || _suppressDspSync) return;
+        PushEnginePreferences();
+        SaveUserSettings();
+    }
+    partial void OnTruePeakClipCountChanged(long value) => OnPropertyChanged(nameof(HasTruePeakClips));
+
+    [RelayCommand]
+    private void ResetTruePeakClipCount()
+    {
+        _engine.ResetTruePeakClipCount();
+        TruePeakClipCount = 0;
+    }
 
     partial void OnIsPlayingChanged(bool value)
     {

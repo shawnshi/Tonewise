@@ -316,6 +316,8 @@ private fun CachedFileData.toAudio(): Audio? {
             musicBrainzWorkId = musicBrainzWorkId,
             moods = moods ?: listOf(),
             tempoBpm = tempoBpm,
+            replayGainTrackPeak = replayGainTrackPeak,
+            replayGainAlbumPeak = replayGainAlbumPeak,
         ),
         coverId = coverId,
     )
@@ -373,4 +375,6 @@ private fun CachedFile.toDbData() =
         filePathComponents = serializePathComponentsSafe(file),
         fileSize = runCatching { file.size }.getOrNull(),
         fileMimeType = runCatching { file.mimeType }.getOrNull()?.takeIf { it.isNotEmpty() },
+        replayGainTrackPeak = audio?.tags?.replayGainTrackPeak,
+        replayGainAlbumPeak = audio?.tags?.replayGainAlbumPeak,
     )

@@ -797,4 +797,18 @@
     <string name="lbl_dsp_limiter_ceiling">True Peak Ceiling</string>
     <string name="lbl_dsp_noise_shaping">16-bit Psychoacoustic Noise Shaping</string>
     <string name="lbl_dsp_noise_shaping_desc">Shifts 16-bit quantization noise out of 2–5 kHz (24-bit remains flat TPDF)</string>
+    <string name="lbl_dsp_headroom">Headroom Reserve (Bluetooth / ISP Safety)</string>
+    <string name="lbl_dsp_headroom_desc">Recommended -1.5 to -3.0 dB on Bluetooth AAC/LDAC to prevent inter-sample clipping</string>
+    <string name="fmt_dsp_isp_clip_count">ISP Clips: %d</string>
+    <string name="lbl_dsp_rg_prevent_clip">Peak-Aware ReplayGain Anti-Clipping</string>
+    <string name="lbl_dsp_rg_prevent_clip_desc">Caps positive ReplayGain headroom using REPLAYGAIN_*_PEAK tags</string>
+    <string name="lbl_dsp_night_drc">Classical Night Mode DRC</string>
+    <string name="lbl_dsp_night_drc_desc">Soft-knee transparent compression (-24 dBFS) for late-night dynamic taming</string>
+    <string name="lbl_dsp_night_drc_off">Off</string>
+    <string name="lbl_dsp_night_drc_gentle">Gentle 1.3:1</string>
+    <string name="lbl_dsp_night_drc_medium">Medium 1.6:1</string>
+    <string name="lbl_dsp_night_drc_strong">Strong 2.0:1</string>
+    <string name="lbl_dsp_ns_off">Flat TPDF</string>
+    <string name="lbl_dsp_ns_lipshitz">2nd Lipshitz</string>
+    <string name="lbl_dsp_ns_ath5">5th ATH</string>
 </resources>

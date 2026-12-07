@@ -53,4 +53,6 @@ data class ParsedTags(
     val musicBrainzWorkId: String? = null,
     val moods: List<String> = listOf(),
     val tempoBpm: Float? = null,
+    val replayGainTrackPeak: Float? = null,
+    val replayGainAlbumPeak: Float? = null,
 )

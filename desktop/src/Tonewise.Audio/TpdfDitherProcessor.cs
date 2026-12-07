@@ -1,27 +1,35 @@
 namespace Tonewise.Audio;
 
+public enum NoiseShapingMode
+{
+    Off,
+    Lipshitz2,
+    Ath5th,
+}
+
 /// <summary>
-/// ±1 LSB Triangular Probability Density Function (TPDF) dither with optional 2nd-order
-/// psychoacoustic noise shaping for 16-bit quantization. Eliminates deterministic harmonic
-/// truncation distortion when dropping from 64-bit DSP float to 16/24-bit DACs, and pushes
-/// 16-bit quantization noise out of the ear's 2-5 kHz sensitivity band into ultrasonic frequencies.
+/// ±1 LSB Triangular Probability Density Function (TPDF) dither with selectable
+/// 2nd-order Lipshitz or sample-rate-adaptive 5th-order ATH psychoacoustic noise shaping
+/// for 16-bit (and optional 24-bit) quantization.
 /// </summary>
 public sealed class TpdfDitherProcessor
 {
-    // 2nd-order E-weighted / Lipshitz psychoacoustic error-feedback coefficients:
-    // NTF(z) = 1 - 1.623*z^-1 + 0.982*z^-2 (~ -15 dB noise reduction at 3 kHz, unconditionally BIBO stable).
-    private const double ShapeC1 = 1.623;
-    private const double ShapeC2 = -0.982;
+    private const double LipshitzC1 = 1.623;
+    private const double LipshitzC2 = -0.982;
     private const int MaxChannels = 8;
 
     private sealed record QuantConfig(int TargetBitDepth, double QuantScale, double Lsb);
 
     private ulong _rngState;
     private volatile bool _isEnabled = true;
-    private volatile bool _noiseShapingEnabled;
+    private int _noiseShapingMode = (int)NoiseShapingMode.Off;
+    private int _sampleRateHz = 44100;
     private QuantConfig _quant = new(24, 1L << 23, 1.0 / (1L << 23));
     private readonly double[] _err1 = new double[MaxChannels];
     private readonly double[] _err2 = new double[MaxChannels];
+    private readonly double[] _err3 = new double[MaxChannels];
+    private readonly double[] _err4 = new double[MaxChannels];
+    private readonly double[] _err5 = new double[MaxChannels];
 
     public TpdfDitherProcessor(int? deterministicSeed = null)
     {
@@ -37,17 +45,44 @@ public sealed class TpdfDitherProcessor
         set => _isEnabled = value;
     }
 
+    public NoiseShapingMode NoiseShapingMode
+    {
+        get => (NoiseShapingMode)Volatile.Read(ref _noiseShapingMode);
+        set => Volatile.Write(ref _noiseShapingMode, (int)value);
+    }
+
     /// <summary>
-    /// Enables 2nd-order psychoacoustic noise shaping when <see cref="TargetBitDepth"/> is 16-bit.
-    /// 20/24-bit outputs remain pure flat ±1 LSB TPDF dither.
+    /// Backward-compatible toggle mapping <c>true</c> -> <see cref="NoiseShapingMode.Ath5th"/> and <c>false</c> -> <see cref="NoiseShapingMode.Off"/>.
     /// </summary>
     public bool NoiseShapingEnabled
     {
-        get => _noiseShapingEnabled;
-        set => _noiseShapingEnabled = value;
+        get => NoiseShapingMode != NoiseShapingMode.Off;
+        set
+        {
+            if (value)
+            {
+                if (NoiseShapingMode == NoiseShapingMode.Off)
+                {
+                    NoiseShapingMode = NoiseShapingMode.Ath5th;
+                }
+            }
+            else
+            {
+                NoiseShapingMode = NoiseShapingMode.Off;
+            }
+        }
     }
 
-    public bool IsNoiseShapingActive => _isEnabled && _noiseShapingEnabled && Volatile.Read(ref _quant).TargetBitDepth == 16;
+    public int SampleRateHz
+    {
+        get => _sampleRateHz;
+        set => _sampleRateHz = Math.Clamp(value, 8000, 768_000);
+    }
+
+    public bool IsNoiseShapingActive =>
+        _isEnabled
+        && NoiseShapingMode != NoiseShapingMode.Off
+        && Volatile.Read(ref _quant).TargetBitDepth == 16;
 
     public int TargetBitDepth
     {
@@ -69,6 +104,9 @@ public sealed class TpdfDitherProcessor
     {
         Array.Clear(_err1);
         Array.Clear(_err2);
+        Array.Clear(_err3);
+        Array.Clear(_err4);
+        Array.Clear(_err5);
     }
 
     public double ProcessSample(double sample) => ProcessSample(sample, 0);
@@ -90,17 +128,35 @@ public sealed class TpdfDitherProcessor
         double u2 = ((NextUInt64() >> 11) * Inv2Pow53) - 0.5;
         double dither = (u1 + u2) * quant.Lsb;
 
-        if (_noiseShapingEnabled && quant.TargetBitDepth == 16 && (uint)channel < MaxChannels)
+        var mode = (NoiseShapingMode)Volatile.Read(ref _noiseShapingMode);
+        if (mode != NoiseShapingMode.Off && quant.TargetBitDepth == 16 && (uint)channel < MaxChannels)
         {
-            double shaped = sample + ShapeC1 * _err1[channel] + ShapeC2 * _err2[channel];
+            double shaped;
+            if (mode == NoiseShapingMode.Lipshitz2)
+            {
+                shaped = sample + LipshitzC1 * _err1[channel] + LipshitzC2 * _err2[channel];
+            }
+            else
+            {
+                (double c1, double c2, double c3, double c4, double c5) = ResolveAth5thCoefficients(_sampleRateHz);
+                shaped = sample
+                    + c1 * _err1[channel]
+                    + c2 * _err2[channel]
+                    + c3 * _err3[channel]
+                    + c4 * _err4[channel]
+                    + c5 * _err5[channel];
+            }
+
             double quantized = Math.Round((shaped + dither) * quant.QuantScale) * quant.Lsb;
             double err = shaped - quantized;
-            // Guard against NaN poisoning and clamp error feedback to prevent oscillation on saturation.
-            double maxErr = 2.0 * quant.Lsb;
+            double maxErr = 2.5 * quant.Lsb;
             if (!double.IsFinite(err) || Math.Abs(err) < 1e-25) err = 0.0;
             else if (err > maxErr) err = maxErr;
             else if (err < -maxErr) err = -maxErr;
 
+            _err5[channel] = _err4[channel];
+            _err4[channel] = _err3[channel];
+            _err3[channel] = _err2[channel];
             _err2[channel] = _err1[channel];
             _err1[channel] = err;
             return Math.Clamp(quantized, -1.0, 1.0 - quant.Lsb);
@@ -108,6 +164,14 @@ public sealed class TpdfDitherProcessor
 
         return Math.Clamp(sample + dither, -1.0, 1.0 - quant.Lsb);
     }
+
+    private static (double C1, double C2, double C3, double C4, double C5) ResolveAth5thCoefficients(int sampleRateHz) =>
+        sampleRateHz switch
+        {
+            <= 50_000 => (2.2061, -2.5313, 1.8565, -0.8404, 0.2140),
+            <= 100_000 => (1.65, -1.05, 0.38, -0.08, 0.02),
+            _ => (1.10, -0.38, 0.0, 0.0, 0.0),
+        };
 
     private ulong NextUInt64()
     {

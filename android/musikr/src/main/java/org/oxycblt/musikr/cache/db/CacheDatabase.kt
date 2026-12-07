@@ -37,7 +37,7 @@ import org.oxycblt.musikr.tag.Date
 import org.oxycblt.musikr.util.correctWhitespace
 import org.oxycblt.musikr.util.splitEscaped
 
-@Database(entities = [CachedFileData::class], version = 75, exportSchema = true)
+@Database(entities = [CachedFileData::class], version = 76, exportSchema = true)
 internal abstract class CacheDatabase : RoomDatabase() {
     abstract fun readDao(): CacheReadDao
 
@@ -71,13 +71,19 @@ internal abstract class CacheDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE CachedFileData ADD COLUMN fileMimeType TEXT")
             }
 
+        val MIGRATION_75_76 =
+            Migration(75, 76) { db ->
+                db.execSQL("ALTER TABLE CachedFileData ADD COLUMN replayGainTrackPeak REAL")
+                db.execSQL("ALTER TABLE CachedFileData ADD COLUMN replayGainAlbumPeak REAL")
+            }
+
         fun from(context: Context) =
             Room.databaseBuilder(
                     context.applicationContext,
                     CacheDatabase::class.java,
                     "music_cache.db",
                 )
-                .addMigrations(MIGRATION_70_73, MIGRATION_73_74, MIGRATION_74_75)
+                .addMigrations(MIGRATION_70_73, MIGRATION_73_74, MIGRATION_74_75, MIGRATION_75_76)
                 .fallbackToDestructiveMigration(true)
                 .build()
     }
@@ -155,6 +161,8 @@ internal data class CachedFileData(
     val filePathComponents: String? = null,
     val fileSize: Long? = null,
     val fileMimeType: String? = null,
+    val replayGainTrackPeak: Float? = null,
+    val replayGainAlbumPeak: Float? = null,
 ) {
     object Converters {
         @TypeConverter

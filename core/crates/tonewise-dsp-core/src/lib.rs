@@ -1,12 +1,16 @@
 #[cfg(feature = "analysis")]
 pub mod analysis;
 pub mod auto_eq;
+#[cfg(feature = "analysis")]
+pub mod stream_decoder;
 
 #[cfg(feature = "analysis")]
 pub use analysis::{
     AudioAnalysisError, AudioAnalysisResult, ENVELOPE_POINTS, analyze_audio_file, estimate_bpm,
     estimate_track_replaygain_db, extract_150_rms_envelope,
 };
+#[cfg(feature = "analysis")]
+pub use stream_decoder::SymphoniaStreamDecoder;
 pub use auto_eq::{
     AutoEqCatalogEntry, AutoEqPolicy, AutoEqRuleOverride, CanonicalGenre, ResolvedAutoEq,
     STANDARD_TEN_BAND_FREQS, TrackAutoEqInput, VocalClass, classify_genre, classify_vocal,

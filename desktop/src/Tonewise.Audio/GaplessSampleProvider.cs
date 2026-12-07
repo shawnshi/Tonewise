@@ -6,7 +6,9 @@ public sealed record GaplessDspTransition(
     double ReplayGainDb,
     EqualizerApoProfile? ComposedProfile = null,
     bool HasProfileOverride = false,
-    bool? CrossfeedEnabled = null
+    bool? CrossfeedEnabled = null,
+    double? PrecomputedEffectivePreampDb = null,
+    double? PrecomputedRmsShiftDb = null
 );
 
 /// <summary>

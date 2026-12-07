@@ -301,17 +301,37 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
 /// </summary>
 internal sealed class ChannelCountSampleProvider : ISampleProvider
 {
+    private const double InvSqrt2 = 0.7071067811865475;
+    private const double LfeGain = 0.31622776601683794; // -10 dB
+
     private readonly ISampleProvider _source;
     private readonly int _srcChannels;
     private readonly int _dstChannels;
+    private readonly bool _includeLfeInDownmix;
+    private readonly double _lfeB0, _lfeB1, _lfeB2, _lfeA1, _lfeA2;
+    private double _lfeZ1, _lfeZ2;
     private float[] _srcBuffer = [];
 
-    public ChannelCountSampleProvider(ISampleProvider source, int targetChannels)
+    public ChannelCountSampleProvider(ISampleProvider source, int targetChannels, bool includeLfeInDownmix = false)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
         _srcChannels = Math.Max(source.WaveFormat.Channels, 1);
         _dstChannels = Math.Max(targetChannels, 1);
+        _includeLfeInDownmix = includeLfeInDownmix;
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(source.WaveFormat.SampleRate, _dstChannels);
+
+        // 2nd-order 120 Hz Butterworth LPF for optional LFE fold-in (DF2T)
+        double fs = Math.Max(source.WaveFormat.SampleRate, 8000);
+        double fc = Math.Min(120.0, fs * 0.4);
+        double w0 = 2.0 * Math.PI * fc / fs;
+        double cosW0 = Math.Cos(w0);
+        double alpha = Math.Sin(w0) / (2.0 * 0.7071067811865475);
+        double a0 = 1.0 + alpha;
+        _lfeB0 = ((1.0 - cosW0) * 0.5) / a0;
+        _lfeB1 = (1.0 - cosW0) / a0;
+        _lfeB2 = _lfeB0;
+        _lfeA1 = (-2.0 * cosW0) / a0;
+        _lfeA2 = (1.0 - alpha) / a0;
     }
 
     public WaveFormat WaveFormat { get; }
@@ -356,23 +376,65 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
             }
             else if (_dstChannels == 2 && _srcChannels > 2)
             {
-                // Standard stereo downmix (L/R + -3 dB Center + -3 dB Surrounds)
-                float l = _srcBuffer[srcBase];
-                float r = _srcBuffer[srcBase + 1];
-                if (_srcChannels >= 3)
+                double l = _srcBuffer[srcBase];
+                double r = _srcBuffer[srcBase + 1];
+                double lfeFiltered = 0.0;
+                if (_includeLfeInDownmix && _srcChannels >= 6)
                 {
-                    float c = _srcBuffer[srcBase + 2] * 0.70710678f;
+                    double xLfe = _srcBuffer[srcBase + 3];
+                    if (!double.IsFinite(xLfe)) xLfe = 0.0;
+                    double yLfe = _lfeB0 * xLfe + _lfeZ1;
+                    _lfeZ1 = _lfeB1 * xLfe - _lfeA1 * yLfe + _lfeZ2;
+                    _lfeZ2 = _lfeB2 * xLfe - _lfeA2 * yLfe;
+                    lfeFiltered = yLfe * LfeGain;
+                }
+
+                double norm;
+                if (_srcChannels == 3)
+                {
+                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
                     l += c;
                     r += c;
+                    norm = 1.0 / (1.0 + InvSqrt2);
                 }
-                if (_srcChannels >= 6)
+                else if (_srcChannels == 4)
                 {
-                    // Skip LFE (index 3), fold Ls/Rs (4, 5)
-                    l += _srcBuffer[srcBase + 4] * 0.70710678f;
-                    r += _srcBuffer[srcBase + 5] * 0.70710678f;
+                    l += _srcBuffer[srcBase + 2] * InvSqrt2;
+                    r += _srcBuffer[srcBase + 3] * InvSqrt2;
+                    norm = 1.0 / (1.0 + InvSqrt2);
                 }
-                buffer[dstBase] = l;
-                buffer[dstBase + 1] = r;
+                else if (_srcChannels == 5)
+                {
+                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
+                    l += c + _srcBuffer[srcBase + 3] * InvSqrt2;
+                    r += c + _srcBuffer[srcBase + 4] * InvSqrt2;
+                    norm = 1.0 / (1.0 + 2.0 * InvSqrt2);
+                }
+                else if (_srcChannels <= 7)
+                {
+                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
+                    l += c + _srcBuffer[srcBase + 4] * InvSqrt2 + lfeFiltered;
+                    r += c + _srcBuffer[srcBase + 5] * InvSqrt2 + lfeFiltered;
+                    double maxSum = 1.0 + 2.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0);
+                    if (_srcChannels == 7)
+                    {
+                        double cb = _srcBuffer[srcBase + 6] * 0.5;
+                        l += cb;
+                        r += cb;
+                        maxSum += 0.5;
+                    }
+                    norm = 1.0 / maxSum;
+                }
+                else
+                {
+                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
+                    l += c + _srcBuffer[srcBase + 4] * InvSqrt2 + _srcBuffer[srcBase + 6] * InvSqrt2 + lfeFiltered;
+                    r += c + _srcBuffer[srcBase + 5] * InvSqrt2 + _srcBuffer[srcBase + 7] * InvSqrt2 + lfeFiltered;
+                    norm = 1.0 / (1.0 + 3.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0));
+                }
+
+                buffer[dstBase] = (float)(l * norm);
+                buffer[dstBase + 1] = (float)(r * norm);
             }
             else
             {

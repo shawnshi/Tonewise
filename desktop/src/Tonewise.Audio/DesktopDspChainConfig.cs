@@ -11,6 +11,14 @@ public enum DesktopDspPresetId
     Custom,
 }
 
+public enum CrossfeedModel
+{
+    Bauer,
+    Bs2bCmoy,
+    Bs2bJmeier,
+    Linkwitz,
+}
+
 public sealed record DesktopPeqBand(
     BiquadKind Kind,
     double FrequencyHz,
@@ -32,7 +40,12 @@ public sealed record DesktopDspChainConfig(
     double BalanceDb = 0.0,
     bool MonoFold = false,
     bool LimiterEnabled = true,
-    double LimiterCeilingDb = -0.2
+    double LimiterCeilingDb = -0.2,
+    double HeadroomDb = 0.0,
+    double LeftDelayUs = 0.0,
+    double RightDelayUs = 0.0,
+    CrossfeedModel CrossfeedModel = CrossfeedModel.Bauer,
+    int NightDrcStrength = 0
 )
 {
     public static readonly double[] StandardTenBandFrequencies =
@@ -50,17 +63,20 @@ public sealed record DesktopDspChainConfig(
         if (!Enabled) return false;
         if (GainMatchedBypass) return true;
         if (Math.Abs(PreampDb) > 1e-4) return true;
-        if (EffectiveBands.Any(b => b.Enabled && (Math.Abs(b.GainDb) > 1e-4 || b.Kind is BiquadKind.LowPass or BiquadKind.HighPass)))
+        if (Math.Abs(HeadroomDb) > 1e-4) return true;
+        if (EffectiveBands.Any(b => b.Enabled && (Math.Abs(b.GainDb) > 1e-4 || b.Kind is BiquadKind.LowPass or BiquadKind.HighPass or BiquadKind.Notch)))
             return true;
         if (CrossfeedEnabled) return true;
         if (Math.Abs(BalanceDb) > 1e-4 || MonoFold) return true;
+        if (LeftDelayUs > 0.1 || RightDelayUs > 0.1) return true;
+        if (NightDrcStrength > 0) return true;
         return false;
     }
 
     public EqualizerApoProfile ToEqualizerApoProfile()
     {
         var specs = EffectiveBands
-            .Where(b => b.Enabled && (Math.Abs(b.GainDb) > 1e-4 || b.Kind is BiquadKind.LowPass or BiquadKind.HighPass))
+            .Where(b => b.Enabled && (Math.Abs(b.GainDb) > 1e-4 || b.Kind is BiquadKind.LowPass or BiquadKind.HighPass or BiquadKind.Notch))
             .Select(b => new BiquadSpec(b.Kind, b.FrequencyHz, b.GainDb, b.Q, BiquadChannelScope.All))
             .ToList();
         return new EqualizerApoProfile(PreampDb, specs);

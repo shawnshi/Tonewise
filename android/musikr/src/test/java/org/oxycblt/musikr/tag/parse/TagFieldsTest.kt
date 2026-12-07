@@ -383,6 +383,54 @@ class TagFieldsTest {
         assertEquals(9, createTestMetadata(mp4Tags = mapOf("©mvi" to listOf("IX."))).movementNumber())
     }
 
+    @Test
+    fun metadata_replayGainPeak_parsesXiphMp4Id3v2_andRejectsInvalid() {
+        val xiph =
+            createTestMetadata(
+                xiphTags =
+                    mapOf(
+                        "REPLAYGAIN_TRACK_PEAK" to listOf("0.985412"),
+                        "REPLAYGAIN_ALBUM_PEAK" to listOf("1.042"),
+                    )
+            )
+        assertEquals(0.985412f, xiph.replayGainTrackPeak()!!, 1e-5f)
+        assertEquals(1.042f, xiph.replayGainAlbumPeak()!!, 1e-5f)
+
+        val mp4 =
+            createTestMetadata(
+                mp4Tags =
+                    mapOf(
+                        "----:COM.APPLE.ITUNES:REPLAYGAIN_TRACK_PEAK" to listOf("0.75"),
+                        "----:com.apple.itunes:replaygain_album_peak" to listOf("0.88"),
+                    )
+            )
+        assertEquals(0.75f, mp4.replayGainTrackPeak()!!, 1e-5f)
+        assertEquals(0.88f, mp4.replayGainAlbumPeak()!!, 1e-5f)
+
+        val id3 =
+            createTestMetadata(
+                id3v2Tags =
+                    mapOf(
+                        "TXXX:REPLAYGAIN_TRACK_PEAK" to listOf("0.5123"),
+                        "TXXX:REPLAYGAIN_ALBUM_PEAK" to listOf("0.9999"),
+                    )
+            )
+        assertEquals(0.5123f, id3.replayGainTrackPeak()!!, 1e-5f)
+        assertEquals(0.9999f, id3.replayGainAlbumPeak()!!, 1e-5f)
+
+        val invalid =
+            createTestMetadata(
+                xiphTags =
+                    mapOf(
+                        "REPLAYGAIN_TRACK_PEAK" to listOf("-0.5"),
+                        "REPLAYGAIN_ALBUM_PEAK" to listOf("15.0"),
+                    ),
+                id3v2Tags = mapOf("TXXX:REPLAYGAIN_TRACK_PEAK" to listOf("not-a-number")),
+            )
+        assertNull(invalid.replayGainTrackPeak())
+        assertNull(invalid.replayGainAlbumPeak())
+    }
+
     private fun createTestMetadata(
         id3v2Tags: Map<String, List<String>> = emptyMap(),
         xiphTags: Map<String, List<String>> = emptyMap(),

@@ -4,15 +4,24 @@ using NAudio.Wave;
 
 namespace Tonewise.Audio;
 
+public enum DsdPlaybackMode
+{
+    PcmDxd,
+    DoP,
+    AsioNative,
+}
+
 /// <summary>
-/// Streaming 1-bit DSD (.dsf / .dff) reader with a 64-tap Blackman-Harris windowed-sinc
-/// low-pass decimation filter producing 64-bit internal DXD (352.8 kHz) output.
+/// Streaming 1-bit DSD (.dsf / .dff) reader with a 255-tap Blackman-Harris windowed-sinc
+/// low-pass decimation filter (selectable 30 / 50 kHz cutoff) producing 64-bit internal DXD (352.8 kHz) output,
+/// plus MSB-normalized raw DSD byte stream extraction for DoP v1.1 passthrough.
 /// </summary>
 public sealed class DsdStreamReader : ISampleProvider, IDisposable
 {
     public const int TargetDxdSampleRateHz = 352_800;
-    private const int FilterTaps = 127;
+    private const int FilterTaps = 255;
     private const int MaxDsfBlockSizeBytes = 1_048_576;
+    private static readonly byte[] BitReverseLut = BuildBitReverseLut();
 
     private readonly Stream _stream;
     private readonly bool _isDsf;
@@ -37,6 +46,8 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
     public WaveFormat WaveFormat { get; }
     public int DsdSampleRateHz => _dsdSampleRateHz;
     public int Channels { get; }
+    public int LowPassCutoffKhz { get; }
+    public bool IsLsbFirst => _lsbFirst;
 
     public TimeSpan TotalTime =>
         _dsdSampleRateHz > 0
@@ -57,13 +68,14 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
         }
     }
 
-    public DsdStreamReader(string filePath)
+    public DsdStreamReader(string filePath, int lowPassCutoffKhz = 30)
     {
         if (!File.Exists(filePath))
         {
             throw new FileNotFoundException("DSD audio file not found", filePath);
         }
 
+        LowPassCutoffKhz = lowPassCutoffKhz >= 45 ? 50 : 30;
         _stream = File.OpenRead(filePath);
         try
         {
@@ -94,7 +106,11 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             int effectiveOutRate = Math.Max(44100, _dsdSampleRateHz / _decimationFactor);
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(effectiveOutRate, Channels);
 
-            _firCoeffs = BuildBlackmanHarrisLowPass(FilterTaps, cutoffNorm: 0.45 / _decimationFactor);
+            double cutoffNorm = Math.Clamp(
+                (LowPassCutoffKhz * 1000.0) / _dsdSampleRateHz,
+                0.004,
+                0.45 / _decimationFactor);
+            _firCoeffs = BuildBlackmanHarrisLowPass(FilterTaps, cutoffNorm);
             _bitHistories = new double[Channels][];
             _histPos = new int[Channels];
             for (int c = 0; c < Channels; c++)
@@ -181,6 +197,113 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
 
             return samplesWritten;
         }
+    }
+
+    /// <summary>
+    /// Reads up to <paramref name="maxDopFrames"/> DoP frames (16 consecutive DSD bits = 2 MSB-first bytes per channel).
+    /// Output layout per frame and channel: `[earlyMsbByte, lateMsbByte]`.
+    /// </summary>
+    public int ReadRawDsdMsbPairs(byte[] dest, int offset, int maxDopFrames)
+    {
+        ArgumentNullException.ThrowIfNull(dest);
+        if (offset < 0 || maxDopFrames <= 0) return 0;
+
+        lock (_ioLock)
+        {
+            if (_disposed) return 0;
+
+            int framesRead = 0;
+            int outCursor = offset;
+            // Align to byte boundary if mid-byte from prior PCM read/seek
+            long bitRem = _currentBitIndex & 7L;
+            if (bitRem != 0)
+            {
+                _currentBitIndex += 8 - bitRem;
+            }
+
+            for (int f = 0; f < maxDopFrames; f++)
+            {
+                if (_currentBitIndex + 8 > _totalDsdBitsPerChannel)
+                {
+                    break;
+                }
+
+                bool hasSecondByte = _currentBitIndex + 16 <= _totalDsdBitsPerChannel;
+                EnsureBlockLoadedForBit(_currentBitIndex);
+                long byteBitStart0 = _currentBitIndex;
+                for (int ch = 0; ch < Channels; ch++)
+                {
+                    byte b0 = ReadChannelRawByte(byteBitStart0, ch);
+                    dest[outCursor + ch * 2] = _lsbFirst ? BitReverseLut[b0] : b0;
+                }
+                _currentBitIndex += 8;
+
+                if (hasSecondByte)
+                {
+                    EnsureBlockLoadedForBit(_currentBitIndex);
+                    long byteBitStart1 = _currentBitIndex;
+                    for (int ch = 0; ch < Channels; ch++)
+                    {
+                        byte b1 = ReadChannelRawByte(byteBitStart1, ch);
+                        dest[outCursor + ch * 2 + 1] = _lsbFirst ? BitReverseLut[b1] : b1;
+                    }
+                    _currentBitIndex += 8;
+                }
+                else
+                {
+                    // DSD silence byte 0x69 to complete odd terminal frame cleanly
+                    for (int ch = 0; ch < Channels; ch++)
+                    {
+                        dest[outCursor + ch * 2 + 1] = 0x69;
+                    }
+                    _currentBitIndex = _totalDsdBitsPerChannel;
+                }
+
+                outCursor += Channels * 2;
+                framesRead++;
+            }
+
+            return framesRead;
+        }
+    }
+
+    private byte ReadChannelRawByte(long bitIndex, int channel)
+    {
+        long relBit = bitIndex - _blockBaseBitIndex;
+        int byteInBlock = (int)(relBit >> 3);
+        int bufferIdx = _isDsf
+            ? channel * _blockSizePerChannel + byteInBlock
+            : byteInBlock * Channels + channel;
+
+        if (_isDsf)
+        {
+            if (byteInBlock < 0 || byteInBlock >= _blockSizePerChannel || bufferIdx < 0 || bufferIdx >= _blockBytesRead)
+                return 0x69;
+        }
+        else
+        {
+            if (byteInBlock < 0 || byteInBlock >= _blockValidBytesPerChannel || bufferIdx < 0 || bufferIdx >= _blockBytesRead)
+                return 0x69;
+        }
+
+        return _blockBuffer[bufferIdx];
+    }
+
+    private static byte[] BuildBitReverseLut()
+    {
+        var lut = new byte[256];
+        for (int i = 0; i < 256; i++)
+        {
+            int r = 0;
+            int v = i;
+            for (int b = 0; b < 8; b++)
+            {
+                r = (r << 1) | (v & 1);
+                v >>= 1;
+            }
+            lut[i] = (byte)r;
+        }
+        return lut;
     }
 
     private void EnsureBlockLoadedForBit(long bitIndex)

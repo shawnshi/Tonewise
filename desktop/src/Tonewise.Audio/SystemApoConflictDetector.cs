@@ -47,7 +47,50 @@ public static class SystemApoConflictDetector
             }
         }
 
+        if (injectedRegistrySubkeys is null)
+        {
+            string? oemApo = DetectOemFxApoForEndpoint(normalizedGuid);
+            if (!string.IsNullOrEmpty(oemApo))
+            {
+                return new ApoConflictStatus(
+                    true,
+                    $"检测到系统级 OEM 音效处理组件（{oemApo}）已挂载当前共享端点，建议切换至 WASAPI Exclusive 或在系统声音设置中关闭音频增强"
+                );
+            }
+        }
+
         return new ApoConflictStatus(false, null);
+    }
+
+    private static string? DetectOemFxApoForEndpoint(string normalizedGuid)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(normalizedGuid))
+        {
+            return null;
+        }
+
+        try
+        {
+            string fxPath = $@"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{normalizedGuid}\FxProperties";
+            using var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            using var fxKey = baseKey.OpenSubKey(fxPath, writable: false);
+            if (fxKey is null) return null;
+
+            foreach (string valueName in fxKey.GetValueNames())
+            {
+                if (fxKey.GetValue(valueName) is not string raw) continue;
+                if (raw.Contains("DOLBYAPO", StringComparison.OrdinalIgnoreCase)) return "Dolby Audio APO";
+                if (raw.Contains("ELEVOCAPO", StringComparison.OrdinalIgnoreCase)) return "Elevoc Audio APO";
+                if (raw.Contains("NAHIMIC", StringComparison.OrdinalIgnoreCase)) return "Nahimic APO";
+                if (raw.Contains("DTSAPO", StringComparison.OrdinalIgnoreCase)) return "DTS Audio APO";
+            }
+        }
+        catch
+        {
+            // Ignore registry read failure
+        }
+
+        return null;
     }
 
     private static string ExtractDeviceGuidToken(string mmDeviceId)

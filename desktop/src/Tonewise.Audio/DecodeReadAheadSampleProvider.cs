@@ -21,7 +21,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     private readonly float[] _decodeChunk;
     private readonly Thread _producerThread;
 
-    private const int ConcealFadeFrames = 64;
+    private readonly int _concealFadeFrames;
 
     private TimeSpan _duration;
     private int _readPos;
@@ -53,6 +53,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         _channels = Math.Max(WaveFormat.Channels, 1);
         _lastFrame = new float[_channels];
         _sampleRate = Math.Max(WaveFormat.SampleRate, 1);
+        _concealFadeFrames = Math.Clamp((int)Math.Round(0.005 * _sampleRate), 64, 1024);
         int effectiveMs = _sampleRate >= 88_200 ? Math.Max(bufferDurationMs, 1500) : bufferDurationMs;
         int clampedMs = Math.Clamp(effectiveMs, 200, 2000);
         long desiredFloats = (long)_sampleRate * _channels * clampedMs / 1000L;
@@ -110,6 +111,8 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     }
 
     public bool IsProAudioMmcssActive => _isProAudioMmcssActive;
+
+    internal int ConcealFadeFrameCount => _concealFadeFrames;
 
     /// <summary>
     /// Waits briefly for the background decoder thread to pre-populate the ring buffer before
@@ -252,16 +255,16 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                     if (_inUnderrun)
                     {
                         _inUnderrun = false;
-                        _recoveryFadeFramesRemaining = ConcealFadeFrames;
+                        _recoveryFadeFramesRemaining = _concealFadeFrames;
                     }
                     if (_recoveryFadeFramesRemaining > 0)
                     {
                         int copiedFrames = toCopy / _channels;
                         int fadeFrames = Math.Min(copiedFrames, _recoveryFadeFramesRemaining);
-                        int doneBefore = ConcealFadeFrames - _recoveryFadeFramesRemaining;
+                        int doneBefore = _concealFadeFrames - _recoveryFadeFramesRemaining;
                         for (int f = 0; f < fadeFrames; f++)
                         {
-                            double t = (doneBefore + f + 1) / (double)ConcealFadeFrames;
+                            double t = (doneBefore + f + 1) / (double)_concealFadeFrames;
                             float gain = (float)(0.5 * (1.0 - Math.Cos(Math.PI * t)));
                             int frameBase = offset + totalRead + f * _channels;
                             for (int c = 0; c < _channels; c++)
@@ -324,7 +327,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         int frames = sampleCount / _channels;
         if (!_inUnderrun && frames > 0)
         {
-            int fadeFrames = Math.Min(frames, ConcealFadeFrames);
+            int fadeFrames = Math.Min(frames, _concealFadeFrames);
             for (int f = 0; f < fadeFrames; f++)
             {
                 double t = (f + 1) / (double)fadeFrames;
@@ -342,7 +345,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
             }
             Array.Clear(_lastFrame);
             _inUnderrun = true;
-            _recoveryFadeFramesRemaining = ConcealFadeFrames;
+            _recoveryFadeFramesRemaining = _concealFadeFrames;
         }
         else
         {

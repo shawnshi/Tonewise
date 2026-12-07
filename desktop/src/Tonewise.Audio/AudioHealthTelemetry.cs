@@ -13,7 +13,8 @@ public sealed record AudioHealthTelemetry(
     int OutputSampleRateHz,
     bool IsProAudioMmcssActive,
     bool IsTruePeakLimiterActive,
-    bool IsNoiseShapingActive);
+    bool IsNoiseShapingActive,
+    long TruePeakClipCount = 0);
 
 public enum AudioRecoveryAction
 {

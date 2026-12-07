@@ -161,7 +161,12 @@ class ExoPlaybackStateHolder(
             ) {
                 val count = audioUnderrunCount.incrementAndGet()
                 val snap = audioOutputManager.signalPath.value
-                audioOutputManager.updateAudioHealth(snap.peakTruePeakDb, snap.limiterGrDb, count)
+                audioOutputManager.updateAudioHealth(
+                    snap.peakTruePeakDb,
+                    snap.limiterGrDb,
+                    count,
+                    snap.truePeakClipCount,
+                )
             }
         }
 
@@ -188,7 +193,18 @@ class ExoPlaybackStateHolder(
         }
         mainScope.launch {
             dspRepository.config
-                .map { Triple(it.enabled, it.externalBridgeMode, it.crossfeedEnabled) }
+                .map {
+                    listOf(
+                        it.enabled,
+                        it.externalBridgeMode,
+                        it.crossfeedEnabled,
+                        it.crossfeedModel,
+                        it.headroomDb,
+                        it.nightDrcStrength,
+                        it.resolvedNoiseShapingMode(),
+                        it.limiterEnabled,
+                    )
+                }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { audioOutputManager.refreshRoute() }
@@ -219,7 +235,13 @@ class ExoPlaybackStateHolder(
                     val mSnap = mediaCodecReplayGainProcessor.readAndResetTelemetry()
                     val peakDb = maxOf(fSnap.peakTruePeakDb, mSnap.peakTruePeakDb)
                     val grDb = minOf(fSnap.limiterGrDb, mSnap.limiterGrDb)
-                    audioOutputManager.updateAudioHealth(peakDb, grDb, audioUnderrunCount.get())
+                    val clipCount = fSnap.truePeakClipCount + mSnap.truePeakClipCount
+                    audioOutputManager.updateAudioHealth(
+                        peakDb,
+                        grDb,
+                        audioUnderrunCount.get(),
+                        clipCount,
+                    )
                 }
             }
         }
