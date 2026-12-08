@@ -41,10 +41,15 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.android.material.bottomsheet.BackportBottomSheetBehavior
+import com.google.android.material.bottomsheet.BackportBottomSheetDialog
 import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.home.HomeViewModel
@@ -70,6 +75,22 @@ class ZuneAppBarDrawerSheet : BackportBottomSheetDialogFragment() {
 
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
+
+    override fun onStart() {
+        super.onStart()
+        val bsDialog = dialog as? BackportBottomSheetDialog ?: return
+        bsDialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        var ancestor = view?.parent
+        while (ancestor is View) {
+            ancestor.fitsSystemWindows = false
+            ancestor = ancestor.parent
+        }
+        view?.let { ViewCompat.requestApplyInsets(it) }
+        bsDialog.behavior.apply {
+            skipCollapsed = true
+            state = BackportBottomSheetBehavior.STATE_EXPANDED
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -176,7 +197,15 @@ private fun ZuneDrawerContent(
                         .height(2.dp)
                         .background(MaterialTheme.colorScheme.primary)
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+            Box(
+                modifier =
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+            )
+            Spacer(modifier = Modifier.height(6.dp))
 
             ZuneDrawerItem(
                 label = "now playing",
@@ -268,6 +297,7 @@ private fun ZuneDrawerItem(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -279,16 +309,24 @@ private fun ZuneDrawerItem(
             )
             Text(
                 text = label,
+                fontFamily = TonewiseDisplayFontFamily,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Light,
                 letterSpacing = (-0.5).sp,
                 color = primaryColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        Text(
-            text = subtitle,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (!subtitle.equals(label, ignoreCase = true)) {
+            Spacer(modifier = Modifier.width(12.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

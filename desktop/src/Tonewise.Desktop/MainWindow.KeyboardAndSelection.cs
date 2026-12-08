@@ -802,6 +802,8 @@ public sealed partial class MainWindow : Window
 
         SyncHeader();
         FilterRows("");
+        root.RequestedTheme = RootWorkbench?.ActualTheme ?? ElementTheme.Default;
+        AttachFlyoutThemeSync(flyout);
         flyout.Content = root;
     }
 

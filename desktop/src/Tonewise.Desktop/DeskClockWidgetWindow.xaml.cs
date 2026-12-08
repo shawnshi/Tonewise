@@ -44,6 +44,8 @@ public sealed partial class DeskClockWidgetWindow : Window
     private (byte R, byte G, byte B)? _oledCoverSeedRgb;
     private CancellationTokenSource? _oledSeedCts;
     private readonly Windows.UI.ViewManagement.AccessibilitySettings _accessibilitySettings = new();
+    private bool _isWaveformDragging;
+    private double _waveformHoverFraction = -1.0;
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -54,13 +56,15 @@ public sealed partial class DeskClockWidgetWindow : Window
     private const uint ES_CONTINUOUS = 0x80000000u;
     private const uint ES_DISPLAY_REQUIRED = 0x00000002u;
 
-    private static readonly SKColor ZuneMagenta = new(0xE5, 0x00, 0x6B);
     private static readonly SKColor DimTrack = new(0x7A, 0x7A, 0x7A, 0x70);
-    private static readonly SKPaint ZuneMagentaPaint = new() { Color = ZuneMagenta, IsAntialias = false };
+    private readonly SKPaint _activeWavePaint = new() { Color = new SKColor(0xE5, 0x00, 0x6B), IsAntialias = false };
     private static readonly SKPaint DimTrackPaint = new() { Color = DimTrack, IsAntialias = false };
-    private static readonly SolidColorBrush ActiveAccentBrush = new(Color.FromArgb(0xFF, 0xE5, 0x00, 0x6B));
+    private readonly SKPaint _hoverCursorPaint = new() { Color = new SKColor(0xFF, 0xFF, 0xFF, 0xD0), StrokeWidth = 2f, IsAntialias = false };
+    private readonly SolidColorBrush _activeAccentBrush = new(Color.FromArgb(0xFF, 0xE5, 0x00, 0x6B));
+    private readonly SolidColorBrush _activeAccentInkBrush = new(Color.FromArgb(0xFF, 0xFF, 0x5C, 0x9E));
+    private readonly SolidColorBrush _inactiveSceneBorderBrush = new(Color.FromArgb(0xFF, 0x29, 0x29, 0x29));
+    private readonly SolidColorBrush _inactiveSceneInkBrush = new(Color.FromArgb(0xFF, 0xB5, 0xB5, 0xB5));
     private static readonly SolidColorBrush MutedInkBrush = new(Color.FromArgb(0xFF, 0xA3, 0xA3, 0xA3));
-    private static readonly SolidColorBrush LovedHeartBrush = new(Color.FromArgb(0xFF, 0xE5, 0x00, 0x6B));
 
     public DeskClockWidgetWindow(MainViewModel viewModel)
     {
@@ -77,6 +81,7 @@ public sealed partial class DeskClockWidgetWindow : Window
         _alwaysOnTop = placement.AlwaysOnTop;
         ApplyOverlappedCompanionChrome(restorePlacement: true);
         UpdateKeepAwakeState();
+        SyncClockDynamicAccent();
         SyncTransportControlAppearance();
         SyncTrackPresentation(ViewModel.CurrentTrack);
 
@@ -155,8 +160,14 @@ public sealed partial class DeskClockWidgetWindow : Window
             or nameof(MainViewModel.RepeatMode)
             or nameof(MainViewModel.CurrentTrackLoved)
             or nameof(MainViewModel.NowPlayingStageMode)
-            or nameof(MainViewModel.VinylFinishStyle))
+            or nameof(MainViewModel.VinylFinishStyle)
+            or nameof(MainViewModel.FilterScene)
+            or nameof(MainViewModel.EnableDynamicCoverAccent))
         {
+            if (e.PropertyName is nameof(MainViewModel.EnableDynamicCoverAccent))
+            {
+                SyncClockDynamicAccent();
+            }
             SyncTransportControlAppearance();
             SyncOledVinylStageVisibility();
             if (e.PropertyName is nameof(MainViewModel.IsPlaying)
@@ -174,18 +185,76 @@ public sealed partial class DeskClockWidgetWindow : Window
         }
     }
 
+    private void SyncClockDynamicAccent()
+    {
+        var accentRgb = ViewModel.EnableDynamicCoverAccent && _oledCoverSeedRgb is { } seed
+            ? ZuneColorMath.ClampAccentForTheme(seed.R, seed.G, seed.B, isDarkTheme: true)
+            : ZuneColorMath.DefaultDarkAccentRgb;
+        var inkRgb = ViewModel.EnableDynamicCoverAccent && _oledCoverSeedRgb.HasValue
+            ? ZuneColorMath.ClampAccentInkForTheme(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme: true)
+            : ZuneColorMath.DefaultDarkAccentInkRgb;
+        var onRgb = ZuneColorMath.ContrastingOnColor(accentRgb.R, accentRgb.G, accentRgb.B);
+
+        var accentColor = Color.FromArgb(0xFF, accentRgb.R, accentRgb.G, accentRgb.B);
+        var inkColor = Color.FromArgb(0xFF, inkRgb.R, inkRgb.G, inkRgb.B);
+        _activeAccentBrush.Color = accentColor;
+        _activeAccentInkBrush.Color = inkColor;
+        _activeWavePaint.Color = new SKColor(accentRgb.R, accentRgb.G, accentRgb.B);
+
+        if (PlayPauseButton is not null)
+        {
+            PlayPauseButton.Background = new SolidColorBrush(accentColor);
+            PlayPauseButton.Foreground = new SolidColorBrush(Color.FromArgb(0xFF, onRgb.R, onRgb.G, onRgb.B));
+        }
+        if (OledCanvasHost is not null)
+        {
+            OledCanvasHost.BorderBrush = new SolidColorBrush(Color.FromArgb(0x26, accentRgb.R, accentRgb.G, accentRgb.B));
+        }
+        if (SignalBadgeBorder is not null)
+        {
+            SignalBadgeBorder.Background = new SolidColorBrush(Color.FromArgb(0x18, accentRgb.R, accentRgb.G, accentRgb.B));
+            SignalBadgeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x44, accentRgb.R, accentRgb.G, accentRgb.B));
+        }
+        if (SignalBadgeText is not null)
+        {
+            SignalBadgeText.Foreground = _activeAccentInkBrush;
+        }
+        if (SecondsTextBlock is not null)
+        {
+            SecondsTextBlock.Foreground = _activeAccentInkBrush;
+        }
+        if (EyebrowTextBlock is not null)
+        {
+            EyebrowTextBlock.Foreground = _activeAccentInkBrush;
+        }
+        WidgetWaveformCanvas?.Invalidate();
+    }
+
     private void SyncTransportControlAppearance()
     {
         PlayPauseIcon.Glyph = ViewModel.IsPlaying ? "\uE769" : "\uE768";
-        ShuffleButton.Foreground = ViewModel.IsShuffleEnabled ? ActiveAccentBrush : MutedInkBrush;
+        ShuffleButton.Foreground = ViewModel.IsShuffleEnabled ? _activeAccentBrush : MutedInkBrush;
         RepeatIcon.Glyph = ViewModel.RepeatMode == "one" ? "\uE8ED" : "\uE8EE";
-        RepeatButton.Foreground = ViewModel.RepeatMode != "off" ? ActiveAccentBrush : MutedInkBrush;
+        RepeatButton.Foreground = ViewModel.RepeatMode != "off" ? _activeAccentBrush : MutedInkBrush;
         LoveIcon.Glyph = ViewModel.CurrentTrackLoved ? "\uEB52" : "\uEB51";
-        LoveButton.Foreground = ViewModel.CurrentTrackLoved ? LovedHeartBrush : MutedInkBrush;
-        PinToggleButton.Foreground = _alwaysOnTop ? ActiveAccentBrush : MutedInkBrush;
+        LoveButton.Foreground = ViewModel.CurrentTrackLoved ? _activeAccentBrush : MutedInkBrush;
+        PinToggleButton.Foreground = _alwaysOnTop ? _activeAccentBrush : MutedInkBrush;
         PinToggleButton.Content = _alwaysOnTop ? "置顶 ✓" : "置顶";
-        VinylToggleButton.Foreground = ViewModel.IsNowPlayingVinylMode ? ActiveAccentBrush : MutedInkBrush;
+        VinylToggleButton.Foreground = ViewModel.IsNowPlayingVinylMode ? _activeAccentBrush : MutedInkBrush;
         VinylToggleButton.Content = ViewModel.IsNowPlayingVinylMode ? "黑胶 ✓" : "黑胶";
+
+        string activeScene = (ViewModel.FilterScene ?? "").Trim().ToLowerInvariant();
+        void StyleSceneButton(Microsoft.UI.Xaml.Controls.Button? btn, string id)
+        {
+            if (btn is null) return;
+            bool selected = string.Equals(activeScene, id, StringComparison.Ordinal);
+            btn.BorderBrush = selected ? _activeAccentBrush : _inactiveSceneBorderBrush;
+            btn.Foreground = selected ? _activeAccentInkBrush : _inactiveSceneInkBrush;
+        }
+        StyleSceneButton(ClockSceneFocusButton, "focus");
+        StyleSceneButton(ClockSceneCodingButton, "coding");
+        StyleSceneButton(ClockSceneRelaxButton, "relax");
+        StyleSceneButton(ClockSceneSleepButton, "sleep");
     }
 
     private void SyncTrackPresentation(TrackItem? track)
@@ -278,6 +347,7 @@ public sealed partial class DeskClockWidgetWindow : Window
         if (string.IsNullOrWhiteSpace(coverPath) || !File.Exists(coverPath))
         {
             _oledCoverSeedRgb = null;
+            SyncClockDynamicAccent();
             OledVinylCanvas?.Invalidate();
             return;
         }
@@ -290,6 +360,7 @@ public sealed partial class DeskClockWidgetWindow : Window
             if (!token.IsCancellationRequested && ReferenceEquals(_oledSeedCts, cts))
             {
                 _oledCoverSeedRgb = seed;
+                SyncClockDynamicAccent();
                 OledVinylCanvas?.Invalidate();
             }
         }
@@ -310,7 +381,7 @@ public sealed partial class DeskClockWidgetWindow : Window
             : Math.Clamp(Math.Min(h * 0.19, w * 0.085), 28.0, 72.0);
         ClockTextBlock.FontSize = clockPt;
         SecondsTextBlock.FontSize = Math.Max(11.0, clockPt * 0.34);
-        DateTextBlock.FontSize = _isFullscreenWallClock ? 14.0 : 10.0;
+        DateTextBlock.FontSize = _isFullscreenWallClock ? 14.0 : 11.5;
 
         double coverSize = _isFullscreenWallClock
             ? Math.Clamp(h * 0.16, 72.0, 140.0)
@@ -324,8 +395,19 @@ public sealed partial class DeskClockWidgetWindow : Window
         SyncOledVinylStageVisibility();
 
         TitleTextBlock.FontSize = _isFullscreenWallClock ? 22.0 : 14.0;
-        SubtitleTextBlock.FontSize = _isFullscreenWallClock ? 15.0 : 11.0;
-        EyebrowTextBlock.FontSize = _isFullscreenWallClock ? 13.0 : 10.0;
+        SubtitleTextBlock.FontSize = _isFullscreenWallClock ? 15.0 : 12.0;
+        EyebrowTextBlock.FontSize = _isFullscreenWallClock ? 13.0 : 11.5;
+
+        bool compactPip = _isCompactOverlay || w < 440;
+        var extraChromeVis = compactPip ? Visibility.Collapsed : Visibility.Visible;
+        VinylToggleButton.Visibility = (_isFullscreenWallClock && !compactPip) ? Visibility.Visible : Visibility.Collapsed;
+        SleepTimerButton.Visibility = extraChromeVis;
+        PinToggleButton.Visibility = extraChromeVis;
+        FullscreenToggleButton.Visibility = compactPip ? Visibility.Collapsed : Visibility.Visible;
+        ClockSceneFocusButton.Visibility = extraChromeVis;
+        ClockSceneCodingButton.Visibility = extraChromeVis;
+        ClockSceneRelaxButton.Visibility = extraChromeVis;
+        ClockSceneSleepButton.Visibility = extraChromeVis;
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -742,10 +824,51 @@ public sealed partial class DeskClockWidgetWindow : Window
         RestoreFullscreenChrome();
         double width = WidgetWaveformCanvas.ActualWidth;
         if (width <= 0) return;
-        double x = e.GetCurrentPoint(WidgetWaveformCanvas).Position.X;
-        ViewModel.SeekFraction(Math.Clamp(x / width, 0.0, 1.0));
+        _isWaveformDragging = true;
+        WidgetWaveformCanvas.CapturePointer(e.Pointer);
+        double frac = Math.Clamp(e.GetCurrentPoint(WidgetWaveformCanvas).Position.X / width, 0.0, 1.0);
+        _waveformHoverFraction = frac;
+        ViewModel.SeekFraction(frac);
         WidgetWaveformCanvas.Invalidate();
         e.Handled = true;
+    }
+
+    private void OnWaveformPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        double width = WidgetWaveformCanvas.ActualWidth;
+        if (width <= 0) return;
+        double frac = Math.Clamp(e.GetCurrentPoint(WidgetWaveformCanvas).Position.X / width, 0.0, 1.0);
+        _waveformHoverFraction = frac;
+        if (_isWaveformDragging)
+        {
+            RestoreFullscreenChrome();
+            ViewModel.SeekFraction(frac);
+        }
+        WidgetWaveformCanvas.Invalidate();
+    }
+
+    private void OnWaveformPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isWaveformDragging) return;
+        _isWaveformDragging = false;
+        WidgetWaveformCanvas.ReleasePointerCapture(e.Pointer);
+        double width = WidgetWaveformCanvas.ActualWidth;
+        if (width > 0)
+        {
+            double frac = Math.Clamp(e.GetCurrentPoint(WidgetWaveformCanvas).Position.X / width, 0.0, 1.0);
+            ViewModel.SeekFraction(frac);
+        }
+        WidgetWaveformCanvas.Invalidate();
+        e.Handled = true;
+    }
+
+    private void OnWaveformPointerCaptureLost(object sender, PointerRoutedEventArgs e) =>
+        _isWaveformDragging = false;
+
+    private void OnWaveformPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _waveformHoverFraction = -1.0;
+        WidgetWaveformCanvas.Invalidate();
     }
 
     private void OnCloseWidgetClick(object sender, RoutedEventArgs e) => Close();
@@ -765,7 +888,7 @@ public sealed partial class DeskClockWidgetWindow : Window
         float barW = Math.Clamp(step * 0.65f, 1.5f, 5f);
         float centerY = h / 2f;
         float progressX = (float)(ViewModel.PlaybackProgress * w);
-        bool highContrast = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
+        bool highContrast = _accessibilitySettings.HighContrast;
         SKPaint? hcActivePaint = highContrast ? new SKPaint { Color = SKColors.White, IsAntialias = false } : null;
         SKPaint? hcDimPaint = highContrast ? new SKPaint { Color = new SKColor(0xA0, 0xA0, 0xA0), IsAntialias = false } : null;
         try
@@ -776,7 +899,12 @@ public sealed partial class DeskClockWidgetWindow : Window
                 float halfH = Math.Max(2f, amp * (h * 0.44f));
                 float cx = (i + 0.5f) * step;
                 var rect = new SKRect(cx - barW / 2f, centerY - halfH, cx + barW / 2f, centerY + halfH);
-                canvas.DrawRect(rect, cx <= progressX ? (hcActivePaint ?? ZuneMagentaPaint) : (hcDimPaint ?? DimTrackPaint));
+                canvas.DrawRect(rect, cx <= progressX ? (hcActivePaint ?? _activeWavePaint) : (hcDimPaint ?? DimTrackPaint));
+            }
+            if (_waveformHoverFraction is >= 0.0 and <= 1.0)
+            {
+                float hx = (float)(_waveformHoverFraction * w);
+                canvas.DrawLine(hx, 2f, hx, h - 2f, _hoverCursorPaint);
             }
         }
         finally

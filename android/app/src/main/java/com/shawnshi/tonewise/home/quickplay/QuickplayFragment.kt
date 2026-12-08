@@ -18,10 +18,12 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -583,11 +586,14 @@ private fun QuickplayContent(
                             Row(
                                 modifier =
                                     Modifier.width(128.dp)
+                                        .height(IntrinsicSize.Min)
+                                        .clip(MaterialTheme.shapes.small)
                                         .border(
                                             width = 1.dp,
                                             color =
                                                 if (isActive) accentInk
                                                 else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                            shape = MaterialTheme.shapes.small,
                                         )
                                         .background(
                                             if (isActive) accentInk.copy(alpha = 0.14f)
@@ -609,7 +615,7 @@ private fun QuickplayContent(
                                     Box(
                                         modifier =
                                             Modifier.width(3.dp)
-                                                .height(56.dp)
+                                                .fillMaxHeight()
                                                 .background(accentInk)
                                     )
                                 }
@@ -693,7 +699,9 @@ private fun QuickplayContent(
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
-                                .border(1.dp, accentInk.copy(alpha = 0.45f))
+                                .height(IntrinsicSize.Min)
+                                .clip(MaterialTheme.shapes.small)
+                                .border(1.dp, accentInk.copy(alpha = 0.45f), shape = MaterialTheme.shapes.small)
                                 .background(accentInk.copy(alpha = 0.07f))
                                 .clickable {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -704,7 +712,7 @@ private fun QuickplayContent(
                         Box(
                             modifier =
                                 Modifier.width(3.dp)
-                                    .height(58.dp)
+                                    .fillMaxHeight()
                                     .background(accentInk)
                         )
                         Column(modifier = Modifier.weight(1f).padding(14.dp)) {
@@ -801,7 +809,12 @@ private fun QuickplayAlbumTile(
         Box(
             modifier =
                 Modifier.size(116.dp)
-                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f))
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f),
+                        shape = MaterialTheme.shapes.extraSmall,
+                    )
                     .background(MaterialTheme.colorScheme.surfaceContainer)
         ) {
             ZuneBoundCoverTile(

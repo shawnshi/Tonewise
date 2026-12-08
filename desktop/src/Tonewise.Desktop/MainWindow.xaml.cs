@@ -361,7 +361,9 @@ public sealed partial class MainWindow : Window
             {
                 if (args.PropertyName == nameof(MainViewModel.NowPlayingStageMode))
                 {
-                    ZuneMotionHelper.PlayCrossfadeSwap(ViewModel.IsNowPlayingVinylMode ? NowPlayingVinylHost : NowPlayingCoverHost);
+                    UIElement? incoming = ViewModel.IsNowPlayingVinylMode ? NowPlayingVinylHost : NowPlayingCoverHost;
+                    UIElement? outgoing = ViewModel.IsNowPlayingVinylMode ? NowPlayingCoverHost : NowPlayingVinylHost;
+                    ZuneMotionHelper.PlayCrossfadeSwap(incoming, outgoing);
                 }
                 else if (args.PropertyName == nameof(MainViewModel.IsNowPlayingQueueOpen) && ViewModel.IsNowPlayingQueueOpen)
                 {
@@ -838,10 +840,12 @@ public sealed partial class MainWindow : Window
 
     private void OnSubPivotPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
-        if (SubPivotScrollViewer is null) return;
-        int delta = e.GetCurrentPoint(SubPivotScrollViewer).Properties.MouseWheelDelta;
+        if (SubPivotScrollViewer is null || SubPivotScrollViewer.ScrollableWidth <= 0) return;
+        var props = e.GetCurrentPoint(SubPivotScrollViewer).Properties;
+        if (props.IsHorizontalMouseWheel) return;
+        int delta = props.MouseWheelDelta;
         if (delta == 0) return;
-        SubPivotScrollViewer.ChangeView(SubPivotScrollViewer.HorizontalOffset - delta * 0.5, null, null);
+        SubPivotScrollViewer.ChangeView(SubPivotScrollViewer.HorizontalOffset - delta * 0.6, null, null, disableAnimation: true);
         e.Handled = true;
     }
 
@@ -865,6 +869,7 @@ public sealed partial class MainWindow : Window
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = RootWorkbench.XamlRoot,
+            RequestedTheme = RootWorkbench.ActualTheme,
         };
         var result = await ShowDialogSafeAsync(dialog);
         if (result == ContentDialogResult.Primary)
@@ -1105,6 +1110,7 @@ public sealed partial class MainWindow : Window
         if (!string.Equals(stageKey, _lastSettledStageKey, StringComparison.Ordinal))
         {
             bool samePrimaryStage = _lastSettledStageKey.Contains(':') && stageKey.Contains(':');
+            float offset = ComputeDirectionalPivotOffset(_lastSettledStageKey, primaryNavId, samePrimaryStage);
             _lastSettledStageKey = stageKey;
             UIElement? activeStage = primaryNavId switch
             {
@@ -1114,8 +1120,7 @@ public sealed partial class MainWindow : Window
             };
             if (activeStage is not null)
             {
-                float offset = samePrimaryStage ? 8f : 12f;
-                int duration = samePrimaryStage ? 90 : 110;
+                int duration = samePrimaryStage ? 90 : 120;
                 if (!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                 {
                     if (RootWorkbench?.IsLoaded != true) return;
@@ -1243,7 +1248,7 @@ public sealed partial class MainWindow : Window
             WaveformCanvas?.Invalidate();
             return;
         }
-        if (Math.Abs(e.NewValue - ViewModel.PlaybackPositionSeconds) < 0.75)
+        if (Math.Abs(e.NewValue - ViewModel.PlaybackPositionSeconds) < 0.25)
         {
             WaveformCanvas?.Invalidate();
             return;
@@ -1258,20 +1263,23 @@ public sealed partial class MainWindow : Window
     {
         if (SeekHoverTimePill is null || SeekHoverTimeText is null || SeekSlider is null) return;
         double dur = ViewModel.PlaybackDurationSeconds;
-        double w = SeekSlider.ActualWidth;
+        double w = WaveformCanvas?.ActualWidth > 4 ? WaveformCanvas.ActualWidth : SeekSlider.ActualWidth;
         if (dur <= 0 || w <= 4)
         {
             SeekHoverTimePill.Visibility = Visibility.Collapsed;
             return;
         }
-        double x = Math.Clamp(e.GetCurrentPoint(SeekSlider).Position.X, 0.0, w);
+        double x = WaveformCanvas is not null
+            ? Math.Clamp(e.GetCurrentPoint(WaveformCanvas).Position.X, 0.0, w)
+            : Math.Clamp(e.GetCurrentPoint(SeekSlider).Position.X, 0.0, w);
         _seekHoverFraction = x / w;
         WaveformCanvas?.Invalidate();
         double sec = Math.Clamp(_seekHoverFraction * dur, 0.0, dur);
         var span = TimeSpan.FromSeconds(sec);
         SeekHoverTimeText.Text = span.TotalHours >= 1.0 ? span.ToString(@"h\:mm\:ss") : span.ToString(@"mm\:ss");
-        double leftMargin = Math.Clamp(x - 22.0, 0.0, Math.Max(0.0, w - 48.0));
-        SeekHoverTimePill.Margin = new Thickness(leftMargin, 2, 0, 0);
+        double pillW = SeekHoverTimePill.ActualWidth > 12 ? SeekHoverTimePill.ActualWidth : 58.0;
+        double leftMargin = Math.Clamp(x - pillW * 0.5 + 4.0, 0.0, Math.Max(0.0, w - pillW + 4.0));
+        SeekHoverTimePill.Margin = new Thickness(leftMargin, -10, 0, 0);
         SeekHoverTimePill.Visibility = Visibility.Visible;
     }
 

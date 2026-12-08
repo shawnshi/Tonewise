@@ -38,7 +38,7 @@ import com.shawnshi.tonewise.R
 val LocalTonewiseAccentInk =
     staticCompositionLocalOf { Color(ZuneColorMath.DEFAULT_DARK_ACCENT_INK) }
 
-private val TonewiseDisplayFontFamily = FontFamily.SansSerif
+internal val TonewiseDisplayFontFamily = FontFamily.SansSerif
 
 private val TonewiseInterFontFamily =
     FontFamily(
@@ -178,8 +178,8 @@ private val FallbackDarkColorScheme =
         onPrimaryContainer = Color(0xFFFFD9E3),
         secondary = Color(0xFFD0D0D0),
         onSecondary = Color(0xFF111111),
-        secondaryContainer = Color(0xFF1F1F1F),
-        onSecondaryContainer = Color(0xFFFFFFFF),
+        secondaryContainer = Color(0xFF2D0E1D),
+        onSecondaryContainer = Color(0xFFFFD9E3),
         background = Color(0xFF000000),
         onBackground = Color(0xFFFFFFFF),
         surface = Color(0xFF000000),
@@ -191,8 +191,8 @@ private val FallbackDarkColorScheme =
         surfaceContainer = Color(0xFF141414),
         surfaceContainerHigh = Color(0xFF1C1C1C),
         surfaceContainerHighest = Color(0xFF242424),
-        outline = Color(0xFF737373),
-        outlineVariant = Color(0xFF2B2B2B),
+        outline = Color(0xFF333333),
+        outlineVariant = Color(0xFF222222),
     )
 
 private fun resolveAttrColor(
@@ -355,9 +355,27 @@ fun TonewiseComposeTheme(
                 val isDark = forceDark || ColorUtils.calculateLuminance(baseScheme.surface.toArgb()) < 0.5
                 val clamped = ZuneColorMath.clampAccentForContrast(dynamicAccentArgb, isDark)
                 val onClamped = ZuneColorMath.contrastingOnColor(clamped)
+                val derivedPrimaryContainer =
+                    ColorUtils.blendARGB(
+                        baseScheme.surface.toArgb(),
+                        clamped,
+                        if (isDark) 0.28f else 0.16f,
+                    )
+                val derivedSecondaryContainer =
+                    ColorUtils.blendARGB(
+                        baseScheme.surfaceContainer.toArgb(),
+                        clamped,
+                        if (isDark) 0.24f else 0.14f,
+                    )
+                val derivedTertiary = ZuneColorMath.clampAccentInkForTheme(dynamicAccentArgb, isDark)
                 baseScheme.copy(
                     primary = Color(clamped),
                     onPrimary = Color(onClamped),
+                    primaryContainer = Color(derivedPrimaryContainer),
+                    onPrimaryContainer = Color(ZuneColorMath.contrastingOnColor(derivedPrimaryContainer)),
+                    secondaryContainer = Color(derivedSecondaryContainer),
+                    onSecondaryContainer = Color(ZuneColorMath.contrastingOnColor(derivedSecondaryContainer)),
+                    tertiary = Color(derivedTertiary),
                 )
             } else {
                 baseScheme

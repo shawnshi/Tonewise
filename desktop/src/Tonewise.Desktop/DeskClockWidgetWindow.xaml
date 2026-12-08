@@ -213,9 +213,9 @@
                     </StackPanel>
 
                     <StackPanel Grid.Column="3" Spacing="4" HorizontalAlignment="Right" VerticalAlignment="Center">
-                        <Border Background="#18E5006B" BorderBrush="#44E5006B" BorderThickness="1"
+                        <Border x:Name="SignalBadgeBorder" Background="#18E5006B" BorderBrush="#44E5006B" BorderThickness="1"
                                 CornerRadius="0" Padding="7,2">
-                            <TextBlock Text="{x:Bind ViewModel.SignalPathBadge, Mode=OneWay}"
+                            <TextBlock x:Name="SignalBadgeText" Text="{x:Bind ViewModel.SignalPathBadge, Mode=OneWay}"
                                        Foreground="#FF5C9E" FontSize="12" FontFamily="Cascadia Mono, Consolas" MaxWidth="160" TextTrimming="CharacterEllipsis" />
                         </Border>
                         <TextBlock Text="{x:Bind ViewModel.TimeDisplay, Mode=OneWay}"
@@ -223,10 +223,14 @@
                     </StackPanel>
                 </Grid>
 
-                <!-- Row 2: 150-Point Champagne Gold Click-to-Seek Waveform -->
+                <!-- Row 2: 150-Point Click & Drag-to-Seek Waveform -->
                 <skia:SKXamlCanvas x:Name="WidgetWaveformCanvas"
                                    Grid.Row="2"
                                    PointerPressed="OnWaveformPointerPressed"
+                                   PointerMoved="OnWaveformPointerMoved"
+                                   PointerReleased="OnWaveformPointerReleased"
+                                   PointerCaptureLost="OnWaveformPointerCaptureLost"
+                                   PointerExited="OnWaveformPointerExited"
                                    PaintSurface="OnPaintWaveform" />
 
                 <!-- Row 3: Console Transport + Love + Quick Scene Capsules -->
@@ -281,20 +285,20 @@
                         <FontIcon x:Name="LoveIcon" Glyph="&#xEB51;" FontSize="12" />
                     </Button>
 
-                    <Button Grid.Column="7" Content="专注" MinHeight="28" Padding="8,4" FontSize="12"
-                            Background="#0D0D0D" BorderBrush="#E5006B" BorderThickness="1" Foreground="#FF5C9E"
+                    <Button x:Name="ClockSceneFocusButton" Grid.Column="7" Content="专注" MinHeight="28" Padding="8,4" FontSize="12"
+                            Background="#0D0D0D" BorderBrush="#292929" BorderThickness="1" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ActivateClockQuickSceneCommand}" CommandParameter="focus"
                             AutomationProperties.Name="快速切换至深度专注场景" />
-                    <Button Grid.Column="8" Content="编码" MinHeight="28" Padding="8,4" FontSize="12"
-                            Background="#0D0D0D" Foreground="#FFFFFF"
+                    <Button x:Name="ClockSceneCodingButton" Grid.Column="8" Content="编码" MinHeight="28" Padding="8,4" FontSize="12"
+                            Background="#0D0D0D" BorderBrush="#292929" BorderThickness="1" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ActivateClockQuickSceneCommand}" CommandParameter="coding"
                             AutomationProperties.Name="快速切换至心流编码场景" />
-                    <Button Grid.Column="9" Content="松弛" MinHeight="28" Padding="8,4" FontSize="12"
-                            Background="#0D0D0D" Foreground="#FFFFFF"
+                    <Button x:Name="ClockSceneRelaxButton" Grid.Column="9" Content="松弛" MinHeight="28" Padding="8,4" FontSize="12"
+                            Background="#0D0D0D" BorderBrush="#292929" BorderThickness="1" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ActivateClockQuickSceneCommand}" CommandParameter="relax"
                             AutomationProperties.Name="快速切换至午后休憩场景" />
-                    <Button Grid.Column="10" Content="助眠" MinHeight="28" Padding="8,4" FontSize="12"
-                            Background="#0D0D0D" Foreground="#FFFFFF"
+                    <Button x:Name="ClockSceneSleepButton" Grid.Column="10" Content="助眠" MinHeight="28" Padding="8,4" FontSize="12"
+                            Background="#0D0D0D" BorderBrush="#292929" BorderThickness="1" Foreground="#B5B5B5"
                             Command="{x:Bind ViewModel.ActivateClockQuickSceneCommand}" CommandParameter="sleep"
                             AutomationProperties.Name="快速切换至深夜助眠场景" />
                 </Grid>

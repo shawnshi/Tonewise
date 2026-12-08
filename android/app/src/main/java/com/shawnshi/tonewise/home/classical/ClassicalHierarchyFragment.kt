@@ -94,6 +94,7 @@ import com.shawnshi.tonewise.playback.formatDurationMs
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseDisplayFontFamily
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
 import dagger.hilt.android.AndroidEntryPoint
@@ -324,7 +325,7 @@ private fun ClassicalHierarchyContent(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Row(
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -420,6 +421,7 @@ private fun ClassicalHierarchyContent(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = group.displayLowercase,
+                                        fontFamily = TonewiseDisplayFontFamily,
                                         fontSize = 24.sp,
                                         fontWeight = FontWeight.Light,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -480,6 +482,7 @@ private fun ClassicalHierarchyContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = selectedGroup.displayLowercase,
+                                fontFamily = TonewiseDisplayFontFamily,
                                 fontSize = 26.sp,
                                 fontWeight = FontWeight.Light,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -750,6 +753,7 @@ private fun ClassicalHierarchyContent(
                     ) {
                         Text(
                             text = stringResource(R.string.lbl_composers_az),
+                            fontFamily = TonewiseDisplayFontFamily,
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Light,
                             color = MaterialTheme.colorScheme.onBackground,
@@ -826,6 +830,7 @@ private fun ClassicalHierarchyContent(
                                     ) {
                                         Text(
                                             text = key.lowercase(Locale.ROOT),
+                                            fontFamily = TonewiseDisplayFontFamily,
                                             fontSize = 18.sp,
                                             fontWeight = FontWeight.Light,
                                             color =

@@ -19,6 +19,105 @@ public sealed partial class MainWindow : Window
     private readonly SolidColorBrush _lightHoverBrush = new(Color.FromArgb(0xFF, 0xEA, 0xEA, 0xEA));
     private readonly SolidColorBrush _darkCanvasBrush = new(Color.FromArgb(0xFF, 0x00, 0x00, 0x00));
     private readonly SolidColorBrush _lightCanvasBrush = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+    private SolidColorBrush? _cachedHoverAccentBorderBrush;
+    private (byte R, byte G, byte B) _cachedHoverAccentBorderRgb;
+    private SolidColorBrush? _cachedHairlineBorderBrush;
+    private ElementTheme _cachedHairlineBorderTheme;
+
+    private string VolumePercentLabel(bool isMuted, double volumePercent) =>
+        isMuted ? "MUTE" : $"{Math.Clamp(Math.Round(volumePercent), 0, 100):0}%";
+
+    private SolidColorBrush GetCachedAccentBorderBrush()
+    {
+        if (_cachedHoverAccentBorderBrush is null || _cachedHoverAccentBorderRgb != _currentAccentInkRgb)
+        {
+            _cachedHoverAccentBorderRgb = _currentAccentInkRgb;
+            _cachedHoverAccentBorderBrush = new SolidColorBrush(
+                Color.FromArgb(0xFF, _currentAccentInkRgb.R, _currentAccentInkRgb.G, _currentAccentInkRgb.B));
+        }
+        return _cachedHoverAccentBorderBrush;
+    }
+
+    private SolidColorBrush GetCachedHairlineBorderBrush()
+    {
+        var theme = RootWorkbench?.ActualTheme ?? ElementTheme.Default;
+        if (_cachedHairlineBorderBrush is null || _cachedHairlineBorderTheme != theme)
+        {
+            _cachedHairlineBorderTheme = theme;
+            _cachedHairlineBorderBrush = new SolidColorBrush(theme == ElementTheme.Light
+                ? Color.FromArgb(0xFF, 0xDC, 0xDC, 0xDC)
+                : Color.FromArgb(0xFF, 0x29, 0x29, 0x29));
+        }
+        return _cachedHairlineBorderBrush;
+    }
+
+    private static int GetNavOrderIndex(string primaryNavId) => primaryNavId switch
+    {
+        "quickplay" => 0,
+        "collection" => 1,
+        "now_playing" => 2,
+        "studio" => 3,
+        "settings" => 4,
+        _ => 1,
+    };
+
+    private float ComputeDirectionalPivotOffset(string prevStageKey, string nextPrimaryNavId, bool samePrimaryStage)
+    {
+        float magnitude = samePrimaryStage ? 8f : 14f;
+        if (samePrimaryStage || string.IsNullOrEmpty(prevStageKey)) return magnitude;
+        string prevPrimary = prevStageKey.Split(':')[0];
+        int prevIdx = GetNavOrderIndex(prevPrimary);
+        int nextIdx = GetNavOrderIndex(nextPrimaryNavId);
+        return nextIdx >= prevIdx ? magnitude : -magnitude;
+    }
+
+    private void OnTransportPlayPauseButtonClick(object sender, RoutedEventArgs e) =>
+        ZuneMotionHelper.PulseScale(TransportPlayPauseButton, 0.90f);
+
+    private void OnTransportHeartButtonClick(object sender, RoutedEventArgs e) =>
+        ZuneMotionHelper.PulseScale(TransportHeartIcon, 0.84f);
+
+    private void OnQuickplayCardPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement card) return;
+        if (card.FindName("QuickplayHoverBadge") is UIElement badge)
+        {
+            badge.Opacity = 1.0;
+        }
+        if (!_accessibilitySettings.HighContrast && card.FindName("QuickplayCoverFrame") is Border frame)
+        {
+            frame.BorderBrush = GetCachedAccentBorderBrush();
+        }
+    }
+
+    private void OnQuickplayCardPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement card) return;
+        if (card.FindName("QuickplayHoverBadge") is UIElement badge)
+        {
+            badge.Opacity = 0.0;
+        }
+        if (!_accessibilitySettings.HighContrast && card.FindName("QuickplayCoverFrame") is Border frame)
+        {
+            frame.BorderBrush = GetCachedHairlineBorderBrush();
+        }
+    }
+
+    private void OnNowPlayingCoverPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_accessibilitySettings.HighContrast && NowPlayingCoverHost is not null)
+        {
+            NowPlayingCoverHost.BorderBrush = GetCachedAccentBorderBrush();
+        }
+    }
+
+    private void OnNowPlayingCoverPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_accessibilitySettings.HighContrast && NowPlayingCoverHost is not null)
+        {
+            NowPlayingCoverHost.BorderBrush = GetCachedHairlineBorderBrush();
+        }
+    }
 
     private int ComputeHiDpiDecodeWidth(double dipWidth, int minPx, int maxPx)
     {
@@ -281,14 +380,29 @@ public sealed partial class MainWindow : Window
             && !ViewModel.IsSyncScrobbleViewVisible
             && (ViewModel.IsMultiSelectMode || effectiveCount >= 2);
 
+        if (TrackTableHeaderBorder is not null)
+        {
+            TrackTableHeaderBorder.Padding = ViewModel.IsMultiSelectMode
+                ? new Thickness(50, 0, 18, 0)
+                : new Thickness(18, 0, 18, 0);
+        }
+
         if (!visible)
         {
             MultiSelectActionBar.Visibility = Visibility.Collapsed;
+            if (GlobalNotificationBar is not null)
+            {
+                GlobalNotificationBar.Margin = new Thickness(0, 0, 20, 16);
+            }
             return;
         }
 
         string unit = ViewModel.IsAlbumsWallExpanded ? "张专辑" : "首曲目";
         MultiSelectCountText.Text = effectiveCount > 0 ? $"已选 {effectiveCount} {unit}" : "批量多选模式（点击勾选）";
+        if (GlobalNotificationBar is not null)
+        {
+            GlobalNotificationBar.Margin = new Thickness(0, 0, 20, 74);
+        }
         if (MultiSelectActionBar.Visibility != Visibility.Visible)
         {
             MultiSelectActionBar.Visibility = Visibility.Visible;
@@ -369,6 +483,10 @@ public sealed partial class MainWindow : Window
         {
             SignalPurityButtonLabel.Visibility = ultraCompact ? Visibility.Collapsed : Visibility.Visible;
         }
+        if (TransportVolumePercentText is not null)
+        {
+            TransportVolumePercentText.Visibility = ultraCompact ? Visibility.Collapsed : Visibility.Visible;
+        }
     }
 
     private void OnClassicalRowPointerEntered(object sender, PointerRoutedEventArgs e)
@@ -410,36 +528,31 @@ public sealed partial class MainWindow : Window
 
     private static string ClassicalChevronGlyph(bool isExpanded) => isExpanded ? "\uE70D" : "\uE76C";
 
-    private void OnEntityCardPointerEntered(object sender, PointerRoutedEventArgs e)
+    private void SetEntityCardHighlighted(object sender, bool highlighted)
     {
         if (sender is not FrameworkElement card) return;
         if (card.FindName("EntityQuickPlayButton") is UIElement quickBtn)
         {
-            quickBtn.Opacity = 1.0;
-            quickBtn.IsHitTestVisible = true;
+            quickBtn.Opacity = highlighted ? 1.0 : 0.0;
+            quickBtn.IsHitTestVisible = highlighted;
         }
         if (!_accessibilitySettings.HighContrast && card.FindName("EntityCoverFrame") is Border frame)
         {
-            frame.BorderBrush = new SolidColorBrush(Color.FromArgb(0xFF, _currentAccentInkRgb.R, _currentAccentInkRgb.G, _currentAccentInkRgb.B));
+            frame.BorderBrush = highlighted ? GetCachedAccentBorderBrush() : GetCachedHairlineBorderBrush();
         }
     }
 
-    private void OnEntityCardPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement card) return;
-        if (card.FindName("EntityQuickPlayButton") is UIElement quickBtn)
-        {
-            quickBtn.Opacity = 0.0;
-            quickBtn.IsHitTestVisible = false;
-        }
-        if (!_accessibilitySettings.HighContrast && card.FindName("EntityCoverFrame") is Border frame)
-        {
-            bool isLight = RootWorkbench?.ActualTheme == ElementTheme.Light;
-            frame.BorderBrush = new SolidColorBrush(isLight
-                ? Color.FromArgb(0xFF, 0xE5, 0xE5, 0xE5)
-                : Color.FromArgb(0xFF, 0x26, 0x26, 0x26));
-        }
-    }
+    private void OnEntityCardPointerEntered(object sender, PointerRoutedEventArgs e) =>
+        SetEntityCardHighlighted(sender, highlighted: true);
+
+    private void OnEntityCardPointerExited(object sender, PointerRoutedEventArgs e) =>
+        SetEntityCardHighlighted(sender, highlighted: false);
+
+    private void OnEntityCardGotFocus(object sender, RoutedEventArgs e) =>
+        SetEntityCardHighlighted(sender, highlighted: true);
+
+    private void OnEntityCardLostFocus(object sender, RoutedEventArgs e) =>
+        SetEntityCardHighlighted(sender, highlighted: false);
 
     private void OnEntityQuickPlayClick(object sender, RoutedEventArgs e)
     {
@@ -545,6 +658,7 @@ public sealed partial class MainWindow : Window
         var dialog = new ContentDialog
         {
             XamlRoot = Content.XamlRoot,
+            RequestedTheme = RootWorkbench?.ActualTheme ?? ElementTheme.Default,
             Title = "快捷键一览 · KEYBOARD SHORTCUTS",
             Content = new ScrollViewer
             {

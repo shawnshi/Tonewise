@@ -1049,4 +1049,29 @@ class ZuneMobileUiUpgradeTest {
             assertTrue("$relPath must use MaterialTheme.shapes.small on action buttons", src.contains("shape = MaterialTheme.shapes.small"))
         }
     }
+
+    @Test
+    fun wave3Metro25EleganceContractsHold() {
+        val repoRoot = findRepoRoot()
+
+        val themesBlack = File(repoRoot, "android/app/src/main/res/values/themes_black.xml").readText(Charsets.UTF_8)
+        val blackStyleCount = Regex("""<style name="Theme\.Auxio\.[^"]*Black"""").findAll(themesBlack).count()
+        val bgItemCount = Regex("""<item name="android:colorBackground">""").findAll(themesBlack).count()
+        assertEquals("Every .Black theme must define true black android:colorBackground", blackStyleCount, bgItemCount)
+
+        val composeTheme = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/ui/TonewiseComposeTheme.kt").readText(Charsets.UTF_8)
+        assertTrue(composeTheme.contains("primaryContainer = Color(derivedPrimaryContainer)"))
+        assertTrue(composeTheme.contains("secondaryContainer = Color(derivedSecondaryContainer)"))
+
+        val classicalSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/home/classical/ClassicalHierarchyFragment.kt").readText(Charsets.UTF_8)
+        assertTrue(classicalSrc.contains("Modifier.weight(1f).horizontalScroll("))
+        assertTrue(classicalSrc.contains("TonewiseDisplayFontFamily"))
+
+        val panelSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/playback/PlaybackPanelFragment.kt").readText(Charsets.UTF_8)
+        assertTrue(panelSrc.contains("applyStageVisualMode(animate = false)"))
+        assertTrue(panelSrc.contains("bg_status_badge_pill"))
+
+        val dspSrc = File(repoRoot, "android/app/src/main/java/com/shawnshi/tonewise/playback/dsp/DspControlDialog.kt").readText(Charsets.UTF_8)
+        assertTrue(dspSrc.contains("hostView.parent?.requestDisallowInterceptTouchEvent(true)"))
+    }
 }

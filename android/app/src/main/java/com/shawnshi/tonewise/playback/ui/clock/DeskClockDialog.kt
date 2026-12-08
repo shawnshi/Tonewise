@@ -656,7 +656,7 @@ private fun DeskClockScreen(
                         Row(
                             modifier =
                                 Modifier.fillMaxWidth()
-                                    .defaultMinSize(minHeight = 44.dp)
+                                    .defaultMinSize(minHeight = 48.dp)
                                     .clip(RoundedCornerShape(chipCorner))
                                     .background(
                                         if (isSelected) OledBrass.copy(alpha = 0.14f) else Color(0xFF11141B)

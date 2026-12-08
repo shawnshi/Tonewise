@@ -1084,4 +1084,30 @@ public sealed class ZuneUiUpgradeTests
         Assert.Contains("OnEntityQuickPlayClick", polishCs, StringComparison.Ordinal);
         Assert.Contains("ShowKeyboardShortcutsDialogAsync", polishCs, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Wave3_Metro25Elegance_TokensPaddingAlignmentAndClockHardeningHold()
+    {
+        string repoRoot = FindRepoRoot();
+        string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string tokensXaml = File.ReadAllText(Path.Combine(desktopRoot, "Themes", "ZuneTokens.xaml"));
+        Assert.Contains("x:Key=\"ZunePivotButtonStyle\"", tokensXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Key=\"ZuneIconButtonStyle\"", tokensXaml, StringComparison.Ordinal);
+        Assert.Contains("<Setter Property=\"Padding\" Value=\"16,14,16,14\" />", tokensXaml, StringComparison.Ordinal);
+
+        string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        Assert.Contains("x:Name=\"TrackTableHeaderBorder\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"TransportVolumePercentText\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("StepFrequency=\"0.1\"", mainXaml, StringComparison.Ordinal);
+
+        string polishCs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.PolishAndMotion.cs"));
+        Assert.Contains("ComputeDirectionalPivotOffset", polishCs, StringComparison.Ordinal);
+        Assert.Contains("PulseScale", polishCs, StringComparison.Ordinal);
+        Assert.Contains("TrackTableHeaderBorder", polishCs, StringComparison.Ordinal);
+
+        string clockCs = File.ReadAllText(Path.Combine(desktopRoot, "DeskClockWidgetWindow.xaml.cs"));
+        Assert.DoesNotContain("new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast", clockCs, StringComparison.Ordinal);
+        Assert.Contains("OnWaveformPointerMoved", clockCs, StringComparison.Ordinal);
+        Assert.Contains("SyncClockDynamicAccent", clockCs, StringComparison.Ordinal);
+    }
 }

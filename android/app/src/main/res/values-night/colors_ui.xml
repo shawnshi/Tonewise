@@ -743,8 +743,8 @@
     <color name="zune_magenta_onPrimaryContainer">#FFD9E3</color>
     <color name="zune_magenta_secondary">#D0D0D0</color>
     <color name="zune_magenta_onSecondary">#111111</color>
-    <color name="zune_magenta_secondaryContainer">#1F1F1F</color>
-    <color name="zune_magenta_onSecondaryContainer">#FFFFFF</color>
+    <color name="zune_magenta_secondaryContainer">#2D0E1D</color>
+    <color name="zune_magenta_onSecondaryContainer">#FFD9E3</color>
     <color name="zune_magenta_tertiary">#FF66A3</color>
     <color name="zune_magenta_onTertiary">#240010</color>
     <color name="zune_magenta_tertiaryContainer">#4A0023</color>

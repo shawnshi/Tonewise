@@ -26,9 +26,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -44,10 +47,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
 import androidx.compose.ui.res.stringResource
@@ -75,6 +81,7 @@ import com.shawnshi.tonewise.sync.SessionSlotStore
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseDisplayFontFamily
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
 import dagger.hilt.android.AndroidEntryPoint
@@ -184,6 +191,8 @@ class AutoDjHubFragment : Fragment() {
                 ) {
                     val nestedScroll = rememberNestedScrollInteropConnection()
                     val context = LocalContext.current
+                    val haptics = LocalHapticFeedback.current
+                    val accentInk = LocalTonewiseAccentInk.current
                     Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
                         LazyColumn(
                             modifier =
@@ -198,11 +207,13 @@ class AutoDjHubFragment : Fragment() {
                                 Column(
                                     modifier =
                                         Modifier.fillMaxWidth()
+                                            .clip(MaterialTheme.shapes.small)
                                             .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                             .padding(16.dp)
                                 ) {
                                     Text(
                                         text = timeProfile.periodLabel.lowercase(),
+                                        fontFamily = TonewiseDisplayFontFamily,
                                         fontSize = 26.sp,
                                         fontWeight = FontWeight.Light,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -215,7 +226,10 @@ class AutoDjHubFragment : Fragment() {
                                     )
                                     Spacer(modifier = Modifier.height(14.dp))
                                     Button(
-                                        onClick = { launchMix(null) },
+                                        onClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            launchMix(null)
+                                        },
                                         enabled = generatingKey == null,
                                         shape = MaterialTheme.shapes.small,
                                         colors =
@@ -225,27 +239,39 @@ class AutoDjHubFragment : Fragment() {
                                             ),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text(
-                                            text =
-                                                if (generatingKey == "__hero__") {
-                                                    "..."
-                                                } else {
-                                                    stringResource(R.string.lbl_autodj_action)
-                                                }
-                                        )
+                                        if (generatingKey == "__hero__") {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                            )
+                                        } else {
+                                            Text(text = stringResource(R.string.lbl_autodj_action))
+                                        }
                                     }
                                 }
                             }
 
                             item(key = "presets_grid") {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(
-                                        text = "scenes",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.6.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier =
+                                                Modifier.width(2.5.dp)
+                                                    .height(14.dp)
+                                                    .background(accentInk)
+                                        )
+                                        Text(
+                                            text = "scenes",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            letterSpacing = 0.6.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
                                     val rows = scenes.chunked(2)
                                     for (pair in rows) {
                                         Row(
@@ -259,6 +285,7 @@ class AutoDjHubFragment : Fragment() {
                                                     modifier =
                                                         Modifier.weight(1f)
                                                             .heightIn(min = 88.dp)
+                                                            .clip(MaterialTheme.shapes.small)
                                                             .background(
                                                                 if (isActive) {
                                                                     MaterialTheme.colorScheme.primary
@@ -271,12 +298,18 @@ class AutoDjHubFragment : Fragment() {
                                                                     Modifier.border(
                                                                         1.dp,
                                                                         MaterialTheme.colorScheme.primary,
+                                                                        shape = MaterialTheme.shapes.small,
                                                                     )
                                                                 } else {
-                                                                    Modifier
+                                                                    Modifier.border(
+                                                                        1.dp,
+                                                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                                                        shape = MaterialTheme.shapes.small,
+                                                                    )
                                                                 }
                                                             )
                                                             .clickable(enabled = generatingKey == null) {
+                                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                                 launchMix(scene)
                                                             }
                                                             .padding(10.dp)

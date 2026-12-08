@@ -390,19 +390,19 @@ public sealed class ZuneMosaicRenderer : IDisposable
             _cachedLinearScrimShader?.Dispose();
             _cachedAccentGlowShader?.Dispose();
 
-            // Left-weighted editorial vignette: >= 7:1 contrast on left hero metadata while keeping center/right mosaic vivid
+            // Gallery-grade editorial vignette: >= 7:1 contrast across both left hero art and right-column metadata
             SKColor[] stops = isDarkTheme
                 ? [
-                    new SKColor(0, 0, 0, 214),
-                    new SKColor(0, 0, 0, 128),
-                    new SKColor(0, 0, 0, 82),
-                    new SKColor(0, 0, 0, 132),
+                    new SKColor(0, 0, 0, 224),
+                    new SKColor(0, 0, 0, 178),
+                    new SKColor(0, 0, 0, 160),
+                    new SKColor(0, 0, 0, 196),
                   ]
                 : [
-                    new SKColor(255, 255, 255, 220),
-                    new SKColor(255, 255, 255, 134),
-                    new SKColor(255, 255, 255, 88),
-                    new SKColor(255, 255, 255, 136),
+                    new SKColor(255, 255, 255, 232),
+                    new SKColor(255, 255, 255, 192),
+                    new SKColor(255, 255, 255, 176),
+                    new SKColor(255, 255, 255, 208),
                   ];
 
             _cachedLinearScrimShader = SKShader.CreateLinearGradient(
@@ -416,7 +416,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
                 new SKPoint(width * 0.18f, height * 0.42f),
                 Math.Max(width, height) * 0.48f,
                 [
-                    new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)24 : (byte)16),
+                    new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)28 : (byte)18),
                     new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, 0),
                 ],
                 [0f, 1f],

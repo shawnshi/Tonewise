@@ -28,6 +28,7 @@ import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import androidx.annotation.ColorInt
@@ -175,6 +176,14 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private var cachedCoverSeedArgb: Int? = null
     private var cachedDarkMode: Boolean? = null
 
+    private val touchSlopPx = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val swipeThresholdPx = 48f * resources.displayMetrics.density
+    private val swipeVelocityPx = 160f * resources.displayMetrics.density
+    private val maxHorizontalFollowPx = 24f * resources.displayMetrics.density
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var isHorizontalSwiping = false
+
     private val gestureDetector =
         GestureDetector(
             context,
@@ -190,7 +199,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     if (e1 == null) return false
                     val dx = e2.x - e1.x
                     val dy = e2.y - e1.y
-                    if (abs(dx) > abs(dy) && abs(dx) > SWIPE_THRESHOLD_PX && abs(velocityX) > SWIPE_VELOCITY_PX) {
+                    if (abs(dx) > abs(dy) * 1.25f && abs(dx) > swipeThresholdPx && abs(velocityX) > swipeVelocityPx) {
+                        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         if (dx < 0) onSwipeNext?.invoke() else onSwipePrev?.invoke()
                         return true
                     }
@@ -212,6 +222,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
                 override fun onDoubleTap(e: MotionEvent): Boolean {
                     if (width <= 0) return false
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     val dir = if (e.x < width * 0.5f) Direction.BACKWARDS else Direction.FORWARDS
                     onDoubleTapSeek?.invoke(dir)
                     return true
@@ -291,9 +302,6 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     fun setPlaying(playing: Boolean) {
         if (isPlayingState == playing) return
         isPlayingState = playing
-        if (playing && isAttachedToWindow && isShown) {
-            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
         updateTonearmTarget()
         updateSpinState()
     }
@@ -365,6 +373,37 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchDownX = event.x
+                touchDownY = event.y
+                isHorizontalSwiping = false
+                animate().cancel()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.x - touchDownX
+                val dy = event.y - touchDownY
+                if (!isHorizontalSwiping && abs(dx) > touchSlopPx && abs(dx) > abs(dy) * 1.25f) {
+                    isHorizontalSwiping = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                if (isHorizontalSwiping) {
+                    translationX = (dx * 0.25f).coerceIn(-maxHorizontalFollowPx, maxHorizontalFollowPx)
+                }
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                if (isHorizontalSwiping) {
+                    isHorizontalSwiping = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    if (ValueAnimator.areAnimatorsEnabled()) {
+                        animate().translationX(0f).setDuration(180L).start()
+                    } else {
+                        translationX = 0f
+                    }
+                }
+            }
+        }
         val handled = gestureDetector.onTouchEvent(event)
         return handled || super.onTouchEvent(event)
     }
@@ -855,8 +894,6 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         const val TONEARM_PLAYING_INNER_DEG = 14f
         const val TONEARM_PARKED_DEG = -22f
         const val TARGET_SPIN_DEG_PER_SEC = 20f
-        const val SWIPE_THRESHOLD_PX = 80
-        const val SWIPE_VELOCITY_PX = 240
         val CLASSIC_GROOVE_FRACS = floatArrayOf(0.42f, 0.50f, 0.58f, 0.66f, 0.74f, 0.82f, 0.90f)
         val PEARL_GROOVE_FRACS =
             floatArrayOf(0.42f, 0.48f, 0.54f, 0.60f, 0.66f, 0.72f, 0.78f, 0.85f, 0.91f)

@@ -197,25 +197,38 @@ class PlaybackPanelFragment :
             offscreenPageLimit = 1
         }
 
-        binding.playbackComposer.setOnClickListener {
+        binding.playbackComposer.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             playbackModel.song.value?.composers?.firstOrNull()?.let(detailModel::showComposer)
         }
         defaultArtistTextColors = binding.playbackArtist.textColors
         binding.playbackSong.apply {
             isSelected = false
-            setOnClickListener { handleLine1Click() }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                handleLine1Click()
+            }
         }
         binding.playbackArtist.apply {
             isSelected = false
-            setOnClickListener { handleLine2Click() }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                handleLine2Click()
+            }
         }
         binding.playbackAlbum.apply {
             isSelected = false
-            setOnClickListener { navigateToCurrentAlbum() }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                navigateToCurrentAlbum()
+            }
         }
         binding.playbackMeta.apply {
             isSelected = false
-            setOnClickListener { handleLine3Click() }
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                handleLine3Click()
+            }
             val listener =
                 View.OnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
                     if (pendingCreditTiers.isNotEmpty() && right - left > 0) {
@@ -226,17 +239,33 @@ class PlaybackPanelFragment :
             creditLayoutListener = listener
         }
 
-        binding.playbackBitPerfectBadge?.setOnClickListener { openSignalPathDialog() }
-        binding.playbackActionRecordings?.setOnClickListener { openCurrentRecordingsDialog() }
-        binding.playbackActionBooklet?.setOnClickListener { openBookletPdfDialog() }
+        binding.playbackBitPerfectBadge?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            openSignalPathDialog()
+        }
+        binding.playbackActionRecordings?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            openCurrentRecordingsDialog()
+        }
+        binding.playbackActionBooklet?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            openBookletPdfDialog()
+        }
         binding.playbackActionDsp?.apply {
-            setOnClickListener { openDspControlDialog() }
-            setOnLongClickListener {
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                openDspControlDialog()
+            }
+            setOnLongClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 openSignalPathDialog()
                 true
             }
         }
-        binding.playbackActionQueue?.setOnClickListener { playbackModel.openQueue() }
+        binding.playbackActionQueue?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.openQueue()
+        }
 
         binding.playbackSeekBar?.apply {
             listener = this@PlaybackPanelFragment
@@ -415,9 +444,10 @@ class PlaybackPanelFragment :
     private fun applySignalBadgesGeometry() {
         val b = binding ?: return
         val bgRes = if (uiSettings.roundMode) R.drawable.bg_signal_pill else R.drawable.bg_signal_rect
-        b.playbackBitPerfectBadge?.setBackgroundResource(bgRes)
-        b.playbackShuffleLockBadge?.setBackgroundResource(bgRes)
-        b.playbackActionRecordings?.setBackgroundResource(bgRes)
+        val badgeBgRes = if (uiSettings.roundMode) R.drawable.bg_status_badge_pill else R.drawable.bg_status_badge_rect
+        b.playbackBitPerfectBadge?.setBackgroundResource(badgeBgRes)
+        b.playbackShuffleLockBadge?.setBackgroundResource(badgeBgRes)
+        b.playbackActionRecordings?.setBackgroundResource(badgeBgRes)
         b.playbackActionBooklet?.setBackgroundResource(bgRes)
         b.playbackActionDsp?.setBackgroundResource(bgRes)
         b.playbackActionQueue?.setBackgroundResource(bgRes)
@@ -840,12 +870,23 @@ class PlaybackPanelFragment :
         val b = binding ?: return
         val effective = if (uiSettings.enableDynamicCoverAccent) argb else null
         b.playbackSeekBar?.setDynamicAccentColor(effective)
+        val isDark = requireContext().isNight
+        val defaultPrimary =
+            MaterialColors.getColor(
+                b.playbackPlayPause,
+                androidx.appcompat.R.attr.colorPrimary,
+                if (isDark) ZuneColorMath.DEFAULT_DARK_MAGENTA else ZuneColorMath.DEFAULT_LIGHT_MAGENTA,
+            )
+        val accentInkColor = ZuneColorMath.clampAccentInkForTheme(effective ?: defaultPrimary, isDark)
+        b.playbackActionDsp?.setTextColor(accentInkColor)
+        b.playbackBitPerfectBadge?.setTextColor(accentInkColor)
+        b.playbackActionRecordings?.setTextColor(accentInkColor)
         if (effective != null) {
             val surfaceColor =
                 MaterialColors.getColor(
                     b.playbackPlayPause,
                     MaterialR.attr.colorSurfaceContainer,
-                    if (requireContext().isNight) Color.BLACK else Color.WHITE,
+                    if (isDark) Color.BLACK else Color.WHITE,
                 )
             val pausedContainer =
                 androidx.core.graphics.ColorUtils.blendARGB(surfaceColor, effective, 0.24f)
@@ -865,7 +906,7 @@ class PlaybackPanelFragment :
             b.playbackPlayPause.backgroundTintList = defaultPlayPauseBgTint
             b.playbackPlayPause.iconTint = defaultPlayPauseIconTint
         }
-        applyStageVisualMode()
+        applyStageVisualMode(animate = false)
     }
 
     private fun updateParent(parent: MusicParent?) {
@@ -965,12 +1006,7 @@ class PlaybackPanelFragment :
     private fun updateSignalPathBadges(state: SignalPathState) {
         val b = binding ?: return
         b.playbackBitPerfectBadge?.isVisible = state.dspBypassed
-        b.playbackActionDsp?.text =
-            if (state.dspBypassed) {
-                getString(R.string.lbl_badge_bit_perfect)
-            } else {
-                getString(R.string.lbl_now_playing_dsp)
-            }
+        b.playbackActionDsp?.text = getString(R.string.lbl_now_playing_dsp)
         updateStatusBadgesVisibility()
     }
 

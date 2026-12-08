@@ -7,7 +7,11 @@ package com.shawnshi.tonewise.home
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.AttributeSet
 import android.util.TypedValue
@@ -47,6 +51,13 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             color = context.getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary).defaultColor
         }
     private val indicatorHeightPx = 2f * resources.displayMetrics.density
+    private val fadeWidthPx = 24f * resources.displayMetrics.density
+    private val fadePaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
+        }
+    private var fadeShaderWidth = -1
+    private var fadeShaderRtl = false
     private var currentPosition = 0
     private var currentOffset = 0f
 
@@ -165,7 +176,53 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         val save = canvas.save()
         canvas.clipRect(0, 0, width, height)
         try {
+            val needsRightFade = strip.measuredWidth > width && width > fadeWidthPx * 2
+            val isRtl = layoutDirection == LAYOUT_DIRECTION_RTL
+            val layerSave =
+                if (needsRightFade) {
+                    canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+                } else {
+                    -1
+                }
             super.dispatchDraw(canvas)
+            if (needsRightFade) {
+                if (fadeShaderWidth != width || fadeShaderRtl != isRtl) {
+                    fadeShaderWidth = width
+                    fadeShaderRtl = isRtl
+                    val fw = fadeWidthPx.coerceAtMost(width * 0.25f)
+                    fadePaint.shader =
+                        if (isRtl) {
+                            LinearGradient(
+                                0f,
+                                0f,
+                                fw,
+                                0f,
+                                intArrayOf(0xFF000000.toInt(), 0x00000000),
+                                null,
+                                Shader.TileMode.CLAMP,
+                            )
+                        } else {
+                            LinearGradient(
+                                width - fw,
+                                0f,
+                                width.toFloat(),
+                                0f,
+                                intArrayOf(0x00000000, 0xFF000000.toInt()),
+                                null,
+                                Shader.TileMode.CLAMP,
+                            )
+                        }
+                }
+                val fw = fadeWidthPx.coerceAtMost(width * 0.25f)
+                if (isRtl) {
+                    canvas.drawRect(0f, 0f, fw, height.toFloat(), fadePaint)
+                } else {
+                    canvas.drawRect(width - fw, 0f, width.toFloat(), height.toFloat(), fadePaint)
+                }
+                if (layerSave >= 0) {
+                    canvas.restoreToCount(layerSave)
+                }
+            }
             if (itemViews.isEmpty()) return
             val idx0 = currentPosition.coerceIn(0, itemViews.lastIndex)
             val idx1 = (idx0 + 1).coerceAtMost(itemViews.lastIndex)

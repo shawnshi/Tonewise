@@ -168,11 +168,8 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             } else {
                 null
             }
-        return if (raw != null) {
-            ZuneColorMath.clampAccentInkForTheme(raw, context.isNight)
-        } else {
-            context.getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary).defaultColor
-        }
+        val seed = raw ?: context.getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary).defaultColor
+        return ZuneColorMath.clampAccentInkForTheme(seed, context.isNight)
     }
 
     private fun refreshPivotStyling(pivot: CollectionPivot) {
@@ -190,22 +187,27 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             tv.setTextColor(if (selected) activeColor else mutedColor)
             tv.alpha = if (selected) 1f else 0.85f
             tv.isSelected = selected
+            val existingLayer = (tv.background as? RippleDrawable)?.findDrawableByLayerId(android.R.id.background) as? LayerDrawable
+            val existingBar = existingLayer?.getDrawable(1) as? GradientDrawable
+            if (existingBar != null && existingLayer.numberOfLayers == 2) {
+                existingBar.setColor(if (selected) activeColor else Color.TRANSPARENT)
+                tv.invalidate()
+                continue
+            }
+            val bar =
+                GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(if (selected) activeColor else Color.TRANSPARENT)
+                }
             val content =
-                if (selected) {
-                    val bar =
-                        GradientDrawable().apply {
-                            shape = GradientDrawable.RECTANGLE
-                            setColor(activeColor)
-                        }
-                    LayerDrawable(arrayOf(ColorDrawable(Color.TRANSPARENT), bar)).apply {
-                        setLayerGravity(1, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
-                        setLayerHeight(1, underlinePx)
-                    }
-                } else {
-                    ColorDrawable(Color.TRANSPARENT)
+                LayerDrawable(arrayOf(ColorDrawable(Color.TRANSPARENT), bar)).apply {
+                    setLayerGravity(1, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL)
+                    setLayerHeight(1, underlinePx)
                 }
             val mask = ColorDrawable(Color.WHITE)
-            tv.background = RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+            val ripple = RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
+            ripple.setId(0, android.R.id.background)
+            tv.background = ripple
         }
     }
 
@@ -214,7 +216,8 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         refreshPivotStyling(pivot)
 
         val sortable = pivot.musicType != null
-        binding.collectionSortButton.isVisible = sortable
+        binding.collectionSortButton.visibility = if (sortable) View.VISIBLE else View.INVISIBLE
+        binding.collectionSortButton.isEnabled = sortable
 
         val selectedView = pivotViews[pivot]
         if (selectedView != null) {

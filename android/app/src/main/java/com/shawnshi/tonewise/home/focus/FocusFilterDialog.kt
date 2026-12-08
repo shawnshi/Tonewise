@@ -9,16 +9,20 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -38,14 +42,20 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.google.android.material.bottomsheet.BackportBottomSheetBehavior
+import com.google.android.material.bottomsheet.BackportBottomSheetDialog
 import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -80,6 +90,22 @@ class FocusFilterDialog : BackportBottomSheetDialogFragment() {
     private val playbackModel: PlaybackViewModel by activityViewModels()
     private val musicModel: MusicViewModel by activityViewModels()
     private val homeModel: HomeViewModel by activityViewModels()
+
+    override fun onStart() {
+        super.onStart()
+        val bsDialog = dialog as? BackportBottomSheetDialog ?: return
+        bsDialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        var ancestor = view?.parent
+        while (ancestor is View) {
+            ancestor.fitsSystemWindows = false
+            ancestor = ancestor.parent
+        }
+        view?.let { ViewCompat.requestApplyInsets(it) }
+        bsDialog.behavior.apply {
+            skipCollapsed = true
+            state = BackportBottomSheetBehavior.STATE_EXPANDED
+        }
+    }
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -197,9 +223,16 @@ private fun FocusFilterSheet(
                 Modifier.fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Box(
+                modifier =
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -292,6 +325,7 @@ internal fun FocusTriStateMatrix(
     spec: FocusFilterSpec,
     onSpecChange: (FocusFilterSpec) -> Unit,
 ) {
+    val haptics = LocalHapticFeedback.current
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         FocusTriStateFacetRow(
             label = stringResource(R.string.lbl_dj_scene),
@@ -333,6 +367,7 @@ internal fun FocusTriStateMatrix(
         FilterChip(
             selected = spec.unplayedDaysGte != null,
             onClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 onSpecChange(
                     spec.copy(unplayedDaysGte = if (spec.unplayedDaysGte != null) null else 90)
                 )
@@ -361,7 +396,10 @@ internal fun FocusTriStateMatrix(
                     val arcLabel = FocusFilterLabels.labelResForKey(arc)?.let { stringResource(it) } ?: arc
                     FilterChip(
                         selected = spec.sortArc == arc,
-                        onClick = { onSpecChange(spec.copy(sortArc = arc)) },
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSpecChange(spec.copy(sortArc = arc))
+                        },
                         label = { Text(arcLabel) },
                     )
                 }
@@ -377,6 +415,7 @@ private fun FocusTriStateFacetRow(
     states: Map<String, FocusPillState>,
     onToggle: (String) -> Unit,
 ) {
+    val haptics = LocalHapticFeedback.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
             text = label,
@@ -407,7 +446,10 @@ private fun FocusTriStateFacetRow(
                 val localizedOpt = FocusFilterLabels.labelResForKey(opt)?.let { stringResource(it) } ?: opt
                 FilterChip(
                     selected = st != FocusPillState.NONE,
-                    onClick = { onToggle(opt) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onToggle(opt)
+                    },
                     colors = chipColors,
                     label = { Text("$prefix$localizedOpt") },
                 )

@@ -25,12 +25,16 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -66,12 +70,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.google.android.material.bottomsheet.BackportBottomSheetBehavior
+import com.google.android.material.bottomsheet.BackportBottomSheetDialog
 import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -94,6 +102,20 @@ class ScenesAndSyncDialog : BackportBottomSheetDialogFragment() {
 
     override fun onStart() {
         super.onStart()
+        val bsDialog = dialog as? BackportBottomSheetDialog
+        if (bsDialog != null) {
+            bsDialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+            var ancestor = view?.parent
+            while (ancestor is View) {
+                ancestor.fitsSystemWindows = false
+                ancestor = ancestor.parent
+            }
+            view?.let { ViewCompat.requestApplyInsets(it) }
+            bsDialog.behavior.apply {
+                skipCollapsed = true
+                state = BackportBottomSheetBehavior.STATE_EXPANDED
+            }
+        }
         lanSyncRepository.startDiscovery()
     }
 
@@ -315,9 +337,16 @@ private fun SyncHubSheet(
                 Modifier.fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Box(
+                modifier =
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+            )
             Text(
                 text = stringResource(R.string.lbl_scenes_and_sync),
                 style = MaterialTheme.typography.titleLarge,

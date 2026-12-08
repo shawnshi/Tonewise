@@ -20,6 +20,7 @@ package com.shawnshi.tonewise.playback
 
 import android.animation.ValueAnimator
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
@@ -92,8 +93,12 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         var downX = 0f
         var downY = 0f
         var isHorizontalDragging = false
+        val density = resources.displayMetrics.density
         val touchSlop = ViewConfiguration.get(requireContext()).scaledTouchSlop.toFloat()
-        val maxVisualDragPx = 42f * resources.displayMetrics.density
+        val maxVisualDragPx = 42f * density
+        val swipeThresholdPx = 52f * density
+        val swipeVelocityPx = 180f * density
+        val commitDragDistancePx = 68f * density
 
         fun setSwipeVisualOffset(offsetPx: Float, animate: Boolean) {
             val targets = arrayOf(binding.playbackCover, binding.playbackSong, binding.playbackInfo)
@@ -122,9 +127,9 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                         val startX = e1?.x ?: return false
                         val dx = e2.x - startX
                         val dy = e2.y - (e1.y)
-                        if (abs(dx) > 96f && abs(dx) > abs(dy) * 1.4f && abs(velocityX) > 220f) {
+                        if (abs(dx) > swipeThresholdPx && abs(dx) > abs(dy) * 1.4f && abs(velocityX) > swipeVelocityPx) {
                             suppressNextClick = true
-                            binding.root.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            binding.root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             setSwipeVisualOffset(0f, animate = true)
                             if (dx < 0f) playbackModel.next() else playbackModel.prev()
                             return true
@@ -173,7 +178,12 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                             suppressNextClick = true
                             v.parent?.requestDisallowInterceptTouchEvent(false)
                             setSwipeVisualOffset(0f, animate = true)
-                            swipeDetector.onTouchEvent(event)
+                            val handledFling = swipeDetector.onTouchEvent(event)
+                            val totalDx = event.x - downX
+                            if (!handledFling && event.actionMasked == MotionEvent.ACTION_UP && abs(totalDx) >= commitDragDistancePx) {
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                if (totalDx < 0f) playbackModel.next() else playbackModel.prev()
+                            }
                             val cancelEvent = MotionEvent.obtain(event).apply {
                                 action = MotionEvent.ACTION_CANCEL
                             }
@@ -195,14 +205,19 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         binding.root.doOnLayout { (binding.root.parent as? View)?.requestApplyInsets() }
 
         // Set up actions
-        binding.playbackPlayPause.setOnClickListener { playbackModel.togglePlaying() }
+        binding.playbackPlayPause.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.togglePlaying()
+        }
         binding.playbackAppbarMore.apply {
             contentDescription = getString(R.string.lbl_queue)
             TooltipCompat.setTooltipText(this, getString(R.string.lbl_queue_long_press_more))
-            setOnClickListener {
+            setOnClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 playbackModel.openQueue()
             }
-            setOnLongClickListener {
+            setOnLongClickListener { v ->
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 if (parentFragmentManager.findFragmentByTag(ZuneAppBarDrawerSheet.TAG) == null) {
                     ZuneAppBarDrawerSheet().show(parentFragmentManager, ZuneAppBarDrawerSheet.TAG)
                 }
@@ -245,10 +260,22 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                     MaterialR.attr.colorSurfaceContainer,
                     if (requireContext().isNight) Color.BLACK else Color.WHITE,
                 )
-            if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
-                binding.root.setBackgroundColor(ColorUtils.blendARGB(surfaceBase, tint, 0.05f))
+            val bgColor =
+                if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
+                    ColorUtils.blendARGB(surfaceBase, tint, 0.05f)
+                } else {
+                    surfaceBase
+                }
+            if (uiSettings.roundMode) {
+                val radiusPx = 20f * resources.displayMetrics.density
+                binding.root.background =
+                    GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        setColor(bgColor)
+                        cornerRadii = floatArrayOf(radiusPx, radiusPx, radiusPx, radiusPx, 0f, 0f, 0f, 0f)
+                    }
             } else {
-                binding.root.setBackgroundColor(surfaceBase)
+                binding.root.setBackgroundColor(bgColor)
             }
         }
     }
@@ -332,7 +359,10 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                     if (tag != actionMode) {
                         setIconResource(R.drawable.ic_skip_next_24)
                         contentDescription = getString(R.string.desc_skip_next)
-                        setOnClickListener { playbackModel.next() }
+                        setOnClickListener { v ->
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            playbackModel.next()
+                        }
                         isChecked = false
                         tag = actionMode
                     }
@@ -343,7 +373,10 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                 binding.playbackSecondaryAction.apply {
                     if (tag != actionMode) {
                         contentDescription = getString(R.string.desc_change_repeat)
-                        setOnClickListener { playbackModel.toggleRepeatMode() }
+                        setOnClickListener { v ->
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            playbackModel.toggleRepeatMode()
+                        }
                         tag = actionMode
                     }
                     setIconResource(repeatMode.icon)
@@ -356,7 +389,10 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                     if (tag != actionMode) {
                         setIconResource(R.drawable.sel_shuffle_state_24)
                         contentDescription = getString(R.string.desc_shuffle)
-                        setOnClickListener { playbackModel.toggleShuffled() }
+                        setOnClickListener { v ->
+                            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            playbackModel.toggleShuffled()
+                        }
                         tag = actionMode
                     }
                     isChecked = isShuffled

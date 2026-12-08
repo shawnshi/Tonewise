@@ -417,6 +417,7 @@ public sealed partial class MainWindow : Window
                     PrimaryButtonText = "继续导入",
                     CloseButtonText = "取消",
                     DefaultButton = ContentDialogButton.Close,
+                    RequestedTheme = RootWorkbench?.ActualTheme ?? ElementTheme.Default,
                 };
                 if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary)
                 {
@@ -689,8 +690,9 @@ public sealed partial class MainWindow : Window
 
     private void OnRestoreSessionSlotClick(object sender, RoutedEventArgs e)
     {
-        if (sender is Button { Tag: int slotIdx })
+        if (sender is Button { Tag: int slotIdx } btn)
         {
+            ZuneMotionHelper.PulseScale(btn, 0.96f);
             ViewModel.RestoreSessionSlot(slotIdx);
         }
     }
@@ -706,14 +708,37 @@ public sealed partial class MainWindow : Window
 
     private void UpdateSignalPurityDotBrush()
     {
-        var color = ViewModel.SignalPurityColorHex switch
+        if (SignalPurityDot is null) return;
+        string tokenKey = ViewModel.SignalPurityColorHex switch
         {
-            "#A855F7" => Color.FromArgb(0xFF, 0xA8, 0x55, 0xF7),
-            "#38BDF8" => Color.FromArgb(0xFF, 0x38, 0xBD, 0xF8),
-            "#F59E0B" => Color.FromArgb(0xFF, 0xF5, 0x9E, 0x0B),
-            _ => Color.FromArgb(0xFF, 0x10, 0xB9, 0x81),
+            "#A855F7" => "ZuneStatusPurpleBrush",
+            "#38BDF8" => "ZuneStatusInfoBrush",
+            "#F59E0B" => "ZuneStatusWarnBrush",
+            _ => "ZuneStatusSuccessBrush",
         };
-        SignalPurityDot.Fill = new SolidColorBrush(color);
+        string themeKey = _accessibilitySettings.HighContrast
+            ? "HighContrast"
+            : (RootWorkbench?.ActualTheme == ElementTheme.Light ? "Light" : "Default");
+        foreach (var dict in Application.Current.Resources.MergedDictionaries)
+        {
+            if (dict.ThemeDictionaries.TryGetValue(themeKey, out object? tdObj)
+                && tdObj is ResourceDictionary td
+                && td.TryGetValue(tokenKey, out object? brushObj)
+                && brushObj is Brush themedBrush)
+            {
+                SignalPurityDot.Fill = themedBrush;
+                return;
+            }
+        }
+        bool isLight = RootWorkbench?.ActualTheme == ElementTheme.Light;
+        var fallback = ViewModel.SignalPurityColorHex switch
+        {
+            "#A855F7" => isLight ? Color.FromArgb(0xFF, 0x7E, 0x22, 0xCE) : Color.FromArgb(0xFF, 0xC0, 0x84, 0xFC),
+            "#38BDF8" => isLight ? Color.FromArgb(0xFF, 0x1D, 0x4E, 0xD8) : Color.FromArgb(0xFF, 0x60, 0xA5, 0xFA),
+            "#F59E0B" => isLight ? Color.FromArgb(0xFF, 0xB4, 0x53, 0x09) : Color.FromArgb(0xFF, 0xF5, 0x9E, 0x0B),
+            _ => isLight ? Color.FromArgb(0xFF, 0x04, 0x78, 0x57) : Color.FromArgb(0xFF, 0x34, 0xD3, 0x99),
+        };
+        SignalPurityDot.Fill = new SolidColorBrush(fallback);
     }
 
     private void OnNavModeClick(object sender, RoutedEventArgs e)
@@ -861,13 +886,20 @@ public sealed partial class MainWindow : Window
     private void OnQuickplayPointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         if (QuickplayScrollViewer is null) return;
-        int delta = e.GetCurrentPoint(QuickplayScrollViewer).Properties.MouseWheelDelta;
+        var props = e.GetCurrentPoint(QuickplayScrollViewer).Properties;
+        if (props.IsHorizontalMouseWheel || QuickplayScrollViewer.ScrollableWidth <= 0) return;
+        if (QuickplayScrollViewer.ScrollableHeight > 4 && (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) != CoreVirtualKeyStates.Down)
+        {
+            // When viewport height clips columns vertically, allow natural vertical scroll unless Shift is held
+            return;
+        }
+        int delta = props.MouseWheelDelta;
         if (delta == 0) return;
         double target = Math.Clamp(
-            QuickplayScrollViewer.HorizontalOffset - delta * 1.1,
+            QuickplayScrollViewer.HorizontalOffset - delta * 1.15,
             0.0,
             QuickplayScrollViewer.ScrollableWidth);
-        QuickplayScrollViewer.ChangeView(target, null, null, disableAnimation: false);
+        QuickplayScrollViewer.ChangeView(target, null, null, disableAnimation: true);
         e.Handled = true;
     }
 
@@ -875,8 +907,9 @@ public sealed partial class MainWindow : Window
 
     private void OnQuickplayTileClick(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.DataContext is QuickplayTileItem tile)
+        if (sender is FrameworkElement { DataContext: QuickplayTileItem tile } el)
         {
+            ZuneMotionHelper.PulseScale(el, 0.96f);
             ViewModel.PlayQuickplayTile(tile);
         }
     }
@@ -1258,10 +1291,14 @@ public sealed partial class MainWindow : Window
 
     private void OnNowPlayingPointerActivity(object sender, PointerRoutedEventArgs e)
     {
-        if (ViewModel.IsNowPlayingViewVisible)
+        if (!ViewModel.IsNowPlayingViewVisible) return;
+        if (RootWorkbench is not null && RootWorkbench.ActualHeight > 120)
         {
-            RestoreNowPlayingChrome();
+            double y = e.GetCurrentPoint(RootWorkbench).Position.Y;
+            // Ignore pointer sweeps over the bottom transport strip so volume/seek adjustments don't flash top header
+            if (y > RootWorkbench.ActualHeight - 76) return;
         }
+        RestoreNowPlayingChrome();
     }
 
     private void RestoreNowPlayingChrome()
@@ -1283,7 +1320,7 @@ public sealed partial class MainWindow : Window
             if (!_isNowPlayingChromeFaded && (DateTime.UtcNow - _lastNowPlayingActivityUtc).TotalSeconds >= 4.0)
             {
                 _isNowPlayingChromeFaded = true;
-                TopHeaderContainer.IsHitTestVisible = true;
+                TopHeaderContainer.IsHitTestVisible = false;
                 ZuneMotionHelper.AnimateOpacity(TopHeaderContainer, 0.0f, durationMs: 320);
             }
         }

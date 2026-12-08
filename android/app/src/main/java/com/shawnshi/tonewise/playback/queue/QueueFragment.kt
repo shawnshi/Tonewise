@@ -454,7 +454,6 @@ private fun QueuePersistentSlotBar(
                     )
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         }
     }
 }

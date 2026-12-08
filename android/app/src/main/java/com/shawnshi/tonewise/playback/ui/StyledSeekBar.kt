@@ -21,6 +21,8 @@ package com.shawnshi.tonewise.playback.ui
 import android.content.Context
 import android.content.res.ColorStateList
 import android.util.AttributeSet
+import android.util.TypedValue
+import android.view.HapticFeedbackConstants
 import androidx.core.view.ViewCompat
 import com.google.android.material.slider.Slider
 import kotlin.math.max
@@ -58,9 +60,15 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         binding.seekBarSlider.dragTooltipFormatter = { value ->
             value.toLong().dsToSecs().formatDurationSecs(true)
         }
-        binding.seekBarDuration.setOnClickListener {
+        val rippleAttr = TypedValue()
+        if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, rippleAttr, true) && rippleAttr.resourceId != 0) {
+            binding.seekBarDuration.setBackgroundResource(rippleAttr.resourceId)
+        }
+        binding.seekBarDuration.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             showRemainingTime = !showRemainingTime
             updateDurationLabel(positionDs)
+            ViewCompat.setStateDescription(v, binding.seekBarDuration.text)
         }
     }
 

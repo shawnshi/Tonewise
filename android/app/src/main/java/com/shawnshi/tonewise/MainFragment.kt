@@ -226,16 +226,20 @@ class MainFragment :
             // Dual-pane mode, manually style the static queue sheet.
             L.d("Configuring dual-pane bottom sheet")
             binding.queueSheet.apply {
-                // Emulate the elevated bottom sheet style.
+                // Emulate the elevated bottom sheet style while respecting Zune rectilinear mode.
                 background =
                     MaterialShapeDrawable.createWithElevationOverlay(context).apply {
                         shapeAppearanceModel =
-                            ShapeAppearanceModel.builder(
-                                    context,
-                                    MR.style.ShapeAppearance_Material3_Corner_ExtraLarge,
-                                    MR.style.ShapeAppearanceOverlay_Material3_Corner_Top,
-                                )
-                                .build()
+                            if (uiSettings.roundMode) {
+                                ShapeAppearanceModel.builder(
+                                        context,
+                                        MR.style.ShapeAppearance_Material3_Corner_ExtraLarge,
+                                        MR.style.ShapeAppearanceOverlay_Material3_Corner_Top,
+                                    )
+                                    .build()
+                            } else {
+                                ShapeAppearanceModel.builder().setAllCornerSizes(0f).build()
+                            }
                         fillColor = context.getAttrColorCompat(MR.attr.colorSurfaceContainerHigh)
                     }
             }

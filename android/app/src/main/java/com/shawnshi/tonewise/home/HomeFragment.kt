@@ -194,14 +194,15 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
         collectImmediately(musicModel.playlistMessage.flow, ::handlePlaylistMessage)
         collect(playbackModel.playbackDecision.flow, ::handlePlaybackDecision)
         collectImmediately(dynamicAccentController.activeAccentArgb) { activeArgb ->
-            val tint =
+            val rawAccent =
                 if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
-                    ZuneColorMath.clampAccentInkForTheme(activeArgb, requireContext().isNight)
+                    activeArgb
                 } else {
                     requireContext()
                         .getAttrColorCompat(androidx.appcompat.R.attr.colorPrimary)
                         .defaultColor
                 }
+            val tint = ZuneColorMath.clampAccentInkForTheme(rawAccent, requireContext().isNight)
             binding.homePanoramaHeader.setAccentColor(tint)
         }
     }

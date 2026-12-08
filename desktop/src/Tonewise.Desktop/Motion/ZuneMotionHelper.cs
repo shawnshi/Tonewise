@@ -152,11 +152,43 @@ public static class ZuneMotionHelper
         if (!IsMotionEnabled())
         {
             SnapVisual(incoming, 1f);
-            if (outgoing is not null) SnapVisual(outgoing, 1f);
+            if (outgoing is not null && !ReferenceEquals(outgoing, incoming)) SnapVisual(outgoing, 0f);
             return;
         }
 
         int clamped = Math.Clamp(durationMs, 80, 320);
+        if (outgoing is not null && !ReferenceEquals(outgoing, incoming) && outgoing.Visibility == Visibility.Visible)
+        {
+            try
+            {
+                var outCounter = ElementGenerations.GetOrCreateValue(outgoing);
+                int outGen = ++outCounter.Value;
+                var outVisual = ElementCompositionPreview.GetElementVisual(outgoing);
+                var outComp = outVisual.Compositor;
+                var outEase = outComp.CreateCubicBezierEasingFunction(new Vector2(0.4f, 0.0f), new Vector2(1.0f, 1.0f));
+                var outAnim = outComp.CreateScalarKeyFrameAnimation();
+                outAnim.InsertKeyFrame(0.0f, outVisual.Opacity);
+                outAnim.InsertKeyFrame(1.0f, 0.0f, outEase);
+                outAnim.Duration = TimeSpan.FromMilliseconds(Math.Max(70, clamped - 30));
+
+                var outBatch = outComp.CreateScopedBatch(CompositionBatchTypes.Animation);
+                outVisual.StartAnimation("Opacity", outAnim);
+                outBatch.End();
+                outBatch.Completed += (_, _) =>
+                {
+                    try
+                    {
+                        if (outCounter.Value != outGen) return;
+                        outVisual.StopAnimation("Opacity");
+                        outVisual.Opacity = 1f;
+                    }
+                    catch { }
+                    finally { outBatch.Dispose(); }
+                };
+            }
+            catch { }
+        }
+
         if (incoming is not null)
         {
             try
@@ -166,6 +198,11 @@ public static class ZuneMotionHelper
                 var visual = ElementCompositionPreview.GetElementVisual(incoming);
                 var compositor = visual.Compositor;
                 var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+
+                if (incoming is FrameworkElement fe && fe.ActualWidth > 1 && fe.ActualHeight > 1)
+                {
+                    visual.CenterPoint = new Vector3((float)(fe.ActualWidth * 0.5), (float)(fe.ActualHeight * 0.5), 0f);
+                }
 
                 var opAnim = compositor.CreateScalarKeyFrameAnimation();
                 opAnim.InsertKeyFrame(0.0f, 0.0f);
@@ -178,9 +215,15 @@ public static class ZuneMotionHelper
                 transAnim.InsertKeyFrame(1.0f, Vector3.Zero, ease);
                 transAnim.Duration = TimeSpan.FromMilliseconds(clamped);
 
+                var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+                scaleAnim.InsertKeyFrame(0.0f, new Vector3(0.985f, 0.985f, 1f));
+                scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
+                scaleAnim.Duration = TimeSpan.FromMilliseconds(clamped);
+
                 var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
                 visual.StartAnimation("Opacity", opAnim);
                 visual.StartAnimation("Translation", transAnim);
+                visual.StartAnimation("Scale", scaleAnim);
                 batch.End();
 
                 batch.Completed += (_, _) =>
@@ -190,7 +233,9 @@ public static class ZuneMotionHelper
                         if (counter.Value != generation) return;
                         visual.StopAnimation("Opacity");
                         visual.StopAnimation("Translation");
+                        visual.StopAnimation("Scale");
                         visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                        visual.Scale = Vector3.One;
                         visual.Opacity = 1f;
                         ElementCompositionPreview.SetIsTranslationEnabled(incoming, false);
                     }

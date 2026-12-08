@@ -87,6 +87,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
@@ -290,9 +291,16 @@ private fun DspControlSheet(
                 modifier =
                     Modifier.fillMaxWidth()
                         .verticalScroll(scrollState, enabled = !isFaderDragging)
-                        .padding(20.dp),
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+            Box(
+                modifier =
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(3.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+            )
             Text(
                 text = stringResource(R.string.lbl_dsp_title),
                 style = MaterialTheme.typography.titleLarge,
@@ -477,6 +485,7 @@ private fun DspControlSheet(
                     enabled = controlsEnabled,
                     onCheckedChange = { checked ->
                         if (controlsEnabled) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onUpdateConfig { it.copy(enabled = checked) }
                         }
                     },
@@ -494,6 +503,7 @@ private fun DspControlSheet(
                     enabled = controlsEnabled && config.enabled,
                     onCheckedChange = { checked ->
                         if (controlsEnabled) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onUpdateConfig { it.copy(gainMatchedBypass = checked) }
                         }
                     },
@@ -522,7 +532,10 @@ private fun DspControlSheet(
                                     if (isSelected) MaterialTheme.colorScheme.primary
                                     else Color.Transparent
                                 )
-                                .clickable { selectedTab = idx }
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedTab = idx
+                                }
                                 .padding(horizontal = 8.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -556,7 +569,12 @@ private fun DspControlSheet(
                             FilterChip(
                                 selected = config.presetId == id,
                                 enabled = controlsEnabled,
-                                onClick = { if (controlsEnabled) onApplyPreset(id) },
+                                onClick = {
+                                    if (controlsEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onApplyPreset(id)
+                                    }
+                                },
                                 label = { Text(label) },
                             )
                         }
@@ -1436,9 +1454,15 @@ private fun VerticalEqFader(
             lastSnappedGain = band.gainDb.toFloat()
         }
     }
+    val hostView = LocalView.current
     val haptic = LocalHapticFeedback.current
     val freqShort = remember(band.freqHz) { formatEqBandFreq(band.freqHz) }
-    val gainLabel = String.format(Locale.US, "%+.0f", band.gainDb)
+    val gainLabel =
+        if (abs(band.gainDb - band.gainDb.roundToInt()) < 0.05) {
+            String.format(Locale.US, "%+.0f", band.gainDb)
+        } else {
+            String.format(Locale.US, "%+.1f", band.gainDb)
+        }
     val trackBg = MaterialTheme.colorScheme.surfaceContainerHigh
     val borderColor = MaterialTheme.colorScheme.outlineVariant
     val thumbColor = if (enabled && abs(band.gainDb) > 0.05) accentInk else MaterialTheme.colorScheme.onSurfaceVariant
@@ -1450,7 +1474,7 @@ private fun VerticalEqFader(
     ) {
         Text(
             text = gainLabel,
-            style = TextStyle(fontSize = 10.sp, fontFeatureSettings = "tnum"),
+            style = TextStyle(fontSize = 11.sp, fontFeatureSettings = "tnum"),
             fontFamily = FontFamily.Monospace,
             color = thumbColor,
             maxLines = 1,
@@ -1495,16 +1519,19 @@ private fun VerticalEqFader(
                         detectVerticalDragGestures(
                             onDragStart = {
                                 isDragging = true
+                                hostView.parent?.requestDisallowInterceptTouchEvent(true)
                                 currentGain = latestGainDb.toFloat()
                                 lastSnappedGain = latestGainDb.toFloat()
                                 latestOnDragStateChange(true)
                             },
                             onDragEnd = {
                                 isDragging = false
+                                hostView.parent?.requestDisallowInterceptTouchEvent(false)
                                 latestOnDragStateChange(false)
                             },
                             onDragCancel = {
                                 isDragging = false
+                                hostView.parent?.requestDisallowInterceptTouchEvent(false)
                                 latestOnDragStateChange(false)
                             },
                             onVerticalDrag = { change, dragAmount ->
