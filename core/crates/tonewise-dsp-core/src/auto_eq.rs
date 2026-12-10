@@ -3,7 +3,7 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BiquadFilter, DspProfile, FilterKind};
+use crate::{BiquadFilter, ChannelScope, DspProfile, FilterKind};
 
 pub const STANDARD_TEN_BAND_FREQS: [f32; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -451,6 +451,7 @@ fn default_ten_bands() -> Vec<BiquadFilter> {
             freq_hz,
             gain_db: 0.0,
             q: 1.41,
+            channel: ChannelScope::All,
         })
         .collect()
 }
@@ -478,22 +479,28 @@ fn normalize_filter_slots(mut filters: Vec<BiquadFilter>) -> Vec<BiquadFilter> {
                 freq_hz: *freq,
                 gain_db: 0.0,
                 q: 1.41,
+                channel: ChannelScope::All,
             });
         }
-    } else if filters.len() > 16 {
-        filters.truncate(16);
+    } else if filters.len() > 64 {
+        filters.truncate(64);
     }
     filters
+}
+
+fn is_active_filter(f: &BiquadFilter) -> bool {
+    (f.gain_db.is_finite() && f.gain_db.abs() > 1e-4)
+        || matches!(
+            f.kind,
+            FilterKind::LowPass | FilterKind::HighPass | FilterKind::Notch
+        )
 }
 
 fn has_non_zero_filters(filters: &[BiquadFilter], preamp_db: f32) -> bool {
     if preamp_db.is_finite() && preamp_db.abs() > 1e-4 {
         return true;
     }
-    filters.iter().any(|f| {
-        (f.gain_db.is_finite() && f.gain_db.abs() > 1e-4)
-            || matches!(f.kind, FilterKind::LowPass | FilterKind::HighPass)
-    })
+    filters.iter().any(is_active_filter)
 }
 
 fn default_spec(genre: CanonicalGenre, vocal: VocalClass) -> (f32, Vec<BiquadFilter>, bool) {
@@ -837,6 +844,14 @@ fn precompute_normalized_biquad(filter: &BiquadFilter, sample_rate_hz: f64) -> N
             -2.0 * cos_w0,
             1.0 - alpha,
         ),
+        FilterKind::Notch => (
+            1.0,
+            -2.0 * cos_w0,
+            1.0,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        ),
     };
 
     NormalizedBiquad {
@@ -848,42 +863,21 @@ fn precompute_normalized_biquad(filter: &BiquadFilter, sample_rate_hz: f64) -> N
     }
 }
 
-    pub(crate) fn compute_cascade_peak_boost_db(filters: &[BiquadFilter], sample_rate_hz: f64) -> f32 {
-    let fs = if sample_rate_hz.is_finite() { sample_rate_hz.max(8000.0) } else { 48000.0 };
-    let active_biquads: Vec<NormalizedBiquad> = filters
-        .iter()
-        .filter(|f| {
-            (f.gain_db.is_finite() && f.gain_db.abs() > 1e-4)
-                || matches!(f.kind, FilterKind::LowPass | FilterKind::HighPass)
-        })
-        .map(|f| precompute_normalized_biquad(f, fs))
-        .collect();
-
-    if active_biquads.is_empty() {
-        return 0.0f32;
+fn eval_chain_peak_boost_db(
+    biquads: &[NormalizedBiquad],
+    probe_freqs: &[f64],
+    fs: f64,
+) -> f64 {
+    if biquads.is_empty() {
+        return 0.0;
     }
-
-    let f_min = 10.0_f64.ln();
-    let f_max = (fs * 0.48).min(22000.0).max(100.0).ln();
-    let steps = 128usize;
-    let inv_steps_minus_1 = 1.0 / ((steps - 1) as f64);
-    let mut probe_freqs = Vec::with_capacity(steps + filters.len());
-    for i in 0..steps {
-        probe_freqs.push((f_min + (f_max - f_min) * (i as f64) * inv_steps_minus_1).exp());
-    }
-    for f in filters {
-        if f.freq_hz.is_finite() {
-            probe_freqs.push((f.freq_hz as f64).clamp(10.0, fs * 0.49));
-        }
-    }
-
     let mut max_db = 0.0_f64;
-    for freq in probe_freqs {
+    for &freq in probe_freqs {
         let w = 2.0 * PI * freq / fs;
         let (sw, cw) = w.sin_cos();
         let (s2w, c2w) = (2.0 * w).sin_cos();
         let mut mag_sq = 1.0_f64;
-        for b in &active_biquads {
+        for b in biquads {
             let num_re = b.nb0 + b.nb1 * cw + b.nb2 * c2w;
             let num_im = -(b.nb1 * sw + b.nb2 * s2w);
             let den_re = 1.0 + b.na1 * cw + b.na2 * c2w;
@@ -900,31 +894,111 @@ fn precompute_normalized_biquad(filter: &BiquadFilter, sample_rate_hz: f64) -> N
             }
         }
     }
-    max_db as f32
+    max_db
+}
+
+pub(crate) fn compute_cascade_peak_boost_db(filters: &[BiquadFilter], sample_rate_hz: f64) -> f32 {
+    let fs = if sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+        sample_rate_hz.max(8000.0)
+    } else {
+        48000.0
+    };
+    let active: Vec<&BiquadFilter> = filters.iter().filter(|f| is_active_filter(f)).collect();
+    if active.is_empty() {
+        return 0.0f32;
+    }
+
+    let left_biquads: Vec<NormalizedBiquad> = active
+        .iter()
+        .filter(|f| f.channel != ChannelScope::Right)
+        .map(|f| precompute_normalized_biquad(f, fs))
+        .collect();
+    let right_biquads: Vec<NormalizedBiquad> = active
+        .iter()
+        .filter(|f| f.channel != ChannelScope::Left)
+        .map(|f| precompute_normalized_biquad(f, fs))
+        .collect();
+
+    let f_min = 10.0_f64.ln();
+    let f_max = (fs * 0.48).min(22000.0).max(100.0).ln();
+    let steps = 128usize;
+    let inv_steps_minus_1 = 1.0 / ((steps - 1) as f64);
+    let mut probe_freqs = Vec::with_capacity(steps + active.len() * 2);
+    for i in 0..steps {
+        probe_freqs.push((f_min + (f_max - f_min) * (i as f64) * inv_steps_minus_1).exp());
+    }
+    for f in &active {
+        if f.freq_hz.is_finite() {
+            let fc = (f.freq_hz as f64).clamp(10.0, fs * 0.49);
+            probe_freqs.push(fc);
+            // Resonant LP/HP filters (Q > 1/sqrt(2)) peak off-center at fc * sqrt(1 - 1/(2*Q^2))
+            if matches!(f.kind, FilterKind::LowPass | FilterKind::HighPass) && f.q.is_finite() {
+                let q = (f.q as f64).clamp(0.05, 30.0);
+                if q > std::f64::consts::FRAC_1_SQRT_2 {
+                    let factor = (1.0 - 1.0 / (2.0 * q * q)).max(0.0).sqrt();
+                    let f_res = if f.kind == FilterKind::LowPass {
+                        fc * factor
+                    } else if factor > 1e-4 {
+                        fc / factor
+                    } else {
+                        fc
+                    };
+                    probe_freqs.push(f_res.clamp(10.0, fs * 0.49));
+                }
+            }
+        }
+    }
+
+    let left_peak = eval_chain_peak_boost_db(&left_biquads, &probe_freqs, fs);
+    let right_peak = eval_chain_peak_boost_db(&right_biquads, &probe_freqs, fs);
+    left_peak.max(right_peak) as f32
 }
 
 pub fn compose_dsp_profiles(device_profile: &DspProfile, content_profile: &DspProfile) -> DspProfile {
-    let mut filters = Vec::with_capacity(
-        (device_profile.filters.len() + content_profile.filters.len()).min(64),
-    );
+    compose_dsp_profiles_at_rate(device_profile, content_profile, 48000.0)
+}
+
+pub fn compose_dsp_profiles_at_rate(
+    device_profile: &DspProfile,
+    content_profile: &DspProfile,
+    sample_rate_hz: f64,
+) -> DspProfile {
+    let total = device_profile.filters.len() + content_profile.filters.len();
+    let prune_inactive = total > 64;
+    let mut filters = Vec::with_capacity(total.min(64));
+    // Prune zero-gain placeholder bands only when combined bands would exceed the 64-band cap
+    // so UI slot alignment (<=64 bands) stays intact while active bands are never evicted.
     for f in &device_profile.filters {
+        if prune_inactive && !is_active_filter(f) {
+            continue;
+        }
         if filters.len() >= 64 {
             break;
         }
         filters.push(f.clone());
     }
     for f in &content_profile.filters {
+        if prune_inactive && !is_active_filter(f) {
+            continue;
+        }
         if filters.len() >= 64 {
             break;
         }
         filters.push(f.clone());
     }
 
-    let peak_boost_db = compute_cascade_peak_boost_db(&filters, 48000.0);
-    let dev_pre = if device_profile.preamp_db.is_finite() { device_profile.preamp_db } else { 0.0 };
-    let cnt_pre = if content_profile.preamp_db.is_finite() { content_profile.preamp_db } else { 0.0 };
-    let explicit_sum = dev_pre + cnt_pre;
-    let preamp_db = explicit_sum.min(-peak_boost_db).clamp(-48.0, 6.0);
+    let peak_boost_db = compute_cascade_peak_boost_db(&filters, sample_rate_hz);
+    let dev_pre = if device_profile.preamp_db.is_finite() {
+        device_profile.preamp_db
+    } else {
+        0.0
+    };
+    let cnt_pre = if content_profile.preamp_db.is_finite() {
+        content_profile.preamp_db
+    } else {
+        0.0
+    };
+    let preamp_db = (-peak_boost_db).min(dev_pre.min(cnt_pre)).clamp(-48.0, 6.0);
     DspProfile { preamp_db, filters }
 }
 
@@ -1037,6 +1111,7 @@ mod tests {
                     freq_hz: 62.0,
                     gain_db: 3.0,
                     q: 0.71,
+                    channel: ChannelScope::All,
                 }],
                 crossfeed_override: Some(true),
             },
@@ -1058,6 +1133,7 @@ mod tests {
                 freq_hz: 62.0,
                 gain_db: 4.0,
                 q: 0.71,
+                channel: ChannelScope::All,
             }],
         };
         let content = DspProfile {
@@ -1074,6 +1150,7 @@ mod tests {
                 freq_hz: 8000.0,
                 gain_db: 3.0,
                 q: 1.41,
+                channel: ChannelScope::All,
             }],
         };
         let disjoint_content = DspProfile {
@@ -1083,6 +1160,7 @@ mod tests {
                 freq_hz: 62.0,
                 gain_db: 2.5,
                 q: 1.41,
+                channel: ChannelScope::All,
             }],
         };
         let composed_disjoint = compose_dsp_profiles(&disjoint_device, &disjoint_content);
@@ -1099,6 +1177,7 @@ mod tests {
                 freq_hz: 1070.0,
                 gain_db: 12.0,
                 q: 15.0,
+                channel: ChannelScope::All,
             }],
         };
         let composed_q = compose_dsp_profiles(&narrow_high_q, &DspProfile::default());

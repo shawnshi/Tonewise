@@ -1,16 +1,20 @@
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jint, jstring};
+use jni::objects::{
+    JBooleanArray, JByteArray, JByteBuffer, JClass, JDoubleArray, JIntArray, JLongArray, JString,
+};
+use jni::sys::{jboolean, jbyteArray, jdouble, jint, jlong, jstring};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::SystemTime;
 use tonewise_dsp_core::{
-    AutoEqPolicy, DspProfile, ResolvedAutoEq, TrackAutoEqInput, compose_dsp_profiles,
-    default_auto_eq_catalog, resolve_auto_eq,
+    AutoEqPolicy, ChannelScope, CrossfeedModel, DspProfile, FilterKind, ResolvedAutoEq,
+    RtBiquadBand, RtDspConfig, TonewiseRtDspEngine, TrackAutoEqInput, compose_dsp_profiles_at_rate,
+    compute_effective_preamp_and_rms_shift, default_auto_eq_catalog, parse_equalizer_apo,
+    resolve_auto_eq,
 };
 use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene, evaluate_scenes_batch};
 use tonewise_sync::{
@@ -76,6 +80,8 @@ struct ComposeDspRequest {
     device_profile: DspProfile,
     #[serde(default)]
     content_profile: DspProfile,
+    #[serde(default)]
+    sample_rate_hz: Option<f64>,
 }
 
 fn resolve_auto_eq_json_impl(request_json: &str) -> String {
@@ -97,8 +103,16 @@ fn compose_dsp_json_impl(request_json: &str) -> String {
         Ok(r) => r,
         Err(e) => return json_error(&format!("invalid compose dsp request json: {e}")),
     };
-    let composed = compose_dsp_profiles(&req.device_profile, &req.content_profile);
+    let sr = req.sample_rate_hz.unwrap_or(48000.0);
+    let composed = compose_dsp_profiles_at_rate(&req.device_profile, &req.content_profile, sr);
     serde_json::to_string(&composed).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
+fn parse_apo_json_impl(raw_apo: &str) -> String {
+    match parse_equalizer_apo(raw_apo) {
+        Ok(profile) => serde_json::to_string(&profile).unwrap_or_else(|e| json_error(&e.to_string())),
+        Err(e) => json_error(&e.to_string()),
+    }
 }
 
 fn default_auto_eq_catalog_json_impl() -> String {
@@ -166,21 +180,54 @@ fn fingerprint_path_impl(path: &str) -> String {
 }
 
 #[cfg(unix)]
-fn fingerprint_fd_impl(fd: i32) -> String {
-    use std::mem::ManuallyDrop;
-    use std::os::fd::FromRawFd;
+struct FdSeekGuard {
+    file: File,
+    saved_offset: Option<u64>,
+}
 
-    if fd < 0 {
-        return json_error("invalid file descriptor");
+#[cfg(unix)]
+impl FdSeekGuard {
+    fn borrow_cloned(fd: i32) -> Result<Self, String> {
+        use std::io::{Seek, SeekFrom};
+        use std::mem::ManuallyDrop;
+        use std::os::fd::FromRawFd;
+
+        if fd < 0 {
+            return Err("invalid file descriptor".to_string());
+        }
+        // Safety: caller owns `fd` (e.g. Android ParcelFileDescriptor); ManuallyDrop ensures
+        // we never close the original fd while `try_clone()` duplicates it and we restore
+        // the shared kernel file description offset on Drop.
+        let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let mut cloned = borrowed
+            .try_clone()
+            .map_err(|e| format!("dup fd failed: {e}"))?;
+        let saved_offset = cloned.stream_position().ok();
+        let _ = cloned.seek(SeekFrom::Start(0));
+        Ok(Self {
+            file: cloned,
+            saved_offset,
+        })
     }
-    // Safety: caller owns `fd` (e.g. Android ParcelFileDescriptor); ManuallyDrop ensures
-    // we never close the original fd while `try_clone()` duplicates it safely.
-    let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut cloned = match borrowed.try_clone() {
-        Ok(f) => f,
-        Err(e) => return json_error(&format!("dup fd failed: {e}")),
+}
+
+#[cfg(unix)]
+impl Drop for FdSeekGuard {
+    fn drop(&mut self) {
+        use std::io::{Seek, SeekFrom};
+        if let Some(pos) = self.saved_offset {
+            let _ = self.file.seek(SeekFrom::Start(pos));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fingerprint_fd_impl(fd: i32) -> String {
+    let mut guard = match FdSeekGuard::borrow_cloned(fd) {
+        Ok(g) => g,
+        Err(e) => return json_error(&e),
     };
-    match compute_audio_frame_fingerprint(&mut cloned) {
+    match compute_audio_frame_fingerprint(&mut guard.file) {
         Ok(fp) => serde_json::to_string(&fp).unwrap_or_else(|e| json_error(&e.to_string())),
         Err(e) => json_error(&format!("fingerprint failed: {e}")),
     }
@@ -289,20 +336,11 @@ fn lookup_waveform_bytes_fd_impl(
     fd: i32,
     blake3_hex: &str,
 ) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
-    use std::mem::ManuallyDrop;
-    use std::os::fd::FromRawFd;
-
     let Some(prefix16) = decode_hex_prefix16(blake3_hex) else {
         return Err("invalid blake3 hex".to_string());
     };
-    if fd < 0 {
-        return Err("invalid file descriptor".to_string());
-    }
-    let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut cloned = borrowed
-        .try_clone()
-        .map_err(|e| format!("dup fd failed: {e}"))?;
-    tonewise_sync::WaveformArchive::lookup_reader(&mut cloned, &prefix16)
+    let mut guard = FdSeekGuard::borrow_cloned(fd)?;
+    tonewise_sync::WaveformArchive::lookup_reader(&mut guard.file, &prefix16)
         .map_err(|e| format!("lookup failed: {e}"))
 }
 
@@ -410,18 +448,11 @@ fn apply_header_patch_path_impl(path: &str, expected_old_hex: &str, new_header: 
 
 #[cfg(unix)]
 fn apply_header_patch_fd_impl(fd: i32, expected_old_hex: &str, new_header: &[u8]) -> String {
-    use std::mem::ManuallyDrop;
-    use std::os::fd::FromRawFd;
-
-    if fd < 0 {
-        return json_error("invalid file descriptor");
-    }
-    let borrowed = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let mut cloned = match borrowed.try_clone() {
-        Ok(f) => f,
-        Err(e) => return json_error(&format!("dup fd failed: {e}")),
+    let mut guard = match FdSeekGuard::borrow_cloned(fd) {
+        Ok(g) => g,
+        Err(e) => return json_error(&e),
     };
-    apply_header_patch_file_impl(&mut cloned, expected_old_hex, new_header)
+    apply_header_patch_file_impl(&mut guard.file, expected_old_hex, new_header)
 }
 
 #[cfg(not(unix))]
@@ -1444,21 +1475,49 @@ fn probe_tracks_batch_json_impl(paths_json: &str) -> String {
         Ok(p) => p,
         Err(e) => return json_error(&format!("invalid probe batch paths json: {e}")),
     };
-    let results: Vec<BatchProbeItem> = paths
-        .into_par_iter()
-        .map(|path| match probe_track_result_for_path(&path) {
-            Ok(probe) => BatchProbeItem {
-                path,
-                probe: Some(probe),
-                error: None,
-            },
-            Err(err) => BatchProbeItem {
-                path,
-                probe: None,
-                error: Some(err),
-            },
-        })
-        .collect();
+    // Cap scan parallelism to avoid saturating CPUs during real-time WASAPI/ASIO audio playback.
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    let max_threads = (cores / 2).clamp(1, 4);
+    let pool = match rayon::ThreadPoolBuilder::new().num_threads(max_threads).build() {
+        Ok(p) => p,
+        Err(_) => {
+            let results: Vec<BatchProbeItem> = paths
+                .into_iter()
+                .map(|path| match probe_track_result_for_path(&path) {
+                    Ok(probe) => BatchProbeItem {
+                        path,
+                        probe: Some(probe),
+                        error: None,
+                    },
+                    Err(err) => BatchProbeItem {
+                        path,
+                        probe: None,
+                        error: Some(err),
+                    },
+                })
+                .collect();
+            return serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()));
+        }
+    };
+    let results: Vec<BatchProbeItem> = pool.install(|| {
+        paths
+            .into_par_iter()
+            .map(|path| match probe_track_result_for_path(&path) {
+                Ok(probe) => BatchProbeItem {
+                    path,
+                    probe: Some(probe),
+                    error: None,
+                },
+                Err(err) => BatchProbeItem {
+                    path,
+                    probe: None,
+                    error: Some(err),
+                },
+            })
+            .collect()
+    });
     serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
@@ -1867,6 +1926,9 @@ pub unsafe extern "C" fn tonewise_apply_header_patch_path(
     if new_header_ptr.is_null() && new_header_len > 0 {
         return into_c_string(json_error("null header buffer"));
     }
+    if new_header_len > isize::MAX as usize {
+        return into_c_string(json_error("header length exceeds isize::MAX"));
+    }
     let bytes = if new_header_len == 0 {
         &[][..]
     } else {
@@ -2063,10 +2125,43 @@ pub unsafe extern "C" fn tonewise_decoder_read_f32(
     if handle.is_null() || out_buf.is_null() || max_samples == 0 {
         return if max_samples == 0 && !handle.is_null() { 0 } else { -1 };
     }
+    if !out_buf.is_aligned() || max_samples > (isize::MAX as usize) / std::mem::size_of::<f32>() {
+        return -1;
+    }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let dec = unsafe { &mut *(handle as *mut tonewise_dsp_core::SymphoniaStreamDecoder) };
         let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, max_samples) };
         dec.read_interleaved_f32(slice)
+    }));
+    match res {
+        Ok(Ok(n)) => n as isize,
+        _ => -1,
+    }
+}
+
+/// Reads interleaved f64 samples from an open `SymphoniaStreamDecoder` (preserves 32-bit PCM precision).
+/// Returns `> 0` sample count read, `0` on EOF, or `-1` on error.
+///
+/// # Safety
+/// `handle` must come from `tonewise_decoder_open` and not be concurrently mutated or freed.
+/// `out_buf` must be aligned and point to at least `max_samples` writable doubles.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_decoder_read_f64(
+    handle: *mut std::ffi::c_void,
+    out_buf: *mut f64,
+    max_samples: usize,
+) -> isize {
+    if handle.is_null() || out_buf.is_null() || max_samples == 0 {
+        return if max_samples == 0 && !handle.is_null() { 0 } else { -1 };
+    }
+    if !out_buf.is_aligned() || max_samples > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let dec = unsafe { &mut *(handle as *mut tonewise_dsp_core::SymphoniaStreamDecoder) };
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, max_samples) };
+        dec.read_interleaved_f64(slice)
     }));
     match res {
         Ok(Ok(n)) => n as isize,
@@ -2120,6 +2215,423 @@ pub unsafe extern "C" fn tonewise_decoder_close(handle: *mut std::ffi::c_void) {
             ));
         }));
     }
+}
+
+// -----------------------------------------------------------------------------
+// Unified Real-Time 64-bit DSP C-FFI (Zero-Allocation f64 Hot Path)
+// -----------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TonewiseBiquadBandC {
+    pub kind: u8,
+    pub channel: u8,
+    pub enabled: u8,
+    pub _pad: u8,
+    pub freq_hz: f64,
+    pub gain_db: f64,
+    pub q: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TonewiseDspConfigC {
+    pub enabled: u8,
+    pub external_bridge_mode: u8,
+    pub gain_matched_bypass: u8,
+    pub crossfeed_enabled: u8,
+    pub crossfeed_model: u8,
+    pub invert_left_phase: u8,
+    pub invert_right_phase: u8,
+    pub mono_fold: u8,
+    pub night_drc_strength: u8,
+    pub limiter_enabled: u8,
+    pub _pad: [u8; 6],
+    pub preamp_db: f64,
+    pub headroom_db: f64,
+    pub crossfeed_cutoff_hz: f64,
+    pub crossfeed_feed_db: f64,
+    pub crossfeed_delay_ms: f64,
+    pub balance_db: f64,
+    pub limiter_ceiling_db: f64,
+    pub precomputed_max_boost_db: f64,
+    pub precomputed_rms_shift_db: f64,
+}
+
+fn filter_kind_from_u8(v: u8) -> FilterKind {
+    match v {
+        1 => FilterKind::LowShelf,
+        2 => FilterKind::HighShelf,
+        3 => FilterKind::LowPass,
+        4 => FilterKind::HighPass,
+        5 => FilterKind::Notch,
+        _ => FilterKind::Peaking,
+    }
+}
+
+fn channel_scope_from_u8(v: u8) -> ChannelScope {
+    match v {
+        1 => ChannelScope::Left,
+        2 => ChannelScope::Right,
+        _ => ChannelScope::All,
+    }
+}
+
+/// Parses an EqualizerAPO text profile into canonical JSON `DspProfile`.
+///
+/// # Safety
+/// `apo_utf8` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_parse_apo_json(apo_utf8: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { read_c_str(apo_utf8) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| parse_apo_json_impl(raw))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tonewise_dsp_create(sample_rate_hz: u32, channels: u32) -> *mut c_void {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Box::into_raw(Box::new(TonewiseRtDspEngine::new(sample_rate_hz, channels))) as *mut c_void
+    }));
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `handle` must be null or a pointer returned by `tonewise_dsp_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_destroy(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(handle as *mut TonewiseRtDspEngine));
+        }));
+    }
+}
+
+/// # Safety
+/// `handle` must be a valid non-null pointer from `tonewise_dsp_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_reset(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        engine.reset_state();
+    }));
+}
+
+/// # Safety
+/// `handle` and `cfg` must be valid pointers; `bands` must point to `band_count` items when `band_count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_configure(
+    handle: *mut c_void,
+    cfg: *const TonewiseDspConfigC,
+    bands: *const TonewiseBiquadBandC,
+    band_count: usize,
+) -> i32 {
+    if handle.is_null() || cfg.is_null() || (band_count > 0 && bands.is_null()) {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let c = unsafe { &*cfg };
+        let count = band_count.min(tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS);
+        let band_slice = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(bands, count) }
+        };
+        let mut rt_bands = Vec::with_capacity(count);
+        for b in band_slice {
+            rt_bands.push(RtBiquadBand {
+                kind: filter_kind_from_u8(b.kind),
+                channel: channel_scope_from_u8(b.channel),
+                enabled: b.enabled != 0,
+                freq_hz: b.freq_hz,
+                gain_db: b.gain_db,
+                q: b.q,
+            });
+        }
+        engine.configure(RtDspConfig {
+            enabled: c.enabled != 0,
+            external_bridge_mode: c.external_bridge_mode != 0,
+            gain_matched_bypass: c.gain_matched_bypass != 0,
+            preamp_db: c.preamp_db,
+            headroom_db: c.headroom_db,
+            crossfeed_enabled: c.crossfeed_enabled != 0,
+            crossfeed_model: CrossfeedModel::from_u8(c.crossfeed_model),
+            crossfeed_cutoff_hz: c.crossfeed_cutoff_hz,
+            crossfeed_feed_db: c.crossfeed_feed_db,
+            crossfeed_delay_ms: c.crossfeed_delay_ms,
+            balance_db: c.balance_db,
+            invert_left_phase: c.invert_left_phase != 0,
+            invert_right_phase: c.invert_right_phase != 0,
+            mono_fold: c.mono_fold != 0,
+            night_drc_strength: c.night_drc_strength,
+            limiter_enabled: c.limiter_enabled != 0,
+            limiter_ceiling_db: c.limiter_ceiling_db,
+            bands: rt_bands,
+            precomputed_max_boost_db: c.precomputed_max_boost_db,
+            precomputed_rms_shift_db: c.precomputed_rms_shift_db,
+        });
+        0
+    }));
+    res.unwrap_or(-1)
+}
+
+/// # Safety
+/// `interleaved` must be aligned and contain at least `frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_process_full_f64(
+    handle: *mut c_void,
+    interleaved: *mut f64,
+    frames: usize,
+    replay_gain_db: f64,
+) -> i32 {
+    if handle.is_null() || (frames > 0 && (interleaved.is_null() || !interleaved.is_aligned())) {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+    engine.process_full_f64(slice, frames, replay_gain_db);
+    0
+}
+
+/// # Safety
+/// `interleaved` must be aligned and contain at least `frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_process_biquad_f64(
+    handle: *mut c_void,
+    interleaved: *mut f64,
+    frames: usize,
+) -> i32 {
+    if handle.is_null() || (frames > 0 && (interleaved.is_null() || !interleaved.is_aligned())) {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+    engine.process_biquad_f64(slice, frames);
+    0
+}
+
+/// # Safety
+/// `interleaved` must be aligned and contain at least `frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_process_crossfeed_f64(
+    handle: *mut c_void,
+    interleaved: *mut f64,
+    frames: usize,
+    active: u8,
+) -> i32 {
+    if handle.is_null() || (frames > 0 && (interleaved.is_null() || !interleaved.is_aligned())) {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+    engine.process_crossfeed_f64(slice, frames, active != 0);
+    0
+}
+
+/// # Safety
+/// `interleaved` must be aligned and contain at least `frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_process_night_drc_f64(
+    handle: *mut c_void,
+    interleaved: *mut f64,
+    frames: usize,
+    active: u8,
+) -> i32 {
+    if handle.is_null() || (frames > 0 && (interleaved.is_null() || !interleaved.is_aligned())) {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+    engine.process_night_drc_f64(slice, frames, active != 0);
+    0
+}
+
+/// # Safety
+/// `interleaved` must be aligned and contain at least `frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_process_limiter_f64(
+    handle: *mut c_void,
+    interleaved: *mut f64,
+    frames: usize,
+    run_limiter: u8,
+) -> i32 {
+    if handle.is_null() || (frames > 0 && (interleaved.is_null() || !interleaved.is_aligned())) {
+        return -1;
+    }
+    if frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+    engine.process_limiter_f64(slice, frames, run_limiter != 0);
+    0
+}
+
+/// # Safety
+/// `out_buf` must be aligned and contain at least `max_frames * engine.channels()` writable `f64` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_drain_limiter_f64(
+    handle: *mut c_void,
+    out_buf: *mut f64,
+    max_frames: usize,
+) -> isize {
+    if handle.is_null() || (max_frames > 0 && (out_buf.is_null() || !out_buf.is_aligned())) {
+        return -1;
+    }
+    if max_frames == 0 {
+        return 0;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let total = max_frames.saturating_mul(engine.channels());
+    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, total) };
+    engine.drain_limiter_f64(slice, max_frames) as isize
+}
+
+/// # Safety
+/// `handle` must be valid. Output pointers may be null if not needed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_get_telemetry(
+    handle: *mut c_void,
+    out_peak_tp_db: *mut f64,
+    out_gr_db: *mut f64,
+    out_clip_count: *mut u64,
+    reset_peak: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+    let snap = engine.read_telemetry(reset_peak != 0);
+    unsafe {
+        if !out_peak_tp_db.is_null() {
+            *out_peak_tp_db = snap.peak_true_peak_db;
+        }
+        if !out_gr_db.is_null() {
+            *out_gr_db = snap.limiter_gr_db;
+        }
+        if !out_clip_count.is_null() {
+            *out_clip_count = snap.true_peak_clip_count;
+        }
+    }
+    0
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_reset_clip_count(handle: *mut c_void) {
+    if !handle.is_null() {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        engine.reset_clip_count();
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_is_settling(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
+    if engine.is_settling() { 1 } else { 0 }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_mark_processed(handle: *mut c_void) {
+    if !handle.is_null() {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        engine.mark_processed();
+    }
+}
+
+/// # Safety
+/// `bands` must point to `band_count` items when `band_count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_compute_preamp_and_rms(
+    bands: *const TonewiseBiquadBandC,
+    band_count: usize,
+    preamp_db: f64,
+    sample_rate_hz: f64,
+    out_max_boost_db: *mut f64,
+    out_rms_shift_db: *mut f64,
+) -> i32 {
+    if band_count > 0 && bands.is_null() {
+        return -1;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let count = band_count.min(tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS);
+        let slice = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(bands, count) }
+        };
+        let rt_bands: Vec<RtBiquadBand> = slice
+            .iter()
+            .map(|b| RtBiquadBand {
+                kind: filter_kind_from_u8(b.kind),
+                channel: channel_scope_from_u8(b.channel),
+                enabled: b.enabled != 0,
+                freq_hz: b.freq_hz,
+                gain_db: b.gain_db,
+                q: b.q,
+            })
+            .collect();
+        let (boost, shift) =
+            compute_effective_preamp_and_rms_shift(&rt_bands, preamp_db, sample_rate_hz);
+        unsafe {
+            if !out_max_boost_db.is_null() {
+                *out_max_boost_db = boost;
+            }
+            if !out_rms_shift_db.is_null() {
+                *out_rms_shift_db = shift;
+            }
+        }
+        0
+    }));
+    res.unwrap_or(-1)
 }
 
 // -----------------------------------------------------------------------------
@@ -2474,16 +2986,26 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeLookup
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         lookup_waveform_bytes_path_impl(&p, &h)
     }));
-    if let Ok(Ok(Some(points))) = res {
-        let signed: &[i8] = unsafe {
-            std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
-        };
-        if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32) {
-            if env.set_byte_array_region(&arr, 0, signed).is_ok() {
+    match res {
+        Ok(Ok(Some(points))) => {
+            let signed: &[i8] = unsafe {
+                std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
+            };
+            if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32)
+                && env.set_byte_array_region(&arr, 0, signed).is_ok()
+            {
                 return arr.into_raw();
             }
+            clear_pending_jni_exception(&mut env);
         }
-        clear_pending_jni_exception(&mut env);
+        Ok(Ok(None)) => {
+            // Distinct empty array signals "cleanly not found" so Kotlin avoids redundant JSON fallback.
+            if let Ok(arr) = env.new_byte_array(0) {
+                return arr.into_raw();
+            }
+            clear_pending_jni_exception(&mut env);
+        }
+        _ => {}
     }
     std::ptr::null_mut()
 }
@@ -2503,18 +3025,277 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeLookup
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         lookup_waveform_bytes_fd_impl(fd, &h)
     }));
-    if let Ok(Ok(Some(points))) = res {
-        let signed: &[i8] = unsafe {
-            std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
-        };
-        if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32) {
-            if env.set_byte_array_region(&arr, 0, signed).is_ok() {
+    match res {
+        Ok(Ok(Some(points))) => {
+            let signed: &[i8] = unsafe {
+                std::slice::from_raw_parts(points.as_ptr() as *const i8, WAVEFORM_POINTS)
+            };
+            if let Ok(arr) = env.new_byte_array(WAVEFORM_POINTS as i32)
+                && env.set_byte_array_region(&arr, 0, signed).is_ok()
+            {
                 return arr.into_raw();
             }
+            clear_pending_jni_exception(&mut env);
         }
-        clear_pending_jni_exception(&mut env);
+        Ok(Ok(None)) => {
+            if let Ok(arr) = env.new_byte_array(0) {
+                return arr.into_raw();
+            }
+            clear_pending_jni_exception(&mut env);
+        }
+        _ => {}
     }
     std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeParseApoJson<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    raw_apo: JString<'local>,
+) -> jstring {
+    let out = match jstring_to_rust(&mut env, &raw_apo) {
+        Ok(s) => jni_catch(|| parse_apo_json_impl(&s)),
+        Err(e) => json_error(&e),
+    };
+    rust_to_jstring(&mut env, &out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspCreate(
+    _env: JNIEnv,
+    _cls: JClass,
+    sample_rate: jint,
+    channels: jint,
+) -> jlong {
+    if sample_rate <= 0 || channels <= 0 {
+        return 0;
+    }
+    let ptr = tonewise_dsp_create(sample_rate as u32, channels as u32);
+    ptr as usize as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspDestroy(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe { tonewise_dsp_destroy(handle as usize as *mut c_void) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspReset(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe { tonewise_dsp_reset(handle as usize as *mut c_void) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspConfigure<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    flags: jint,
+    crossfeed_model: jint,
+    night_drc_strength: jint,
+    scalars: JDoubleArray<'local>,
+    band_types: JIntArray<'local>,
+    band_channels: JIntArray<'local>,
+    band_enabled: JBooleanArray<'local>,
+    band_freqs: JDoubleArray<'local>,
+    band_gains: JDoubleArray<'local>,
+    band_qs: JDoubleArray<'local>,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let mut scalar_buf = [0.0f64; 9];
+    if env.get_double_array_region(&scalars, 0, &mut scalar_buf).is_err() {
+        return -1;
+    }
+    let raw_len = env.get_array_length(&band_types).unwrap_or(0).max(0) as usize;
+    let count = raw_len.min(tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS);
+
+    let mut types_buf = [0i32; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+    let mut chans_buf = [0i32; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+    let mut en_buf = [0u8; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+    let mut freq_buf = [0.0f64; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+    let mut gain_buf = [0.0f64; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+    let mut q_buf = [0.0f64; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
+
+    if count > 0 {
+        if env.get_int_array_region(&band_types, 0, &mut types_buf[..count]).is_err()
+            || env.get_int_array_region(&band_channels, 0, &mut chans_buf[..count]).is_err()
+            || env.get_boolean_array_region(&band_enabled, 0, &mut en_buf[..count]).is_err()
+            || env.get_double_array_region(&band_freqs, 0, &mut freq_buf[..count]).is_err()
+            || env.get_double_array_region(&band_gains, 0, &mut gain_buf[..count]).is_err()
+            || env.get_double_array_region(&band_qs, 0, &mut q_buf[..count]).is_err()
+        {
+            return -1;
+        }
+    }
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+        let mut bands = Vec::with_capacity(count);
+        for i in 0..count {
+            bands.push(RtBiquadBand {
+                kind: filter_kind_from_u8(types_buf[i].clamp(0, 5) as u8),
+                channel: channel_scope_from_u8(chans_buf[i].clamp(0, 2) as u8),
+                enabled: en_buf[i] != 0,
+                freq_hz: freq_buf[i],
+                gain_db: gain_buf[i],
+                q: q_buf[i],
+            });
+        }
+        engine.configure(RtDspConfig {
+            enabled: (flags & (1 << 0)) != 0,
+            external_bridge_mode: (flags & (1 << 1)) != 0,
+            gain_matched_bypass: (flags & (1 << 2)) != 0,
+            crossfeed_enabled: (flags & (1 << 3)) != 0,
+            invert_left_phase: (flags & (1 << 4)) != 0,
+            invert_right_phase: (flags & (1 << 5)) != 0,
+            mono_fold: (flags & (1 << 6)) != 0,
+            limiter_enabled: (flags & (1 << 7)) != 0,
+            crossfeed_model: CrossfeedModel::from_u8(crossfeed_model.clamp(0, 3) as u8),
+            night_drc_strength: night_drc_strength.clamp(0, 3) as u8,
+            preamp_db: scalar_buf[0],
+            headroom_db: scalar_buf[1],
+            crossfeed_cutoff_hz: scalar_buf[2],
+            crossfeed_feed_db: scalar_buf[3],
+            crossfeed_delay_ms: scalar_buf[4],
+            balance_db: scalar_buf[5],
+            limiter_ceiling_db: scalar_buf[6],
+            precomputed_max_boost_db: scalar_buf[7],
+            precomputed_rms_shift_db: scalar_buf[8],
+            bands,
+        });
+        0
+    }));
+    res.unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspProcessFullDirect<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    direct_buf: JByteBuffer<'local>,
+    frames: jint,
+    replay_gain_db: jdouble,
+) -> jint {
+    if handle == 0 || frames <= 0 {
+        return if handle != 0 && frames == 0 { 0 } else { -1 };
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+        return -1;
+    };
+    let Ok(cap_bytes) = env.get_direct_buffer_capacity(&direct_buf) else {
+        return -1;
+    };
+    if ptr.is_null() || !(ptr as *const f64).is_aligned() {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+    let samples = (frames as usize).saturating_mul(engine.channels());
+    let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
+    if needed_bytes > cap_bytes {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
+    engine.process_full_f64(slice, frames as usize, replay_gain_db);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspDrainLimiterDirect<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    direct_buf: JByteBuffer<'local>,
+    max_frames: jint,
+) -> jint {
+    if handle == 0 || max_frames <= 0 {
+        return 0;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&direct_buf) else {
+        return -1;
+    };
+    let Ok(cap_bytes) = env.get_direct_buffer_capacity(&direct_buf) else {
+        return -1;
+    };
+    if ptr.is_null() || !(ptr as *const f64).is_aligned() {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+    let samples = (max_frames as usize).saturating_mul(engine.channels());
+    let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
+    if needed_bytes > cap_bytes {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
+    engine.drain_limiter_f64(slice, max_frames as usize) as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspGetTelemetry<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    out_doubles: JDoubleArray<'local>,
+    out_longs: JLongArray<'local>,
+    reset_peak: jboolean,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+    let snap = engine.read_telemetry(reset_peak != 0);
+    let doubles = [snap.peak_true_peak_db, snap.limiter_gr_db];
+    let longs = [snap.true_peak_clip_count as jlong];
+    if env.set_double_array_region(&out_doubles, 0, &doubles).is_err() {
+        return -1;
+    }
+    if env.set_long_array_region(&out_longs, 0, &longs).is_err() {
+        return -1;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspResetClipCount(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+        engine.reset_clip_count();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspIsSettling(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) -> jboolean {
+    if handle == 0 {
+        return 0;
+    }
+    let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
+    if engine.is_settling() { 1 } else { 0 }
 }
 
 pub fn workspace_banner() -> String {
@@ -3536,5 +4317,92 @@ mod tests {
 
         unsafe { tonewise_decoder_close(handle) };
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_rt_dsp_engine_roundtrip_and_notch_compose() {
+        let dsp = tonewise_dsp_create(48000, 2);
+        assert!(!dsp.is_null());
+
+        let band = TonewiseBiquadBandC {
+            kind: 5, // Notch
+            channel: 1, // Left only
+            enabled: 1,
+            _pad: 0,
+            freq_hz: 1000.0,
+            gain_db: 0.0,
+            q: 4.0,
+        };
+        let cfg = TonewiseDspConfigC {
+            enabled: 1,
+            external_bridge_mode: 0,
+            gain_matched_bypass: 0,
+            crossfeed_enabled: 0,
+            crossfeed_model: 0,
+            invert_left_phase: 0,
+            invert_right_phase: 0,
+            mono_fold: 0,
+            night_drc_strength: 0,
+            limiter_enabled: 0,
+            _pad: [0; 6],
+            preamp_db: 0.0,
+            headroom_db: 0.0,
+            crossfeed_cutoff_hz: 700.0,
+            crossfeed_feed_db: 4.5,
+            crossfeed_delay_ms: 0.28,
+            balance_db: 0.0,
+            limiter_ceiling_db: -0.2,
+            precomputed_max_boost_db: -1.0,
+            precomputed_rms_shift_db: f64::NAN,
+        };
+        assert_eq!(unsafe { tonewise_dsp_configure(dsp, &cfg, &band, 1) }, 0);
+
+        let frames = 2048usize;
+        let mut buf = vec![0.0f64; frames * 2];
+        for f in 0..frames {
+            let s = 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * (f as f64) / 48000.0).sin();
+            buf[f * 2] = s;
+            buf[f * 2 + 1] = s;
+        }
+        assert_eq!(unsafe { tonewise_dsp_process_full_f64(dsp, buf.as_mut_ptr(), frames, 0.0) }, 0);
+        // Left channel notched at 1kHz; right channel untouched
+        let left_tail_peak = buf[(frames - 256) * 2..].iter().step_by(2).fold(0.0f64, |m, &x| m.max(x.abs()));
+        let right_tail_peak = buf[(frames - 256) * 2 + 1..].iter().step_by(2).fold(0.0f64, |m, &x| m.max(x.abs()));
+        assert!(left_tail_peak < 0.05, "left notch failed: {left_tail_peak}");
+        assert!(right_tail_peak > 0.48, "right channel was wrongly notched: {right_tail_peak}");
+
+        let mut peak_tp = 0.0f64;
+        let mut gr = 0.0f64;
+        let mut clips = 0u64;
+        assert_eq!(
+            unsafe { tonewise_dsp_get_telemetry(dsp, &mut peak_tp, &mut gr, &mut clips, 1) },
+            0
+        );
+        assert!(peak_tp > -8.0);
+        unsafe { tonewise_dsp_destroy(dsp) };
+
+        let compose_req = CString::new(serde_json::json!({
+            "sample_rate_hz": 96000.0,
+            "device_profile": {
+                "preamp_db": 0.0,
+                "filters": [
+                    { "kind": "Notch", "freq_hz": 3000.0, "gain_db": 0.0, "q": 6.0, "channel": "Left" }
+                ]
+            },
+            "content_profile": {
+                "preamp_db": 0.0,
+                "filters": [
+                    { "kind": "Peaking", "freq_hz": 62.0, "gain_db": 3.0, "q": 1.41, "channel": "Right" }
+                ]
+            }
+        }).to_string()).unwrap();
+        let out_ptr = unsafe { tonewise_compose_dsp_json(compose_req.as_ptr()) };
+        let out_str = unsafe { CStr::from_ptr(out_ptr) }.to_str().unwrap().to_string();
+        unsafe { tonewise_free_string(out_ptr) };
+        let composed: DspProfile = serde_json::from_str(&out_str).unwrap();
+        assert_eq!(composed.filters.len(), 2);
+        assert_eq!(composed.filters[0].kind, FilterKind::Notch);
+        assert_eq!(composed.filters[0].channel, ChannelScope::Left);
+        assert_eq!(composed.filters[1].channel, ChannelScope::Right);
     }
 }

@@ -21,11 +21,11 @@
 
 | 能力域 | Windows 11 桌面端（`Tonewise.Audio` + `tonewise-dsp-core`） | Android 移动端（`Media3 Float` + `TonewiseDspEngine`） |
 | :--- | :--- | :--- |
-| **硬件直通与独占传输** | Event-Driven **WASAPI Exclusive**（`TonewiseWasapiOut` 30 ms 周期对齐、`24-in-32`/`24-bit`/`16-bit`/`32-bit float` 零分配适配器）+ **`AUDCLNT_STREAMOPTIONS_RAW`** 绕过系统 APO + 系统音效冲突检测（`SystemApoConflictDetector`）+ 原生 **ASIO**（`TonewiseAsioOutput`）；双层音量安全护栏与 **`IAudioEndpointVolume`** 硬件步进音量 | 定制 `media-float-dsp-processors.patch` 打通 **Media3 32-bit 浮点链路** + Android 14+ **USB DAC `MIXER_BEHAVIOR_BIT_PERFECT`** 硬件直通（Mixer 位深/采样率精确校验、耳保音量确认与 ROM 音效冲突提示） |
-| **多格式解码与无缝衔接** | Rust **`symphonia`** 纯解码引擎（`stream_decoder.rs` / `SymphoniaStreamReader` 解码 ALAC/FLAC/AAC/MP3/Vorbis/Opus 等）+ **DSD64/128/256** 原生 **DoP**（`DoPStreamProvider`）与 127-tap FIR DXD 抽取（`352.8 kHz / 64-bit`）+ **`GaplessSampleProvider`** 跨曲无隙拼接 + `800–1500 ms` 异步预读与余弦欠载消隐 | MediaCodec + **FFmpeg FLAC / ALAC** 软解，支持 `onQueueEndOfStream` 3 ms 限幅器尾帧排空 |
-| **重采样与滤波校准** | Rust **128-tap 多相 Kaiser-Sinc 重采样器**（**Linear Phase** 线性相位 / **Minimum Phase** Hilbert 倒谱双模式、`2×/4×/整数倍`目标倍数升频、`-132 dB` 阻带）；**Notch** 陷波 + 增强 **REW / AutoEQ** 解析；**分区零延迟 FFT FIR / `.sofa` 双耳卷积**；双层串联 **Auto-EQ** | 同源 **64-bit RBJ Biquad**（支持 L/R 掩码、15 ms 无爆音系数斜坡、**`NOTCH` 陷波**）+ 增强 **EqualizerAPO / REW** 解析（`*` 注释、`NO`/`PEQ`/`LSQ`/`HSQ`/`LSC 6 dB` 与紧贴单位）+ 双层串联 **Auto-EQ**（64 槽 LRU + 实时对数频响绘布） |
+| **硬件直通与独占传输** | Event-Driven **WASAPI Exclusive**（`TonewiseWasapiOut` 原生格式直匹配，严禁隐式 DMO 回退，30 ms 周期对齐、`24-in-32`/`24-bit`/`16-bit`/`32-bit float` 零分配最终级量化适配）+ **`AUDCLNT_STREAMOPTIONS_RAW`** 绕过系统 APO（`SystemApoConflictDetector` 核验 `Disable_SysFx`）+ 独立 STA 线程 **ASIO**（`TonewiseAsioOutput`）；双层音量安全护栏与 **`IAudioEndpointVolume`** 硬件支持掩码校验与自动归零 | `media-float-dsp-processors.patch` + `media-bitperfect-integer-pcm.patch` 打通 **Media3 32-bit 浮点与 16/24/32-bit 整型源码直通动态切换**（蓝牙/有线保留 32-bit 浮点）+ Android 14+ **USB DAC `MIXER_BEHAVIOR_BIT_PERFECT`** 硬件直通与 `AudioTrack` 实际规格核验 |
+| **多格式解码与无缝衔接** | Rust **`symphonia`** 纯解码引擎（`stream_decoder.rs` 无损 `f64` 输出与安全 Seek）+ **DSD64/128/256** 独立快速 **DoP v1.1**（`DoPStreamProvider` 支持进度/Seek/淡出排空）与动态阶数 FIR DXD 抽取（`352.8 kHz / 64-bit`）+ **`GaplessSampleProvider`** 跨曲无隙拼接 + `800–1500 ms` 异步预读 | MediaCodec + **FFmpeg (`OUTPUT_MODE` 16/FLT/24/32-bit) 软解**，`onQueueEndOfStream` 3 ms 限幅器尾帧排空 |
+| **重采样与滤波校准** | **128-tap 多相 Kaiser-Sinc 重采样器**（Linear / Minimum / Intermediate / Apodizing 四模式、零首样本截断、`2×/4×/整数倍` WASAPI/ASIO 升频）；统一 Rust FFI 零分配 `TonewiseRtDspEngine`（`Notch` + 左右声道作用域、Kaiser-Sinc 校准分区 FFT **`.wav` FIR 卷积**）；双层串联 **Auto-EQ** | 同源 Rust **`TonewiseRtDspEngine` Direct `ByteBuffer` 零分配 JNI**（64-bit DF2T Biquad、L/R 作用域、15 ms 无爆音系数斜坡、**`NO`/`NOTCH` 陷波**）+ 统一 Rust **EqualizerAPO / REW** 解析（`*` 注释、`Channel: L/R/ALL`、`BW Oct`、`S` 斜率）+ 双层串联 **Auto-EQ**（最多 64 频段） |
 | **余量、增益与防削波** | **Peak-Aware ReplayGain**（读取 `REPLAYGAIN_*_PEAK` 钳位正增益）+ **`-6.0 ~ 0.0 dB` 数字 Headroom**（独立于 PEQ 生效，防重采样/蓝牙编码插间削波）+ 3 ms 前瞻 **4× True Peak `C¹` 软限幅** | `musikr` 解析 Xiph/MP4/ID3v2 音轨峰值 + Room `CacheDatabase v76` 持久化 + **Peak-Aware ReplayGain**（默认开启防削波开关）+ **`-6.0 ~ 0.0 dB` 独立 Headroom**（蓝牙 AAC/LDAC 推荐 `-1.5 ~ -3.0 dB`）+ 4× True Peak 限幅 |
-| **心理声学与声场** | **Bauer / BS2B（Cmoy、Jan Meier）/ Linkwitz（12 dB/oct 二阶）Crossfeed** + **古典夜间模式 Night DRC**（`-24 dBFS` / 12 dB 软拐点 / 30 ms attack / 400 ms release，轻/中/强三档）+ **自适应采样率 5 阶 ATH 噪声整形**（`44.1-48k / 88.2-96k / 176.4-192k` 三档 BIBO 稳定系数）+ **ISO 226 动态等响度** | 完整同步 **Bauer / BS2B Cmoy / BS2B Jmeier / Linkwitz 四模型 Crossfeed**、**古典夜间模式 Night DRC** 三档与 **自适应 5 阶 ATH / 2 阶 Lipshitz / 平坦 TPDF** 三档 16-bit 心理声学噪声整形（2–5 kHz 噪底降低 ≥ 11.5 dB） |
+| **心理声学与声场** | **Bauer / BS2B（Cmoy、Jan Meier，含直接高架补偿）/ Linkwitz Crossfeed** + **Night DRC**（统一 RMS `-24 dBFS` 软拐点，轻/中/强三档）+ **最终级 64-bit TPDF 与 5 阶 ATH / 2 阶 Lipshitz 噪声整形**（仅整型 PCM 量化生效，Float32 免抖动）+ **ISO 226 动态等响度** | 同一 Rust 内核驱动 **Bauer / BS2B Cmoy / BS2B Jmeier / Linkwitz 四模型 Crossfeed**、**Night DRC** 三档与 **自适应 5 阶 ATH / 2 阶 Lipshitz / 平坦 TPDF** 三档 16-bit 心理声学噪声整形；禁用 Android Spatializer 音频着色（`SPATIALIZATION_BEHAVIOR_NEVER`） |
 | **零爆音与健康遥测** | `1 ms` 定时器与 MMCSS `Pro Audio` 调度、硬件 DMA 排空微淡入、IIR 非正规数归零、锁屏 Modern Standby 保活，以及 Skia 对数频响与实时 **`dBTP / Limiter GR / ISP Clips / Underruns`** 遥测（`AudioHealthTelemetry`） | Flat/RG=0 模式下仍生效的 `10 ms` 微淡入、`NaN`/非正规数净化，以及 `SignalPathDialog` / `DspControlDialog` 实时 **`4× True Peak / Limiter GR / ISP Clips / Underruns / Dither`** 链路审计与等响度 A/B 盲听 |
 
 ---
@@ -57,7 +57,7 @@
 
 | 目录 | 技术栈 | 核心职责 |
 | :--- | :--- | :--- |
-| [core/](core) | Rust 2024 | `tonewise-metadata`、`tonewise-rules`、`tonewise-dsp-core`（128-tap 重采样 / 5 阶 ATH / Crossfeed / DRC / `symphonia` 解码）、`tonewise-sync`、`tonewise-ffi`、`tonewise-cli` |
+| [core/](core) | Rust 2024 | `tonewise-metadata`、`tonewise-rules`、`tonewise-dsp-core`（统一 `TonewiseRtDspEngine` 64-bit RT DSP / BS.1770-4 v2 响度 / `symphonia` `f64` 解码）、`tonewise-sync`、`tonewise-ffi`、`tonewise-cli` |
 | [desktop/](desktop) | .NET 11 / C# / WinUI 3 | Windows 11 工作台、WASAPI Exclusive / ASIO / DoP / 卷积声学引擎、LAN / USB 同步宿主与测试集 |
 | [android/](android) | Kotlin / Jetpack Compose / Media3 | Android 客户端（`:app`、`:musikr` 标签引擎、定制 `media/` 与 `patches/`） |
 | [protocol/](protocol) | SQL / JSON / Fixture | `manifest.db` Schema v3 DDL、五维场景定义、共享词典与古典归并黄金夹具 |
@@ -73,8 +73,8 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `17,141,267` bytes（~`16.35` MiB） | `49875f1a014ee7777e0f049bcd6be64ff2336b85ab8aca86c7384392a55c3988` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,299,048` bytes（~`48.92` MiB） | `3e2dff78d0865cabd316ba277a23b6c3d4d775a51d6f9c27e51053b0b05b0ce6` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `18,381,359` bytes（~`17.53` MiB） | `60391ca28c703e1b7111d729b554409cabfdf7f55dcd93c4c3f000fc7b2df725` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,368,690` bytes（~`48.99` MiB） | `ad764fb632f8d512d9273dd66b3707f25b91ab528c915689dbf42a22f9dc6da7` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
 * **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。

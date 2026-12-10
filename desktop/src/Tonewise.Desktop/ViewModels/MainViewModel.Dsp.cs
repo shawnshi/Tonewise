@@ -100,10 +100,29 @@ public sealed partial class MainViewModel
         }
     }
 
+    private static EqualizerApoProfile ParseApoWithRustParity(string text)
+    {
+        var fallback = EqualizerApoProfile.Parse(text);
+        try
+        {
+            var rustDto = TonewiseCoreClient.ParseEqualizerApo(text);
+            var specs = rustDto.Filters.Select(MapDtoToBiquadSpec).ToList();
+            return fallback with
+            {
+                PreampDb = Math.Clamp(rustDto.PreampDb, -48.0, 24.0),
+                Filters = specs,
+            };
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
     public void LoadEqualizerApoFile(string filePath)
     {
         string text = File.ReadAllText(filePath);
-        _eqProfile = EqualizerApoProfile.Parse(text);
+        _eqProfile = ParseApoWithRustParity(text);
         _activeEqFilePath = filePath;
         _usingExternalEqFile = true;
         if (_eqProfile.EnableIso226) IsIso226Enabled = true;
@@ -606,7 +625,8 @@ public sealed partial class MainViewModel
         var (composedProfile, effectiveCrossfeed) = ComposeActiveDspProfile(
             extDsp,
             layerAProfile,
-            _activeAutoEqResolution);
+            _activeAutoEqResolution,
+            _engine.CurrentSignalPath.SampleRateHz > 0 ? _engine.CurrentSignalPath.SampleRateHz : 48000);
 
         _appliedEngineEndpointId = SelectedEndpoint?.Id;
         var resamplerPhase = Enum.TryParse<Tonewise.Audio.ResamplerPhaseMode>(ResamplerPhaseMode, true, out var rpm) ? rpm : Tonewise.Audio.ResamplerPhaseMode.LinearPhase;
@@ -746,7 +766,8 @@ public sealed partial class MainViewModel
             ctx.LayerAProfile,
             nextResolved,
             ctx.UsingExternalEq,
-            ctx.Policy);
+            ctx.Policy,
+            _engine.CurrentSignalPath.SampleRateHz > 0 ? _engine.CurrentSignalPath.SampleRateHz : 48000);
 
         return new GaplessDspTransition(
             ReplayGainDb: ctx.NextReplayGainDb,
@@ -761,15 +782,17 @@ public sealed partial class MainViewModel
     private (EqualizerApoProfile? Profile, bool EffectiveCrossfeed) ComposeActiveDspProfile(
         DesktopDspChainConfig layerAConfig,
         EqualizerApoProfile? externalLayerA,
-        ResolvedAutoEqDto? layerB) =>
-        ComposeActiveDspProfile(layerAConfig, externalLayerA, layerB, _usingExternalEqFile, _autoEqPolicy);
+        ResolvedAutoEqDto? layerB,
+        int sampleRateHz = 48000) =>
+        ComposeActiveDspProfile(layerAConfig, externalLayerA, layerB, _usingExternalEqFile, _autoEqPolicy, sampleRateHz);
 
     private static (EqualizerApoProfile? Profile, bool EffectiveCrossfeed) ComposeActiveDspProfile(
         DesktopDspChainConfig layerAConfig,
         EqualizerApoProfile? externalLayerA,
         ResolvedAutoEqDto? layerB,
         bool usingExternalEqFile,
-        AutoEqPolicyDto autoEqPolicy)
+        AutoEqPolicyDto autoEqPolicy,
+        int sampleRateHz = 48000)
     {
         bool masterActive = layerAConfig.Enabled || usingExternalEqFile;
         if (!masterActive)
@@ -785,11 +808,11 @@ public sealed partial class MainViewModel
 
         var deviceFilters = usingExternalEqFile && externalLayerA is not null
             ? externalLayerA.Filters
-                .Select(f => new AutoEqBiquadDto(f.Kind.ToString(), (float)f.FrequencyHz, (float)f.GainDb, (float)f.Q))
+                .Select(f => new AutoEqBiquadDto(f.Kind.ToString(), (float)f.FrequencyHz, (float)f.GainDb, (float)f.Q, f.Channel.ToString()))
                 .ToList()
             : layerAConfig.EffectiveBands
                 .Where(b => b.Enabled)
-                .Select(b => new AutoEqBiquadDto(b.Kind.ToString(), (float)b.FrequencyHz, (float)b.GainDb, (float)b.Q))
+                .Select(b => new AutoEqBiquadDto(b.Kind.ToString(), (float)b.FrequencyHz, (float)b.GainDb, (float)b.Q, "All"))
                 .ToList();
         float devicePreamp = (float)(usingExternalEqFile && externalLayerA is not null
             ? externalLayerA.PreampDb
@@ -797,7 +820,8 @@ public sealed partial class MainViewModel
 
         var composed = TonewiseCoreClient.ComposeDsp(
             new DspProfileDto(devicePreamp, deviceFilters),
-            new DspProfileDto(layerB.PreampDb, layerB.Filters));
+            new DspProfileDto(layerB.PreampDb, layerB.Filters),
+            sampleRateHz > 0 ? sampleRateHz : 48000);
 
         var specs = composed.Filters.Select(MapDtoToBiquadSpec).ToList();
         var mergedProfile = new EqualizerApoProfile(
@@ -820,9 +844,16 @@ public sealed partial class MainViewModel
             "highshelf" or "high_shelf" or "hsc" or "hs" => BiquadKind.HighShelf,
             "lowpass" or "low_pass" or "lp" or "lpq" => BiquadKind.LowPass,
             "highpass" or "high_pass" or "hp" or "hpq" => BiquadKind.HighPass,
+            "notch" or "no" => BiquadKind.Notch,
             _ => BiquadKind.Peaking,
         };
-        return new BiquadSpec(kind, f.FreqHz, f.GainDb, f.Q, BiquadChannelScope.All);
+        var channel = (f.Channel ?? "All").Trim().ToLowerInvariant() switch
+        {
+            "left" or "l" => BiquadChannelScope.Left,
+            "right" or "r" => BiquadChannelScope.Right,
+            _ => BiquadChannelScope.All,
+        };
+        return new BiquadSpec(kind, f.FreqHz, f.GainDb, f.Q, channel);
     }
 
     private void UpdateAutoEqBadge()
@@ -1079,10 +1110,10 @@ public sealed partial class MainViewModel
     public void ImportApoToSelectedAutoEqRule(string filePath)
     {
         string text = File.ReadAllText(filePath);
-        var parsed = EqualizerApoProfile.Parse(text);
+        var parsed = ParseApoWithRustParity(text);
         string key = CurrentRuleSlotKey;
         var filters = parsed.Filters
-            .Select(f => new AutoEqBiquadDto(f.Kind.ToString(), (float)f.FrequencyHz, (float)f.GainDb, (float)f.Q))
+            .Select(f => new AutoEqBiquadDto(f.Kind.ToString(), (float)f.FrequencyHz, (float)f.GainDb, (float)f.Q, f.Channel.ToString()))
             .ToList();
         bool? crossOverride = AutoEqRuleCrossfeedMode switch
         {

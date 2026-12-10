@@ -101,11 +101,12 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
         _dmoResamplerNeeded = false;
         if (_shareMode == AudioClientShareMode.Exclusive)
         {
-            if (!_audioClient.IsFormatSupported(_shareMode, OutputWaveFormat, out var closestMatch))
+            // Never silently insert Microsoft ResamplerDmoStream in Exclusive mode; fail cleanly
+            // so TonewiseAudioEngine drops back to its 64-bit 128-tap Sinc Shared pipeline.
+            if (!_audioClient.IsFormatSupported(_shareMode, OutputWaveFormat, out _))
             {
-                OutputWaveFormat = closestMatch ?? GetFallbackFormat();
-                using (new ResamplerDmoStream(waveProvider, OutputWaveFormat)) { }
-                _dmoResamplerNeeded = true;
+                throw new NotSupportedException(
+                    $"WASAPI Exclusive endpoint rejected native format {OutputWaveFormat}.");
             }
         }
         else
@@ -265,7 +266,7 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
 
         if (threadToJoin is not null && Thread.CurrentThread != threadToJoin)
         {
-            threadToJoin.Join();
+            _ = threadToJoin.Join(2000);
             _playThread = null;
         }
     }
@@ -328,7 +329,11 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
 
                 if (_isUsingEventSync)
                 {
-                    _frameEventWaitHandle?.WaitOne(eventWaitMs);
+                    bool signaled = _frameEventWaitHandle?.WaitOne(eventWaitMs) ?? false;
+                    if (IsExclusiveEventSync && !signaled)
+                    {
+                        continue;
+                    }
                 }
                 else
                 {

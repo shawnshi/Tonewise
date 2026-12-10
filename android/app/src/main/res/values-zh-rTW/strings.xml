@@ -365,9 +365,9 @@
     <string name="clr_zune_magenta">Zune 洋紅</string>
     <string name="set_audio_output">音訊輸出</string>
     <string name="set_float_output">32-bit 浮點音訊管線</string>
-    <string name="set_float_output_desc">於 Media3 AudioSink 保留 32-bit 浮點運算精度（重新播放後生效）</string>
+    <string name="set_float_output_desc">於 Media3 AudioSink 保留 32-bit 浮點運算精度</string>
     <string name="set_usb_bit_perfect">USB DAC Bit-Perfect 位元直出</string>
-    <string name="set_usb_bit_perfect_desc">於 Android 14+ USB DAC 請求硬體位元直出並自動旁路 ReplayGain</string>
+    <string name="set_usb_bit_perfect_desc">於 Android 14+ USB DAC 自動切換 16/24/32-bit 整數位元直出，其他裝置仍保留 32-bit 浮點</string>
     <string name="lbl_signal_path">訊號路徑</string>
     <string name="lbl_signal_stage_source">音源容器</string>
     <string name="lbl_signal_stage_dsp">解碼與 DSP 管線</string>

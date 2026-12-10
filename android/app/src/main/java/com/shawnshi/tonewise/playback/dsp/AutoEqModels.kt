@@ -472,7 +472,7 @@ object AutoEqResolverBridge {
 
     private fun normalizeTenSlotsJvm(bands: List<BiquadBand>): List<BiquadBand> {
         if (bands.isEmpty()) return DspChainConfig.defaultTenBands()
-        if (bands.size >= 10) return bands.take(16)
+        if (bands.size >= 10) return bands.take(64)
         val defaults = DspChainConfig.defaultTenBands()
         return bands + defaults.drop(bands.size)
     }

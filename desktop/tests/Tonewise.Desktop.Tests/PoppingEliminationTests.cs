@@ -442,16 +442,42 @@ public sealed class PoppingEliminationTests
     }
 
     [Fact]
-    public void HighPrecisionResampler_0dBfsTransient_SoftLimitsGibbsOvershoot()
+    public void HighPrecisionResampler_0dBfsTransient_RemainsLinearAndDownstreamLimiterProtectsGibbsOvershoot()
     {
-        // Alternating +/- 1.0 step at 44.1 kHz causes > 1.0 Gibbs overshoot on sinc interpolation to 48 kHz
+        // Alternating +/- 1.0 step at 44.1 kHz creates Gibbs overshoot when sinc-interpolated to 48 kHz.
+        // The resampler itself stays strictly linear without hidden tanh clipping, while downstream
+        // DspSampleProvider's 3 ms 4x True Peak lookahead limiter bounds steady-state peaks safely.
         var source = new AlternatingSquareStream(44_100, 2, 1.0f);
         var resampler = new HighPrecisionResamplerProvider(source, 48_000);
-        float[] buf = new float[2048];
-        _ = resampler.Read(buf, 0, buf.Length);
-        for (int i = 0; i < buf.Length; i++)
+        using var dsp = new DspSampleProvider(resampler);
+        dsp.Configure(null, replayGainDb: 0.0);
+        dsp.ConfigureMasterVolume(0.0, muted: false);
+        dsp.ConfigureDither(false, 24);
+        dsp.ConfigureExtendedDsp(
+            gainMatchedBypass: false,
+            rmsShiftDbOverride: null,
+            crossfeedEnabled: false,
+            crossfeedCutoffHz: 700,
+            crossfeedFeedDb: 4.5,
+            crossfeedDelayMs: 0.28,
+            balanceDb: 0.0,
+            monoFold: false,
+            limiterEnabled: true,
+            limiterCeilingDb: -0.2);
+
+        float[] rawResampled = new float[512];
+        var rawSource = new AlternatingSquareStream(44_100, 2, 1.0f);
+        var rawOnly = new HighPrecisionResamplerProvider(rawSource, 48_000);
+        int rawRead = rawOnly.Read(rawResampled, 0, rawResampled.Length);
+        Assert.Equal(rawResampled.Length, rawRead);
+        Assert.Contains(rawResampled, s => MathF.Abs(s) > 0.996f);
+
+        float[] protectedOut = new float[4096];
+        int protectedRead = dsp.Read(protectedOut, 0, protectedOut.Length);
+        Assert.Equal(protectedOut.Length, protectedRead);
+        for (int i = 512; i < protectedOut.Length; i++)
         {
-            Assert.InRange(buf[i], -0.996f, 0.996f);
+            Assert.InRange(protectedOut[i], -0.996f, 0.996f);
         }
     }
 

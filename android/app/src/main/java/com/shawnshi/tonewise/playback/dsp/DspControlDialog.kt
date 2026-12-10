@@ -116,6 +116,7 @@ import javax.inject.Inject
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.playback.audio.AudioOutputManager
 import com.shawnshi.tonewise.playback.audio.SignalPathState
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
@@ -136,6 +137,7 @@ import kotlin.math.sqrt
 class DspControlDialog : BackportBottomSheetDialogFragment() {
     private val playbackModel: PlaybackViewModel by activityViewModels()
     @Inject lateinit var dspRepository: DspRepository
+    @Inject lateinit var audioOutputManager: AudioOutputManager
     @Inject lateinit var playbackSettings: PlaybackSettings
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
@@ -221,6 +223,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                             count
                         },
                         onLaunchExternalEq = { launchSystemEqualizer() },
+                        onResetClipCount = { audioOutputManager.resetTruePeakClipCount() },
                     )
                 }
             }
@@ -267,6 +270,7 @@ private fun DspControlSheet(
     onResetAutoEqRule: (String) -> Unit,
     onImportAutoEqRuleApo: (String, String, Boolean?) -> Int,
     onLaunchExternalEq: () -> Unit,
+    onResetClipCount: () -> Unit = {},
 ) {
     val controlsEnabled = !isBitPerfect
     val accentInk = LocalTonewiseAccentInk.current
@@ -733,6 +737,7 @@ private fun DspControlSheet(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.clickable(onClick = onResetClipCount),
                                 )
                             }
                         }
@@ -896,7 +901,7 @@ private fun DspControlSheet(
                             }
                             CrossfeedModel.BS2B_CMOY ->
                                 Text(
-                                    text = "BS2B Cmoy · fc = 700 Hz · feed = 6.0 dB · delay = 0.28 ms",
+                                    text = "BS2B Cmoy · fc = 700 Hz · feed = 4.5 dB · delay = 0.28 ms",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1247,11 +1252,11 @@ private fun DspControlSheet(
                                 AutoEqResolverBridge.defaultCatalog().firstOrNull { it.slotKey == slotKey }
                             }
                         val customRule = autoEqPolicy.customRules[slotKey]
-                        val slotBands =
+                        val fullSlotBands =
                             remember(slotKey, customRule, catalogEntry) {
                                 (customRule?.bands ?: catalogEntry?.defaultBands ?: DspChainConfig.defaultTenBands())
-                                    .take(10)
                             }
+                        val slotBands = remember(fullSlotBands) { fullSlotBands.take(10) }
                         val crossOverride = customRule?.crossfeedOverride
 
                         Text(
@@ -1341,7 +1346,7 @@ private fun DspControlSheet(
                                     onValueChange = { v ->
                                         if (controlsEnabled) {
                                             val snapped = (v * 2f).roundToInt() / 2.0
-                                            val mutable = slotBands.toMutableList()
+                                            val mutable = fullSlotBands.toMutableList()
                                             if (idx in mutable.indices) {
                                                 mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
                                             }
@@ -1599,13 +1604,23 @@ private fun FrequencyResponseCanvas(
     val layerAColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
     val curveColor = if (active) accentInk else MaterialTheme.colorScheme.onSurfaceVariant
 
+    val layerAEffectivePreamp =
+        remember(layerAConfig) {
+            TonewiseDspEngine.computeEffectivePreampDb(layerAConfig, 0.0) +
+                layerAConfig.headroomDb.coerceIn(-6.0, 0.0)
+        }
+    val combinedEffectivePreamp =
+        remember(effectiveConfig) {
+            TonewiseDspEngine.computeEffectivePreampDb(effectiveConfig, 0.0) +
+                effectiveConfig.headroomDb.coerceIn(-6.0, 0.0)
+        }
     val layerAPoints =
-        remember(layerAConfig.preampDb, layerAConfig.bands) {
-            evaluateCompositeResponseDb(layerAConfig.preampDb, layerAConfig.bands)
+        remember(layerAEffectivePreamp, layerAConfig.bands) {
+            evaluateCompositeResponseDb(layerAEffectivePreamp, layerAConfig.bands)
         }
     val combinedPoints =
-        remember(effectiveConfig.preampDb, effectiveConfig.bands) {
-            evaluateCompositeResponseDb(effectiveConfig.preampDb, effectiveConfig.bands)
+        remember(combinedEffectivePreamp, effectiveConfig.bands) {
+            evaluateCompositeResponseDb(combinedEffectivePreamp, effectiveConfig.bands)
         }
 
     Column(

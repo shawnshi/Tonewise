@@ -102,7 +102,8 @@ public sealed record AutoEqBiquadDto(
     [property: JsonPropertyName("kind")] string Kind,
     [property: JsonPropertyName("freq_hz")] float FreqHz,
     [property: JsonPropertyName("gain_db")] float GainDb,
-    [property: JsonPropertyName("q")] float Q
+    [property: JsonPropertyName("q")] float Q,
+    [property: JsonPropertyName("channel")] string Channel = "All"
 );
 
 public sealed record DspProfileDto(
@@ -514,13 +515,14 @@ public static class TonewiseCoreClient
         }
     }
 
-    public static DspProfileDto ComposeDsp(DspProfileDto deviceProfile, DspProfileDto contentProfile)
+    public static DspProfileDto ComposeDsp(DspProfileDto deviceProfile, DspProfileDto contentProfile, int sampleRateHz = 48000)
     {
         EnsureAbiVersion();
         string req = JsonSerializer.Serialize(new
         {
             device_profile = deviceProfile,
             content_profile = contentProfile,
+            sample_rate_hz = (double)Math.Max(sampleRateHz, 8000),
         });
         IntPtr pReq = TonewiseCoreNative.AllocUtf8(req);
         try
@@ -535,6 +537,25 @@ public static class TonewiseCoreClient
         finally
         {
             Marshal.FreeHGlobal(pReq);
+        }
+    }
+
+    public static DspProfileDto ParseEqualizerApo(string apoText)
+    {
+        EnsureAbiVersion();
+        IntPtr pApo = TonewiseCoreNative.AllocUtf8(apoText ?? string.Empty);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_parse_apo_json(pApo)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<DspProfileDto>(json)
+                ?? throw new InvalidOperationException("Empty parse apo result from tonewise_core");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pApo);
         }
     }
 

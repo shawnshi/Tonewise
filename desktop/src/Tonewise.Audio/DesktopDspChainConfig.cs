@@ -73,6 +73,12 @@ public sealed record DesktopDspChainConfig(
         return false;
     }
 
+    public bool HasAlwaysOnProtection() =>
+        Math.Abs(HeadroomDb) > 1e-4
+        || LeftDelayUs > 0.1
+        || RightDelayUs > 0.1
+        || NightDrcStrength > 0;
+
     public EqualizerApoProfile ToEqualizerApoProfile()
     {
         var specs = EffectiveBands

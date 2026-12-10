@@ -1092,7 +1092,9 @@ fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
         "INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
          CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
          INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
-         ON CONFLICT(key) DO UPDATE SET value = '3';",
+         ON CONFLICT(key) DO UPDATE SET value = '3';
+         INSERT INTO schema_meta (key, value) VALUES ('loudness_analysis_version', '2')
+         ON CONFLICT(key) DO UPDATE SET value = '2';",
     )
     .map_err(|e| format!("manifest v3 fts rebuild/stamp failed: {e}"))?;
     Ok(())

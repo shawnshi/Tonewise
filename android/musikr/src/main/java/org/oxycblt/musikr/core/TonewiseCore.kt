@@ -19,6 +19,7 @@
 package org.oxycblt.musikr.core
 
 import android.os.ParcelFileDescriptor
+import java.nio.ByteBuffer
 
 data class M3u8MergeConflict(val index: Int, val ours: List<String>, val theirs: List<String>)
 
@@ -138,7 +139,7 @@ object TonewiseCore {
     fun lookupWaveform(pfd: ParcelFileDescriptor, blake3Hex: String): FloatArray? {
         TonewiseCoreJNI.ensureLoaded()
         TonewiseCoreJNI.nativeLookupWaveformFdBytes(pfd.fd, blake3Hex)?.let { raw ->
-            return decodeWaveformBytes(raw)
+            return if (raw.isEmpty()) null else decodeWaveformBytes(raw)
         }
         return parseWaveformJson(TonewiseCoreJNI.nativeLookupWaveformFd(pfd.fd, blake3Hex))
     }
@@ -146,7 +147,7 @@ object TonewiseCore {
     fun lookupWaveformPath(archivePath: String, blake3Hex: String): FloatArray? {
         TonewiseCoreJNI.ensureLoaded()
         TonewiseCoreJNI.nativeLookupWaveformBytes(archivePath, blake3Hex)?.let { raw ->
-            return decodeWaveformBytes(raw)
+            return if (raw.isEmpty()) null else decodeWaveformBytes(raw)
         }
         return parseWaveformJson(TonewiseCoreJNI.nativeLookupWaveformPath(archivePath, blake3Hex))
     }
@@ -216,6 +217,88 @@ object TonewiseCore {
         checkNoError(MiniJson.parse(json))
         return json
     }
+
+    fun parseApoJson(rawApo: String): String {
+        TonewiseCoreJNI.ensureLoaded()
+        val json = TonewiseCoreJNI.nativeParseApoJson(rawApo)
+        checkNoError(MiniJson.parse(json))
+        return json
+    }
+
+    fun dspCreate(sampleRateHz: Int, channels: Int): Long {
+        TonewiseCoreJNI.ensureLoaded()
+        return TonewiseCoreJNI.nativeDspCreate(sampleRateHz, channels)
+    }
+
+    fun dspDestroy(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspDestroy(handle)
+        }
+    }
+
+    fun dspReset(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspReset(handle)
+        }
+    }
+
+    fun dspConfigure(
+        handle: Long,
+        flags: Int,
+        crossfeedModel: Int,
+        nightDrcStrength: Int,
+        scalars: DoubleArray,
+        bandTypes: IntArray,
+        bandChannels: IntArray,
+        bandEnabled: BooleanArray,
+        bandFreqs: DoubleArray,
+        bandGains: DoubleArray,
+        bandQs: DoubleArray,
+    ): Int {
+        TonewiseCoreJNI.ensureLoaded()
+        return TonewiseCoreJNI.nativeDspConfigure(
+            handle,
+            flags,
+            crossfeedModel,
+            nightDrcStrength,
+            scalars,
+            bandTypes,
+            bandChannels,
+            bandEnabled,
+            bandFreqs,
+            bandGains,
+            bandQs,
+        )
+    }
+
+    fun dspProcessFullDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        frames: Int,
+        replayGainDb: Double,
+    ): Int = TonewiseCoreJNI.nativeDspProcessFullDirect(handle, directBuf, frames, replayGainDb)
+
+    fun dspDrainLimiterDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        maxFrames: Int,
+    ): Int = TonewiseCoreJNI.nativeDspDrainLimiterDirect(handle, directBuf, maxFrames)
+
+    fun dspGetTelemetry(
+        handle: Long,
+        outDoubles: DoubleArray,
+        outLongs: LongArray,
+        resetPeak: Boolean,
+    ): Int = TonewiseCoreJNI.nativeDspGetTelemetry(handle, outDoubles, outLongs, resetPeak)
+
+    fun dspResetClipCount(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspResetClipCount(handle)
+        }
+    }
+
+    fun dspIsSettling(handle: Long): Boolean =
+        handle != 0L && TonewiseCoreJNI.isLoaded && TonewiseCoreJNI.nativeDspIsSettling(handle)
 
     private fun decodeWaveformBytes(bytes: ByteArray): FloatArray? {
         if (bytes.isEmpty()) return null

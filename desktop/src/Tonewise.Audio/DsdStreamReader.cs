@@ -8,7 +8,6 @@ public enum DsdPlaybackMode
 {
     PcmDxd,
     DoP,
-    AsioNative,
 }
 
 /// <summary>
@@ -19,7 +18,7 @@ public enum DsdPlaybackMode
 public sealed class DsdStreamReader : ISampleProvider, IDisposable
 {
     public const int TargetDxdSampleRateHz = 352_800;
-    private const int FilterTaps = 255;
+    private const int BaseFilterTaps = 255;
     private const int MaxDsfBlockSizeBytes = 1_048_576;
     private static readonly byte[] BitReverseLut = BuildBitReverseLut();
 
@@ -31,6 +30,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
     private readonly int _blockSizePerChannel;
     private readonly int _dsdSampleRateHz;
     private readonly int _decimationFactor;
+    private readonly int _filterTaps;
     private readonly long _totalDsdBitsPerChannel;
     private readonly double[] _firCoeffs;
     private readonly double[][] _bitHistories;
@@ -106,16 +106,21 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             int effectiveOutRate = Math.Max(44100, _dsdSampleRateHz / _decimationFactor);
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(effectiveOutRate, Channels);
 
+            // Scale FIR tap count with decimation ratio (255 @ DSD64, 511 @ DSD128, 1023 @ DSD256)
+            // and lower cutoff floor to 0.001 so DSD256 ultrasonic noise does not alias into DXD Nyquist.
+            _filterTaps = _decimationFactor <= 1
+                ? BaseFilterTaps
+                : Math.Min(1023, (BaseFilterTaps * _decimationFactor) | 1);
             double cutoffNorm = Math.Clamp(
                 (LowPassCutoffKhz * 1000.0) / _dsdSampleRateHz,
-                0.004,
+                0.001,
                 0.45 / _decimationFactor);
-            _firCoeffs = BuildBlackmanHarrisLowPass(FilterTaps, cutoffNorm);
+            _firCoeffs = BuildBlackmanHarrisLowPass(_filterTaps, cutoffNorm);
             _bitHistories = new double[Channels][];
             _histPos = new int[Channels];
             for (int c = 0; c < Channels; c++)
             {
-                _bitHistories[c] = new double[FilterTaps];
+                _bitHistories[c] = new double[_filterTaps];
             }
 
             int bufLen = _isDsf ? Math.Max(Channels * _blockSizePerChannel, 4096) : Math.Max(Channels * 4096, 4096);
@@ -171,7 +176,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
                         double bitSample = ReadChannelBitSample(_currentBitIndex, ch);
                         int p = _histPos[ch];
                         _bitHistories[ch][p] = bitSample;
-                        _histPos[ch] = (p + 1) % FilterTaps;
+                        _histPos[ch] = (p + 1) % _filterTaps;
                     }
                     _currentBitIndex++;
                 }
@@ -181,13 +186,13 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
                     double sum = 0.0;
                     double[] hist = _bitHistories[ch];
                     int idx = _histPos[ch] - 1;
-                    if (idx < 0) idx = FilterTaps - 1;
+                    if (idx < 0) idx = _filterTaps - 1;
 
-                    for (int k = 0; k < FilterTaps; k++)
+                    for (int k = 0; k < _filterTaps; k++)
                     {
                         sum += hist[idx] * _firCoeffs[k];
                         idx--;
-                        if (idx < 0) idx = FilterTaps - 1;
+                        if (idx < 0) idx = _filterTaps - 1;
                     }
 
                     // Scale with 6 dB ultrasonic headroom to match DXD mastering norms

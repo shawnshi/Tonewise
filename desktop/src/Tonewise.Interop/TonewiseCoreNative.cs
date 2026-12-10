@@ -102,6 +102,13 @@ internal static class TonewiseCoreNative
     );
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe nint tonewise_decoder_read_f64(
+        IntPtr handle,
+        double* outBuf,
+        nuint maxSamples
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern unsafe int tonewise_decoder_seek_ms(
         IntPtr handle,
         ulong targetMs,
@@ -110,6 +117,142 @@ internal static class TonewiseCoreNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void tonewise_decoder_close(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TonewiseBiquadBandC
+    {
+        public byte Kind;
+        public byte Channel;
+        public byte Enabled;
+        public byte Pad;
+        public double FreqHz;
+        public double GainDb;
+        public double Q;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct TonewiseDspConfigC
+    {
+        public byte Enabled;
+        public byte ExternalBridgeMode;
+        public byte GainMatchedBypass;
+        public byte CrossfeedEnabled;
+        public byte CrossfeedModel;
+        public byte InvertLeftPhase;
+        public byte InvertRightPhase;
+        public byte MonoFold;
+        public byte NightDrcStrength;
+        public byte LimiterEnabled;
+        public byte Pad0;
+        public byte Pad1;
+        public byte Pad2;
+        public byte Pad3;
+        public byte Pad4;
+        public byte Pad5;
+        public double PreampDb;
+        public double HeadroomDb;
+        public double CrossfeedCutoffHz;
+        public double CrossfeedFeedDb;
+        public double CrossfeedDelayMs;
+        public double BalanceDb;
+        public double LimiterCeilingDb;
+        public double PrecomputedMaxBoostDb;
+        public double PrecomputedRmsShiftDb;
+    }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_parse_apo_json(IntPtr apoUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_dsp_create(uint sampleRateHz, uint channels);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_dsp_destroy(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_dsp_reset(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_configure(
+        IntPtr handle,
+        TonewiseDspConfigC* cfg,
+        TonewiseBiquadBandC* bands,
+        nuint bandCount
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_process_full_f64(
+        IntPtr handle,
+        double* interleaved,
+        nuint frames,
+        double replayGainDb
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_process_biquad_f64(
+        IntPtr handle,
+        double* interleaved,
+        nuint frames
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_process_crossfeed_f64(
+        IntPtr handle,
+        double* interleaved,
+        nuint frames,
+        byte active
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_process_night_drc_f64(
+        IntPtr handle,
+        double* interleaved,
+        nuint frames,
+        byte active
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_process_limiter_f64(
+        IntPtr handle,
+        double* interleaved,
+        nuint frames,
+        byte runLimiter
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe nint tonewise_dsp_drain_limiter_f64(
+        IntPtr handle,
+        double* outBuf,
+        nuint maxFrames
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_get_telemetry(
+        IntPtr handle,
+        double* outPeakTpDb,
+        double* outGrDb,
+        ulong* outClipCount,
+        byte resetPeak
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_dsp_reset_clip_count(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_dsp_is_settling(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_dsp_mark_processed(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_compute_preamp_and_rms(
+        TonewiseBiquadBandC* bands,
+        nuint bandCount,
+        double preampDb,
+        double sampleRateHz,
+        double* outMaxBoostDb,
+        double* outRmsShiftDb
+    );
 
     internal static IntPtr AllocUtf8(string value)
     {

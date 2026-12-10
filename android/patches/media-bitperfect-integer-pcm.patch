@@ -1,0 +1,996 @@
+diff --git a/.github/ISSUE_TEMPLATE/bug.yml b/.github/ISSUE_TEMPLATE/bug.yml
+deleted file mode 100644
+index d755df483d..0000000000
+--- a/.github/ISSUE_TEMPLATE/bug.yml
++++ /dev/null
+@@ -1,141 +0,0 @@
+-name: Bug Report
+-description: Report a bug in the Media3 library
+-labels: ["bug", "needs triage"]
+-body:
+-  - type: markdown
+-    attributes:
+-      value: |
+-        We can only process bug reports that are actionable. Unclear bug reports or reports with insufficient information may not get attention.
+-
+-        Before filing a bug:
+-        -------------------------
+-
+-        - Search existing issues, including issues that are closed: https://github.com/androidx/media/issues?q=is%3Aissue
+-        - For ExoPlayer-related bugs, please also check for existing issues on the ExoPlayer tracker: https://github.com/google/ExoPlayer/issues?q=is%3Aissue
+-  - type: dropdown
+-    attributes:
+-      label: Version
+-      description: What version of Media3 (or ExoPlayer) are you using?
+-      options:
+-        - Media3 main branch
+-        - Media3 pre-release (alpha, beta or RC not in this list)
+-        - Media3 1.11.0
+-        - Media3 1.10.1
+-        - Media3 1.10.0
+-        - Media3 1.9.2
+-        - Media3 1.9.1
+-        - Media3 1.9.0
+-        - Media3 1.8.0
+-        - Media3 1.7.1 (same as 1.6.1)
+-        - Media3 1.7.0 (do not use)
+-        - Media3 1.6.1
+-        - Media3 1.6.0
+-        - Media3 1.5.1
+-        - Media3 1.5.0
+-        - Media3 1.4.1
+-        - Media3 1.4.0
+-        - Media3 1.3.1
+-        - Media3 1.3.0
+-        - Media3 1.2.1
+-        - Media3 1.2.0
+-        - Media3 1.1.1 / ExoPlayer 2.19.1
+-        - Media3 1.1.0 / ExoPlayer 2.19.0
+-        - Media3 1.0.2 / ExoPlayer 2.18.7
+-        - Media3 1.0.1 / ExoPlayer 2.18.6
+-        - Media3 1.0.0 / ExoPlayer 2.18.5
+-        - ExoPlayer 2.18.4
+-        - ExoPlayer 2.18.3
+-        - ExoPlayer 2.18.2
+-        - ExoPlayer 2.18.1
+-        - ExoPlayer 2.18.0
+-        - ExoPlayer 2.17.1
+-        - ExoPlayer 2.17.0
+-        - ExoPlayer 2.16.1
+-        - ExoPlayer 2.16.0
+-        - ExoPlayer 2.15.1
+-        - ExoPlayer 2.15.0
+-        - ExoPlayer dev-v2 branch
+-        - Older (unsupported)
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: More version details
+-      description: >
+-        Required if you selected `main` or `dev-v2` (please provide an exact commit SHA),
+-        or 'pre-release' or 'older' (please provide the version).
+-  - type: textarea
+-    attributes:
+-      label: Devices that reproduce the issue
+-      placeholder: |
+-        Example:
+-        * Pixel 4 running Android 12
+-        * Samsung S21 running Android 11
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: Devices that do not reproduce the issue
+-      placeholder: |
+-        Example:
+-        * Pixel 3 running Android Pie
+-  - type: dropdown
+-    attributes:
+-      label: Reproducible in the demo app?
+-      description: Please try and reproduce the issue in the [Media3 demo app](https://github.com/androidx/media/tree/release/demos/main).
+-      options:
+-        - "Yes"
+-        - "No"
+-        - Not tested
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: Reproduction steps
+-      description: Clear and complete steps we can use to reproduce the problem
+-      placeholder: |
+-        Example:
+-        1. Play the attached media in the demo app
+-        2. Seek forward 10s
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: Expected result
+-      placeholder: |
+-        Example:
+-        The media plays successfully
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: Actual result
+-      placeholder: |
+-        Example:
+-        Playback crashes with the following stack trace:
+-        ...
+-    validations:
+-      required: true
+-  - type: textarea
+-    attributes:
+-      label: Media
+-      description: |
+-        Media we can use to reproduce the problem. Either:
+-        * Attach a file here
+-        * Include a media URL
+-        * Refer to a piece of media from the demo app (e.g. `Misc > Dizzy (MP4)`)
+-        * If you don't want to post media publicly please email the info to android-media-github@google.com with subject 'Issue #\<issuenumber\>' after filing this issue, and note that you will do this here.
+-        * If you are certain the issue does not depend on the media being played, enter "Not applicable" here.
+-
+-        For DRM-protected media please also include the scheme and license server URL.
+-    validations:
+-      required: true
+-  - type: checkboxes
+-    attributes:
+-      label: Bug Report
+-      description: |
+-        After filing this issue please run `adb bugreport` shortly after reproducing the problem (ideally in the [demo app](https://github.com/androidx/media/tree/release/demos/main)) to capture a zip file, and email this to android-media-github@google.com with subject 'Issue #\<issuenumber\>'.
+-
+-        **Note:** Logcat output is **not** the same as a full bug report, and is often missing information that's useful for diagnosing issues. Please ensure you're sending a full bug report zip file.
+-      options:
+-        - label: You will email the zip file produced by `adb bugreport` to android-media-github@google.com after filing this issue.
+diff --git a/.github/ISSUE_TEMPLATE/config.yml b/.github/ISSUE_TEMPLATE/config.yml
+deleted file mode 100644
+index 3ba13e0cec..0000000000
+--- a/.github/ISSUE_TEMPLATE/config.yml
++++ /dev/null
+@@ -1 +0,0 @@
+-blank_issues_enabled: false
+diff --git a/.github/ISSUE_TEMPLATE/feature_request.md b/.github/ISSUE_TEMPLATE/feature_request.md
+deleted file mode 100644
+index df760b72db..0000000000
+--- a/.github/ISSUE_TEMPLATE/feature_request.md
++++ /dev/null
+@@ -1,33 +0,0 @@
+----
+-name: Feature request
+-about: Issue template for a feature request.
+-title: ''
+-labels: enhancement, needs triage
+-assignees: ''
+----
+-
+-Before filing a feature request:
+------------------------
+-- Search existing open issues, specifically with the label ‘enhancement’:
+-  https://github.com/androidx/media/labels/enhancement
+-- For ExoPlayer-related feature requests, please also check for existing feature
+-  requests on the ExoPlayer tracker:
+-  https://github.com/google/ExoPlayer/labels/enhancement
+-- Search existing pull requests:
+-    - On this tracker: https://github.com/androidx/media/pulls,
+-    - On the ExoPlayer tracker: https://github.com/google/ExoPlayer/pulls
+-
+-When filing a feature request:
+------------------------
+-Replace the content in the sections below.
+-
+-### [REQUIRED] Use case description
+-Describe the use case or problem you are trying to solve in detail. If there are
+-any standards or specifications involved, please provide the relevant details.
+-
+-### Proposed solution
+-A clear and concise description of your proposed solution, if you have one.
+-
+-### Alternatives considered
+-A clear and concise description of any alternative solutions you considered,
+-if applicable.
+diff --git a/.github/ISSUE_TEMPLATE/question.md b/.github/ISSUE_TEMPLATE/question.md
+deleted file mode 100644
+index 3f753dbd18..0000000000
+--- a/.github/ISSUE_TEMPLATE/question.md
++++ /dev/null
+@@ -1,44 +0,0 @@
+----
+-name: Question
+-about: Issue template for a question.
+-title: ''
+-labels: question, needs triage
+-assignees: ''
+----
+-
+-Unfortunately we can't answer all questions. Unclear questions or questions with
+-insufficient information may not get attention.
+-
+-Before filing a question:
+--------------------------
+-
+-- Ask general Android development questions on Stack Overflow
+-- Search existing issues, including issues that are closed
+-  https://github.com/androidx/media/issues?q=is%3Aissue
+-- For ExoPlayer-related questions, please also check for existing questions on
+-  the ExoPlayer tracker:
+-  https://github.com/google/ExoPlayer/issues?q=is%3Aissue
+-
+-When filing a question:
+--------------------------
+-
+-Describe your question in detail.
+-
+-In case your question refers to a problem you are seeing in your app:
+-
+-- Output of running `$ adb bugreport` in the console
+-
+-In case your question is related to a piece of media:
+-
+-- URI to test content
+-- For protected content:
+-  - DRM scheme and license server URL
+-  - Authentication HTTP headers
+-
+-Don't forget to check ExoPlayer's supported formats and devices, if applicable
+-(https://developer.android.com/guide/topics/media/exoplayer/supported-formats).
+-
+-If there's something you don't want to post publicly, please submit the issue,
+-then email the link/bug report to android-media-github@google.com using a
+-subject in the format "Issue #1234", where #1234 is your issue number (we don't
+-reply to emails).
+diff --git a/.gitignore b/.gitignore
+deleted file mode 100644
+index 95a39797c2..0000000000
+--- a/.gitignore
++++ /dev/null
+@@ -1,86 +0,0 @@
+-# Android generated
+-bin
+-gen
+-libs
+-obj
+-.kotlin
+-
+-# IntelliJ IDEA
+-.idea
+-*.iml
+-*.ipr
+-*.iws
+-classes
+-gen-external-apklibs
+-
+-# Eclipse
+-.project
+-.classpath
+-.settings
+-.checkstyle
+-.cproject
+-
+-# Gradle
+-.gradle
+-build
+-buildout
+-out
+-
+-# Maven
+-target
+-release.properties
+-pom.xml.*
+-
+-# Ant
+-ant.properties
+-local.properties
+-proguard.cfg
+-proguard-project.txt
+-
+-# Bazel
+-bazel-bin
+-bazel-genfiles
+-bazel-out
+-bazel-testlogs
+-
+-# Other
+-.DS_Store
+-cmake-build-debug
+-dist
+-jacoco.exec
+-tmp
+-
+-# External native builds
+-.externalNativeBuild
+-.cxx
+-
+-# VP9 decoder extension
+-libraries/decoder_vp9/src/main/jni/libvpx
+-libraries/decoder_vp9/src/main/jni/libvpx_android_configs
+-
+-# AV1 decoder extension
+-libraries/decoder_av1/src/main/jni/cpu_features
+-libraries/decoder_av1/src/main/jni/dav1d
+-libraries/decoder_av1/src/main/jni/nativelib
+-
+-# Opus decoder extension
+-libraries/decoder_opus/src/main/jni/libopus
+-
+-# FLAC decoder extension
+-libraries/decoder_flac/src/main/jni/libflac
+-
+-# Cronet datasource extension
+-libraries/datasource_cronet/jniLibs/*
+-!libraries/datasource_cronet/jniLibs/README.md
+-libraries/datasource_cronet/libs/*
+-!libraries/datasource_cronet/libs/README.md
+-
+-# MIDI decoder extension
+-libraries/decoder_midi/lib
+-
+-# IAMF decoder extension
+-libraries/decoder_iamf/src/main/jni/iamf_tools
+-libraries/decoder_iamf/src/main/jni/nativelib
+-
+-# MPEG-H decoder extension
+-libraries/decoder_mpegh/src/main/jni/libmpegh
+diff --git a/.gitmodules b/.gitmodules
+deleted file mode 100644
+index 10c001c1e1..0000000000
+--- a/.gitmodules
++++ /dev/null
+@@ -1,4 +0,0 @@
+-[submodule "libraries/decoder_ffmpeg/src/main/jni/ffmpeg"]
+-	path = libraries/decoder_ffmpeg/src/main/jni/ffmpeg
+-	url = https://git.ffmpeg.org/ffmpeg.git
+-	branch = release/6.0
+diff --git a/libraries/decoder_ffmpeg/build.gradle.kts b/libraries/decoder_ffmpeg/build.gradle.kts
+index cee3303a73..6e58628d52 100644
+--- a/libraries/decoder_ffmpeg/build.gradle.kts
++++ b/libraries/decoder_ffmpeg/build.gradle.kts
+@@ -34,33 +34,39 @@ android.externalNativeBuild.cmake.version = "3.21.0+"
+ 
+ val assembleFfmpeg =
+   tasks.register<Exec>("assembleFfmpeg") {
+-    val host =
+-      when {
+-        Os.isFamily(Os.FAMILY_MAC) -> "darwin-x86_64"
+-        Os.isFamily(Os.FAMILY_UNIX) -> "linux-x86_64"
+-        else ->
+-          throw UnsupportedOperationException(
+-            "Building with Windows is not supported. Please use WSL or a unix-based operating system."
+-          )
+-    }
+-
+     val jniDir = project.file("src/main/jni")
+     val libsDir = jniDir.resolve("ffmpeg/android-libs")
+-    doFirst {
+-      if (libsDir.exists()) {
+-        commandLine("true")
+-      } else {
+-        val ndkDir = androidComponents.sdkComponents.ndkDirectory.get().asFile
+-        commandLine(
+-          jniDir.resolve("build_ffmpeg.sh"),
+-          project.file("src/main"),
+-          ndkDir,
+-          host,
+-          "21",
+-          "flac",
+-          "alac",
+-        )
++    val requiredLibraries =
++      listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64").flatMap { abi ->
++        listOf("libavutil.a", "libswresample.a", "libavcodec.a").map { library ->
++          libsDir.resolve(abi).resolve(library)
++        }
+       }
++
++    onlyIf("Skip FFmpeg compilation when all ABI archives are available") {
++      requiredLibraries.any { !it.isFile }
++    }
++
++    doFirst {
++      val host =
++        when {
++          Os.isFamily(Os.FAMILY_MAC) -> "darwin-x86_64"
++          Os.isFamily(Os.FAMILY_UNIX) -> "linux-x86_64"
++          else ->
++            throw UnsupportedOperationException(
++              "FFmpeg static archives are missing. Run build_ffmpeg.sh in MSYS2 UCRT64 to build them for all Android ABIs before building on Windows."
++            )
++        }
++      val ndkDir = androidComponents.sdkComponents.ndkDirectory.get().asFile
++      commandLine(
++        jniDir.resolve("build_ffmpeg.sh"),
++        project.file("src/main"),
++        ndkDir,
++        host,
++        "21",
++        "flac",
++        "alac",
++      )
+     }
+   }
+ 
+diff --git a/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java b/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java
+index 12b26781d6..d640a9d370 100644
+--- a/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java
++++ b/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioDecoder.java
+@@ -64,6 +64,21 @@ public final class FfmpegAudioDecoder
+       int initialInputBufferSize,
+       boolean outputFloat)
+       throws FfmpegDecoderException {
++    this(
++        format,
++        numInputBuffers,
++        numOutputBuffers,
++        initialInputBufferSize,
++        outputFloat ? C.ENCODING_PCM_FLOAT : C.ENCODING_PCM_16BIT);
++  }
++
++  public FfmpegAudioDecoder(
++      Format format,
++      int numInputBuffers,
++      int numOutputBuffers,
++      int initialInputBufferSize,
++      @C.PcmEncoding int requestedEncoding)
++      throws FfmpegDecoderException {
+     super(new DecoderInputBuffer[numInputBuffers], new SimpleDecoderOutputBuffer[numOutputBuffers]);
+     if (!FfmpegLibrary.isAvailable()) {
+       throw new FfmpegDecoderException("Failed to load decoder native libraries.");
+@@ -71,11 +86,33 @@ public final class FfmpegAudioDecoder
+     checkNotNull(format.sampleMimeType);
+     codecName = checkNotNull(FfmpegLibrary.getCodecName(format.sampleMimeType));
+     extraData = getExtraData(format.sampleMimeType, format.initializationData);
+-    encoding = outputFloat ? C.ENCODING_PCM_FLOAT : C.ENCODING_PCM_16BIT;
+-    outputBufferSize =
+-        outputFloat ? INITIAL_OUTPUT_BUFFER_SIZE_32BIT : INITIAL_OUTPUT_BUFFER_SIZE_16BIT;
++    final int outputMode;
++    switch (requestedEncoding) {
++      case C.ENCODING_PCM_FLOAT:
++        encoding = C.ENCODING_PCM_FLOAT;
++        outputBufferSize = INITIAL_OUTPUT_BUFFER_SIZE_32BIT;
++        outputMode = 1;
++        break;
++      case C.ENCODING_PCM_24BIT:
++        encoding = C.ENCODING_PCM_24BIT;
++        outputBufferSize = INITIAL_OUTPUT_BUFFER_SIZE_32BIT;
++        outputMode = 2;
++        break;
++      case C.ENCODING_PCM_32BIT:
++        encoding = C.ENCODING_PCM_32BIT;
++        outputBufferSize = INITIAL_OUTPUT_BUFFER_SIZE_32BIT;
++        outputMode = 3;
++        break;
++      case C.ENCODING_PCM_16BIT:
++      default:
++        encoding = C.ENCODING_PCM_16BIT;
++        outputBufferSize = INITIAL_OUTPUT_BUFFER_SIZE_16BIT;
++        outputMode = 0;
++        break;
++    }
+     nativeContext =
+-        ffmpegInitialize(codecName, extraData, outputFloat, format.sampleRate, format.channelCount);
++        ffmpegInitializeWithMode(
++            codecName, extraData, outputMode, format.sampleRate, format.channelCount);
+     if (nativeContext == 0) {
+       throw new FfmpegDecoderException("Initialization failed.");
+     }
+@@ -304,6 +341,13 @@ public final class FfmpegAudioDecoder
+       int rawSampleRate,
+       int rawChannelCount);
+ 
++  private native long ffmpegInitializeWithMode(
++      String codecName,
++      @Nullable byte[] extraData,
++      int outputMode,
++      int rawSampleRate,
++      int rawChannelCount);
++
+   private native int ffmpegDecode(
+       long context,
+       ByteBuffer inputData,
+diff --git a/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java b/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java
+index d989321f94..2ff0330d1e 100644
+--- a/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java
++++ b/libraries/decoder_ffmpeg/src/main/java/androidx/media3/decoder/ffmpeg/FfmpegAudioRenderer.java
+@@ -49,6 +49,8 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
+   /** The default input buffer size. */
+   private static final int DEFAULT_INPUT_BUFFER_SIZE = 960 * 6;
+ 
++  @Nullable private final DefaultAudioSink tonewiseAudioSink;
++
+   /**
+    * @deprecated Use {@link #FfmpegAudioRenderer(Context)} instead.
+    */
+@@ -122,6 +124,8 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
+       @Nullable AudioRendererEventListener eventListener,
+       AudioSink audioSink) {
+     super(eventHandler, eventListener, audioSink);
++    this.tonewiseAudioSink =
++        audioSink instanceof DefaultAudioSink ? (DefaultAudioSink) audioSink : null;
+   }
+ 
+   @Override
+@@ -136,7 +140,9 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
+       return C.FORMAT_UNSUPPORTED_TYPE;
+     } else if (!FfmpegLibrary.supportsFormat(mimeType)
+         || (!sinkSupportsFormat(format, C.ENCODING_PCM_16BIT)
+-            && !sinkSupportsFormat(format, C.ENCODING_PCM_FLOAT))) {
++            && !sinkSupportsFormat(format, C.ENCODING_PCM_FLOAT)
++            && !sinkSupportsFormat(format, C.ENCODING_PCM_24BIT)
++            && !sinkSupportsFormat(format, C.ENCODING_PCM_32BIT))) {
+       return C.FORMAT_UNSUPPORTED_SUBTYPE;
+     } else if (format.cryptoType != C.CRYPTO_TYPE_NONE) {
+       return C.FORMAT_UNSUPPORTED_DRM;
+@@ -158,7 +164,7 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
+         format.maxInputSize != Format.NO_VALUE ? format.maxInputSize : DEFAULT_INPUT_BUFFER_SIZE;
+     FfmpegAudioDecoder decoder =
+         new FfmpegAudioDecoder(
+-            format, NUM_BUFFERS, NUM_BUFFERS, initialInputBufferSize, shouldOutputFloat(format));
++            format, NUM_BUFFERS, NUM_BUFFERS, initialInputBufferSize, selectOutputEncoding(format));
+     TraceUtil.endSection();
+     return decoder;
+   }
+@@ -183,6 +189,47 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
+         Util.getPcmFormat(pcmEncoding, inputFormat.channelCount, inputFormat.sampleRate));
+   }
+ 
++  private @C.PcmEncoding int selectOutputEncoding(Format inputFormat) {
++    if (tonewiseAudioSink != null
++        && tonewiseAudioSink.isIntegerHighResPassthroughEnabled()
++        && !MimeTypes.AUDIO_AC3.equals(inputFormat.sampleMimeType)) {
++      @C.PcmEncoding int preferred = tonewiseAudioSink.getPreferredIntegerHighResEncoding();
++      if ((preferred == C.ENCODING_PCM_24BIT
++              || preferred == C.ENCODING_PCM_32BIT
++              || preferred == C.ENCODING_PCM_16BIT)
++          && getSinkFormatSupport(
++                  Util.getPcmFormat(preferred, inputFormat.channelCount, inputFormat.sampleRate))
++              == SINK_FORMAT_SUPPORTED_DIRECTLY) {
++        return preferred;
++      }
++      @C.PcmEncoding
++      int nativeHint =
++          inputFormat.pcmEncoding == C.ENCODING_PCM_24BIT
++                  || inputFormat.pcmEncoding == C.ENCODING_PCM_32BIT
++              ? inputFormat.pcmEncoding
++              : C.ENCODING_PCM_24BIT;
++      if (getSinkFormatSupport(
++              Util.getPcmFormat(nativeHint, inputFormat.channelCount, inputFormat.sampleRate))
++          == SINK_FORMAT_SUPPORTED_DIRECTLY) {
++        return nativeHint;
++      }
++      if (nativeHint != C.ENCODING_PCM_24BIT
++          && getSinkFormatSupport(
++                  Util.getPcmFormat(
++                      C.ENCODING_PCM_24BIT, inputFormat.channelCount, inputFormat.sampleRate))
++              == SINK_FORMAT_SUPPORTED_DIRECTLY) {
++        return C.ENCODING_PCM_24BIT;
++      }
++      if (getSinkFormatSupport(
++              Util.getPcmFormat(
++                  C.ENCODING_PCM_32BIT, inputFormat.channelCount, inputFormat.sampleRate))
++          == SINK_FORMAT_SUPPORTED_DIRECTLY) {
++        return C.ENCODING_PCM_32BIT;
++      }
++    }
++    return shouldOutputFloat(inputFormat) ? C.ENCODING_PCM_FLOAT : C.ENCODING_PCM_16BIT;
++  }
++
+   private boolean shouldOutputFloat(Format inputFormat) {
+     if (!sinkSupportsFormat(inputFormat, C.ENCODING_PCM_16BIT)) {
+       // We have no choice because the sink doesn't support 16-bit integer PCM.
+diff --git a/libraries/decoder_ffmpeg/src/main/jni/build_ffmpeg.sh b/libraries/decoder_ffmpeg/src/main/jni/build_ffmpeg.sh
+index e0a9aa4f84..e9c1886d65 100755
+--- a/libraries/decoder_ffmpeg/src/main/jni/build_ffmpeg.sh
++++ b/libraries/decoder_ffmpeg/src/main/jni/build_ffmpeg.sh
+@@ -22,6 +22,11 @@ NDK_PATH="$2"
+ echo "NDK path is ${NDK_PATH}"
+ HOST_PLATFORM="$3"
+ echo "Host platform is ${HOST_PLATFORM}"
++if [[ "${HOST_PLATFORM}" == "windows-x86_64" ]]
++then
++    ASFLAGS="${ASFLAGS:+${ASFLAGS} }-I. -x assembler-with-cpp"
++    export ASFLAGS
++fi
+ ANDROID_ABI="$4"
+ echo "ANDROID_ABI is ${ANDROID_ABI}"
+ ENABLED_DECODERS=("${@:5}")
+diff --git a/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc b/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc
+index 43ecf04edc..241a3607f3 100644
+--- a/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc
++++ b/libraries/decoder_ffmpeg/src/main/jni/ffmpeg_jni.cc
+@@ -16,6 +16,7 @@
+ #include <android/log.h>
+ #include <jni.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ extern "C" {
+ #ifdef __cplusplus
+@@ -65,6 +66,18 @@ extern "C" {
+ static const AVSampleFormat OUTPUT_FORMAT_PCM_16BIT = AV_SAMPLE_FMT_S16;
+ // Output format corresponding to AudioFormat.ENCODING_PCM_FLOAT.
+ static const AVSampleFormat OUTPUT_FORMAT_PCM_FLOAT = AV_SAMPLE_FMT_FLT;
++// Output format corresponding to 24-bit and 32-bit integer PCM paths.
++static const AVSampleFormat OUTPUT_FORMAT_PCM_32BIT = AV_SAMPLE_FMT_S32;
++
++static const int OUTPUT_MODE_PCM_16BIT = 0;
++static const int OUTPUT_MODE_PCM_FLOAT = 1;
++static const int OUTPUT_MODE_PCM_24BIT = 2;
++static const int OUTPUT_MODE_PCM_32BIT = 3;
++
++struct FfmpegDecoderOpaque {
++  SwrContext* swr;
++  int outputMode;
++};
+ 
+ // LINT.IfChange
+ static const int AUDIO_DECODER_ERROR_INVALID_DATA = -1;
+@@ -84,7 +97,7 @@ const AVCodec* getCodecByName(JNIEnv* env, jstring codecName);
+  * Returns the created context.
+  */
+ AVCodecContext* createContext(JNIEnv* env, const AVCodec* codec,
+-                              jbyteArray extraData, jboolean outputFloat,
++                              jbyteArray extraData, int outputMode,
+                               jint rawSampleRate, jint rawChannelCount);
+ 
+ struct GrowOutputBufferCallback {
+@@ -162,7 +175,20 @@ AUDIO_DECODER_FUNC(jlong, ffmpegInitialize, jstring codecName,
+     LOGE("Codec not found.");
+     return 0L;
+   }
+-  return (jlong)createContext(env, codec, extraData, outputFloat, rawSampleRate,
++  int outputMode = outputFloat ? OUTPUT_MODE_PCM_FLOAT : OUTPUT_MODE_PCM_16BIT;
++  return (jlong)createContext(env, codec, extraData, outputMode, rawSampleRate,
++                              rawChannelCount);
++}
++
++AUDIO_DECODER_FUNC(jlong, ffmpegInitializeWithMode, jstring codecName,
++                   jbyteArray extraData, jint outputMode,
++                   jint rawSampleRate, jint rawChannelCount) {
++  const AVCodec* codec = getCodecByName(env, codecName);
++  if (!codec) {
++    LOGE("Codec not found.");
++    return 0L;
++  }
++  return (jlong)createContext(env, codec, extraData, outputMode, rawSampleRate,
+                               rawChannelCount);
+ }
+ 
+@@ -237,8 +263,13 @@ AUDIO_DECODER_FUNC(jlong, ffmpegReset, jlong jContext, jbyteArray extraData) {
+ 
+   AVCodecID codecId = context->codec_id;
+   if (codecId == AV_CODEC_ID_TRUEHD) {
+-    jboolean outputFloat =
+-        (jboolean)(context->request_sample_fmt == OUTPUT_FORMAT_PCM_FLOAT);
++    FfmpegDecoderOpaque* opaque =
++        static_cast<FfmpegDecoderOpaque*>(context->opaque);
++    int outputMode =
++        opaque ? opaque->outputMode
++               : (context->request_sample_fmt == OUTPUT_FORMAT_PCM_FLOAT
++                      ? OUTPUT_MODE_PCM_FLOAT
++                      : OUTPUT_MODE_PCM_16BIT);
+     // Release and recreate the context if the codec is TrueHD.
+     // TODO: Figure out why flushing doesn't work for this codec.
+     releaseContext(context);
+@@ -247,7 +278,7 @@ AUDIO_DECODER_FUNC(jlong, ffmpegReset, jlong jContext, jbyteArray extraData) {
+       LOGE("Unexpected error finding codec %d.", codecId);
+       return 0L;
+     }
+-    return (jlong)createContext(env, codec, extraData, outputFloat,
++    return (jlong)createContext(env, codec, extraData, outputMode,
+                                 /* rawSampleRate= */ -1,
+                                 /* rawChannelCount= */ -1);
+   }
+@@ -273,15 +304,22 @@ const AVCodec* getCodecByName(JNIEnv* env, jstring codecName) {
+ }
+ 
+ AVCodecContext* createContext(JNIEnv* env, const AVCodec* codec,
+-                              jbyteArray extraData, jboolean outputFloat,
++                              jbyteArray extraData, int outputMode,
+                               jint rawSampleRate, jint rawChannelCount) {
+   AVCodecContext* context = avcodec_alloc_context3(codec);
+   if (!context) {
+     LOGE("Failed to allocate context.");
+     return NULL;
+   }
+-  context->request_sample_fmt =
+-      outputFloat ? OUTPUT_FORMAT_PCM_FLOAT : OUTPUT_FORMAT_PCM_16BIT;
++  AVSampleFormat reqFmt = OUTPUT_FORMAT_PCM_16BIT;
++  if (outputMode == OUTPUT_MODE_PCM_FLOAT) {
++    reqFmt = OUTPUT_FORMAT_PCM_FLOAT;
++  } else if (outputMode == OUTPUT_MODE_PCM_24BIT ||
++             outputMode == OUTPUT_MODE_PCM_32BIT) {
++    reqFmt = OUTPUT_FORMAT_PCM_32BIT;
++  }
++  context->request_sample_fmt = reqFmt;
++  context->opaque = new FfmpegDecoderOpaque{NULL, outputMode};
+   if (extraData) {
+     jsize size = env->GetArrayLength(extraData);
+     context->extradata_size = size;
+@@ -321,7 +359,15 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
+   }
+ 
+   // Dequeue output data until it runs out.
++  uint8_t* bufferBase = outputBuffer;
+   int outSize = 0;
++  FfmpegDecoderOpaque* opaque =
++      static_cast<FfmpegDecoderOpaque*>(context->opaque);
++  const int outputMode =
++      opaque ? opaque->outputMode
++             : (context->request_sample_fmt == OUTPUT_FORMAT_PCM_FLOAT
++                    ? OUTPUT_MODE_PCM_FLOAT
++                    : OUTPUT_MODE_PCM_16BIT);
+   while (true) {
+     AVFrame* frame = av_frame_alloc();
+     if (!frame) {
+@@ -343,9 +389,7 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
+     int channelCount = context->ch_layout.nb_channels;
+     int sampleRate = context->sample_rate;
+     int sampleCount = frame->nb_samples;
+-    int dataSize = av_samples_get_buffer_size(NULL, channelCount, sampleCount,
+-                                              sampleFormat, 1);
+-    SwrContext* resampleContext = static_cast<SwrContext*>(context->opaque);
++    SwrContext* resampleContext = opaque ? opaque->swr : NULL;
+     if (!resampleContext) {
+       result =
+           swr_alloc_set_opts2(&resampleContext,             // ps
+@@ -365,11 +409,17 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
+       }
+       result = swr_init(resampleContext);
+       if (result < 0) {
++        swr_free(&resampleContext);
+         logError("swr_init", result);
+         av_frame_free(&frame);
+         return transformError(result);
+       }
+-      context->opaque = resampleContext;
++      if (!opaque) {
++        opaque = new FfmpegDecoderOpaque{resampleContext, outputMode};
++        context->opaque = opaque;
++      } else {
++        opaque->swr = resampleContext;
++      }
+     }
+ 
+     int outSampleSize = av_get_bytes_per_sample(context->request_sample_fmt);
+@@ -381,14 +431,16 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
+           "reallocating buffer.",
+           outputSize, outSize + bufferOutSize);
+       outputSize = outSize + bufferOutSize;
+-      outputBuffer = growBuffer(outputSize);
+-      if (!outputBuffer) {
++      uint8_t* grownBase = growBuffer(outputSize);
++      if (!grownBase) {
+         LOGE("Failed to reallocate output buffer.");
+         av_frame_free(&frame);
+         return AUDIO_DECODER_ERROR_OTHER;
+       }
++      bufferBase = grownBase;
+     }
+-    result = swr_convert(resampleContext, &outputBuffer, bufferOutSize,
++    uint8_t* writePtr = bufferBase + outSize;
++    result = swr_convert(resampleContext, &writePtr, outSamples,
+                          (const uint8_t**)frame->data, frame->nb_samples);
+     av_frame_free(&frame);
+     if (result < 0) {
+@@ -401,8 +453,22 @@ int decodePacket(AVCodecContext* context, AVPacket* packet,
+            available);
+       return AUDIO_DECODER_ERROR_INVALID_DATA;
+     }
+-    outputBuffer += bufferOutSize;
+-    outSize += bufferOutSize;
++    int writtenBytes;
++    if (outputMode == OUTPUT_MODE_PCM_24BIT) {
++      int totalSamples = result * channelCount;
++      for (int i = 0; i < totalSamples; ++i) {
++        int32_t s32;
++        memcpy(&s32, writePtr + i * 4, sizeof(s32));
++        uint32_t s24 = static_cast<uint32_t>(s32 >> 8);
++        writePtr[i * 3 + 0] = static_cast<uint8_t>(s24 & 0xFF);
++        writePtr[i * 3 + 1] = static_cast<uint8_t>((s24 >> 8) & 0xFF);
++        writePtr[i * 3 + 2] = static_cast<uint8_t>((s24 >> 16) & 0xFF);
++      }
++      writtenBytes = totalSamples * 3;
++    } else {
++      writtenBytes = result * channelCount * outSampleSize;
++    }
++    outSize += writtenBytes;
+   }
+   return outSize;
+ }
+@@ -423,9 +489,13 @@ void releaseContext(AVCodecContext* context) {
+   if (!context) {
+     return;
+   }
+-  SwrContext* swrContext;
+-  if ((swrContext = (SwrContext*)context->opaque)) {
+-    swr_free(&swrContext);
++  FfmpegDecoderOpaque* opaque =
++      static_cast<FfmpegDecoderOpaque*>(context->opaque);
++  if (opaque) {
++    if (opaque->swr) {
++      swr_free(&opaque->swr);
++    }
++    delete opaque;
+     context->opaque = NULL;
+   }
+   avcodec_free_context(&context);
+diff --git a/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/DefaultAudioSink.java b/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/DefaultAudioSink.java
+index c0b3e31db8..44c57049e8 100644
+--- a/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/DefaultAudioSink.java
++++ b/libraries/exoplayer/src/main/java/androidx/media3/exoplayer/audio/DefaultAudioSink.java
+@@ -286,6 +286,7 @@ public final class DefaultAudioSink implements AudioSink {
+     private AudioCapabilities audioCapabilities;
+     @Nullable private androidx.media3.common.audio.AudioProcessorChain audioProcessorChain;
+     private boolean enableFloatOutput;
++    private boolean enableIntegerHighResPassthrough;
+     private boolean enableAudioOutputPlaybackParameters;
+ 
+     private boolean buildCalled;
+@@ -370,6 +371,16 @@ public final class DefaultAudioSink implements AudioSink {
+       return this;
+     }
+ 
++    /**
++     * Sets whether to enable 24-bit and 32-bit integer PCM passthrough without down-converting to
++     * 16-bit or promoting to 32-bit float when supported by the audio output.
++     */
++    @CanIgnoreReturnValue
++    public Builder setEnableIntegerHighResPassthrough(boolean enableIntegerHighResPassthrough) {
++      this.enableIntegerHighResPassthrough = enableIntegerHighResPassthrough;
++      return this;
++    }
++
+     /**
+      * @deprecated Use {@link #setEnableAudioOutputPlaybackParameters(boolean)} instead.
+      */
+@@ -566,7 +577,9 @@ public final class DefaultAudioSink implements AudioSink {
+ 
+   @Nullable private final Context context;
+   private final androidx.media3.common.audio.AudioProcessorChain audioProcessorChain;
+-  private final boolean enableFloatOutput;
++  private volatile boolean enableFloatOutput;
++  private volatile boolean enableIntegerHighResPassthrough;
++  private volatile @C.PcmEncoding int preferredIntegerHighResEncoding = C.ENCODING_INVALID;
+   private final ChannelMappingAudioProcessor channelMappingAudioProcessor;
+   private final TrimmingAudioProcessor trimmingAudioProcessor;
+   private final ToInt16PcmAudioProcessor toInt16PcmAudioProcessor;
+@@ -635,6 +648,7 @@ public final class DefaultAudioSink implements AudioSink {
+     audioAttributes = AudioAttributes.DEFAULT;
+     audioProcessorChain = builder.audioProcessorChain;
+     enableFloatOutput = builder.enableFloatOutput;
++    enableIntegerHighResPassthrough = builder.enableIntegerHighResPassthrough;
+     preferAudioOutputPlaybackParameters = builder.enableAudioOutputPlaybackParameters;
+     offloadMode = OFFLOAD_MODE_DISABLED;
+     audioOutputProvider = builder.audioOutputProvider;
+@@ -679,6 +693,36 @@ public final class DefaultAudioSink implements AudioSink {
+     audioOutputProvider.setClock(clock);
+   }
+ 
++  /**
++   * Dynamically enables or disables 32-bit float PCM output for subsequent audio tracks or
++   * sink reconfigurations.
++   */
++  public void setEnableFloatOutput(boolean enableFloatOutput) {
++    this.enableFloatOutput = enableFloatOutput;
++  }
++
++  /**
++   * Dynamically configures 24-bit and 32-bit integer PCM high-resolution passthrough for
++   * direct bit-perfect output on compatible USB DACs.
++   */
++  public void setEnableIntegerHighResPassthrough(
++      boolean enableIntegerHighResPassthrough, @C.PcmEncoding int preferredEncoding) {
++    this.enableIntegerHighResPassthrough = enableIntegerHighResPassthrough;
++    this.preferredIntegerHighResEncoding = preferredEncoding;
++  }
++
++  public void setEnableIntegerHighResPassthrough(boolean enableIntegerHighResPassthrough) {
++    setEnableIntegerHighResPassthrough(enableIntegerHighResPassthrough, C.ENCODING_INVALID);
++  }
++
++  public boolean isIntegerHighResPassthroughEnabled() {
++    return enableIntegerHighResPassthrough;
++  }
++
++  public @C.PcmEncoding int getPreferredIntegerHighResEncoding() {
++    return preferredIntegerHighResEncoding;
++  }
++
+   @Override
+   public boolean supportsFormat(Format format) {
+     return getFormatSupport(format) != SINK_FORMAT_UNSUPPORTED;
+@@ -689,14 +733,18 @@ public final class DefaultAudioSink implements AudioSink {
+     // For PCM formats, convert the format to what our audio processors will produce.
+     boolean transcodingViaAudioProcessors = false;
+     if (Util.isEncodingLinearPcm(format.pcmEncoding)) {
+-      boolean usesFloatPcm = shouldUseFloatOutput(format.pcmEncoding);
+-      if (usesFloatPcm && format.pcmEncoding != C.ENCODING_PCM_FLOAT) {
+-        format = format.buildUpon().setPcmEncoding(C.ENCODING_PCM_FLOAT).build();
+-        transcodingViaAudioProcessors = true;
+-      }
+-      if (!usesFloatPcm && format.pcmEncoding != C.ENCODING_PCM_16BIT) {
+-        format = format.buildUpon().setPcmEncoding(C.ENCODING_PCM_16BIT).build();
+-        transcodingViaAudioProcessors = true;
++      if (shouldUseIntegerHighResPassthrough(format.pcmEncoding)) {
++        transcodingViaAudioProcessors = false;
++      } else {
++        boolean usesFloatPcm = shouldUseFloatOutput(format.pcmEncoding);
++        if (usesFloatPcm && format.pcmEncoding != C.ENCODING_PCM_FLOAT) {
++          format = format.buildUpon().setPcmEncoding(C.ENCODING_PCM_FLOAT).build();
++          transcodingViaAudioProcessors = true;
++        }
++        if (!usesFloatPcm && format.pcmEncoding != C.ENCODING_PCM_16BIT) {
++          format = format.buildUpon().setPcmEncoding(C.ENCODING_PCM_16BIT).build();
++          transcodingViaAudioProcessors = true;
++        }
+       }
+     }
+     switch (audioOutputProvider.getFormatSupport(getFormatConfig(format)).supportLevel) {
+@@ -773,6 +821,25 @@ public final class DefaultAudioSink implements AudioSink {
+         audioProcessingPipeline = this.audioProcessingPipeline;
+       }
+ 
++      // Preserve 24-bit and 32-bit integer PCM bit-exact pipeline when integer high-res
++      // passthrough is active without touching the float-output patch block above.
++      if (shouldUseIntegerHighResPassthrough(inputFormat.pcmEncoding)) {
++        ImmutableList.Builder<AudioProcessor> integerPipelineProcessors =
++            new ImmutableList.Builder<>();
++        integerPipelineProcessors.addAll(availableAudioProcessors);
++        for (AudioProcessor processor : audioProcessorChain.getAudioProcessors()) {
++          if (!(processor instanceof SilenceSkippingAudioProcessor)
++              && !(processor instanceof SonicAudioProcessor)) {
++            integerPipelineProcessors.add(processor);
++          }
++        }
++        audioProcessingPipeline =
++            new AudioProcessingPipeline(integerPipelineProcessors.build());
++        if (audioProcessingPipeline.equals(this.audioProcessingPipeline)) {
++          audioProcessingPipeline = this.audioProcessingPipeline;
++        }
++      }
++
+       trimmingAudioProcessor.setTrimFrameCount(
+           inputFormat.encoderDelay, inputFormat.encoderPadding);
+ 
+@@ -1725,19 +1792,27 @@ public final class DefaultAudioSink implements AudioSink {
+     // - when outputting float PCM audio, because SonicAudioProcessor outputs 16-bit integer PCM.
+     return !tunneling
+         && configuration.isPcm()
+-        && !shouldUseFloatOutput(configuration.inputFormat.pcmEncoding);
++        && !shouldUseFloatOutput(configuration.inputFormat.pcmEncoding)
++        && !shouldUseIntegerHighResPassthrough(configuration.inputFormat.pcmEncoding);
+   }
+ 
+   private boolean useAudioOutputPlaybackParams() {
+     return configuration != null && configuration.outputConfig.usePlaybackParameters;
+   }
+ 
++  private boolean shouldUseIntegerHighResPassthrough(@C.PcmEncoding int pcmEncoding) {
++    return enableIntegerHighResPassthrough
++        && (pcmEncoding == C.ENCODING_PCM_24BIT || pcmEncoding == C.ENCODING_PCM_32BIT);
++  }
++
+   /**
+    * Returns whether audio in the specified PCM encoding should be written to the audio output as
+    * float PCM.
+    */
+   private boolean shouldUseFloatOutput(@C.PcmEncoding int pcmEncoding) {
+-    return enableFloatOutput && Util.isEncodingHighResolutionPcm(pcmEncoding);
++    return !shouldUseIntegerHighResPassthrough(pcmEncoding)
++        && enableFloatOutput
++        && Util.isEncodingHighResolutionPcm(pcmEncoding);
+   }
+ 
+   /**
+@@ -1839,7 +1914,8 @@ public final class DefaultAudioSink implements AudioSink {
+   private FormatConfig getFormatConfig(Format format, int preferredBufferSize) {
+     return new FormatConfig.Builder(format)
+         .setAudioAttributes(audioAttributes)
+-        .setEnableHighResolutionPcmOutput(enableFloatOutput)
++        .setEnableHighResolutionPcmOutput(
++            enableFloatOutput || enableIntegerHighResPassthrough)
+         .setEnablePlaybackParameters(preferAudioOutputPlaybackParameters)
+         .setEnableOffload(offloadMode != AudioSink.OFFLOAD_MODE_DISABLED)
+         .setPreferredDevice(preferredDevice)

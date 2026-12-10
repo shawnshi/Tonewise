@@ -317,10 +317,11 @@ internal constructor(
                 contentPreampDb = layerB.preampDb,
                 contentBands = layerB.bands,
             )
+        val explicitCross = policy.customRules[layerB.matchedRuleKey]?.crossfeedOverride
         return layerA.copy(
             preampDb = composedPreamp,
             bands = composedBands,
-            crossfeedEnabled = layerA.crossfeedEnabled || layerB.enableCrossfeed,
+            crossfeedEnabled = explicitCross ?: (layerA.crossfeedEnabled || layerB.enableCrossfeed),
         )
     }
 

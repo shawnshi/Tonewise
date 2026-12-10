@@ -18,6 +18,9 @@
 
 package com.shawnshi.tonewise.playback.dsp
 
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.DoubleBuffer
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
@@ -711,11 +714,21 @@ class BiquadFilter64(band: BiquadBand, sampleRateHz: Int, channels: Int) {
  * 4. L/R Balance, 180-deg phase inversion & mono fold
  * 5. Lookahead -0.2 dBFS soft-knee limiter
  */
-class TonewiseDspEngine {
+class TonewiseDspEngine : AutoCloseable {
     private val stateLock = Any()
     private var sampleRateHz: Int = 48000
     private var channels: Int = 2
     private var config: DspChainConfig = DspChainConfig()
+
+    private var nativeHandle: Long = 0L
+    private var nativeSampleRateHz: Int = -1
+    private var nativeChannels: Int = -1
+    private var nativeLimiterBufferedFrames: Int = 0
+    private var directByteBuffer: ByteBuffer? = null
+    private var directDoubleView: DoubleBuffer? = null
+    private val nativeScalars = DoubleArray(9)
+    private val telemetryDoubles = DoubleArray(2)
+    private val telemetryLongs = LongArray(1)
 
     private var filters: List<BiquadFilter64> = emptyList()
     private var activeFilters: Array<BiquadFilter64> = emptyArray()
@@ -791,7 +804,124 @@ class TonewiseDspEngine {
     private val truePeakClipCount = AtomicLong(0L)
 
     fun resetTruePeakClipCount() {
-        truePeakClipCount.set(0L)
+        synchronized(stateLock) {
+            if (nativeHandle != 0L) {
+                TonewiseCore.dspResetClipCount(nativeHandle)
+            }
+            truePeakClipCount.set(0L)
+        }
+    }
+
+    fun release() {
+        synchronized(stateLock) {
+            if (nativeHandle != 0L) {
+                TonewiseCore.dspDestroy(nativeHandle)
+                nativeHandle = 0L
+                nativeSampleRateHz = -1
+                nativeChannels = -1
+            }
+        }
+    }
+
+    override fun close() = release()
+
+    private fun ensureNativeEngineLocked(): Long {
+        if (nativeHandle != 0L && nativeSampleRateHz == sampleRateHz && nativeChannels == channels) {
+            return nativeHandle
+        }
+        if (nativeHandle != 0L) {
+            TonewiseCore.dspDestroy(nativeHandle)
+            nativeHandle = 0L
+        }
+        val created = runCatching { TonewiseCore.dspCreate(sampleRateHz, channels) }.getOrDefault(0L)
+        if (created != 0L) {
+            nativeHandle = created
+            nativeSampleRateHz = sampleRateHz
+            nativeChannels = channels
+            pushNativeConfigLocked(created)
+        }
+        return created
+    }
+
+    private fun ensureDirectDoubleBufferLocked(neededDoubles: Int): Pair<ByteBuffer, DoubleBuffer> {
+        val neededBytes = neededDoubles * 8
+        var bb = directByteBuffer
+        var dv = directDoubleView
+        if (bb == null || dv == null || bb.capacity() < neededBytes) {
+            val allocBytes = max(neededBytes, 4096 * 8)
+            bb = ByteBuffer.allocateDirect(allocBytes).order(ByteOrder.nativeOrder())
+            dv = bb.asDoubleBuffer()
+            directByteBuffer = bb
+            directDoubleView = dv
+        }
+        return bb to dv
+    }
+
+    private fun pushNativeConfigLocked(handle: Long = nativeHandle) {
+        if (handle == 0L) return
+        val bands = config.bands.take(64)
+        val count = bands.size
+        val types = IntArray(count)
+        val chans = IntArray(count)
+        val enabled = BooleanArray(count)
+        val freqs = DoubleArray(count)
+        val gains = DoubleArray(count)
+        val qs = DoubleArray(count)
+        for (i in 0 until count) {
+            val b = bands[i]
+            types[i] =
+                when (b.type) {
+                    BiquadType.PEAKING -> 0
+                    BiquadType.LOW_SHELF -> 1
+                    BiquadType.HIGH_SHELF -> 2
+                    BiquadType.LOW_PASS -> 3
+                    BiquadType.HIGH_PASS -> 4
+                    BiquadType.NOTCH -> 5
+                }
+            chans[i] = b.channelMask.coerceIn(0, 2)
+            enabled[i] = b.enabled
+            freqs[i] = b.freqHz
+            gains[i] = b.gainDb
+            qs[i] = b.q
+        }
+        var flags = 0
+        if (config.enabled) flags = flags or (1 shl 0)
+        if (config.externalBridgeMode) flags = flags or (1 shl 1)
+        if (config.gainMatchedBypass) flags = flags or (1 shl 2)
+        if (config.crossfeedEnabled) flags = flags or (1 shl 3)
+        if (config.invertLeftPhase) flags = flags or (1 shl 4)
+        if (config.invertRightPhase) flags = flags or (1 shl 5)
+        if (config.monoFold) flags = flags or (1 shl 6)
+        if (config.limiterEnabled) flags = flags or (1 shl 7)
+        val cfModel =
+            when (config.crossfeedModel) {
+                CrossfeedModel.BAUER -> 0
+                CrossfeedModel.BS2B_CMOY -> 1
+                CrossfeedModel.BS2B_JMEIER -> 2
+                CrossfeedModel.LINKWITZ -> 3
+            }
+        nativeScalars[0] = config.preampDb
+        nativeScalars[1] = config.headroomDb
+        nativeScalars[2] = config.crossfeedCutoffHz
+        nativeScalars[3] = config.crossfeedFeedDb
+        nativeScalars[4] = config.crossfeedDelayMs
+        nativeScalars[5] = config.balanceDb
+        nativeScalars[6] = config.limiterCeilingDb
+        nativeScalars[7] = cachedMaxPositiveBoostDb
+        nativeScalars[8] = cachedRmsShiftDb
+        TonewiseCore.dspConfigure(
+            handle = handle,
+            flags = flags,
+            crossfeedModel = cfModel,
+            nightDrcStrength = config.nightDrcStrength.coerceIn(0, 3),
+            scalars = nativeScalars,
+            bandTypes = types,
+            bandChannels = chans,
+            bandEnabled = enabled,
+            bandFreqs = freqs,
+            bandGains = gains,
+            bandQs = qs,
+        )
     }
 
     fun configure(sampleRateHz: Int, channels: Int) =
@@ -807,6 +937,7 @@ class TonewiseDspEngine {
             }
             rebuildStages()
             resetState()
+            ensureNativeEngineLocked()
         }
 
     fun updateConfig(newConfig: DspChainConfig) =
@@ -819,12 +950,22 @@ class TonewiseDspEngine {
                 if (eqTurnedOff || limiterTurnedOff) {
                     resetLimiterStateLocked()
                     currentLimiterMix = 0.0
+                    nativeLimiterBufferedFrames = 0
+                    if (nativeHandle != 0L) {
+                        TonewiseCore.dspReset(nativeHandle)
+                    }
+                }
+                if (nativeHandle != 0L) {
+                    pushNativeConfigLocked(nativeHandle)
                 }
             }
         }
 
     fun hasSettlingState(): Boolean =
         synchronized(stateLock) {
+            if (nativeHandle != 0L) {
+                return@synchronized TonewiseCore.dspIsSettling(nativeHandle)
+            }
             if (!hasProcessedSamples) return@synchronized false
             val activeInternal = config.enabled && !config.externalBridgeMode && !config.gainMatchedBypass
             val filtersSettling = activeInternal && activeFilters.any { !it.isSteadyIdentity }
@@ -883,6 +1024,30 @@ class TonewiseDspEngine {
 
     fun processInterleaved(samples: DoubleArray, frameCount: Int, replayGainDb: Double) =
         synchronized(stateLock) {
+            val usedSamples = frameCount * channels
+            if (frameCount <= 0 || usedSamples > samples.size) return@synchronized
+            val handle = ensureNativeEngineLocked()
+            if (handle != 0L) {
+                val (bb, dv) = ensureDirectDoubleBufferLocked(usedSamples)
+                dv.clear()
+                dv.put(samples, 0, usedSamples)
+                val status = TonewiseCore.dspProcessFullDirect(handle, bb, frameCount, replayGainDb)
+                if (status == 0) {
+                    dv.clear()
+                    dv.get(samples, 0, usedSamples)
+                    hasProcessedSamples = true
+                    val activeLim =
+                        config.limiterEnabled &&
+                            (!config.externalBridgeMode ||
+                                config.enabled ||
+                                abs(replayGainDb) > 1e-4 ||
+                                abs(config.headroomDb) > 1e-4 ||
+                                config.nightDrcStrength in 1..3)
+                    nativeLimiterBufferedFrames =
+                        if (activeLim) min(limiterDelaySamples, nativeLimiterBufferedFrames + frameCount) else 0
+                    return@synchronized
+                }
+            }
             processInterleavedLocked(samples, frameCount, replayGainDb)
         }
 
@@ -1196,10 +1361,33 @@ class TonewiseDspEngine {
         return limiterDequePeak[head]
     }
 
-    fun pendingLimiterFrames(): Int = synchronized(stateLock) { limiterBufferedFrames }
+    fun pendingLimiterFrames(): Int =
+        synchronized(stateLock) {
+            if (nativeHandle != 0L) {
+                nativeLimiterBufferedFrames
+            } else {
+                limiterBufferedFrames
+            }
+        }
 
     fun drainLimiterTail(outSamples: DoubleArray): Int =
         synchronized(stateLock) {
+            val handle = nativeHandle
+            if (handle != 0L) {
+                val maxFrames = outSamples.size / max(channels, 1)
+                if (maxFrames <= 0) return@synchronized 0
+                val (bb, dv) = ensureDirectDoubleBufferLocked(maxFrames * channels)
+                val drained = TonewiseCore.dspDrainLimiterDirect(handle, bb, maxFrames)
+                if (drained > 0) {
+                    val used = min(drained * channels, outSamples.size)
+                    dv.clear()
+                    dv.get(outSamples, 0, used)
+                    nativeLimiterBufferedFrames = max(0, nativeLimiterBufferedFrames - drained)
+                } else {
+                    nativeLimiterBufferedFrames = 0
+                }
+                return@synchronized drained
+            }
             drainLimiterTailLocked(outSamples)
         }
 
@@ -1248,6 +1436,10 @@ class TonewiseDspEngine {
 
     fun resetState() =
         synchronized(stateLock) {
+            nativeLimiterBufferedFrames = 0
+            if (nativeHandle != 0L) {
+                TonewiseCore.dspReset(nativeHandle)
+            }
             for (f in filters) f.reset()
             crossLpL = 0.0
             crossLpR = 0.0
@@ -1303,6 +1495,17 @@ class TonewiseDspEngine {
     }
 
     fun readAndResetTelemetry(): DspTelemetrySnapshot {
+        synchronized(stateLock) {
+            if (nativeHandle != 0L &&
+                TonewiseCore.dspGetTelemetry(nativeHandle, telemetryDoubles, telemetryLongs, true) == 0
+            ) {
+                return DspTelemetrySnapshot(
+                    peakTruePeakDb = telemetryDoubles[0],
+                    limiterGrDb = telemetryDoubles[1],
+                    truePeakClipCount = telemetryLongs[0],
+                )
+            }
+        }
         val peak = java.lang.Double.longBitsToDouble(peakTruePeakBits.getAndSet(0L))
         val minGain = java.lang.Double.longBitsToDouble(minLimiterGainBits.getAndSet(ONE_DOUBLE_BITS))
         return DspTelemetrySnapshot(
@@ -1599,7 +1802,60 @@ class TonewiseDspEngine {
         private fun parseApoNumericToken(token: String, suffixRegex: Regex): Double? =
             token.replace(suffixRegex, "").trim().toDoubleOrNull()
 
+        @Suppress("UNCHECKED_CAST")
         fun parseEqualizerApo(text: String): DspChainConfig {
+            val nativeParsed =
+                runCatching {
+                    val json = TonewiseCore.parseApoJson(text)
+                    val root = TonewiseCore.parseJson(json) as? Map<String, Any?> ?: return@runCatching null
+                    val preampDb =
+                        ((root["preamp_db"] as? Number)?.toDouble() ?: 0.0)
+                            .let { if (it.isFinite()) it.coerceIn(-24.0, 24.0) else 0.0 }
+                    val rawFilters = root["filters"] as? List<Any?> ?: emptyList()
+                    val bands =
+                        rawFilters.mapNotNull { entry ->
+                            val item = entry as? Map<String, Any?> ?: return@mapNotNull null
+                            val kind =
+                                when (item["kind"]?.toString()?.lowercase()) {
+                                    "lowshelf" -> BiquadType.LOW_SHELF
+                                    "highshelf" -> BiquadType.HIGH_SHELF
+                                    "lowpass" -> BiquadType.LOW_PASS
+                                    "highpass" -> BiquadType.HIGH_PASS
+                                    "notch" -> BiquadType.NOTCH
+                                    else -> BiquadType.PEAKING
+                                }
+                            val chMask =
+                                when (item["channel"]?.toString()?.lowercase()) {
+                                    "left" -> BiquadBand.CHANNEL_LEFT
+                                    "right" -> BiquadBand.CHANNEL_RIGHT
+                                    else -> BiquadBand.CHANNEL_ALL
+                                }
+                            val freq = (item["freq_hz"] as? Number)?.toDouble() ?: 1000.0
+                            val gain = (item["gain_db"] as? Number)?.toDouble() ?: 0.0
+                            val q = (item["q"] as? Number)?.toDouble() ?: 0.707
+                            if (!freq.isFinite() || freq <= 0.0 || !gain.isFinite() || !q.isFinite()) {
+                                return@mapNotNull null
+                            }
+                            BiquadBand(
+                                type = kind,
+                                freqHz = freq.coerceIn(10.0, 24000.0),
+                                gainDb = gain.coerceIn(-24.0, 24.0),
+                                q = q.coerceIn(0.05, 30.0),
+                                enabled = true,
+                                channelMask = chMask,
+                            )
+                        }
+                    DspChainConfig(
+                        presetId = DspPresetId.CUSTOM,
+                        enabled = true,
+                        preampDb = preampDb,
+                        bands = bands.ifEmpty { DspChainConfig.defaultTenBands() },
+                        limiterEnabled = true,
+                    )
+                }.getOrNull()
+            if (nativeParsed != null) {
+                return nativeParsed
+            }
             var preampDb = 0.0
             var currentChannelMask = BiquadBand.CHANNEL_ALL
             val parsedBands = mutableListOf<BiquadBand>()
@@ -1637,7 +1893,7 @@ class TonewiseDspEngine {
                             .trim()
                             .toDoubleOrNull()
                     if (value != null && value.isFinite()) {
-                        preampDb = value.coerceIn(-20.0, 12.0)
+                        preampDb = value.coerceIn(-24.0, 24.0)
                     }
                 } else {
                     val filterPayload =
@@ -1692,9 +1948,9 @@ class TonewiseDspEngine {
                         parsedBands.add(
                             BiquadBand(
                                 type = kind,
-                                freqHz = fc.coerceIn(20.0, 20000.0),
-                                gainDb = gain.coerceIn(-12.0, 12.0),
-                                q = q.coerceIn(0.1, 20.0),
+                                freqHz = fc.coerceIn(10.0, 24000.0),
+                                gainDb = gain.coerceIn(-24.0, 24.0),
+                                q = q.coerceIn(0.05, 30.0),
                                 enabled = true,
                                 channelMask = currentChannelMask,
                             )

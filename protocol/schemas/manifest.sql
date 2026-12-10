@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 
 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
 ON CONFLICT(key) DO UPDATE SET value = '3';
+INSERT INTO schema_meta (key, value) VALUES ('loudness_analysis_version', '2')
+ON CONFLICT(key) DO UPDATE SET value = '2';
 
 CREATE TABLE IF NOT EXISTS tracks (
     track_uid            TEXT PRIMARY KEY,              -- Canonical UID (hex blake3 audio-frame fingerprint or MBID-anchored UID)

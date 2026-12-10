@@ -43,6 +43,7 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
     private readonly int _outRate;
     private readonly double _step;
     private readonly double[][] _phaseTable; // [PhaseSteps + 1][Taps]
+    private readonly int _leadingZeroFrames;
 
     private float[] _inBuf;
     private int _inCountFrames;
@@ -70,16 +71,32 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
 
         _step = (double)_inRate / _outRate;
         _phaseTable = GetOrBuildPolyphaseTable(_inRate, _outRate, phaseMode);
+        _leadingZeroFrames = ResolveLeadingZeroFrames(phaseMode);
 
         // Pre-allocate input history + chunk buffer once (zero steady-state heap allocations)
         const int InitialBufferFrames = 4096 + Taps * 2;
         _inBuf = new float[InitialBufferFrames * _channels];
 
-        // Pre-seed leading HalfTaps zeros so initial output frames align cleanly
-        _inCountFrames = HalfTaps;
+        // Pre-seed leading zeros aligned to each phase mode's causal impulse peak so frame 0 is never truncated.
+        _inCountFrames = _leadingZeroFrames;
         _srcPos = HalfTaps;
         _tailFramesRemaining = Taps;
     }
+
+    public static void PrewarmPolyphaseTable(int inRate, int outRate, ResamplerPhaseMode mode)
+    {
+        if (inRate > 0 && outRate > 0 && inRate != outRate)
+        {
+            _ = GetOrBuildPolyphaseTable(inRate, outRate, mode);
+        }
+    }
+
+    private static int ResolveLeadingZeroFrames(ResamplerPhaseMode mode) => mode switch
+    {
+        ResamplerPhaseMode.MinimumPhase => Taps,              // peak at tap Taps-1 (127) -> startFrame(1) + 127 = 128
+        ResamplerPhaseMode.IntermediatePhase => Taps - Taps / 4, // peak at tap 95 -> startFrame(1) + 95 = 96
+        _ => HalfTaps,                                        // symmetric peak at tap 63 -> startFrame(1) + 63 = 64
+    };
 
     public WaveFormat WaveFormat { get; }
 
@@ -156,7 +173,7 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
     private void ApplyPendingResetOnAudioThread()
     {
         Array.Clear(_inBuf);
-        _inCountFrames = HalfTaps;
+        _inCountFrames = _leadingZeroFrames;
         _srcPos = HalfTaps;
         _sourceEof = false;
         _tailFramesRemaining = Taps;
@@ -218,7 +235,6 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
                     acc += _inBuf[(startFrame + k) * _channels + ch] * w;
                 }
                 if (!double.IsFinite(acc)) acc = 0.0;
-                else if (Math.Abs(acc) > 0.965) acc = DspSampleProvider.SoftLimitSample(acc, 0.995);
                 buffer[outBase + ch] = (float)acc;
             }
 

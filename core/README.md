@@ -4,9 +4,9 @@
 
 - **crates/tonewise-metadata**：TagLib FFI、五维扩展字段（`DJ_ENERGY` / `DJ_SCENE` / `DJ_VOCALS` / `Tempo` / `Mood`）读写、斜杠艺人（保护专名白名单）与 ISO 日期清洗。
 - **crates/tonewise-rules**：Mood 五簇同义词字典、`Tempo IS NULL` 容错 AST 求值与能量弧线排序。
-- **crates/tonewise-dsp-core**：64-bit Biquad PEQ、EqualizerAPO `.txt` 解析、150 点 RMS 包络提取与 BPM 瞬态检测。
+- **crates/tonewise-dsp-core**：统一 `TonewiseRtDspEngine` 实时 DSP（64-bit DF2T Biquad 含 `Notch`/L/R 作用域、四模型 Crossfeed、Night DRC、3 ms 4× True Peak Lookahead Limiter）、EqualizerAPO `.txt` 解析、BS.1770-4 v2 多声道响度、150 点 RMS 包络提取、BPM 瞬态检测与 `symphonia` 无损 `f64` 流式解码。
 - **crates/tonewise-sync**：Blake3 分块哈希、Header-Only 微补丁、`.m3u8` 三路归并与 `history.jsonl` 幂等合并。
-- **crates/tonewise-ffi**：对外导出 Windows C-FFI (`.dll`) 与 Android JNI (`libtonewise_core.so`)，涵盖批处理场景评估、批量轨道探测、LWW 变更与零 JSON 二进制波形查表。
+- **crates/tonewise-ffi**：对外导出 Windows C-FFI (`.dll`) 与 Android JNI (`libtonewise_core.so`)，涵盖零分配 `f64` RT DSP（`tonewise_dsp_*` / `nativeDsp*` Direct `ByteBuffer`）、`nativeParseApoJson`、批处理场景评估、批量轨道探测、LWW 变更与零 JSON 二进制波形查表。
 - **crates/tonewise-cli**：PC 多核离线回填工具与车载 U 盘导出 CLI。
 
 ```powershell

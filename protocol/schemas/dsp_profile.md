@@ -1,14 +1,21 @@
 # Tonewise Cross-Endpoint DSP Profile Contract (`.tonewise/dsp_profiles/*.txt`)
 
-- **Base Syntax**: Compatible with EqualizerAPO configuration subset (`Preamp:` + `Filter:` directives).
+- **Base Syntax**: Compatible with EqualizerAPO configuration subset (`Preamp:` + `Channel:` + `Filter:` directives, unified via Rust `tonewise-dsp-core::parse_equalizer_apo`).
 - **Supported Filter Types**:
-  - `PK`: Peaking EQ (`Fc <Hz> Gain <dB> Q <val>`)
-  - `LSC` / `LS`: Low-Shelf (`Fc <Hz> Gain <dB> Q <val>`)
-  - `HSC` / `HS`: High-Shelf (`Fc <Hz> Gain <dB> Q <val>`)
+  - `PK` / `PEQ` / `PKQ`: Peaking EQ (`Fc <Hz> Gain <dB> Q <val>`)
+  - `LSC` / `LS` / `LSQ`: Low-Shelf (`Fc <Hz> Gain <dB> Q <val>` or `S <slope>`)
+  - `HSC` / `HS` / `HSQ`: High-Shelf (`Fc <Hz> Gain <dB> Q <val>` or `S <slope>`)
   - `LP` / `LPQ`: Low-Pass (`Fc <Hz> Q <val>`)
   - `HP` / `HPQ`: High-Pass (`Fc <Hz> Q <val>`)
+  - `NO` / `NOTCH`: Notch (`Fc <Hz> Q <val>`)
+- **Channel Scoping**:
+  - `Channel: ALL` (default), `Channel: L` / `FL` / `LEFT` / `1`, `Channel: R` / `FR` / `RIGHT` / `2`.
+  - Preserved end-to-end across EqualizerAPO import, Layer A/B Auto-EQ composition (`compose_dsp_profiles_at_rate`), FFI/JNI (`ChannelScope`), and `TonewiseRtDspEngine`.
+- **Shared Zero-Alloc 64-bit RT Engine (`TonewiseRtDspEngine`)**:
+  - Windows (`Desktop` C# `fixed (double*)` P/Invoke to `tonewise_core.dll`) and Android (`TonewiseDspEngine` Direct `ByteBuffer` JNI to `libtonewise_core.so`) execute the identical Rust 64-bit DF2T Biquad, 4-model Crossfeed (Bauer / BS2B Cmoy with direct shelf comp / BS2B Jmeier with direct shelf comp / Linkwitz), Classical Night DRC (unified RMS soft-knee), and 3 ms 4x oversampled True Peak Lookahead Limiter.
+  - `TONEWISE_CORE_ABI_VERSION == 1` (`LOUDNESS_ANALYSIS_VERSION == 2` ITU-R BS.1770-4 multi-channel K-weighting + 4x True Peak).
 - **Gain-Safety Preamp Rule**:
-  - `G_total = RG2_dB - max(0, Peak_EQ_dB)` (or explicit `Preamp:` if lower than `-max(0, Peak_EQ_dB)`).
-  - Both PC (`64-bit Float Biquad`) and Android (`RootlessJamesDSP` / built-in float chain) evaluate `Preamp` before cascaded filters to prevent clipping.
+  - `G_total = min(RG2_dB - max(0, Peak_EQ_dB_lr), RG2_dB + Preamp_dB) + Headroom_dB` (headroom & Night DRC run standalone even with PEQ off).
+  - Resamplers stay strictly linear; 4x True Peak Lookahead Limiter activates transparently when DSP or resampling is active and `limiter_enabled == true`.
 - **Bit-Perfect Bypass Precedence**:
-  - When USB DAC `MIXER_BEHAVIOR_BIT_PERFECT` is active on Android or ASIO Native DSD is active on Windows, DSP profiles MUST be bypassed unless DSD->DXD conversion is explicitly enabled.
+  - When Android 14+ USB DAC `MIXER_BEHAVIOR_BIT_PERFECT` (`16/24/32-bit` integer via `media-bitperfect-integer-pcm.patch`) is active, or Windows WASAPI Exclusive / DoP v1.1 / ASIO is in Bit-Perfect bypass, DSP stages and quantization dithering are strictly bypassed.

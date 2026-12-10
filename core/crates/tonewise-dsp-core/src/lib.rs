@@ -1,21 +1,26 @@
 #[cfg(feature = "analysis")]
 pub mod analysis;
 pub mod auto_eq;
+pub mod rt_engine;
 #[cfg(feature = "analysis")]
 pub mod stream_decoder;
 
 #[cfg(feature = "analysis")]
 pub use analysis::{
-    AudioAnalysisError, AudioAnalysisResult, ENVELOPE_POINTS, analyze_audio_file, estimate_bpm,
-    estimate_track_replaygain_db, extract_150_rms_envelope,
+    AudioAnalysisError, AudioAnalysisResult, ENVELOPE_POINTS, LOUDNESS_ANALYSIS_VERSION,
+    analyze_audio_file, estimate_bpm, estimate_track_replaygain_db, extract_150_rms_envelope,
 };
-#[cfg(feature = "analysis")]
-pub use stream_decoder::SymphoniaStreamDecoder;
 pub use auto_eq::{
     AutoEqCatalogEntry, AutoEqPolicy, AutoEqRuleOverride, CanonicalGenre, ResolvedAutoEq,
     STANDARD_TEN_BAND_FREQS, TrackAutoEqInput, VocalClass, classify_genre, classify_vocal,
-    compose_dsp_profiles, default_auto_eq_catalog, resolve_auto_eq,
+    compose_dsp_profiles, compose_dsp_profiles_at_rate, default_auto_eq_catalog, resolve_auto_eq,
 };
+pub use rt_engine::{
+    CrossfeedModel, DspTelemetry, RtBiquadBand, RtDspConfig, TonewiseRtDspEngine,
+    compute_cascaded_peak_boost_db, compute_effective_preamp_and_rms_shift,
+};
+#[cfg(feature = "analysis")]
+pub use stream_decoder::SymphoniaStreamDecoder;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -27,6 +32,15 @@ pub enum FilterKind {
     HighShelf,
     LowPass,
     HighPass,
+    Notch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChannelScope {
+    #[default]
+    All,
+    Left,
+    Right,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +49,8 @@ pub struct BiquadFilter {
     pub freq_hz: f32,
     pub gain_db: f32,
     pub q: f32,
+    #[serde(default)]
+    pub channel: ChannelScope,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -49,16 +65,87 @@ pub enum DspParseError {
     InvalidNumber { line: usize, detail: String },
 }
 
+fn strip_unit_suffix<'a>(token: &'a str, suffix: &str) -> &'a str {
+    let trimmed = token.trim();
+    if trimmed.len() > suffix.len()
+        && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    {
+        trimmed[..trimmed.len() - suffix.len()].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_apo_number(token: &str, suffix: &str, line: usize, label: &str) -> Result<f32, DspParseError> {
+    let clean = strip_unit_suffix(token, suffix);
+    let val = clean.parse::<f32>().map_err(|e| DspParseError::InvalidNumber {
+        line,
+        detail: e.to_string(),
+    })?;
+    if !val.is_finite() {
+        return Err(DspParseError::InvalidNumber {
+            line,
+            detail: format!("{label} must be finite"),
+        });
+    }
+    Ok(val)
+}
+
 pub fn parse_equalizer_apo(text: &str) -> Result<DspProfile, DspParseError> {
     let mut profile = DspProfile::default();
+    let mut preamp_sum = 0.0f64;
+    let mut current_channel = ChannelScope::All;
+
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let line = raw_line.trim().trim_start_matches('\u{feff}');
-        if line.is_empty() || line.starts_with('#') {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with("//")
+            || line.starts_with('*')
+        {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("Preamp:") {
-            let db_str = rest.trim().trim_end_matches("dB").trim();
+
+        if line.len() >= 8 && line[..8].eq_ignore_ascii_case("Channel:") {
+            let rest = line[8..].trim();
+            let mut has_all = false;
+            let mut has_left = false;
+            let mut has_right = false;
+            for tok in rest.split(|c: char| c.is_whitespace() || c == ',') {
+                let t = tok.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.eq_ignore_ascii_case("ALL") {
+                    has_all = true;
+                } else if t.eq_ignore_ascii_case("L")
+                    || t.eq_ignore_ascii_case("FL")
+                    || t.eq_ignore_ascii_case("LEFT")
+                    || t == "1"
+                {
+                    has_left = true;
+                } else if t.eq_ignore_ascii_case("R")
+                    || t.eq_ignore_ascii_case("FR")
+                    || t.eq_ignore_ascii_case("RIGHT")
+                    || t == "2"
+                {
+                    has_right = true;
+                }
+            }
+            current_channel = if has_all || (has_left && has_right) {
+                ChannelScope::All
+            } else if has_left {
+                ChannelScope::Left
+            } else if has_right {
+                ChannelScope::Right
+            } else {
+                ChannelScope::All
+            };
+        } else if line.len() >= 7 && line[..7].eq_ignore_ascii_case("Preamp:") {
+            let rest = line[7..].trim();
+            let db_str = strip_unit_suffix(rest, "dB");
             let val = db_str.parse::<f32>().map_err(|e| DspParseError::InvalidNumber {
                 line: line_no,
                 detail: e.to_string(),
@@ -69,87 +156,105 @@ pub fn parse_equalizer_apo(text: &str) -> Result<DspProfile, DspParseError> {
                     detail: "non-finite preamp value".to_string(),
                 });
             }
-            profile.preamp_db = val;
+            preamp_sum += val as f64;
         } else if let Some(rest) = strip_apo_filter_prefix(line) {
             let tokens: Vec<&str> = rest.split_whitespace().collect();
             if tokens.len() < 4 || !tokens[0].eq_ignore_ascii_case("ON") {
                 continue;
             }
-            let kind = match tokens[1].to_uppercase().as_str() {
-                "PK" => FilterKind::Peaking,
-                "LSC" | "LS" => FilterKind::LowShelf,
-                "HSC" | "HS" => FilterKind::HighShelf,
+            let kind = match tokens[1].to_ascii_uppercase().as_str() {
+                "PK" | "PEQ" | "PKQ" => FilterKind::Peaking,
+                "LSC" | "LSQ" | "LS" => FilterKind::LowShelf,
+                "HSC" | "HSQ" | "HS" => FilterKind::HighShelf,
                 "LP" | "LPQ" => FilterKind::LowPass,
                 "HP" | "HPQ" => FilterKind::HighPass,
+                "NO" | "NOTCH" => FilterKind::Notch,
                 _ => continue,
             };
             let mut freq_hz = None;
             let mut gain_db = 0.0f32;
-            let mut q = 0.707f32;
+            let mut q = if kind == FilterKind::Notch {
+                4.0f32
+            } else {
+                0.707f32
+            };
+            let mut slope_s: Option<f32> = None;
             let mut i = 2;
             while i + 1 < tokens.len() {
-                match tokens[i] {
-                    "Fc" => {
-                        let fc = tokens[i + 1].parse::<f32>().map_err(|e| {
-                            DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: e.to_string(),
-                            }
-                        })?;
-                        if !fc.is_finite() || fc <= 0.0 {
-                            return Err(DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: "Fc must be finite and > 0".to_string(),
-                            });
-                        }
-                        freq_hz = Some(fc);
-                        i += 2;
+                let key = tokens[i];
+                if key.eq_ignore_ascii_case("Fc") {
+                    let fc = parse_apo_number(tokens[i + 1], "Hz", line_no, "Fc")?;
+                    if fc <= 0.0 {
+                        return Err(DspParseError::InvalidNumber {
+                            line: line_no,
+                            detail: "Fc must be > 0".to_string(),
+                        });
                     }
-                    "Gain" => {
-                        let g = tokens[i + 1].parse::<f32>().map_err(|e| {
-                            DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: e.to_string(),
-                            }
-                        })?;
-                        if !g.is_finite() {
-                            return Err(DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: "Gain must be finite".to_string(),
-                            });
-                        }
-                        gain_db = g;
-                        i += 2;
+                    freq_hz = Some(fc);
+                    i += 2;
+                } else if key.eq_ignore_ascii_case("Gain") {
+                    gain_db = parse_apo_number(tokens[i + 1], "dB", line_no, "Gain")?;
+                    i += 2;
+                } else if key.eq_ignore_ascii_case("Q") {
+                    let qv = parse_apo_number(tokens[i + 1], "", line_no, "Q")?;
+                    if qv <= 0.0 {
+                        return Err(DspParseError::InvalidNumber {
+                            line: line_no,
+                            detail: "Q must be > 0".to_string(),
+                        });
                     }
-                    "Q" => {
-                        let qv = tokens[i + 1].parse::<f32>().map_err(|e| {
-                            DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: e.to_string(),
-                            }
-                        })?;
-                        if !qv.is_finite() || qv <= 0.0 {
-                            return Err(DspParseError::InvalidNumber {
-                                line: line_no,
-                                detail: "Q must be finite and > 0".to_string(),
-                            });
-                        }
-                        q = qv;
-                        i += 2;
+                    q = qv;
+                    i += 2;
+                } else if key.eq_ignore_ascii_case("BW")
+                    && i + 2 < tokens.len()
+                    && tokens[i + 1].eq_ignore_ascii_case("Oct")
+                {
+                    let bw = parse_apo_number(tokens[i + 2], "", line_no, "BW Oct")?;
+                    if bw <= 0.0 {
+                        return Err(DspParseError::InvalidNumber {
+                            line: line_no,
+                            detail: "BW Oct must be > 0".to_string(),
+                        });
                     }
-                    _ => i += 1,
+                    let two_bw = 2.0_f64.powf(bw as f64);
+                    let denom = (two_bw - 1.0).max(1e-6);
+                    q = (two_bw.sqrt() / denom) as f32;
+                    i += 3;
+                } else if key.eq_ignore_ascii_case("S") {
+                    let sv = parse_apo_number(tokens[i + 1], "", line_no, "S")?;
+                    if sv <= 0.0 {
+                        return Err(DspParseError::InvalidNumber {
+                            line: line_no,
+                            detail: "Shelf slope S must be > 0".to_string(),
+                        });
+                    }
+                    slope_s = Some(sv);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if let Some(s) = slope_s
+                && matches!(kind, FilterKind::LowShelf | FilterKind::HighShelf)
+            {
+                let a = 10.0_f64.powf((gain_db.clamp(-48.0, 48.0) as f64) / 40.0);
+                let inner = (a + 1.0 / a) * (1.0 / (s as f64) - 1.0) + 2.0;
+                if inner > 1e-9 {
+                    q = (1.0 / inner.sqrt()) as f32;
                 }
             }
             if let Some(fc) = freq_hz {
                 profile.filters.push(BiquadFilter {
                     kind,
-                    freq_hz: fc,
-                    gain_db,
-                    q,
+                    freq_hz: fc.clamp(10.0, 96000.0),
+                    gain_db: gain_db.clamp(-48.0, 48.0),
+                    q: q.clamp(0.05, 30.0),
+                    channel: current_channel,
                 });
             }
         }
     }
+    profile.preamp_db = (preamp_sum as f32).clamp(-48.0, 24.0);
     Ok(profile)
 }
 
@@ -169,17 +274,26 @@ fn strip_apo_filter_prefix(line: &str) -> Option<&str> {
 /// Computes clipping-safe total preamp gain in dB:
 /// `G_total = min(replay_gain_db - peak_boost_db, replay_gain_db + explicit_preamp_db)`.
 pub fn effective_preamp_db(profile: &DspProfile, replay_gain_db: f32) -> f32 {
-    let safe_rg = if replay_gain_db.is_finite() { replay_gain_db } else { 0.0 };
-    let safe_preamp = if profile.preamp_db.is_finite() { profile.preamp_db } else { 0.0 };
-    let max_single_boost = profile
-        .filters
-        .iter()
-        .filter(|f| f.gain_db.is_finite())
-        .map(|f| f.gain_db.max(0.0))
-        .fold(0.0f32, f32::max);
-    let cascade_boost = auto_eq::compute_cascade_peak_boost_db(&profile.filters, 48000.0);
-    let peak_boost = max_single_boost.max(cascade_boost);
-    let rg_envelope = safe_rg - peak_boost;
+    effective_preamp_db_at_rate(profile, replay_gain_db, 48000.0)
+}
+
+pub fn effective_preamp_db_at_rate(
+    profile: &DspProfile,
+    replay_gain_db: f32,
+    sample_rate_hz: f64,
+) -> f32 {
+    let safe_rg = if replay_gain_db.is_finite() {
+        replay_gain_db
+    } else {
+        0.0
+    };
+    let safe_preamp = if profile.preamp_db.is_finite() {
+        profile.preamp_db
+    } else {
+        0.0
+    };
+    let cascade_boost = auto_eq::compute_cascade_peak_boost_db(&profile.filters, sample_rate_hz);
+    let rg_envelope = safe_rg - cascade_boost;
     rg_envelope.min(safe_preamp + safe_rg)
 }
 
@@ -189,15 +303,23 @@ mod tests {
 
     #[test]
     fn parses_equalizer_apo_and_guards_clipping_preamp() {
-        let apo = "\
-Preamp: -4.5 dB
-Filter: ON LSC Fc 85 Hz Gain 4.5 dB Q 0.71
-Filter: ON HSC Fc 6000 Hz Gain -2.5 dB Q 0.71
+        let apo = "\u{feff}  \n\
+* comment line\n\
+preamp: -2.0dB\n\
+Preamp: -2.5 dB\n\
+Channel: L\n\
+Filter: ON LSC Fc 85Hz Gain 4.5dB Q 0.71\n\
+Channel: ALL\n\
+Filter: ON HSC Fc 6000 Hz Gain -2.5 dB Q 0.71\n\
+Filter: ON NO Fc 3200Hz Q 8.0\n\
 ";
         let profile = parse_equalizer_apo(apo).expect("valid EqualizerAPO");
-        assert_eq!(profile.preamp_db, -4.5);
-        assert_eq!(profile.filters.len(), 2);
+        assert!((profile.preamp_db - (-4.5)).abs() < 1e-5);
+        assert_eq!(profile.filters.len(), 3);
         assert_eq!(profile.filters[0].kind, FilterKind::LowShelf);
+        assert_eq!(profile.filters[0].channel, ChannelScope::Left);
+        assert_eq!(profile.filters[1].channel, ChannelScope::All);
+        assert_eq!(profile.filters[2].kind, FilterKind::Notch);
         assert!((effective_preamp_db(&profile, -3.0) - (-7.5)).abs() < 1e-5);
     }
 
@@ -223,10 +345,50 @@ FilterBank: ON PK Fc 500 Hz Gain 1.0 dB Q 1.0
         let overlap = DspProfile {
             preamp_db: 0.0,
             filters: vec![
-                BiquadFilter { kind: FilterKind::Peaking, freq_hz: 1000.0, gain_db: 6.0, q: 1.41 },
-                BiquadFilter { kind: FilterKind::Peaking, freq_hz: 1000.0, gain_db: 6.0, q: 1.41 },
+                BiquadFilter {
+                    kind: FilterKind::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 6.0,
+                    q: 1.41,
+                    channel: ChannelScope::All,
+                },
+                BiquadFilter {
+                    kind: FilterKind::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 6.0,
+                    q: 1.41,
+                    channel: ChannelScope::All,
+                },
             ],
         };
         assert!(effective_preamp_db(&overlap, 0.0) <= -11.9);
+    }
+
+    #[test]
+    fn independent_left_and_right_boosts_do_not_double_attenuate_preamp() {
+        let lr_profile = DspProfile {
+            preamp_db: 0.0,
+            filters: vec![
+                BiquadFilter {
+                    kind: FilterKind::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 4.0,
+                    q: 1.41,
+                    channel: ChannelScope::Left,
+                },
+                BiquadFilter {
+                    kind: FilterKind::Peaking,
+                    freq_hz: 1000.0,
+                    gain_db: 4.0,
+                    q: 1.41,
+                    channel: ChannelScope::Right,
+                },
+            ],
+        };
+        let eff = effective_preamp_db(&lr_profile, 0.0);
+        assert!(
+            eff >= -4.1 && eff <= -3.9,
+            "expected ~ -4.0 dB for L/R separate boosts, got {eff}"
+        );
     }
 }

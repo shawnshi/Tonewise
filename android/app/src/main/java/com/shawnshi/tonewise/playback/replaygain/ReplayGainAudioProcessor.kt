@@ -113,15 +113,19 @@ constructor(
 
     fun readAndResetTelemetry(): DspTelemetrySnapshot = dspEngine.readAndResetTelemetry()
 
+    fun resetTruePeakClipCount() = dspEngine.resetTruePeakClipCount()
+
     fun attach() {
         playbackManager.addListener(this)
         playbackSettings.registerListener(this)
+        applyReplayGain(playbackManager.currentSong)
     }
 
     /** Remove this instance from the components required for it to function correctly. */
     fun release() {
         playbackManager.removeListener(this)
         playbackSettings.unregisterListener(this)
+        dspEngine.release()
     }
 
     // --- OVERRIDES ---
@@ -380,7 +384,7 @@ constructor(
                             val ch = sampleIdx % chCount
                             val g = nextFastSampleGain(ch, scale, gainRamp)
                             var norm = (inputBuffer.getShort(i) / 32768.0) * g
-                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            if (useSoftLimiter) norm = softLimitSample(norm, ceiling)
                             val dithered = ditherProcessor.processSample(norm, ch)
                             val sample =
                                 (dithered * 32768.0)
@@ -396,7 +400,7 @@ constructor(
                             val ch = sampleIdx % chCount
                             val g = nextFastSampleGain(ch, scale, gainRamp)
                             var norm = (inputBuffer.getLeInt24(i) / 8388608.0) * g
-                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            if (useSoftLimiter) norm = softLimitSample(norm, ceiling)
                             val dithered = ditherProcessor.processSample(norm, ch)
                             val sample =
                                 (dithered * 8388608.0)
@@ -411,7 +415,7 @@ constructor(
                             val ch = sampleIdx % chCount
                             val g = nextFastSampleGain(ch, scale, gainRamp)
                             var norm = (inputBuffer.getInt(i) / 2147483648.0) * g
-                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
+                            if (useSoftLimiter) norm = softLimitSample(norm, ceiling)
                             val dithered = ditherProcessor.processSample(norm, ch)
                             val sample =
                                 (dithered * 2147483648.0)
@@ -429,8 +433,7 @@ constructor(
                             val bits = inputBuffer.getInt(i)
                             val raw = Float.fromBits(bits).toDouble()
                             var norm = (if (raw.isFinite()) raw else 0.0) * g
-                            if (useSoftLimiter) norm = softLimit(norm, ceiling)
-                            else if (abs(norm) > 0.965) norm = softLimit(norm, 0.995)
+                            if (useSoftLimiter) norm = softLimitSample(norm, ceiling)
                             buffer.putInt(norm.toFloat().toRawBits())
                             sampleIdx++
                         }
@@ -610,16 +613,12 @@ constructor(
             }
             C.ENCODING_PCM_FLOAT -> {
                 for (s in 0 until usedSamples) {
-                    var v = if (src[s].isFinite()) src[s] else 0.0
-                    if (abs(v) > 0.965) v = softLimit(v, 0.995)
+                    val v = if (src[s].isFinite()) src[s] else 0.0
                     buffer.putInt(v.toFloat().toRawBits())
                 }
             }
         }
     }
-
-    private fun softLimit(normalized: Double, ceiling: Double): Double =
-        softLimitSample(normalized, ceiling)
 
     private fun ByteBuffer.getLeInt24(at: Int): Int {
         val b0 = get(at).toInt() and 0xFF

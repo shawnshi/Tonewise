@@ -380,6 +380,8 @@ public static class ManifestSchemaProvider
                 );
                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
                 ON CONFLICT(key) DO UPDATE SET value = '3';
+                INSERT INTO schema_meta (key, value) VALUES ('loudness_analysis_version', '2')
+                ON CONFLICT(key) DO UPDATE SET value = '2';
                 """;
             finish.ExecuteNonQuery();
         }

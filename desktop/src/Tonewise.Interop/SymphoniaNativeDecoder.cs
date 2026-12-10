@@ -83,6 +83,33 @@ public sealed class SymphoniaNativeDecoder : IDisposable
         }
     }
 
+    public int ReadDoubles(double[] buffer, int offset, int count)
+    {
+        ArgumentNullException.ThrowIfNull(buffer);
+        if (offset < 0 || count < 0 || offset + count > buffer.Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        if (count == 0) return 0;
+
+        lock (_sync)
+        {
+            if (_disposed || _handle == IntPtr.Zero) return 0;
+            unsafe
+            {
+                fixed (double* p = &buffer[offset])
+                {
+                    nint read = TonewiseCoreNative.tonewise_decoder_read_f64(_handle, p, (nuint)count);
+                    if (read < 0)
+                    {
+                        throw new InvalidDataException("Symphonia native decode error.");
+                    }
+                    return (int)read;
+                }
+            }
+        }
+    }
+
     public ulong SeekMs(ulong targetMs)
     {
         lock (_sync)

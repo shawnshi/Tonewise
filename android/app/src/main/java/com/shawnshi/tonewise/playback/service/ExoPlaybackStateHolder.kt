@@ -37,6 +37,7 @@ import androidx.media3.exoplayer.BaseRenderer
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -66,6 +67,7 @@ import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
+import com.shawnshi.tonewise.playback.audio.OutputPipelineTarget
 import com.shawnshi.tonewise.playback.dsp.DspRepository
 import com.shawnshi.tonewise.playback.persist.PersistenceRepository
 import com.shawnshi.tonewise.playback.persist.PlayCountRepository
@@ -107,6 +109,8 @@ class ExoPlaybackStateHolder(
     private val lastFmRepository: LastFmRepository,
     private val sleepTimerController: SleepTimerController,
     private val lanSyncRepository: LanSyncRepository,
+    private val ffmpegSink: DefaultAudioSink? = null,
+    private val mediaCodecSink: DefaultAudioSink? = null,
 ) :
     PlaybackStateHolder,
     Player.Listener,
@@ -130,6 +134,7 @@ class ExoPlaybackStateHolder(
     private var lastNowPlayingUid: Music.UID? = null
     private var countedCurrentPlay = false
     private var currentDecoderName: String? = null
+    private var lastAppliedPipelineTarget: OutputPipelineTarget? = null
     private var consecutiveErrorCount = 0
     private var lastMediaItemIndex: Int = C.INDEX_UNSET
     private val classicalShuffleLock = ClassicalSessionShuffleLock()
@@ -150,6 +155,18 @@ class ExoPlaybackStateHolder(
                 format: androidx.media3.common.Format,
                 decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?,
             ) {
+                syncSignalPath(player.currentMediaItem?.song)
+            }
+
+            override fun onAudioTrackInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                audioTrackConfig: AudioSink.AudioTrackConfig,
+            ) {
+                audioOutputManager.updateAudioTrackConfig(
+                    encoding = audioTrackConfig.encoding,
+                    sampleRateHz = audioTrackConfig.sampleRate,
+                    channelCount = Integer.bitCount(audioTrackConfig.channelConfig),
+                )
                 syncSignalPath(player.currentMediaItem?.song)
             }
 
@@ -186,6 +203,39 @@ class ExoPlaybackStateHolder(
         player.addAnalyticsListener(analyticsListener)
         ffmpegReplayGainProcessor.attach()
         mediaCodecReplayGainProcessor.attach()
+        audioOutputManager.registerPipelineTargetListener { target ->
+            ffmpegSink?.setEnableFloatOutput(target.enableFloatOutput)
+            ffmpegSink?.setEnableIntegerHighResPassthrough(
+                target.enableIntegerHighResPassthrough,
+                target.preferredIntegerEncoding,
+            )
+            mediaCodecSink?.setEnableFloatOutput(target.enableFloatOutput)
+            mediaCodecSink?.setEnableIntegerHighResPassthrough(
+                target.enableIntegerHighResPassthrough,
+                target.preferredIntegerEncoding,
+            )
+            val prev = lastAppliedPipelineTarget
+            lastAppliedPipelineTarget = target
+            if (prev != null && prev != target) {
+                mainScope.launch {
+                    if (!released && player.playbackState != Player.STATE_IDLE && player.currentMediaItem != null) {
+                        val resumePos = player.currentPosition.coerceAtLeast(0L)
+                        val resumeIndex = player.currentMediaItemIndex
+                        val resumePlay = player.playWhenReady
+                        player.stop()
+                        player.prepare()
+                        if (resumeIndex != C.INDEX_UNSET) {
+                            player.seekTo(resumeIndex, resumePos)
+                        }
+                        player.playWhenReady = resumePlay
+                    }
+                }
+            }
+        }
+        audioOutputManager.registerClipResetCallback {
+            ffmpegReplayGainProcessor.resetTruePeakClipCount()
+            mediaCodecReplayGainProcessor.resetTruePeakClipCount()
+        }
         audioOutputManager.start { bitPerfect ->
             ffmpegReplayGainProcessor.setBypassed(bitPerfect)
             mediaCodecReplayGainProcessor.setBypassed(bitPerfect)
@@ -1096,6 +1146,7 @@ class ExoPlaybackStateHolder(
     }
 
     override fun onAudioOutputSettingsChanged() {
+        audioOutputManager.refreshRoute()
         syncSignalPath(player.currentMediaItem?.song)
     }
 
@@ -1246,20 +1297,30 @@ class ExoPlaybackStateHolder(
         private val lanSyncRepository: LanSyncRepository,
     ) {
         fun create(): ExoPlaybackStateHolder {
-            val enableFloat = audioOutputManager.shouldUseFloatPipeline()
-            audioOutputManager.setActiveFloatPipeline(enableFloat)
+            val target = audioOutputManager.resolveCurrentPipelineTarget()
+            audioOutputManager.setActiveFloatPipeline(target.enableFloatOutput)
             val ffmpegProcessor = replayGainProcessorProvider.get()
             val mediaCodecProcessor = replayGainProcessorProvider.get()
             val ffmpegSink =
                 DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloat)
+                    .setEnableFloatOutput(target.enableFloatOutput)
+                    .setEnableIntegerHighResPassthrough(target.enableIntegerHighResPassthrough)
                     .setAudioProcessors(arrayOf(ffmpegProcessor))
                     .build()
+            ffmpegSink.setEnableIntegerHighResPassthrough(
+                target.enableIntegerHighResPassthrough,
+                target.preferredIntegerEncoding,
+            )
             val mediaCodecSink =
                 DefaultAudioSink.Builder(context)
-                    .setEnableFloatOutput(enableFloat)
+                    .setEnableFloatOutput(target.enableFloatOutput)
+                    .setEnableIntegerHighResPassthrough(target.enableIntegerHighResPassthrough)
                     .setAudioProcessors(arrayOf(mediaCodecProcessor))
                     .build()
+            mediaCodecSink.setEnableIntegerHighResPassthrough(
+                target.enableIntegerHighResPassthrough,
+                target.preferredIntegerEncoding,
+            )
             // Since Auxio is a music player, only specify an audio renderer to save
             // battery/apk size/cache size]
             val audioRenderer = RenderersFactory { handler, _, audioListener, _, _ ->
@@ -1281,10 +1342,11 @@ class ExoPlaybackStateHolder(
                     // Enable automatic WakeLock support
                     .setWakeMode(C.WAKE_MODE_LOCAL)
                     .setAudioAttributes(
-                        // Signal that we are a music player.
+                        // Signal that we are a music player without Android Spatial Audio coloration.
                         AudioAttributes.Builder()
                             .setUsage(C.USAGE_MEDIA)
                             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                            .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
                             .build(),
                         true,
                     )
@@ -1307,6 +1369,8 @@ class ExoPlaybackStateHolder(
                 lastFmRepository,
                 sleepTimerController,
                 lanSyncRepository,
+                ffmpegSink,
+                mediaCodecSink,
             )
         }
     }

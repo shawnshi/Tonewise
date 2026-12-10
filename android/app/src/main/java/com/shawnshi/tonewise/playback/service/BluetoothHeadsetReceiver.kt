@@ -37,8 +37,8 @@ class BluetoothHeadsetReceiver : BroadcastReceiver() {
                     BluetoothProfile.STATE_DISCONNECTED,
                 )
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                // TODO: Initialize the service (Permission workflow must be figured out)
-                //  Perhaps move this to the internal receivers?
+                // Bluetooth auto-play is managed via MediaSession / AudioManager device callbacks
+                // inside PlaybackService; this manifest-unregistered receiver stays a safe no-op.
             }
         }
     }

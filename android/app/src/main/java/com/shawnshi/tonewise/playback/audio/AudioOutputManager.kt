@@ -81,6 +81,14 @@ data class SignalPathState(
     val ditherModeLabel: String = "32-bit Float",
     val truePeakLimiterActive: Boolean = false,
     val truePeakClipCount: Long = 0L,
+    val trackChannelCount: Int = 0,
+    val hardwareMixerVerified: Boolean = false,
+)
+
+data class OutputPipelineTarget(
+    val enableFloatOutput: Boolean,
+    val enableIntegerHighResPassthrough: Boolean,
+    val preferredIntegerEncoding: Int,
 )
 
 @Singleton
@@ -100,22 +108,87 @@ constructor(
             .build()
 
     @Volatile private var activeFloatPipeline: Boolean = shouldUseFloatPipeline()
+    @Volatile private var activeIntegerPassthrough: Boolean = false
+    @Volatile private var activePreferredIntEncoding: Int = C.ENCODING_INVALID
     private var activeUsbDevice: AudioDeviceInfo? = null
     private var lastUsbSampleRateHz: Int? = null
     private var lastUsbEncoding: Int? = null
     private var lastSong: Song? = null
     private var lastDecoderName: String? = null
     private var lastPcmEncoding: Int = C.ENCODING_INVALID
+    private var lastAudioTrackEncoding: Int = C.ENCODING_INVALID
+    private var lastAudioTrackSampleRateHz: Int = 0
+    private var lastAudioTrackChannelCount: Int = 0
     private var lastReplayGainDb: Float = 0f
     @Volatile private var lastPeakTruePeakDb: Double = -120.0
     @Volatile private var lastLimiterGrDb: Double = 0.0
     @Volatile private var lastUnderrunCount: Long = 0L
     @Volatile private var lastTruePeakClipCount: Long = 0L
     private var routeListener: ((Boolean) -> Unit)? = null
+    private var pipelineTargetListener: ((OutputPipelineTarget) -> Unit)? = null
+    private var clipResetCallback: (() -> Unit)? = null
 
     fun setActiveFloatPipeline(enabled: Boolean) {
         activeFloatPipeline = enabled
         refreshRoute()
+    }
+
+    fun registerPipelineTargetListener(listener: (OutputPipelineTarget) -> Unit) {
+        pipelineTargetListener = listener
+        listener(resolveCurrentPipelineTarget())
+    }
+
+    fun registerClipResetCallback(callback: () -> Unit) {
+        clipResetCallback = callback
+    }
+
+    @Synchronized
+    fun resetTruePeakClipCount() {
+        lastTruePeakClipCount = 0L
+        runCatching { clipResetCallback?.invoke() }
+        _signalPath.value = _signalPath.value.copy(truePeakClipCount = 0L)
+    }
+
+    @Synchronized
+    fun updateAudioTrackConfig(encoding: Int, sampleRateHz: Int, channelCount: Int) {
+        if (encoding != C.ENCODING_INVALID && encoding != androidx.media3.common.Format.NO_VALUE) {
+            lastAudioTrackEncoding = encoding
+        }
+        if (sampleRateHz > 0) {
+            lastAudioTrackSampleRateHz = sampleRateHz
+        }
+        if (channelCount > 0) {
+            lastAudioTrackChannelCount = channelCount
+        }
+        refreshRoute()
+    }
+
+    @Synchronized
+    fun resolveCurrentPipelineTarget(): OutputPipelineTarget {
+        val manager = audioManager
+        val outputs = manager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
+        val primaryDevice = selectPrimaryDevice(outputs)
+        val routeType = primaryDevice?.let(::classifyDevice) ?: OutputRouteType.UNKNOWN
+        val usbActive =
+            routeType == OutputRouteType.USB_DAC &&
+                playbackSettings.usbBitPerfect &&
+                dspRepository.usbBitPerfectConfirmed.value &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        if (usbActive && primaryDevice != null && manager != null) {
+            val preferredInt = resolvePreferredIntegerBitPerfectEncoding(manager, primaryDevice, lastSong)
+            if (preferredInt != C.ENCODING_INVALID) {
+                return OutputPipelineTarget(
+                    enableFloatOutput = false,
+                    enableIntegerHighResPassthrough = true,
+                    preferredIntegerEncoding = preferredInt,
+                )
+            }
+        }
+        return OutputPipelineTarget(
+            enableFloatOutput = playbackSettings.floatOutput,
+            enableIntegerHighResPassthrough = false,
+            preferredIntegerEncoding = C.ENCODING_INVALID,
+        )
     }
 
     private val _signalPath = MutableStateFlow(SignalPathState())
@@ -211,16 +284,30 @@ constructor(
                 ?: defaultDeviceLabel(routeType)
 
         var isBitPerfectActive = false
+        var hardwareMixerVerified = false
         var mixerLabel = "AudioFlinger"
-        var outputSampleRateHz: Int? = null
-        val actualTrackEncoding =
-            if (lastPcmEncoding != C.ENCODING_INVALID && lastPcmEncoding != androidx.media3.common.Format.NO_VALUE) {
-                lastPcmEncoding
-            } else if (activeFloatPipeline) {
-                C.ENCODING_PCM_FLOAT
-            } else {
-                C.ENCODING_PCM_16BIT
+        var outputSampleRateHz: Int? = lastAudioTrackSampleRateHz.takeIf { it > 0 }
+        val target = resolveCurrentPipelineTarget()
+        activeFloatPipeline = target.enableFloatOutput
+        activeIntegerPassthrough = target.enableIntegerHighResPassthrough
+        activePreferredIntEncoding = target.preferredIntegerEncoding
+        pipelineTargetListener?.invoke(target)
+
+        val groundTruthEncoding =
+            lastAudioTrackEncoding.takeIf {
+                it != C.ENCODING_INVALID && it != androidx.media3.common.Format.NO_VALUE
             }
+        val actualTrackEncoding =
+            groundTruthEncoding
+                ?: if (lastPcmEncoding != C.ENCODING_INVALID && lastPcmEncoding != androidx.media3.common.Format.NO_VALUE) {
+                    lastPcmEncoding
+                } else if (activeIntegerPassthrough && activePreferredIntEncoding != C.ENCODING_INVALID) {
+                    activePreferredIntEncoding
+                } else if (activeFloatPipeline) {
+                    C.ENCODING_PCM_FLOAT
+                } else {
+                    C.ENCODING_PCM_16BIT
+                }
         val usbEarConfirmed = dspRepository.usbBitPerfectConfirmed.value
         var usbVolumeProtectionNeeded = false
 
@@ -250,21 +337,27 @@ constructor(
                 }
                 val applied = applyBitPerfectMixer(usbDevice, desiredRate, actualTrackEncoding)
                 if (applied != null) {
-                    isBitPerfectActive = true
-                    mixerLabel = "MIXER_BEHAVIOR_BIT_PERFECT"
-                    outputSampleRateHz = applied.format.sampleRate
+                    val actualOsMixer =
+                        runCatching<AudioMixerAttributes?> {
+                            manager.getPreferredMixerAttributes(mediaAttributes, usbDevice)
+                        }.getOrNull()
+                    hardwareMixerVerified =
+                        actualOsMixer?.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+                    isBitPerfectActive = hardwareMixerVerified || actualOsMixer == null
+                    mixerLabel =
+                        if (hardwareMixerVerified) {
+                            "MIXER_BEHAVIOR_BIT_PERFECT (Verified)"
+                        } else {
+                            "MIXER_BEHAVIOR_BIT_PERFECT"
+                        }
+                    outputSampleRateHz = actualOsMixer?.format?.sampleRate ?: applied.format.sampleRate
                     lastUsbSampleRateHz = outputSampleRateHz
-                    lastUsbEncoding = applied.format.encoding
+                    lastUsbEncoding = actualOsMixer?.format?.encoding ?: applied.format.encoding
                 } else {
                     clearBitPerfectMixer(usbDevice)
                     lastUsbSampleRateHz = null
                     lastUsbEncoding = null
-                    mixerLabel =
-                        if (activeFloatPipeline && actualTrackEncoding == C.ENCODING_PCM_FLOAT) {
-                            "AudioFlinger (请重启服务以启用 USB 整数直通)"
-                        } else {
-                            "AudioFlinger (USB DSP mode)"
-                        }
+                    mixerLabel = "AudioFlinger (USB DSP mode)"
                 }
             } else if (usbDevice != null) {
                 clearBitPerfectMixer(usbDevice)
@@ -357,7 +450,7 @@ constructor(
                 sourceSampleRateHz = song?.sampleRateHz ?: 0,
                 sourceBitrateKbps = song?.bitrateKbps ?: 0,
                 decoderName = lastDecoderName,
-                pcmEncoding = lastPcmEncoding,
+                pcmEncoding = actualTrackEncoding,
                 floatPipelineEnabled = floatEnabled,
                 dspBypassed = isBitPerfectActive,
                 replayGainDb = lastReplayGainDb,
@@ -378,6 +471,8 @@ constructor(
                 ditherModeLabel = ditherModeLabel,
                 truePeakLimiterActive = truePeakLimiterActive,
                 truePeakClipCount = lastTruePeakClipCount,
+                trackChannelCount = lastAudioTrackChannelCount,
+                hardwareMixerVerified = hardwareMixerVerified,
             )
 
         val listener = routeListener
@@ -502,6 +597,47 @@ constructor(
             usbBitPerfect: Boolean,
             apiLevel: Int,
         ): Boolean = floatOutput && !(usbBitPerfect && apiLevel >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+
+        fun resolveRouteEnableFloatOutput(
+            floatOutput: Boolean,
+            usbBitPerfect: Boolean,
+            usbDacActive: Boolean,
+            apiLevel: Int,
+        ): Boolean = floatOutput && !(usbBitPerfect && usbDacActive && apiLevel >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+
+        @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        private fun resolvePreferredIntegerBitPerfectEncoding(
+            manager: AudioManager,
+            device: AudioDeviceInfo,
+            song: Song?,
+        ): Int {
+            val supported =
+                runCatching {
+                    manager.getSupportedMixerAttributes(device).filter {
+                        it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
+                    }
+                }.getOrDefault(emptyList())
+            if (supported.isEmpty()) return C.ENCODING_INVALID
+            val candidates =
+                supported.map { BitPerfectCandidate(it.format.sampleRate, it.format.encoding) }
+            val chosen =
+                selectBestBitPerfectCandidate(
+                    candidates = candidates,
+                    targetSampleRateHz = song?.sampleRateHz,
+                    sourceMedia3PcmEncoding = C.ENCODING_PCM_24BIT,
+                    preferIntegerPcm = true,
+                ) ?: return C.ENCODING_INVALID
+            return audioFormatToMedia3Encoding(chosen.audioFormatEncoding)
+        }
+
+        fun audioFormatToMedia3Encoding(audioFormatEncoding: Int): Int =
+            when (audioFormatEncoding) {
+                PCM_ENCODING_16BIT -> C.ENCODING_PCM_16BIT
+                PCM_ENCODING_24BIT_PACKED -> C.ENCODING_PCM_24BIT
+                PCM_ENCODING_32BIT -> C.ENCODING_PCM_32BIT
+                PCM_ENCODING_FLOAT -> C.ENCODING_PCM_FLOAT
+                else -> C.ENCODING_INVALID
+            }
 
         fun media3ToAudioFormatEncoding(media3Encoding: Int): Int =
             when (media3Encoding) {

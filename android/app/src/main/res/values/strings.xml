@@ -512,9 +512,9 @@
 
     <string name="set_audio_output">Audio output</string>
     <string name="set_float_output">32-bit float audio pipeline</string>
-    <string name="set_float_output_desc">Preserve 32-bit floating-point precision in Media3 AudioSink (restart playback to apply)</string>
+    <string name="set_float_output_desc">Preserve 32-bit floating-point precision in Media3 AudioSink</string>
     <string name="set_usb_bit_perfect">USB DAC Bit-Perfect output</string>
-    <string name="set_usb_bit_perfect_desc">Request hardware bit-perfect routing on Android 14+ USB DACs and bypass ReplayGain</string>
+    <string name="set_usb_bit_perfect_desc">Automatically route 16/24/32-bit integer passthrough on Android 14+ USB DACs while keeping 32-bit float on other routes</string>
 
     <string name="lbl_signal_path">Signal path</string>
     <string name="lbl_signal_stage_source">Source container</string>

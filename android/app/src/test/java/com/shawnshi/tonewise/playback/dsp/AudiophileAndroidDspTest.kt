@@ -20,7 +20,10 @@ import com.shawnshi.tonewise.playback.state.PlaybackStateHolder
 import com.shawnshi.tonewise.playback.state.PlaybackStateManager
 import com.shawnshi.tonewise.playback.state.Progression
 import com.shawnshi.tonewise.playback.state.RepeatMode
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
+import com.shawnshi.tonewise.playback.audio.AudioOutputManager
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -345,6 +348,100 @@ class AudiophileAndroidDspTest {
         assertEquals(2, roundTripped.nightDrcStrength)
         assertEquals(NoiseShapingMode.LIPSHITZ_2, roundTripped.noiseShapingMode)
         assertTrue(roundTripped.noiseShapingEnabled)
+    }
+
+    @Test
+    fun replayGainProcessor_attachAppliesInitialSongAndHonorsLimiterOffTransparency() {
+        val song = FakeSong(ReplayGainAdjustment(track = -6.0f, album = null, trackPeak = 1.0f))
+        val settings = FakeSettings(ReplayGainMode.TRACK, preventClip = false)
+        val dspSource = object : DspConfigSource {
+            private val flow = kotlinx.coroutines.flow.MutableStateFlow(
+                DspChainConfig(enabled = false, limiterEnabled = false)
+            )
+            override val config: kotlinx.coroutines.flow.StateFlow<DspChainConfig> = flow
+        }
+        val proc = ReplayGainAudioProcessor(FakeStateManager(song), settings, dspSource)
+        proc.attach()
+        assertEquals(-6.0f, proc.currentAdjustmentDb, 1e-4f)
+
+        // When gain = 0 dB & limiter OFF, 0.985f must pass through Float32 without hidden 0.995 clipping
+        val zeroSong = FakeSong(ReplayGainAdjustment(track = null, album = null, trackPeak = null))
+        val zeroProc = ReplayGainAudioProcessor(FakeStateManager(zeroSong), settings, dspSource)
+        zeroProc.attach()
+        zeroProc.configure(AudioProcessor.AudioFormat(48000, 2, C.ENCODING_PCM_FLOAT))
+        zeroProc.flush()
+
+        val inBuf = ByteBuffer.allocateDirect(64 * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until 64) {
+            inBuf.putFloat(0.985f)
+        }
+        inBuf.flip()
+        zeroProc.queueInput(inBuf)
+        val outBuf = zeroProc.getOutput().order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(64 * 4, outBuf.remaining())
+        while (outBuf.hasRemaining()) {
+            assertEquals(0.985f, outBuf.float, 1e-5f)
+        }
+        proc.release()
+        zeroProc.release()
+    }
+
+    @Test
+    fun rustBackedDspEngine_bs2bDirectShelfIsFlatInMonoAndCloseable() {
+        val sr = 48000
+        TonewiseDspEngine().use { engine ->
+            engine.configure(sr, 2)
+            engine.updateConfig(
+                DspChainConfig(
+                    enabled = true,
+                    crossfeedEnabled = true,
+                    crossfeedModel = CrossfeedModel.BS2B_CMOY,
+                    limiterEnabled = false,
+                )
+            )
+
+            fun monoSumRms(freqHz: Double): Double {
+                val frames = 2048
+                val buf = DoubleArray(frames * 2)
+                for (f in 0 until frames) {
+                    val s = 0.25 * sin(2.0 * PI * freqHz * f / sr)
+                    buf[f * 2] = s
+                    buf[f * 2 + 1] = s
+                }
+                engine.processInterleaved(buf, frames, 0.0)
+                var sq = 0.0
+                for (f in frames / 2 until frames) {
+                    val m = 0.5 * (buf[f * 2] + buf[f * 2 + 1])
+                    sq += m * m
+                }
+                return sqrt(sq / (frames / 2))
+            }
+
+            val rmsLow = monoSumRms(100.0)
+            val rmsHigh = monoSumRms(4000.0)
+            val tiltDb = 20.0 * log10(rmsHigh / rmsLow)
+            assertTrue("Expected BS2B mono shelf tilt within +/- 1.5 dB, got $tiltDb dB", abs(tiltDb) < 1.5)
+        }
+    }
+
+    @Test
+    fun audioOutputManager_decouplesFloatOnBluetoothWhileKeepingUsbBitPerfectAtApi34() {
+        assertTrue(
+            AudioOutputManager.resolveRouteEnableFloatOutput(
+                floatOutput = true,
+                usbBitPerfect = true,
+                usbDacActive = false,
+                apiLevel = 34,
+            )
+        )
+        assertFalse(
+            AudioOutputManager.resolveRouteEnableFloatOutput(
+                floatOutput = true,
+                usbBitPerfect = true,
+                usbDacActive = true,
+                apiLevel = 34,
+            )
+        )
     }
 
     private fun fftInPlace(re: DoubleArray, im: DoubleArray) {

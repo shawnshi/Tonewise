@@ -13,7 +13,7 @@ public sealed class SymphoniaStreamReader : WaveStream, ISampleProvider
 {
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".flac", ".mp3", ".m4a", ".aac", ".alac", ".ogg", ".opus", ".wav", ".mp4"
+        ".flac", ".mp3", ".m4a", ".aac", ".alac", ".ogg", ".wav", ".mp4"
     };
 
     private readonly SymphoniaNativeDecoder _decoder;

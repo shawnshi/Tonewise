@@ -6,7 +6,8 @@ $ErrorActionPreference = "Stop"
 $mediaDir = Join-Path $RepoRoot "android\media"
 $patchNames = @(
     "media-windows-ffmpeg.patch",
-    "media-float-dsp-processors.patch"
+    "media-float-dsp-processors.patch",
+    "media-bitperfect-integer-pcm.patch"
 )
 
 if (-not (Test-Path (Join-Path $mediaDir ".git"))) {

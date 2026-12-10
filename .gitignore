@@ -25,6 +25,7 @@ core/target/
 desktop/**/bin/
 desktop/**/obj/
 desktop/.vs/
+desktop/artifacts/
 *.user
 *.suo
 

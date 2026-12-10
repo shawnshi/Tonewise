@@ -162,7 +162,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private int _sampleRateResyncDelayMs;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHardwareVolumeToggleEnabled))]
     private bool _useHardwareEndpointVolume;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsHardwareVolumeToggleEnabled))]
+    private bool _isHardwareVolumeSupported = true;
+
+    public bool IsHardwareVolumeToggleEnabled => UseHardwareEndpointVolume || IsHardwareVolumeSupported;
+
+    public bool IsCrossfeedFeedAdjustable =>
+        IsCrossfeedEnabled
+        && !string.Equals(CrossfeedModel, "Bs2bCmoy", StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(CrossfeedModel, "Bs2bJmeier", StringComparison.OrdinalIgnoreCase);
 
     [ObservableProperty]
     private bool _includeLfeInDownmix;
@@ -1195,6 +1207,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             void ApplyState()
             {
+                IsHardwareVolumeSupported = _engine.CurrentSignalPath.SampleRateHz > 0
+                    ? _engine.IsHardwareVolumeSupported
+                    : TonewiseAudioEngine.ProbeHardwareVolumeSupport(SelectedEndpoint?.Id);
                 SignalPathBadge = state.SignalPathBadge;
                 HasSystemApoConflict = state.HasSystemApoConflict;
                 SystemApoWarningText = state.SystemApoWarning ?? "";
@@ -1211,13 +1226,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 else if (state.HasSystemApoConflict || !state.IsExclusive)
                 {
                     SignalPurityColorHex = "#F59E0B";
-                    SignalPurityLabel = state.HasSystemApoConflict ? "存在 APO 干扰风险" : "共享混音路径";
+                    SignalPurityLabel = !string.IsNullOrWhiteSpace(state.AsioFallbackWarning)
+                        ? "ASIO 回退 WASAPI"
+                        : (state.HasSystemApoConflict ? "存在 APO 干扰风险" : "共享混音路径");
                 }
                 else
                 {
                     SignalPurityColorHex = "#10B981";
                     SignalPurityLabel = "64-Bit 浮点 DSP";
                 }
+                string ditherTag = state.TpdfDitherActive ? $"{state.BitsPerSample}b" : "Off";
+                string nightTag = NightDrcStrength > 0 ? $", NightDRC=L{NightDrcStrength}" : "";
+                string resampledTag = state.IsResampled ? ", Resampled" : "";
                 SignalPathSummary =
                     $"{state.OutputDeviceName}\n{state.ShareModeLabel}\n"
                     + $"{state.SampleRateHz / 1000.0:0.#} kHz · {state.BitsPerSample}-bit · "
@@ -1225,7 +1245,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                         ? "DSP Bypassed (Bit-Perfect)"
                         : (state.GainMatchedBypass
                             ? $"Gain-Matched A/B Bypass (RG/Preamp {state.EffectivePreampDb:+0.0;-0.0;0.0} dB)"
-                            : $"64-bit DSP ({state.BiquadCount} PEQ, FIR {state.FirTapCount} taps, Crossfeed={(state.CrossfeedActive ? "On" : "Off")}, ISO226={(state.Iso226Active ? "On" : "Off")}, Limiter={(state.LimiterActive ? "On" : "Off")}, TPDF={(state.TpdfDitherActive ? "24b" : "Off")}, Preamp {state.EffectivePreampDb:+0.0;-0.0;0.0} dB)"));
+                            : $"64-bit DSP ({state.BiquadCount} PEQ, FIR {state.FirTapCount} taps, Crossfeed={(state.CrossfeedActive ? "On" : "Off")}, ISO226={(state.Iso226Active ? "On" : "Off")}, Limiter={(state.LimiterActive ? "On" : "Off")}, TPDF={ditherTag}{nightTag}{resampledTag}, Preamp {state.EffectivePreampDb:+0.0;-0.0;0.0} dB)"));
                 RefreshBitPerfectVolumeLockState(engineExclusiveHint: state.IsExclusive);
             }
             if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
@@ -1674,6 +1694,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (!_suppressSettingsSave && !_suppressDspSync)
         {
             RefreshBitPerfectVolumeLockState();
+            IsHardwareVolumeSupported = TonewiseAudioEngine.ProbeHardwareVolumeSupport(SelectedEndpoint?.Id);
             PushEnginePreferences();
             ReopenCurrentOutputAtCurrentPosition();
         }
@@ -1719,6 +1740,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ApplyEndpointVolumeWithSafetyClamp(value, prevDb);
             }
             RefreshBitPerfectVolumeLockState();
+            IsHardwareVolumeSupported = TonewiseAudioEngine.ProbeHardwareVolumeSupport(value?.Id);
             PushEnginePreferences();
             if (endpointChanged)
             {
@@ -1901,7 +1923,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnIsDspEnabledChanged(bool value) => OnBuiltInDspChanged(markCustomEq: false);
     partial void OnIsGainMatchedBypassChanged(bool value) => OnBuiltInDspChanged(markCustomEq: false);
-    partial void OnIsCrossfeedEnabledChanged(bool value) => OnBuiltInDspChanged(markCustomEq: false, autoEnableExtended: value);
+    partial void OnIsCrossfeedEnabledChanged(bool value)
+    {
+        OnPropertyChanged(nameof(IsCrossfeedFeedAdjustable));
+        OnBuiltInDspChanged(markCustomEq: false, autoEnableExtended: value);
+    }
     partial void OnCrossfeedCutoffHzChanged(double value) => OnBuiltInDspChanged(markCustomEq: false);
     partial void OnCrossfeedFeedDbChanged(double value) => OnBuiltInDspChanged(markCustomEq: false);
     partial void OnDspBalanceDbChanged(double value) => OnBuiltInDspChanged(markCustomEq: false, autoEnableExtended: Math.Abs(value) > 0.05);
@@ -2261,7 +2287,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnHeadroomDbChanged(double value) { OnPropertyChanged(nameof(HeadroomDbDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
     partial void OnLeftDelayUsChanged(double value) { OnPropertyChanged(nameof(LeftDelayUsDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
     partial void OnRightDelayUsChanged(double value) { OnPropertyChanged(nameof(RightDelayUsDisplay)); OnBuiltInDspChanged(markCustomEq: false); }
-    partial void OnCrossfeedModelChanged(string value) => OnBuiltInDspChanged(markCustomEq: false);
+    partial void OnCrossfeedModelChanged(string value)
+    {
+        OnPropertyChanged(nameof(IsCrossfeedFeedAdjustable));
+        OnBuiltInDspChanged(markCustomEq: false);
+    }
     partial void OnNightDrcStrengthChanged(int value)
     {
         OnPropertyChanged(nameof(NightDrcStrengthTag));

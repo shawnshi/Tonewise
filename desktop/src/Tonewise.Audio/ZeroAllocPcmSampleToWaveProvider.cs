@@ -5,12 +5,17 @@ using NAudio.Wave;
 
 namespace Tonewise.Audio;
 
+internal interface IDoubleSampleProvider : ISampleProvider
+{
+    int ReadDoubles(double[] buffer, int offset, int count);
+}
+
 /// <summary>
-/// Zero-steady-state-allocation float-to-PCM/float adapter for WASAPI Exclusive & Shared output.
+/// Zero-steady-state-allocation 64-bit/32-bit-to-PCM/float adapter for WASAPI Exclusive &amp; Shared output.
 /// Matches the endpoint's native format directly so NAudio's <see cref="WasapiOut"/>
-/// bypasses <c>ResamplerDmoStream</c> (which allocates &gt;85 KB LOH byte arrays per 192 kHz pull
-/// and re-quantizes over our 24-bit TPDF dither), and optionally elevates the render thread to
-/// MMCSS <c>"Pro Audio"</c> critical priority.
+/// bypasses <c>ResamplerDmoStream</c>, applies final-stage TPDF dithering + noise shaping directly
+/// on 64-bit doubles for integer outputs (bypassing dither for IEEE Float32 and bit-perfect bypass),
+/// and optionally elevates the render thread to MMCSS <c>"Pro Audio"</c> critical priority.
 /// </summary>
 internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
 {
@@ -20,6 +25,9 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         typeof(WaveFormatExtensible).GetField("subFormat", BindingFlags.Instance | BindingFlags.NonPublic);
 
     private readonly ISampleProvider _source;
+    private readonly IDoubleSampleProvider? _doubleSource;
+    private readonly DspSampleProvider? _dspSource;
+    private readonly TpdfDitherProcessor _dither = new();
     private readonly int _channels;
     private readonly int _bytesPerSample;
     private readonly int _bytesPerFrame;
@@ -30,6 +38,7 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
     private int _mmcssThreadId;
     private bool _mmcssAttempted;
     private float[] _floatBuffer = [];
+    private double[] _doubleBuffer = [];
 
     public ZeroAllocPcmSampleToWaveProvider(
         ISampleProvider source,
@@ -37,6 +46,8 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         bool registerRenderThreadMmcss = false)
     {
         _source = source ?? throw new ArgumentNullException(nameof(source));
+        _doubleSource = source as IDoubleSampleProvider;
+        _dspSource = source as DspSampleProvider;
         WaveFormat = targetFormat ?? throw new ArgumentNullException(nameof(targetFormat));
         _registerRenderThreadMmcss = registerRenderThreadMmcss;
 
@@ -64,9 +75,33 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         _bytesPerSample = targetFormat.BitsPerSample / 8;
         _bytesPerFrame = _channels * _bytesPerSample;
         _validBitsPerSample = ResolveValidBitsPerSample(targetFormat);
+
+        _dither.SampleRateHz = Math.Max(targetFormat.SampleRate, 8000);
+        _dither.TargetBitDepth = _validBitsPerSample <= 16 ? 16 : (_validBitsPerSample >= 32 ? 32 : 24);
+        _dither.IsEnabled = false;
+        _dither.NoiseShapingEnabled = true;
     }
 
     public WaveFormat WaveFormat { get; }
+
+    public bool IsIeeeFloatOutput => _isIeeeFloat;
+
+    public int ValidBitsPerSample => _validBitsPerSample;
+
+    public bool IsNoiseShapingActive =>
+        !_isIeeeFloat
+        && _dither.IsNoiseShapingActive
+        && (_dspSource is null || (!_dspSource.IsBypassed && !_dspSource.IsIdentityPassthrough));
+
+    public void ConfigureDither(bool isEnabled, NoiseShapingMode? noiseShapingMode = null)
+    {
+        // IEEE Float32 outputs never need quantization dithering.
+        _dither.IsEnabled = !_isIeeeFloat && isEnabled;
+        if (noiseShapingMode.HasValue)
+        {
+            _dither.NoiseShapingMode = noiseShapingMode.Value;
+        }
+    }
 
     public void RevertRenderThreadMmcssIfCurrentThread()
     {
@@ -94,19 +129,33 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         if (requestedFrames <= 0) return 0;
 
         int requestedSamples = requestedFrames * _channels;
-        if (_floatBuffer.Length < requestedSamples)
-        {
-            _floatBuffer = new float[requestedSamples];
-        }
-
-        // Loop until full frame count or EOF to prevent non-EOF short reads from causing
-        // WasapiOut.FillBuffer to hard zero-fill the remainder of an exclusive hardware buffer.
         int totalSamplesRead = 0;
-        while (totalSamplesRead < requestedSamples)
+
+        if (!_isIeeeFloat && _doubleSource is not null)
         {
-            int n = _source.Read(_floatBuffer, totalSamplesRead, requestedSamples - totalSamplesRead);
-            if (n <= 0) break;
-            totalSamplesRead += n;
+            if (_doubleBuffer.Length < requestedSamples)
+            {
+                _doubleBuffer = new double[requestedSamples];
+            }
+            while (totalSamplesRead < requestedSamples)
+            {
+                int n = _doubleSource.ReadDoubles(_doubleBuffer, totalSamplesRead, requestedSamples - totalSamplesRead);
+                if (n <= 0) break;
+                totalSamplesRead += n;
+            }
+        }
+        else
+        {
+            if (_floatBuffer.Length < requestedSamples)
+            {
+                _floatBuffer = new float[requestedSamples];
+            }
+            while (totalSamplesRead < requestedSamples)
+            {
+                int n = _source.Read(_floatBuffer, totalSamplesRead, requestedSamples - totalSamplesRead);
+                if (n <= 0) break;
+                totalSamplesRead += n;
+            }
         }
 
         int completeFrames = totalSamplesRead / _channels;
@@ -127,15 +176,18 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
             return completeFrames * _bytesPerFrame;
         }
 
+        bool applyDither = _dither.IsEnabled
+            && (_dspSource is null || (!_dspSource.IsBypassed && !_dspSource.IsIdentityPassthrough));
+        bool useDoubles = _doubleSource is not null;
+
         switch (_bytesPerSample)
         {
             case 3: // 24-bit little-endian signed PCM
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    float s = _floatBuffer[i];
-                    int q = !float.IsFinite(s)
-                        ? 0
-                        : (int)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 8388608.0), -8388608.0, 8388607.0);
+                    double raw = useDoubles ? _doubleBuffer[i] : _floatBuffer[i];
+                    double s = !double.IsFinite(raw) ? 0.0 : (applyDither ? _dither.ProcessSample(raw, i % _channels) : raw);
+                    int q = (int)Math.Clamp(Math.Round(Math.Clamp(s, -1.0, 1.0) * 8388608.0), -8388608.0, 8388607.0);
                     buffer[outPos++] = (byte)q;
                     buffer[outPos++] = (byte)(q >> 8);
                     buffer[outPos++] = (byte)(q >> 16);
@@ -149,10 +201,9 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
                 {
                     for (int i = 0; i < sampleCount; i++)
                     {
-                        float s = _floatBuffer[i];
-                        int q24 = !float.IsFinite(s)
-                            ? 0
-                            : (int)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 8388608.0), -8388608.0, 8388607.0);
+                        double raw = useDoubles ? _doubleBuffer[i] : _floatBuffer[i];
+                        double s = !double.IsFinite(raw) ? 0.0 : (applyDither ? _dither.ProcessSample(raw, i % _channels) : raw);
+                        int q24 = (int)Math.Clamp(Math.Round(Math.Clamp(s, -1.0, 1.0) * 8388608.0), -8388608.0, 8388607.0);
                         BinaryPrimitives.WriteInt32LittleEndian(dest.Slice(i * 4, 4), q24 << 8);
                     }
                 }
@@ -160,10 +211,9 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
                 {
                     for (int i = 0; i < sampleCount; i++)
                     {
-                        float s = _floatBuffer[i];
-                        int q = !float.IsFinite(s)
-                            ? 0
-                            : (int)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 2147483648.0), -2147483648.0, 2147483647.0);
+                        double raw = useDoubles ? _doubleBuffer[i] : _floatBuffer[i];
+                        double s = !double.IsFinite(raw) ? 0.0 : (applyDither ? _dither.ProcessSample(raw, i % _channels) : raw);
+                        int q = (int)Math.Clamp(Math.Round(Math.Clamp(s, -1.0, 1.0) * 2147483648.0), -2147483648.0, 2147483647.0);
                         BinaryPrimitives.WriteInt32LittleEndian(dest.Slice(i * 4, 4), q);
                     }
                 }
@@ -175,10 +225,9 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
                 Span<byte> dest = buffer.AsSpan(offset, completeFrames * _bytesPerFrame);
                 for (int i = 0; i < sampleCount; i++)
                 {
-                    float s = _floatBuffer[i];
-                    short q = !float.IsFinite(s)
-                        ? (short)0
-                        : (short)Math.Clamp(Math.Round(Math.Clamp((double)s, -1.0, 1.0) * 32768.0), -32768.0, 32767.0);
+                    double raw = useDoubles ? _doubleBuffer[i] : _floatBuffer[i];
+                    double s = !double.IsFinite(raw) ? 0.0 : (applyDither ? _dither.ProcessSample(raw, i % _channels) : raw);
+                    short q = (short)Math.Clamp(Math.Round(Math.Clamp(s, -1.0, 1.0) * 32768.0), -32768.0, 32767.0);
                     BinaryPrimitives.WriteInt16LittleEndian(dest.Slice(i * 2, 2), q);
                 }
                 break;
@@ -260,7 +309,7 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         return null;
     }
 
-    internal static (IWaveProvider Provider, int DitherBitDepth) CreateExclusiveProvider(
+    internal static (IWaveProvider? Provider, int DitherBitDepth) CreateExclusiveProvider(
         MMDevice device,
         ISampleProvider source,
         bool registerRenderThreadMmcss = false)
@@ -272,11 +321,11 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
 
         if (nativeFormat is null)
         {
-            return (source.ToWaveProvider(), 24);
+            return (null, 24);
         }
 
         int validBits = ResolveValidBitsPerSample(nativeFormat);
-        int ditherBits = validBits == 16 ? 16 : 24;
+        int ditherBits = IsIeeeFloatFormat(nativeFormat) ? 32 : (validBits == 16 ? 16 : (validBits >= 32 ? 32 : 24));
         return (new ZeroAllocPcmSampleToWaveProvider(source, nativeFormat, registerRenderThreadMmcss), ditherBits);
     }
 
@@ -310,7 +359,7 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
     private readonly bool _includeLfeInDownmix;
     private readonly double _lfeB0, _lfeB1, _lfeB2, _lfeA1, _lfeA2;
     private double _lfeZ1, _lfeZ2;
-    private float[] _srcBuffer = [];
+    private float[] _srcScratch = [];
 
     public ChannelCountSampleProvider(ISampleProvider source, int targetChannels, bool includeLfeInDownmix = false)
     {
@@ -325,7 +374,7 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
         double fc = Math.Min(120.0, fs * 0.4);
         double w0 = 2.0 * Math.PI * fc / fs;
         double cosW0 = Math.Cos(w0);
-        double alpha = Math.Sin(w0) / (2.0 * 0.7071067811865475);
+        double alpha = Math.Sin(w0) / (2.0 * InvSqrt2);
         double a0 = 1.0 + alpha;
         _lfeB0 = ((1.0 - cosW0) * 0.5) / a0;
         _lfeB1 = (1.0 - cosW0) / a0;
@@ -338,50 +387,56 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
 
     public int Read(float[] buffer, int offset, int count)
     {
+        if (count <= 0) return 0;
         if (_srcChannels == _dstChannels)
         {
             return _source.Read(buffer, offset, count);
         }
 
-        int requestedFrames = count / _dstChannels;
-        if (requestedFrames <= 0) return 0;
-
-        int srcNeeded = requestedFrames * _srcChannels;
-        if (_srcBuffer.Length < srcNeeded)
-        {
-            _srcBuffer = new float[srcNeeded];
-        }
-
-        int srcRead = _source.Read(_srcBuffer, 0, srcNeeded);
-        int frames = srcRead / _srcChannels;
+        int frames = count / _dstChannels;
         if (frames <= 0) return 0;
 
-        for (int f = 0; f < frames; f++)
+        int srcSamplesNeeded = frames * _srcChannels;
+        if (_srcScratch.Length < srcSamplesNeeded)
         {
-            int srcBase = f * _srcChannels;
-            int dstBase = offset + f * _dstChannels;
+            _srcScratch = new float[srcSamplesNeeded];
+        }
+
+        int srcRead = _source.Read(_srcScratch, 0, srcSamplesNeeded);
+        int readFrames = srcRead / _srcChannels;
+        if (readFrames <= 0) return 0;
+
+        for (int f = 0; f < readFrames; f++)
+        {
+            int sBase = f * _srcChannels;
+            int dBase = offset + f * _dstChannels;
+
             if (_srcChannels == 1)
             {
-                float mono = _srcBuffer[srcBase];
+                float mono = _srcScratch[sBase];
                 for (int c = 0; c < _dstChannels; c++)
                 {
-                    buffer[dstBase + c] = mono;
+                    buffer[dBase + c] = mono;
                 }
             }
             else if (_dstChannels == 1)
             {
                 double sum = 0.0;
-                for (int c = 0; c < _srcChannels; c++) sum += _srcBuffer[srcBase + c];
-                buffer[dstBase] = (float)(sum / _srcChannels);
+                for (int c = 0; c < _srcChannels; c++)
+                {
+                    if (_srcChannels >= 6 && c == 3 && !_includeLfeInDownmix) continue;
+                    sum += _srcScratch[sBase + c];
+                }
+                buffer[dBase] = (float)(sum / Math.Max(1, _srcChannels));
             }
             else if (_dstChannels == 2 && _srcChannels > 2)
             {
-                double l = _srcBuffer[srcBase];
-                double r = _srcBuffer[srcBase + 1];
+                double l = _srcScratch[sBase + 0];
+                double r = _srcScratch[sBase + 1];
                 double lfeFiltered = 0.0;
                 if (_includeLfeInDownmix && _srcChannels >= 6)
                 {
-                    double xLfe = _srcBuffer[srcBase + 3];
+                    double xLfe = _srcScratch[sBase + 3];
                     if (!double.IsFinite(xLfe)) xLfe = 0.0;
                     double yLfe = _lfeB0 * xLfe + _lfeZ1;
                     _lfeZ1 = _lfeB1 * xLfe - _lfeA1 * yLfe + _lfeZ2;
@@ -392,33 +447,33 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
                 double norm;
                 if (_srcChannels == 3)
                 {
-                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
+                    double c = _srcScratch[sBase + 2] * InvSqrt2;
                     l += c;
                     r += c;
                     norm = 1.0 / (1.0 + InvSqrt2);
                 }
                 else if (_srcChannels == 4)
                 {
-                    l += _srcBuffer[srcBase + 2] * InvSqrt2;
-                    r += _srcBuffer[srcBase + 3] * InvSqrt2;
+                    l += _srcScratch[sBase + 2] * InvSqrt2;
+                    r += _srcScratch[sBase + 3] * InvSqrt2;
                     norm = 1.0 / (1.0 + InvSqrt2);
                 }
                 else if (_srcChannels == 5)
                 {
-                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
-                    l += c + _srcBuffer[srcBase + 3] * InvSqrt2;
-                    r += c + _srcBuffer[srcBase + 4] * InvSqrt2;
+                    double c = _srcScratch[sBase + 2] * InvSqrt2;
+                    l += c + _srcScratch[sBase + 3] * InvSqrt2;
+                    r += c + _srcScratch[sBase + 4] * InvSqrt2;
                     norm = 1.0 / (1.0 + 2.0 * InvSqrt2);
                 }
                 else if (_srcChannels <= 7)
                 {
-                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
-                    l += c + _srcBuffer[srcBase + 4] * InvSqrt2 + lfeFiltered;
-                    r += c + _srcBuffer[srcBase + 5] * InvSqrt2 + lfeFiltered;
+                    double c = _srcScratch[sBase + 2] * InvSqrt2;
+                    l += c + _srcScratch[sBase + 4] * InvSqrt2 + lfeFiltered;
+                    r += c + _srcScratch[sBase + 5] * InvSqrt2 + lfeFiltered;
                     double maxSum = 1.0 + 2.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0);
                     if (_srcChannels == 7)
                     {
-                        double cb = _srcBuffer[srcBase + 6] * 0.5;
+                        double cb = _srcScratch[sBase + 6] * 0.5;
                         l += cb;
                         r += cb;
                         maxSum += 0.5;
@@ -427,23 +482,23 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
                 }
                 else
                 {
-                    double c = _srcBuffer[srcBase + 2] * InvSqrt2;
-                    l += c + _srcBuffer[srcBase + 4] * InvSqrt2 + _srcBuffer[srcBase + 6] * InvSqrt2 + lfeFiltered;
-                    r += c + _srcBuffer[srcBase + 5] * InvSqrt2 + _srcBuffer[srcBase + 7] * InvSqrt2 + lfeFiltered;
+                    double c = _srcScratch[sBase + 2] * InvSqrt2;
+                    l += c + _srcScratch[sBase + 4] * InvSqrt2 + _srcScratch[sBase + 6] * InvSqrt2 + lfeFiltered;
+                    r += c + _srcScratch[sBase + 5] * InvSqrt2 + _srcScratch[sBase + 7] * InvSqrt2 + lfeFiltered;
                     norm = 1.0 / (1.0 + 3.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0));
                 }
 
-                buffer[dstBase] = (float)(l * norm);
-                buffer[dstBase + 1] = (float)(r * norm);
+                buffer[dBase + 0] = (float)(l * norm);
+                buffer[dBase + 1] = (float)(r * norm);
             }
             else
             {
                 int copy = Math.Min(_srcChannels, _dstChannels);
-                for (int c = 0; c < copy; c++) buffer[dstBase + c] = _srcBuffer[srcBase + c];
-                for (int c = copy; c < _dstChannels; c++) buffer[dstBase + c] = 0f;
+                for (int c = 0; c < copy; c++) buffer[dBase + c] = _srcScratch[sBase + c];
+                for (int c = copy; c < _dstChannels; c++) buffer[dBase + c] = 0f;
             }
         }
 
-        return frames * _dstChannels;
+        return readFrames * _dstChannels;
     }
 }

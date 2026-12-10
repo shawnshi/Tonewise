@@ -6,6 +6,7 @@ namespace Tonewise.Audio;
 /// DSD over PCM (DoP v1.1) lossless encapsulation stream packing 16 raw MSB-first DSD bits
 /// into 24-bit PCM containers (or 24-in-32) with alternating 0x05 / 0xFA MSB markers
 /// at <c>dsdRate / 16</c> Hz (e.g. DSD64 -> 176.4 kHz, DSD128 -> 352.8 kHz).
+/// Tracks accurate playback position, natural EOF, DoP 0x69 silence priming, and pause silence drain.
 /// </summary>
 public sealed class DoPStreamProvider : IWaveProvider
 {
@@ -13,8 +14,13 @@ public sealed class DoPStreamProvider : IWaveProvider
     private readonly int _channels;
     private readonly int _bytesPerSample;
     private readonly int _bytesPerFrame;
+    private readonly Lock _stateLock = new();
     private byte _marker = 0x05;
     private byte[] _pairScratch = [];
+    private int _primingSilenceFramesRemaining;
+    private bool _holdingSilence;
+    private long _silenceEmittedFrames;
+    private bool _reachedEndOfStream;
 
     public DoPStreamProvider(DsdStreamReader reader, WaveFormat targetPcmFormat)
     {
@@ -41,47 +47,183 @@ public sealed class DoPStreamProvider : IWaveProvider
 
     public WaveFormat WaveFormat { get; }
 
+    public TimeSpan TotalTime => _reader.TotalTime;
+
+    public TimeSpan CurrentTime => _reader.CurrentTime;
+
+    public bool ReachedEndOfStream => Volatile.Read(ref _reachedEndOfStream);
+
+    public void BeginSilencePriming(double durationMs)
+    {
+        if (durationMs <= 0.0) return;
+        int frames = Math.Max(1, (int)Math.Round(Math.Clamp(durationMs, 1.0, 2000.0) / 1000.0 * WaveFormat.SampleRate));
+        lock (_stateLock)
+        {
+            _primingSilenceFramesRemaining = Math.Max(_primingSilenceFramesRemaining, frames);
+        }
+    }
+
+    public void BeginPauseFadeOut()
+    {
+        lock (_stateLock)
+        {
+            _holdingSilence = true;
+            _silenceEmittedFrames = 0;
+        }
+    }
+
+    public bool HasDrainedPauseSilence(int requiredSilenceFrames)
+    {
+        int threshold = Math.Max(1, requiredSilenceFrames);
+        lock (_stateLock)
+        {
+            return _holdingSilence && _silenceEmittedFrames >= threshold;
+        }
+    }
+
+    public void ResetTransportFadeFull()
+    {
+        lock (_stateLock)
+        {
+            _holdingSilence = false;
+            _silenceEmittedFrames = 0;
+        }
+    }
+
+    public void Seek(TimeSpan position)
+    {
+        TimeSpan total = _reader.TotalTime;
+        double frac = total.TotalSeconds > 0
+            ? Math.Clamp(position.TotalSeconds / total.TotalSeconds, 0.0, 1.0)
+            : 0.0;
+        Volatile.Write(ref _reachedEndOfStream, false);
+        _reader.SeekFraction(frac);
+    }
+
     public int Read(byte[] buffer, int offset, int count)
     {
         if (count <= 0) return 0;
         int requestedFrames = count / _bytesPerFrame;
         if (requestedFrames <= 0) return 0;
 
-        int neededPairsBytes = requestedFrames * _channels * 2;
-        if (_pairScratch.Length < neededPairsBytes)
+        bool holding;
+        int primeFrames;
+        lock (_stateLock)
         {
-            _pairScratch = new byte[neededPairsBytes];
-        }
-
-        int framesRead = _reader.ReadRawDsdMsbPairs(_pairScratch, 0, requestedFrames);
-        if (framesRead <= 0) return 0;
-
-        int inIdx = 0;
-        int outIdx = offset;
-        for (int f = 0; f < framesRead; f++)
-        {
-            byte m = _marker;
-            for (int ch = 0; ch < _channels; ch++)
+            holding = _holdingSilence;
+            primeFrames = holding ? 0 : Math.Min(requestedFrames, _primingSilenceFramesRemaining);
+            if (primeFrames > 0)
             {
-                byte earlyMsb = _pairScratch[inIdx++];
-                byte lateMsb = _pairScratch[inIdx++];
-                if (_bytesPerSample == 4)
-                {
-                    buffer[outIdx++] = 0x00;
-                    buffer[outIdx++] = lateMsb;
-                    buffer[outIdx++] = earlyMsb;
-                    buffer[outIdx++] = m;
-                }
-                else
-                {
-                    buffer[outIdx++] = lateMsb;
-                    buffer[outIdx++] = earlyMsb;
-                    buffer[outIdx++] = m;
-                }
+                _primingSilenceFramesRemaining -= primeFrames;
             }
-            _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
         }
 
-        return framesRead * _bytesPerFrame;
+        if (holding)
+        {
+            int outIdx = offset;
+            for (int f = 0; f < requestedFrames; f++)
+            {
+                byte m = _marker;
+                for (int ch = 0; ch < _channels; ch++)
+                {
+                    if (_bytesPerSample == 4)
+                    {
+                        buffer[outIdx++] = 0x00;
+                        buffer[outIdx++] = 0x69;
+                        buffer[outIdx++] = 0x69;
+                        buffer[outIdx++] = m;
+                    }
+                    else
+                    {
+                        buffer[outIdx++] = 0x69;
+                        buffer[outIdx++] = 0x69;
+                        buffer[outIdx++] = m;
+                    }
+                }
+                _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
+            }
+            lock (_stateLock)
+            {
+                _silenceEmittedFrames += requestedFrames;
+            }
+            return requestedFrames * _bytesPerFrame;
+        }
+
+        int writtenFrames = 0;
+        int cursor = offset;
+        if (primeFrames > 0)
+        {
+            for (int f = 0; f < primeFrames; f++)
+            {
+                byte m = _marker;
+                for (int ch = 0; ch < _channels; ch++)
+                {
+                    if (_bytesPerSample == 4)
+                    {
+                        buffer[cursor++] = 0x00;
+                        buffer[cursor++] = 0x69;
+                        buffer[cursor++] = 0x69;
+                        buffer[cursor++] = m;
+                    }
+                    else
+                    {
+                        buffer[cursor++] = 0x69;
+                        buffer[cursor++] = 0x69;
+                        buffer[cursor++] = m;
+                    }
+                }
+                _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
+            }
+            writtenFrames += primeFrames;
+        }
+
+        int dataFramesWanted = requestedFrames - writtenFrames;
+        if (dataFramesWanted > 0)
+        {
+            int neededPairsBytes = dataFramesWanted * _channels * 2;
+            if (_pairScratch.Length < neededPairsBytes)
+            {
+                _pairScratch = new byte[neededPairsBytes];
+            }
+
+            int framesRead = _reader.ReadRawDsdMsbPairs(_pairScratch, 0, dataFramesWanted);
+            if (framesRead <= 0)
+            {
+                if (writtenFrames == 0)
+                {
+                    Volatile.Write(ref _reachedEndOfStream, true);
+                    return 0;
+                }
+                return writtenFrames * _bytesPerFrame;
+            }
+
+            int inIdx = 0;
+            for (int f = 0; f < framesRead; f++)
+            {
+                byte m = _marker;
+                for (int ch = 0; ch < _channels; ch++)
+                {
+                    byte earlyMsb = _pairScratch[inIdx++];
+                    byte lateMsb = _pairScratch[inIdx++];
+                    if (_bytesPerSample == 4)
+                    {
+                        buffer[cursor++] = 0x00;
+                        buffer[cursor++] = lateMsb;
+                        buffer[cursor++] = earlyMsb;
+                        buffer[cursor++] = m;
+                    }
+                    else
+                    {
+                        buffer[cursor++] = lateMsb;
+                        buffer[cursor++] = earlyMsb;
+                        buffer[cursor++] = m;
+                    }
+                }
+                _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
+            }
+            writtenFrames += framesRead;
+        }
+
+        return writtenFrames * _bytesPerFrame;
     }
 }

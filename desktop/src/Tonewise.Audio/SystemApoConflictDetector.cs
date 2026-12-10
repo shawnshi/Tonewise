@@ -76,6 +76,17 @@ public static class SystemApoConflictDetector
             using var fxKey = baseKey.OpenSubKey(fxPath, writable: false);
             if (fxKey is null) return null;
 
+            // PKEY_AudioEndpoint_Disable_SysFx ({1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5): non-zero means Windows Audio Enhancements are disabled.
+            object? sysFxDisabled = fxKey.GetValue("{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5");
+            if (sysFxDisabled is int disabledInt && disabledInt != 0)
+            {
+                return null;
+            }
+            if (sysFxDisabled is byte[] disabledBytes && disabledBytes.Length > 0 && disabledBytes[0] != 0)
+            {
+                return null;
+            }
+
             foreach (string valueName in fxKey.GetValueNames())
             {
                 if (fxKey.GetValue(valueName) is not string raw) continue;

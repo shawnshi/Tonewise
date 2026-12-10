@@ -25,6 +25,7 @@ import android.view.View
 import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -128,6 +129,9 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
                             dspRepository.confirmUsbBitPerfectVolume()
                             audioOutputManager.refreshRoute()
                         },
+                        onResetClipCount = {
+                            audioOutputManager.resetTruePeakClipCount()
+                        },
                     )
                 }
             }
@@ -146,6 +150,7 @@ private fun SignalPathSheet(
     state: SignalPathState,
     onOpenDsp: () -> Unit,
     onConfirmUsbVolume: () -> Unit,
+    onResetClipCount: () -> Unit,
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -243,13 +248,16 @@ private fun SignalPathSheet(
                             append(" · ")
                             append(formatSampleRate(hz))
                         }
+                        if (state.trackChannelCount > 0) {
+                            append(" · ${state.trackChannelCount}ch")
+                        }
                         append(" · ")
                         append(state.activeProfileName)
                     },
                 isLastStep = true,
             )
 
-            AudioHealthAuditCard(state = state)
+            AudioHealthAuditCard(state = state, onResetClipCount = onResetClipCount)
 
             if (state.usbVolumeProtectionNeeded) {
                 Surface(
@@ -406,7 +414,7 @@ private fun SignalStageCard(
 }
 
 @Composable
-private fun AudioHealthAuditCard(state: SignalPathState) {
+private fun AudioHealthAuditCard(state: SignalPathState, onResetClipCount: () -> Unit) {
     val basePeakText =
         if (state.peakTruePeakDb <= -119.0) {
             "--"
@@ -468,7 +476,11 @@ private fun AudioHealthAuditCard(state: SignalPathState) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 HealthMetricCell(
-                    modifier = Modifier.weight(1f),
+                    modifier =
+                        Modifier.weight(1f).let { baseMod ->
+                            if (state.truePeakClipCount > 0) baseMod.clickable(onClick = onResetClipCount)
+                            else baseMod
+                        },
                     label = stringResource(R.string.lbl_signal_true_peak),
                     value = peakText,
                     valueColor = peakColor,

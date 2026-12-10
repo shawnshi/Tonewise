@@ -126,9 +126,9 @@
     <string name="lbl_library_counts">音乐库数据</string>
     <string name="set_audio_output">音频输出</string>
     <string name="set_float_output">32-bit 浮点音频管线</string>
-    <string name="set_float_output_desc">在 Media3 AudioSink 中启用 32 位浮点输出，防止高动态范围调音削波（重启播放后生效）</string>
+    <string name="set_float_output_desc">在 Media3 AudioSink 中启用 32 位浮点输出，防止高动态范围调音削波</string>
     <string name="set_usb_bit_perfect">USB DAC 无损直通 (Android 14+)</string>
-    <string name="set_usb_bit_perfect_desc">接入外置 USB 解码器时申请硬件 Bit-Perfect 直通并自动旁路回放增益</string>
+    <string name="set_usb_bit_perfect_desc">接入外置 USB 解码器时动态切换 16/24/32-bit 整型源码直出与硬件时钟独占（非 USB 路径仍保留 32 位浮点）</string>
     <string name="lbl_signal_path">音频信号路径</string>
     <string name="lbl_signal_stage_source">源音频容器</string>
     <string name="lbl_signal_stage_dsp">解码与浮点 DSP 引擎</string>

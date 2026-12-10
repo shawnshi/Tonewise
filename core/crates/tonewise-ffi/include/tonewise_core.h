@@ -1,7 +1,45 @@
 #ifndef TONEWISE_CORE_H
 #define TONEWISE_CORE_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TonewiseBiquadBandC {
+    uint8_t kind;     /* 0=Peaking, 1=LowShelf, 2=HighShelf, 3=LowPass, 4=HighPass, 5=Notch */
+    uint8_t channel;  /* 0=All, 1=Left, 2=Right */
+    uint8_t enabled;  /* 0/1 */
+    uint8_t _pad;
+    double freq_hz;
+    double gain_db;
+    double q;
+} TonewiseBiquadBandC;
+
+typedef struct TonewiseDspConfigC {
+    uint8_t enabled;
+    uint8_t external_bridge_mode;
+    uint8_t gain_matched_bypass;
+    uint8_t crossfeed_enabled;
+    uint8_t crossfeed_model;    /* 0=Bauer, 1=Bs2bCmoy, 2=Bs2bJmeier, 3=Linkwitz */
+    uint8_t invert_left_phase;
+    uint8_t invert_right_phase;
+    uint8_t mono_fold;
+    uint8_t night_drc_strength; /* 0..3 */
+    uint8_t limiter_enabled;
+    uint8_t _pad[6];
+    double preamp_db;
+    double headroom_db;
+    double crossfeed_cutoff_hz;
+    double crossfeed_feed_db;
+    double crossfeed_delay_ms;
+    double balance_db;
+    double limiter_ceiling_db;
+    double precomputed_max_boost_db;
+    double precomputed_rms_shift_db;
+} TonewiseDspConfigC;
 
 uint32_t tonewise_core_abi_version(void);
 
@@ -49,5 +87,87 @@ char* tonewise_resolve_auto_eq_json(const char* request_json);
 char* tonewise_compose_dsp_json(const char* request_json);
 
 char* tonewise_default_auto_eq_catalog_json(void);
+
+char* tonewise_parse_apo_json(const char* apo_utf8);
+
+void* tonewise_decoder_open(
+    const char* path_utf8,
+    uint32_t* out_sample_rate,
+    uint32_t* out_channels,
+    uint32_t* out_bits_per_sample,
+    uint64_t* out_duration_ms);
+
+intptr_t tonewise_decoder_read_f32(void* handle, float* out_buf, size_t max_samples);
+
+intptr_t tonewise_decoder_read_f64(void* handle, double* out_buf, size_t max_samples);
+
+int32_t tonewise_decoder_seek_ms(void* handle, uint64_t target_ms, uint64_t* out_actual_ms);
+
+void tonewise_decoder_close(void* handle);
+
+void* tonewise_dsp_create(uint32_t sample_rate_hz, uint32_t channels);
+
+void tonewise_dsp_destroy(void* handle);
+
+void tonewise_dsp_reset(void* handle);
+
+int32_t tonewise_dsp_configure(
+    void* handle,
+    const TonewiseDspConfigC* cfg,
+    const TonewiseBiquadBandC* bands,
+    size_t band_count);
+
+int32_t tonewise_dsp_process_full_f64(
+    void* handle,
+    double* interleaved,
+    size_t frames,
+    double replay_gain_db);
+
+int32_t tonewise_dsp_process_biquad_f64(void* handle, double* interleaved, size_t frames);
+
+int32_t tonewise_dsp_process_crossfeed_f64(
+    void* handle,
+    double* interleaved,
+    size_t frames,
+    uint8_t active);
+
+int32_t tonewise_dsp_process_night_drc_f64(
+    void* handle,
+    double* interleaved,
+    size_t frames,
+    uint8_t active);
+
+int32_t tonewise_dsp_process_limiter_f64(
+    void* handle,
+    double* interleaved,
+    size_t frames,
+    uint8_t run_limiter);
+
+intptr_t tonewise_dsp_drain_limiter_f64(void* handle, double* out_buf, size_t max_frames);
+
+int32_t tonewise_dsp_get_telemetry(
+    void* handle,
+    double* out_peak_tp_db,
+    double* out_gr_db,
+    uint64_t* out_clip_count,
+    uint8_t reset_peak);
+
+void tonewise_dsp_reset_clip_count(void* handle);
+
+int32_t tonewise_dsp_is_settling(void* handle);
+
+void tonewise_dsp_mark_processed(void* handle);
+
+int32_t tonewise_dsp_compute_preamp_and_rms(
+    const TonewiseBiquadBandC* bands,
+    size_t band_count,
+    double preamp_db,
+    double sample_rate_hz,
+    double* out_max_boost_db,
+    double* out_rms_shift_db);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* TONEWISE_CORE_H */

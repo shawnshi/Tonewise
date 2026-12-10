@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::Path;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -12,8 +12,9 @@ use symphonia::core::units::{Time, TimeBase};
 
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 16;
 
-/// Zero-steady-state-allocation streaming audio decoder backed by `symphonia`.
-/// Supports gapless packet decode, bounded recoverable packet skipping, and accurate seeking.
+/// Streaming audio decoder backed by `symphonia`.
+/// Supports lossless 64-bit float internal buffering (preserving 32-bit PCM precision),
+/// gapless packet decode, bounded recoverable packet skipping, and sub-packet accurate seeking.
 pub struct SymphoniaStreamDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
@@ -23,9 +24,11 @@ pub struct SymphoniaStreamDecoder {
     bits_per_sample: u32,
     duration_ms: u64,
     time_base: Option<TimeBase>,
-    sample_buf: Option<SampleBuffer<f32>>,
+    sample_buf: Option<SampleBuffer<f64>>,
     buf_cursor: usize,
     buf_len: usize,
+    pending_sr: u32,
+    pending_ch: u32,
     eof: bool,
 }
 
@@ -71,7 +74,8 @@ impl SymphoniaStreamDecoder {
             .channels
             .map(|c| c.count() as u32)
             .unwrap_or(0);
-        let bits_per_sample = codec_params.bits_per_sample.unwrap_or(24);
+        // 0 indicates unknown or lossy bit depth (never falsify as 24-bit).
+        let bits_per_sample = codec_params.bits_per_sample.unwrap_or(0);
         let time_base = codec_params.time_base;
 
         let duration_ms = if let Some(n_frames) = codec_params.n_frames {
@@ -89,12 +93,18 @@ impl SymphoniaStreamDecoder {
             0
         };
 
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
+        let mut sample_buf: Option<SampleBuffer<f64>> = None;
+        if sample_rate > 0 && channels > 0 {
+            if let Some(ch_layout) = codec_params.channels {
+                let max_frames = codec_params.max_frames_per_packet.unwrap_or(4096).max(4096);
+                let spec = SignalSpec::new(sample_rate, ch_layout);
+                sample_buf = Some(SampleBuffer::<f64>::new(max_frames, spec));
+            }
+        }
+
         let mut buf_len = 0usize;
         let mut eof = false;
 
-        // If header metadata lacked sample rate or channel count (e.g. some raw/ADTS/Opus streams),
-        // prime the first packet so callers immediately receive exact stream geometry.
         if sample_rate == 0 || channels == 0 {
             let mut decoded_any = false;
             for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
@@ -104,7 +114,7 @@ impl SymphoniaStreamDecoder {
                     track_id,
                     &mut sample_buf,
                 ) {
-                    Ok(Some((sr, ch, len))) => {
+                    Ok(Some((sr, ch, len, _pkt_ts))) => {
                         if sample_rate == 0 {
                             sample_rate = sr;
                         }
@@ -140,6 +150,8 @@ impl SymphoniaStreamDecoder {
             sample_buf,
             buf_cursor: 0,
             buf_len,
+            pending_sr: sample_rate,
+            pending_ch: channels,
             eof,
         })
     }
@@ -161,11 +173,43 @@ impl SymphoniaStreamDecoder {
     }
 
     pub fn read_interleaved_f32(&mut self, out: &mut [f32]) -> Result<usize, String> {
+        let mut tmp = [0.0f64; 4096];
+        let mut total = 0usize;
         let ch = self.channels as usize;
         if out.is_empty() || ch == 0 {
             return Ok(0);
         }
-        // Always fill a whole number of multi-channel frames so callers never lose phase.
+        let aligned_out = (out.len() / ch) * ch;
+        while total < aligned_out {
+            let max_chunk = (tmp.len() / ch) * ch;
+            let want = (aligned_out - total).min(max_chunk);
+            if want == 0 {
+                break;
+            }
+            let n = self.read_interleaved_f64(&mut tmp[..want])?;
+            if n == 0 {
+                break;
+            }
+            for i in 0..n {
+                out[total + i] = tmp[i] as f32;
+            }
+            total += n;
+            if n < want {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    pub fn read_interleaved_f64(&mut self, out: &mut [f64]) -> Result<usize, String> {
+        if self.pending_sr != self.sample_rate || self.pending_ch != self.channels {
+            self.sample_rate = self.pending_sr;
+            self.channels = self.pending_ch;
+        }
+        let ch = self.channels as usize;
+        if out.is_empty() || ch == 0 {
+            return Ok(0);
+        }
         let aligned_cap = (out.len() / ch) * ch;
         if aligned_cap == 0 {
             return Ok(0);
@@ -201,17 +245,19 @@ impl SymphoniaStreamDecoder {
                 self.track_id,
                 &mut self.sample_buf,
             ) {
-                Ok(Some((sr, pkt_ch, len))) => {
+                Ok(Some((sr, pkt_ch, len, _pkt_ts))) => {
                     decode_errors = 0;
                     if sr != self.sample_rate || pkt_ch != self.channels {
-                        // Mid-stream parameter change: stop packet boundary cleanly or update metadata.
+                        self.buf_cursor = 0;
+                        self.buf_len = len;
+                        self.pending_sr = sr;
+                        self.pending_ch = pkt_ch;
                         if written > 0 {
-                            self.buf_cursor = 0;
-                            self.buf_len = len;
                             break;
                         }
                         self.sample_rate = sr;
                         self.channels = pkt_ch;
+                        break;
                     }
                     self.buf_cursor = 0;
                     self.buf_len = len;
@@ -234,10 +280,6 @@ impl SymphoniaStreamDecoder {
     }
 
     pub fn seek_ms(&mut self, target_ms: u64) -> Result<u64, String> {
-        self.buf_cursor = 0;
-        self.buf_len = 0;
-        self.eof = false;
-
         let clamped_ms = if self.duration_ms > 0 {
             target_ms.min(self.duration_ms)
         } else {
@@ -262,15 +304,66 @@ impl SymphoniaStreamDecoder {
             }
         };
 
+        // Only clear buffered audio after seek succeeds.
+        self.buf_cursor = 0;
+        self.buf_len = 0;
+        self.eof = false;
         self.decoder.reset();
 
+        // Decode and discard sub-packet frames prior to `required_ts` so seek is sample-accurate
+        // and MDCT/bit-reservoir codecs warm up cleanly.
+        let mut actual_ts = seeked.actual_ts;
+        let mut decode_errors = 0usize;
+        if seeked.actual_ts < seeked.required_ts {
+            for _ in 0..256 {
+                match Self::decode_next_packet(
+                    self.format.as_mut(),
+                    self.decoder.as_mut(),
+                    self.track_id,
+                    &mut self.sample_buf,
+                ) {
+                    Ok(Some((sr, pkt_ch, len, pkt_ts))) => {
+                        decode_errors = 0;
+                        let ch = pkt_ch.max(1) as usize;
+                        let frames = len / ch;
+                        let pkt_end_ts = pkt_ts.saturating_add(frames as u64);
+                        if pkt_end_ts <= seeked.required_ts {
+                            actual_ts = pkt_end_ts;
+                            continue;
+                        }
+                        let skip_frames = seeked.required_ts.saturating_sub(pkt_ts) as usize;
+                        let skip_samples = (skip_frames * ch).min(len);
+                        self.sample_rate = sr;
+                        self.channels = pkt_ch;
+                        self.pending_sr = sr;
+                        self.pending_ch = pkt_ch;
+                        self.buf_cursor = skip_samples;
+                        self.buf_len = len;
+                        actual_ts = pkt_ts.saturating_add(skip_frames as u64);
+                        break;
+                    }
+                    Ok(None) => {
+                        self.eof = true;
+                        break;
+                    }
+                    Err(PacketError::Recoverable) => {
+                        decode_errors += 1;
+                        if decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                            break;
+                        }
+                    }
+                    Err(PacketError::Fatal(_)) => break,
+                }
+            }
+        }
+
         let actual_ms = if let Some(tb) = self.time_base {
-            let t = tb.calc_time(seeked.actual_ts);
+            let t = tb.calc_time(actual_ts);
             t.seconds
                 .saturating_mul(1000)
                 .saturating_add((t.frac * 1000.0).round() as u64)
         } else if self.sample_rate > 0 {
-            (seeked.actual_ts as u128 * 1000 / self.sample_rate as u128) as u64
+            (actual_ts as u128 * 1000 / self.sample_rate as u128) as u64
         } else {
             clamped_ms
         };
@@ -281,8 +374,8 @@ impl SymphoniaStreamDecoder {
         format: &mut dyn FormatReader,
         decoder: &mut dyn Decoder,
         track_id: u32,
-        sample_buf: &mut Option<SampleBuffer<f32>>,
-    ) -> Result<Option<(u32, u32, usize)>, PacketError> {
+        sample_buf: &mut Option<SampleBuffer<f64>>,
+    ) -> Result<Option<(u32, u32, usize, u64)>, PacketError> {
         loop {
             let packet = match format.next_packet() {
                 Ok(p) => p,
@@ -301,6 +394,7 @@ impl SymphoniaStreamDecoder {
             if packet.track_id() != track_id {
                 continue;
             }
+            let pkt_ts = packet.ts();
 
             match decoder.decode(&packet) {
                 Ok(decoded) => {
@@ -316,11 +410,11 @@ impl SymphoniaStreamDecoder {
                         None => true,
                     };
                     if needs_alloc {
-                        *sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+                        *sample_buf = Some(SampleBuffer::<f64>::new(decoded.capacity() as u64, spec));
                     }
                     let sb = sample_buf.as_mut().expect("sample buffer initialized");
                     sb.copy_interleaved_ref(decoded);
-                    return Ok(Some((spec.rate, ch, total_samples)));
+                    return Ok(Some((spec.rate, ch, total_samples, pkt_ts)));
                 }
                 Err(SymphoniaError::DecodeError(_)) => return Err(PacketError::Recoverable),
                 Err(SymphoniaError::ResetRequired) => {

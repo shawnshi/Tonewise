@@ -18,6 +18,9 @@
  
 package org.oxycblt.musikr.core
 
+import java.io.File
+import java.nio.ByteBuffer
+
 internal object TonewiseCoreJNI {
     @Volatile
     var isLoaded: Boolean = false
@@ -27,7 +30,12 @@ internal object TonewiseCoreJNI {
         if (isLoaded) return
         synchronized(this) {
             if (!isLoaded) {
-                System.loadLibrary("tonewise_core")
+                try {
+                    System.loadLibrary("tonewise_core")
+                } catch (err: UnsatisfiedLinkError) {
+                    val hostLib = findHostNativeLibrary() ?: throw err
+                    System.load(hostLib.absolutePath)
+                }
                 try {
                     verifyAbiVersion()
                     isLoaded = true
@@ -37,6 +45,24 @@ internal object TonewiseCoreJNI {
                 }
             }
         }
+    }
+
+    private fun findHostNativeLibrary(): File? {
+        val os = System.getProperty("os.name")?.lowercase().orEmpty()
+        val libName =
+            when {
+                os.contains("win") -> "tonewise_core.dll"
+                os.contains("mac") -> "libtonewise_core.dylib"
+                else -> "libtonewise_core.so"
+            }
+        var cur: File? = File(System.getProperty("user.dir") ?: ".").absoluteFile
+        repeat(6) {
+            if (cur == null) return@repeat
+            val candidate = File(cur, "core/target/release/$libName")
+            if (candidate.isFile) return candidate
+            cur = cur?.parentFile
+        }
+        return null
     }
 
     fun loadFromPath(absolutePath: String) {
@@ -104,4 +130,50 @@ internal object TonewiseCoreJNI {
     external fun nativeComposeDspJson(requestJson: String): String
 
     external fun nativeDefaultAutoEqCatalogJson(): String
+
+    external fun nativeParseApoJson(rawApo: String): String
+
+    external fun nativeDspCreate(sampleRate: Int, channels: Int): Long
+
+    external fun nativeDspDestroy(handle: Long)
+
+    external fun nativeDspReset(handle: Long)
+
+    external fun nativeDspConfigure(
+        handle: Long,
+        flags: Int,
+        crossfeedModel: Int,
+        nightDrcStrength: Int,
+        scalars: DoubleArray,
+        bandTypes: IntArray,
+        bandChannels: IntArray,
+        bandEnabled: BooleanArray,
+        bandFreqs: DoubleArray,
+        bandGains: DoubleArray,
+        bandQs: DoubleArray,
+    ): Int
+
+    external fun nativeDspProcessFullDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        frames: Int,
+        replayGainDb: Double,
+    ): Int
+
+    external fun nativeDspDrainLimiterDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        maxFrames: Int,
+    ): Int
+
+    external fun nativeDspGetTelemetry(
+        handle: Long,
+        outDoubles: DoubleArray,
+        outLongs: LongArray,
+        resetPeak: Boolean,
+    ): Int
+
+    external fun nativeDspResetClipCount(handle: Long)
+
+    external fun nativeDspIsSettling(handle: Long): Boolean
 }

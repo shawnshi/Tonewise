@@ -13,6 +13,9 @@ use thiserror::Error;
 use tonewise_metadata::{TempoBucket, bpm_to_tempo_bucket};
 
 pub const ENVELOPE_POINTS: usize = 150;
+pub const LOUDNESS_ANALYSIS_VERSION: u32 = 2;
+const MAX_LOUDNESS_CHANNELS: usize = 8;
+const TP_TAPS: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioAnalysisResult {
@@ -66,22 +69,18 @@ struct BiquadState {
 }
 
 impl BiquadState {
-    fn highpass(fs: f64, fc: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI * fc.clamp(10.0, fs * 0.45) / fs;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-        let a0 = 1.0 + alpha;
-        let b0 = ((1.0 + cos_w0) * 0.5) / a0;
-        let b1 = -(1.0 + cos_w0) / a0;
-        let b2 = ((1.0 + cos_w0) * 0.5) / a0;
-        let a1 = (-2.0 * cos_w0) / a0;
-        let a2 = (1.0 - alpha) / a0;
+    /// ITU-R BS.1770-4 Stage 2 RLB high-pass with exact unity high-frequency gain.
+    fn bs1770_rlb_highpass(fs: f64, fc: f64, q: f64) -> Self {
+        let f_clamped = fc.clamp(10.0, fs * 0.45);
+        let k = (PI * f_clamped / fs).tan();
+        let q_safe = q.max(0.1);
+        let denom = 1.0 + k / q_safe + k * k;
         Self {
-            b0,
-            b1,
-            b2,
-            a1,
-            a2,
+            b0: 1.0 / denom,
+            b1: -2.0 / denom,
+            b2: 1.0 / denom,
+            a1: (2.0 * (k * k - 1.0)) / denom,
+            a2: (1.0 - k / q_safe + k * k) / denom,
             z1: 0.0,
             z2: 0.0,
         }
@@ -130,6 +129,78 @@ struct HopFeature {
     zcr_hz: f32,
 }
 
+fn bs1770_channel_weight(ch_count: usize, ch_idx: usize) -> f64 {
+    match ch_count {
+        1 | 2 | 3 => 1.0,
+        4 => match ch_idx {
+            0 | 1 => 1.0,
+            _ => 1.41, // Quadraphonic / L R Ls Rs
+        },
+        5 => match ch_idx {
+            0 | 1 | 2 => 1.0, // L R C
+            _ => 1.41,        // Ls Rs
+        },
+        _ => match ch_idx {
+            0..=2 => 1.0,  // L, R, C
+            3 => 0.0,      // LFE excluded per ITU-R BS.1770-4
+            4 | 5 => 1.41, // Ls, Rs (+1.5 dB surround weight)
+            _ => 1.0,      // Side/back extension
+        },
+    }
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half_x = 0.5 * x;
+    for k in 1..=24 {
+        let ratio = half_x / (k as f64);
+        term *= ratio * ratio;
+        sum += term;
+        if term < 1e-15 * sum {
+            break;
+        }
+    }
+    sum
+}
+
+fn true_peak_polyphase_table() -> &'static [[f64; TP_TAPS]; 3] {
+    static TABLE: std::sync::OnceLock<[[f64; TP_TAPS]; 3]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let beta = 6.5;
+        let half = (TP_TAPS / 2) as f64;
+        let inv_i0 = 1.0 / bessel_i0(beta);
+        let mut out = [[0.0f64; TP_TAPS]; 3];
+        for (p, taps) in out.iter_mut().enumerate() {
+            let mu = ((p + 1) as f64) * 0.25;
+            let mut sum = 0.0;
+            for (k, slot) in taps.iter_mut().enumerate() {
+                let x = (k as f64 - (half - 1.0)) - mu;
+                let sinc = if x.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (PI * x).sin() / (PI * x)
+                };
+                let norm = (x + half) / (TP_TAPS as f64) * 2.0 - 1.0;
+                let arg = 1.0 - norm * norm;
+                let win = if arg > 0.0 {
+                    bessel_i0(beta * arg.sqrt()) * inv_i0
+                } else {
+                    0.0
+                };
+                let w = sinc * win;
+                *slot = w;
+                sum += w;
+            }
+            let inv_sum = if sum.abs() > 1e-12 { 1.0 / sum } else { 1.0 };
+            for slot in taps.iter_mut() {
+                *slot *= inv_sum;
+            }
+        }
+        out
+    })
+}
+
 struct StreamingFeatureAccumulator {
     sample_rate_hz: u32,
     hop_frames: usize,
@@ -153,12 +224,15 @@ struct StreamingFeatureAccumulator {
     cur_zero_crossings: u32,
     hops: Vec<HopFeature>,
 
-    k_hp: BiquadState,
-    k_hs: BiquadState,
-    lufs_block_frames: usize,
-    cur_lufs_count: usize,
-    cur_lufs_sq: f64,
-    lufs_blocks_z: Vec<f64>,
+    k_hp: [BiquadState; MAX_LOUDNESS_CHANNELS],
+    k_hs: [BiquadState; MAX_LOUDNESS_CHANNELS],
+    sub_block_frames: usize, // 100 ms sub-block for 400ms/75%-overlap & 3000ms short-term
+    cur_sub_count: usize,
+    cur_sub_ch_sq: [f64; MAX_LOUDNESS_CHANNELS],
+    last_ch_count: usize,
+    sub_blocks_weighted_z: Vec<f64>,
+    tp_hist: [[f64; TP_TAPS]; MAX_LOUDNESS_CHANNELS],
+    tp_pos: usize,
 }
 
 impl StreamingFeatureAccumulator {
@@ -174,10 +248,10 @@ impl StreamingFeatureAccumulator {
             .unwrap_or(6_000);
         let a_low = (1.0 - (-2.0 * PI * (220.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
         let a_mid = (1.0 - (-2.0 * PI * (3400.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
-        let lufs_block_frames = (sr as usize / 5).max(512); // 200 ms blocks
-        let est_lufs_blocks = total_frames_hint
-            .map(|n| (n / lufs_block_frames as u64).clamp(16, 65_536) as usize)
-            .unwrap_or(1_500);
+        let sub_block_frames = (sr as usize / 10).max(256); // 100 ms step
+        let est_sub_blocks = total_frames_hint
+            .map(|n| (n / sub_block_frames as u64).clamp(16, 131_072) as usize)
+            .unwrap_or(3_000);
 
         Self {
             sample_rate_hz: sr,
@@ -201,29 +275,103 @@ impl StreamingFeatureAccumulator {
             cur_side_outer_sq: 0.0,
             cur_zero_crossings: 0,
             hops: Vec::with_capacity(est_hops),
-            k_hp: BiquadState::highpass(fs_filter, 38.135, 0.5003),
-            k_hs: BiquadState::high_shelf(fs_filter, 1681.97, 0.7071, 4.0),
-            lufs_block_frames,
-            cur_lufs_count: 0,
-            cur_lufs_sq: 0.0,
-            lufs_blocks_z: Vec::with_capacity(est_lufs_blocks),
+            k_hp: [BiquadState::bs1770_rlb_highpass(fs_filter, 38.135470876, 0.5003270373);
+                MAX_LOUDNESS_CHANNELS],
+            k_hs: [BiquadState::high_shelf(fs_filter, 1681.97445, 0.707175237, 3.99984385);
+                MAX_LOUDNESS_CHANNELS],
+            sub_block_frames,
+            cur_sub_count: 0,
+            cur_sub_ch_sq: [0.0; MAX_LOUDNESS_CHANNELS],
+            last_ch_count: 1,
+            sub_blocks_weighted_z: Vec::with_capacity(est_sub_blocks),
+            tp_hist: [[0.0; TP_TAPS]; MAX_LOUDNESS_CHANNELS],
+            tp_pos: 0,
         }
     }
 
+    fn reset_sample_rate(&mut self, new_sr: u32) {
+        let sr = new_sr.max(1);
+        if sr == self.sample_rate_hz {
+            return;
+        }
+        let fs_raw = sr as f64;
+        let fs_filter = fs_raw.max(8_000.0);
+        self.sample_rate_hz = sr;
+        self.hop_frames = (sr as usize / 100).max(1);
+        self.a_low = (1.0 - (-2.0 * PI * (220.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
+        self.a_mid = (1.0 - (-2.0 * PI * (3400.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
+        self.sub_block_frames = (sr as usize / 10).max(256);
+        self.k_hp = [BiquadState::bs1770_rlb_highpass(fs_filter, 38.135470876, 0.5003270373);
+            MAX_LOUDNESS_CHANNELS];
+        self.k_hs = [BiquadState::high_shelf(fs_filter, 1681.97445, 0.707175237, 3.99984385);
+            MAX_LOUDNESS_CHANNELS];
+    }
+
     #[inline]
-    fn push_frame(&mut self, mono: f32, side: f32, is_stereo: bool) {
+    fn update_true_peak(&mut self, frame: &[f32], peak_linear: &mut f32) {
+        let active_ch = frame.len().min(MAX_LOUDNESS_CHANNELS);
+        let mut pk = *peak_linear as f64;
+        let phases = true_peak_polyphase_table();
+        let pos = self.tp_pos;
+        for (c, &raw_s) in frame.iter().take(active_ch).enumerate() {
+            let s = if raw_s.is_finite() { raw_s as f64 } else { 0.0 };
+            self.tp_hist[c][pos] = s;
+            let abs_s = s.abs();
+            if abs_s > pk {
+                pk = abs_s;
+            }
+            if abs_s > 0.55 {
+                let hist = &self.tp_hist[c];
+                for taps in phases {
+                    let mut acc = 0.0f64;
+                    let mut idx = (pos + 1) % TP_TAPS;
+                    for &tap in taps {
+                        acc += hist[idx] * tap;
+                        idx += 1;
+                        if idx == TP_TAPS {
+                            idx = 0;
+                        }
+                    }
+                    let a = acc.abs();
+                    if a > pk {
+                        pk = a;
+                    }
+                }
+            }
+        }
+        self.tp_pos = (pos + 1) % TP_TAPS;
+        *peak_linear = pk as f32;
+    }
+
+    #[inline]
+    fn push_frame_channels(&mut self, channels: &[f32], mono: f32, side: f32, is_stereo: bool) {
         if is_stereo {
             self.has_stereo = true;
         }
-        // 1. BS.1770 K-weighted loudness accumulation
-        let kw = self.k_hs.process(self.k_hp.process(mono as f64));
-        self.cur_lufs_sq += kw * kw;
-        self.cur_lufs_count += 1;
-        if self.cur_lufs_count == self.lufs_block_frames {
-            self.lufs_blocks_z
-                .push(self.cur_lufs_sq / self.lufs_block_frames as f64);
-            self.cur_lufs_sq = 0.0;
-            self.cur_lufs_count = 0;
+        let ch_count = channels.len().clamp(1, MAX_LOUDNESS_CHANNELS);
+        self.last_ch_count = ch_count;
+
+        // 1. ITU-R BS.1770-4 per-channel K-weighted loudness accumulation (100 ms sub-blocks)
+        for c in 0..ch_count {
+            let s = if channels[c].is_finite() {
+                channels[c] as f64
+            } else {
+                0.0
+            };
+            let kw = self.k_hs[c].process(self.k_hp[c].process(s));
+            self.cur_sub_ch_sq[c] += kw * kw;
+        }
+        self.cur_sub_count += 1;
+        if self.cur_sub_count == self.sub_block_frames {
+            let inv = 1.0 / self.sub_block_frames as f64;
+            let mut weighted_sum = 0.0f64;
+            for c in 0..ch_count {
+                let g = bs1770_channel_weight(ch_count, c);
+                weighted_sum += g * (self.cur_sub_ch_sq[c] * inv);
+                self.cur_sub_ch_sq[c] = 0.0;
+            }
+            self.sub_blocks_weighted_z.push(weighted_sum);
+            self.cur_sub_count = 0;
         }
 
         // 2. 10ms multi-band hop accumulation (up to 180s after initial silence)
@@ -288,20 +436,36 @@ impl StreamingFeatureAccumulator {
     }
 
     fn finalize_loudness(&mut self) -> (Option<f32>, Option<f32>, Option<f32>) {
-        if self.cur_lufs_count >= self.lufs_block_frames / 4 {
-            self.lufs_blocks_z
-                .push(self.cur_lufs_sq / self.cur_lufs_count as f64);
-            self.cur_lufs_count = 0;
-            self.cur_lufs_sq = 0.0;
+        if self.sub_blocks_weighted_z.is_empty() && self.cur_sub_count >= self.sub_block_frames / 2 {
+            let inv = 1.0 / self.cur_sub_count as f64;
+            let mut weighted_sum = 0.0f64;
+            for c in 0..self.last_ch_count {
+                let g = bs1770_channel_weight(self.last_ch_count, c);
+                weighted_sum += g * (self.cur_sub_ch_sq[c] * inv);
+                self.cur_sub_ch_sq[c] = 0.0;
+            }
+            self.sub_blocks_weighted_z.push(weighted_sum);
+            self.cur_sub_count = 0;
         }
-        if self.lufs_blocks_z.is_empty() {
+        if self.sub_blocks_weighted_z.is_empty() {
             return (None, None, None);
         }
 
+        // BS.1770-4: 400 ms gating blocks with 75% overlap (4 x 100 ms sub-blocks, 100 ms hop)
+        let blocks_400ms: Vec<f64> = if self.sub_blocks_weighted_z.len() >= 4 {
+            self.sub_blocks_weighted_z
+                .windows(4)
+                .map(|w| 0.25 * (w[0] + w[1] + w[2] + w[3]))
+                .collect()
+        } else {
+            let mean_z = self.sub_blocks_weighted_z.iter().sum::<f64>()
+                / self.sub_blocks_weighted_z.len() as f64;
+            vec![mean_z]
+        };
+
         // BS.1770-4 Stage 1: -70 LUFS absolute gate
         let abs_gate_z = 10.0_f64.powf((-70.0 + 0.691) / 10.0);
-        let active_z: Vec<f64> = self
-            .lufs_blocks_z
+        let active_z: Vec<f64> = blocks_400ms
             .iter()
             .copied()
             .filter(|&z| z > abs_gate_z)
@@ -323,15 +487,35 @@ impl StreamingFeatureAccumulator {
         } else {
             gated_10.iter().sum::<f64>() / gated_10.len() as f64
         };
-        let gated_lufs = ((-0.691 + 10.0 * mean_gated.log10()).clamp(-55.0, 0.0) * 100.0).round()
+        let gated_lufs = ((-0.691 + 10.0 * mean_gated.log10()).clamp(-70.0, 12.0) * 100.0).round()
             as f32
             / 100.0;
 
-        // EBU R128 LRA proxy: -20 LU relative gate, P95 - P10
-        let rel_gate_20 = mean_abs * 0.01;
-        let mut lra_db: Vec<f64> = active_z
-            .iter()
-            .copied()
+        // EBU Tech 3342 LRA & Short-Term P95: 3000 ms sliding windows (30 x 100 ms sub-blocks), -20 LU relative gate
+        let st_blocks: Vec<f64> = if self.sub_blocks_weighted_z.len() >= 30 {
+            let mut v = Vec::with_capacity(self.sub_blocks_weighted_z.len() - 29);
+            let mut sum: f64 = self.sub_blocks_weighted_z[..30].iter().sum();
+            v.push(sum / 30.0);
+            for i in 30..self.sub_blocks_weighted_z.len() {
+                sum += self.sub_blocks_weighted_z[i] - self.sub_blocks_weighted_z[i - 30];
+                v.push(sum.max(0.0) / 30.0);
+            }
+            v
+        } else {
+            blocks_400ms
+        };
+        let st_active: Vec<f64> = st_blocks
+            .into_iter()
+            .filter(|&z| z > abs_gate_z)
+            .collect();
+        let st_mean = if st_active.is_empty() {
+            mean_abs
+        } else {
+            st_active.iter().sum::<f64>() / st_active.len() as f64
+        };
+        let rel_gate_20 = st_mean * 0.01;
+        let mut lra_db: Vec<f64> = st_active
+            .into_iter()
             .filter(|&z| z >= rel_gate_20)
             .map(|z| -0.691 + 10.0 * z.log10())
             .collect();
@@ -348,7 +532,7 @@ impl StreamingFeatureAccumulator {
             0.0
         };
         let p95_f32 = if p95.is_finite() {
-            (p95.clamp(-55.0, 0.0) * 100.0).round() as f32 / 100.0
+            (p95.clamp(-70.0, 12.0) * 100.0).round() as f32 / 100.0
         } else {
             gated_lufs
         };
@@ -622,7 +806,7 @@ pub fn estimate_bpm(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
 
     let mut acc = StreamingFeatureAccumulator::new(sample_rate_hz, Some(mono_samples.len() as u64));
     for &s in mono_samples {
-        acc.push_frame(s, 0.0, false);
+        acc.push_frame_channels(&[s], s, 0.0, false);
     }
     let env_rate = sample_rate_hz as f32 / acc.hop_frames as f32;
     let (bpm, conf, _, _, _, _) = analyze_hop_features(&acc.hops, env_rate, false);
@@ -841,10 +1025,19 @@ fn analyze_hop_features(
     )
 }
 
-/// Estimates ReplayGain 2.0 track gain in dB referenced to `-18.0 dBFS` RMS.
+/// Estimates ReplayGain 2.0 track gain in dB using ITU-R BS.1770 K-weighted loudness (`-18.0 LUFS` target).
 pub fn estimate_track_replaygain_db(mono_samples: &[f32]) -> Option<f32> {
     if mono_samples.is_empty() {
         return None;
+    }
+    let mut acc = StreamingFeatureAccumulator::new(44_100, Some(mono_samples.len() as u64));
+    for &raw_s in mono_samples {
+        let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+        acc.push_frame_channels(&[s], s, 0.0, false);
+    }
+    if let (Some(lufs), _, _) = acc.finalize_loudness() {
+        let gain = (-18.0 - lufs).clamp(-24.0, 24.0);
+        return Some(((gain * 100.0).round() / 100.0) as f32);
     }
     let sum_sq: f64 = mono_samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
     let rms = (sum_sq / mono_samples.len() as f64).sqrt();
@@ -868,44 +1061,29 @@ fn process_pcm_chunk(
     let mut sum_sq = 0.0f64;
     match ch_count {
         1 => {
-            let mut pk = *peak_linear;
             for &raw_s in &interleaved[start_frame..start_frame + chunk_frames] {
                 let s = if raw_s.is_finite() { raw_s } else { 0.0 };
-                let a = s.abs();
-                if a > pk {
-                    pk = a;
-                }
                 let sd = s as f64;
                 sum_sq += sd * sd;
-                acc.push_frame(s, 0.0, false);
+                acc.update_true_peak(&[s], peak_linear);
+                acc.push_frame_channels(&[s], s, 0.0, false);
             }
-            *peak_linear = pk;
         }
         2 => {
-            let mut pk = *peak_linear;
             let start = start_frame * 2;
             let end = start + chunk_frames * 2;
             for pair in interleaved[start..end].chunks_exact(2) {
                 let s0 = if pair[0].is_finite() { pair[0] } else { 0.0 };
                 let s1 = if pair[1].is_finite() { pair[1] } else { 0.0 };
-                let a0 = s0.abs();
-                let a1 = s1.abs();
-                if a0 > pk {
-                    pk = a0;
-                }
-                if a1 > pk {
-                    pk = a1;
-                }
                 let mono = (s0 + s1) * 0.5;
                 let side = (s0 - s1) * 0.5;
                 let md = mono as f64;
                 sum_sq += md * md;
-                acc.push_frame(mono, side, true);
+                acc.update_true_peak(&[s0, s1], peak_linear);
+                acc.push_frame_channels(&[s0, s1], mono, side, true);
             }
-            *peak_linear = pk;
         }
         _ => {
-            let mut pk = *peak_linear;
             let inv_ch = 1.0 / (ch_count as f32);
             let start = start_frame * ch_count;
             let end = start + chunk_frames * ch_count;
@@ -913,10 +1091,6 @@ fn process_pcm_chunk(
                 let mut ch_sum = 0.0f32;
                 for &raw_s in frame {
                     let s = if raw_s.is_finite() { raw_s } else { 0.0 };
-                    let a = s.abs();
-                    if a > pk {
-                        pk = a;
-                    }
                     ch_sum += s;
                 }
                 let f0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
@@ -925,9 +1099,9 @@ fn process_pcm_chunk(
                 let side = (f0 - f1) * 0.5;
                 let md = mono as f64;
                 sum_sq += md * md;
-                acc.push_frame(mono, side, true);
+                acc.update_true_peak(frame, peak_linear);
+                acc.push_frame_channels(frame, mono, side, true);
             }
-            *peak_linear = pk;
         }
     }
     sum_sq
@@ -945,11 +1119,15 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
         hint.with_extension(ext);
     }
 
+    let fmt_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
             mss,
-            &FormatOptions::default(),
+            &fmt_opts,
             &MetadataOptions::default(),
         )
         .map_err(|e| AudioAnalysisError::Decode(e.to_string()))?;
@@ -961,7 +1139,8 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
 
-    let sample_rate_hz = codec_params.sample_rate.filter(|&sr| sr > 0).unwrap_or(44100);
+    let mut sample_rate_hz = codec_params.sample_rate.filter(|&sr| sr > 0).unwrap_or(44100);
+    let has_header_sr = codec_params.sample_rate.is_some_and(|sr| sr > 0);
     let bit_depth = codec_params.bits_per_sample;
     let total_frames_hint = codec_params.n_frames;
     let codec_name = format!("{:?}", codec_params.codec);
@@ -975,10 +1154,10 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     let mut total_frames: u64 = 0;
 
     let mut feature_acc = StreamingFeatureAccumulator::new(sample_rate_hz, total_frames_hint);
-    let env_rate = sample_rate_hz as f32 / feature_acc.hop_frames as f32;
+    let mut env_rate = sample_rate_hz as f32 / feature_acc.hop_frames as f32;
 
     // Keep per-block RMS history (~20ms blocks) that re-bins cleanly to 150 points.
-    let block_frames = (sample_rate_hz as usize / 50).max(256);
+    let mut block_frames = (sample_rate_hz as usize / 50).max(256);
     let mut block_rms_sq: Vec<f64> = Vec::with_capacity(
         total_frames_hint
             .map(|n| (n / block_frames as u64).clamp(150, 131_072) as usize)
@@ -987,6 +1166,7 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     let mut cur_block_sum_sq = 0.0f64;
     let mut cur_block_count = 0usize;
     let mut global_sum_sq = 0.0f64;
+    let mut seen_first_packet = false;
 
     loop {
         let packet = match format.next_packet() {
@@ -996,7 +1176,10 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
             {
                 break;
             }
-            Err(SymphoniaError::ResetRequired) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
             Err(e) => return Err(AudioAnalysisError::Decode(e.to_string())),
         };
 
@@ -1007,10 +1190,21 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
             Err(e) => return Err(AudioAnalysisError::Decode(e.to_string())),
         };
 
         let spec = *decoded.spec();
+        if !seen_first_packet && !has_header_sr && spec.rate > 0 && spec.rate != sample_rate_hz {
+            sample_rate_hz = spec.rate;
+            feature_acc.reset_sample_rate(sample_rate_hz);
+            env_rate = sample_rate_hz as f32 / feature_acc.hop_frames as f32;
+            block_frames = (sample_rate_hz as usize / 50).max(256);
+        }
+        seen_first_packet = true;
         let ch_count = spec.channels.count().max(1);
         let frames = decoded.frames();
         if frames == 0 {
@@ -1356,6 +1550,52 @@ mod tests {
         assert!(
             (lufs_act - lufs_sil).abs() <= 0.8,
             "BS.1770 gating should ignore trailing silence: active={lufs_act}, padded={lufs_sil}"
+        );
+    }
+
+    #[test]
+    fn bs1770_stereo_channels_sum_power_and_exclude_lfe() {
+        let sr = 44_100u32;
+        let frames = (sr * 3) as usize;
+        let amp = 0.25f32;
+        let mut mono = Vec::with_capacity(frames);
+        let mut dual_mono = Vec::with_capacity(frames * 2);
+        let mut surround_with_lfe = Vec::with_capacity(frames * 6);
+
+        for i in 0..frames {
+            let s = amp * (2.0 * std::f32::consts::PI * 997.0 * (i as f32 / sr as f32)).sin();
+            let lfe = 0.8 * (2.0 * std::f32::consts::PI * 50.0 * (i as f32 / sr as f32)).sin();
+            mono.push(s);
+            dual_mono.push(s);
+            dual_mono.push(s);
+            // 5.1 layout: L=s, R=0, C=0, LFE=lfe (must be excluded!), Ls=0, Rs=0
+            surround_with_lfe.extend_from_slice(&[s, 0.0, 0.0, lfe, 0.0, 0.0]);
+        }
+
+        let tmp_m = std::env::temp_dir().join("tw_bs1770_mono.wav");
+        let tmp_s = std::env::temp_dir().join("tw_bs1770_stereo.wav");
+        let tmp_51 = std::env::temp_dir().join("tw_bs1770_51.wav");
+        write_pcm16_wav(&tmp_m, sr, 1, &mono);
+        write_pcm16_wav(&tmp_s, sr, 2, &dual_mono);
+        write_pcm16_wav(&tmp_51, sr, 6, &surround_with_lfe);
+
+        let lufs_m = analyze_audio_file(&tmp_m).unwrap().gated_lufs.unwrap();
+        let lufs_s = analyze_audio_file(&tmp_s).unwrap().gated_lufs.unwrap();
+        let lufs_51 = analyze_audio_file(&tmp_51).unwrap().gated_lufs.unwrap();
+        let _ = std::fs::remove_file(&tmp_m);
+        let _ = std::fs::remove_file(&tmp_s);
+        let _ = std::fs::remove_file(&tmp_51);
+
+        // Dual-mono stereo (L=R=s) has 2x power = +3.01 dB vs mono (s) per ITU-R BS.1770-4
+        let delta = lufs_s - lufs_m;
+        assert!(
+            (delta - 3.01).abs() <= 0.15,
+            "expected dual-mono stereo to be +3.01 LU louder than mono, got delta={delta} (m={lufs_m}, s={lufs_s})"
+        );
+        // 5.1 with only L=s and heavy LFE must match mono within 0.15 LU (LFE weight = 0.0)
+        assert!(
+            (lufs_51 - lufs_m).abs() <= 0.15,
+            "expected LFE channel to be excluded in BS.1770-4: mono={lufs_m}, 5.1={lufs_51}"
         );
     }
 }
