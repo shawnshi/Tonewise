@@ -112,12 +112,18 @@ public sealed class StagingDiffStore
     public string DbPath { get; }
     public string StateDbPath { get; }
     public string? MusicRoot { get; }
+    public bool FailOnMissingPhysicalFile { get; }
 
-    public StagingDiffStore(string manifestDbPath, string? musicRoot = null, bool ensureSchemaImmediately = true)
+    public StagingDiffStore(
+        string manifestDbPath,
+        string? musicRoot = null,
+        bool ensureSchemaImmediately = true,
+        bool failOnMissingPhysicalFile = true)
     {
         DbPath = manifestDbPath;
         StateDbPath = DesktopStateStore.ResolveStateDbPath(manifestDbPath);
         MusicRoot = musicRoot ?? InferMusicRootFromDbPath(manifestDbPath);
+        FailOnMissingPhysicalFile = failOnMissingPhysicalFile;
         if (ensureSchemaImmediately)
         {
             EnsureSchema();
@@ -474,7 +480,7 @@ public sealed class StagingDiffStore
                     trackUpdates = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                     updatesByTrack[item.TrackUid] = trackUpdates;
                 }
-                trackUpdates[column] = NormalizePersonColumnForWrite(column, item.SuggestedValue);
+                trackUpdates[column] = NormalizeColumnForPhysicalWrite(column, item.SuggestedValue);
             }
             batchTargets.Add(item);
         }
@@ -561,14 +567,15 @@ public sealed class StagingDiffStore
 
     public CurationCommitResult ApplyDirectCuratedEdits(
         IEnumerable<string> trackUids,
-        IReadOnlyDictionary<string, string?> fieldUpdates)
+        IReadOnlyDictionary<string, string?> fieldUpdates,
+        string batchPrefix = "batch-lexicon")
     {
         var uids = trackUids
             .Where(u => !string.IsNullOrWhiteSpace(u))
             .Distinct(StringComparer.Ordinal)
             .ToList();
 
-        string batchId = $"batch-lexicon-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
+        string batchId = $"{batchPrefix}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid().ToString("N")[..6]}";
         if (uids.Count == 0 || fieldUpdates.Count == 0)
         {
             return new CurationCommitResult(batchId, 0);
@@ -578,7 +585,7 @@ public sealed class StagingDiffStore
         foreach (var (key, val) in fieldUpdates)
         {
             string col = ResolveColumnName(key);
-            normalizedUpdates.Add((col, NormalizePersonColumnForWrite(col, val)));
+            normalizedUpdates.Add((col, NormalizeColumnForPhysicalWrite(col, val)));
         }
 
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -767,7 +774,7 @@ public sealed class StagingDiffStore
                     trackUpdates = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                     rollbackUpdatesByTrack[item.TrackUid] = trackUpdates;
                 }
-                trackUpdates[column] = NormalizePersonColumnForWrite(column, item.OriginalValue);
+                trackUpdates[column] = NormalizeColumnForPhysicalWrite(column, item.OriginalValue);
             }
         }
 
@@ -900,7 +907,13 @@ public sealed class StagingDiffStore
                 continue;
             }
             if (!LongPathHelper.FileExists(fullPath))
+            {
+                if (FailOnMissingPhysicalFile)
+                {
+                    failedByTrack[uid] = $"物理音频文件不存在: {relPath}";
+                }
                 continue;
+            }
             string ioPath = LongPathHelper.ToExtendedIfLong(fullPath);
             workItems.Add((uid, relPath, ioPath, updates));
         }
@@ -977,17 +990,47 @@ public sealed class StagingDiffStore
         }
     }
 
-    private static string? NormalizePersonColumnForWrite(string column, string? rawValue)
+    public static List<(List<string> TrackUids, Dictionary<string, string?> Updates)> GroupForwardUpdatesBySignature(
+        IReadOnlyDictionary<string, Dictionary<string, string?>> forwardUpdatesByTrack)
+    {
+        var grouped = new Dictionary<string, (List<string> TrackUids, Dictionary<string, string?> Updates)>(StringComparer.Ordinal);
+        var orderedKeys = new List<string>();
+        foreach (var (uid, updates) in forwardUpdatesByTrack)
+        {
+            if (string.IsNullOrWhiteSpace(uid) || updates.Count == 0) continue;
+            var canonicalPairs = updates
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(kv => new KeyValuePair<string, string?>(kv.Key.ToLowerInvariant(), kv.Value))
+                .ToList();
+            string sig = JsonSerializer.Serialize(canonicalPairs);
+            if (!grouped.TryGetValue(sig, out var bucket))
+            {
+                bucket = (new List<string>(), new Dictionary<string, string?>(updates, StringComparer.OrdinalIgnoreCase));
+                grouped[sig] = bucket;
+                orderedKeys.Add(sig);
+            }
+            bucket.TrackUids.Add(uid);
+        }
+
+        var result = new List<(List<string> TrackUids, Dictionary<string, string?> Updates)>(orderedKeys.Count);
+        foreach (string key in orderedKeys)
+        {
+            result.Add(grouped[key]);
+        }
+        return result;
+    }
+
+    private static string? NormalizeColumnForPhysicalWrite(string column, string? rawValue)
     {
         if (rawValue is null) return null;
-        if (column is "album_artist" or "artists_json" or "composers_json" or "conductors_json")
+        object coerced = CoerceColumnValue(column, rawValue);
+        if (coerced == DBNull.Value) return null;
+        return coerced switch
         {
-            object coerced = CoerceColumnValue(column, rawValue);
-            return coerced == DBNull.Value
-                ? null
-                : Convert.ToString(coerced, System.Globalization.CultureInfo.InvariantCulture);
-        }
-        return rawValue;
+            double d => d.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+            int i => i.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            _ => Convert.ToString(coerced, System.Globalization.CultureInfo.InvariantCulture),
+        };
     }
 
     private static string ResolveColumnName(string fieldName)
@@ -1076,6 +1119,11 @@ public sealed class StagingDiffStore
 
     private static object CoerceColumnValue(string column, string rawValue)
     {
+        if (column == "genre")
+        {
+            string normalized = GenreCanonicalizer.NormalizeGenre(rawValue);
+            return string.IsNullOrWhiteSpace(normalized) ? DBNull.Value : normalized;
+        }
         if (column == "year")
         {
             return int.TryParse(rawValue.Trim(), out int y) ? y : DBNull.Value;

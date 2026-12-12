@@ -475,10 +475,10 @@ public sealed partial class MainViewModel
                 {
                     var list = new List<CurationCommitResult>();
                     // Group tracks sharing identical field updates into single batches to preserve undo granularity
-                    foreach (var (uid, updates) in record.ForwardUpdatesByTrack)
+                    var groups = StagingDiffStore.GroupForwardUpdatesBySignature(record.ForwardUpdatesByTrack);
+                    foreach (var (groupUids, groupUpdates) in groups)
                     {
-                        if (updates.Count == 0) continue;
-                        list.Add(diffStore.ApplyDirectCuratedEdits([uid], updates));
+                        list.Add(diffStore.ApplyDirectCuratedEdits(groupUids, groupUpdates, batchPrefix: "batch-redo"));
                     }
                     return list;
                 });
@@ -876,6 +876,10 @@ public sealed partial class MainViewModel
             Notify("当前列表为空，无可补全曲目。", "warning");
             return;
         }
+        if (FilteredTracks.Count > 200)
+        {
+            Notify($"当前列表共 {FilteredTracks.Count} 首，本次优先处理前 200 首缺失基础信息的曲目；剩余曲目请筛选或框选后继续。", "info");
+        }
         var targets = FilteredTracks.Take(200).ToList();
         await FetchMissingBasicInfoForTracksAsync(targets);
     }
@@ -891,6 +895,8 @@ public sealed partial class MainViewModel
         var targets = FilteredTracks.Take(200).ToList();
         await FetchMissing5DTagsForTracksAsync(targets);
     }
+
+    private readonly BasicMetadataLookupService _basicLookupService = new();
 
     private static BasicMetadataQuery ToBasicMetadataQuery(TrackItem t) =>
         new(
@@ -912,7 +918,8 @@ public sealed partial class MainViewModel
             CoverArtPath: t.CoverArtPath,
             AlbumArtist: t.AlbumArtist,
             DiscNumber: t.DiscNumber,
-            TrackNumber: t.TrackNumber);
+            TrackNumber: t.TrackNumber,
+            MovementNumber: t.MovementNumber);
 
     public async Task FetchMissingBasicInfoForTracksAsync(IReadOnlyList<TrackItem> targets)
     {
@@ -931,7 +938,7 @@ public sealed partial class MainViewModel
         var token = BeginBusy($"正在获取 {targets.Count} 首曲目缺失的基础信息...", indeterminate: targets.Count <= 1, cancellable: targets.Count > 1);
         string tonewiseDir = Path.Combine(_store.MusicRoot, ".tonewise");
         string? lfmApiKey = LastFmAccountConfig.Load(tonewiseDir)?.ApiKey;
-        var lookupService = new BasicMetadataLookupService();
+        var lookupService = _basicLookupService;
         int proposedTracks = 0;
         int enqueuedTotal = 0;
         int coversSaved = 0;
@@ -984,6 +991,23 @@ public sealed partial class MainViewModel
                     if (proposal is not null)
                     {
                         proposals.Add(proposal);
+                        trackHasProposal = true;
+                    }
+                }
+                if ((t.TempoBpm is null or <= 0)
+                    && !outcome.Suggestions.ContainsKey("tempo_bpm")
+                    && outcome.OnlineBpm is double onlineBpm and >= 40.0 and <= 240.0)
+                {
+                    var bpmProposal = StagingDiffStore.TryCreateProposal(
+                        trackUid: t.TrackUid,
+                        fieldName: "tempo_bpm",
+                        originalValue: GetOriginalProposalValue(t, "tempo_bpm"),
+                        suggestedValue: onlineBpm.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture),
+                        confidence: 0.78,
+                        sourceTag: "basic_lookup:online_bpm");
+                    if (bpmProposal is not null)
+                    {
+                        proposals.Add(bpmProposal);
                         trackHasProposal = true;
                     }
                 }
@@ -1315,6 +1339,9 @@ public sealed partial class MainViewModel
         "tempo_bucket" => "节奏",
         "genre" => "流派",
         "album" => "专辑",
+        "album_artist" => "专辑艺人",
+        "disc_number" => "碟号",
+        "track_number" => "音轨号",
         "year" => "年份",
         "publisher" => "厂牌",
         "artists_json" => "艺人",
@@ -1322,6 +1349,7 @@ public sealed partial class MainViewModel
         "conductors_json" => "指挥",
         "work_name" => "作品",
         "movement_name" => "乐章",
+        "movement_number" => "乐章号",
         _ => fieldName ?? "",
     };
 
@@ -1426,17 +1454,17 @@ public sealed partial class MainViewModel
     public Task ApplyLexiconTagsToTracks(IReadOnlyList<TrackItem> tracks, IReadOnlyDictionary<string, string?> updates) =>
         ApplyLexiconTagsToTracksAsync(tracks, updates);
 
-    public async Task ApplyLexiconTagsToTracksAsync(
+    public async Task<bool> ApplyLexiconTagsToTracksAsync(
         IReadOnlyList<TrackItem> tracks,
         IReadOnlyDictionary<string, string?> updates,
         bool pushUndo = true)
     {
-        if (tracks.Count == 0 || updates.Count == 0) return;
+        if (tracks.Count == 0 || updates.Count == 0) return false;
         var diffStore = _store.GetStagingDiffStore();
         if (diffStore is null)
         {
             StatusMessage = "请先加载含 .tonewise/manifest.db 的音乐目录。";
-            return;
+            return false;
         }
 
         var uids = tracks
@@ -1447,7 +1475,7 @@ public sealed partial class MainViewModel
         if (uids.Count == 0)
         {
             StatusMessage = "所选条目未匹配本地曲库，无法写入标签。";
-            return;
+            return false;
         }
 
         var prevLovedByUid = tracks
@@ -1562,9 +1590,16 @@ public sealed partial class MainViewModel
         {
             StatusMessage = $"部分物理文件写入失败 ({result.PhysicalWriteFailures.Count} 个)：{result.PhysicalWriteFailures[0]}";
             Notify(StatusMessage, "warning");
-            return;
+            return false;
+        }
+        if (result.CommittedCount == 0)
+        {
+            StatusMessage = "未能写入任何元数据修改。";
+            Notify(StatusMessage, "warning");
+            return false;
         }
         StatusMessage = $"元数据编辑已写入 {uids.Count} 首曲目 ({result.CommittedCount} 项字段 · 物理文件更新 {result.PhysicalFilesUpdated} 个 · 批次 {result.BatchId})";
+        return true;
     }
 
 }

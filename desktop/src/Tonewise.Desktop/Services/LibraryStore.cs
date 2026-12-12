@@ -434,7 +434,10 @@ public sealed partial class LibraryStore
                     TrackNumber: trackNumber,
                     AlbumArtist: albumArtist,
                     MtimeMs: mtimeMs,
-                    ReplayGainPeak: rgPeak
+                    ReplayGainPeak: rgPeak,
+                    Artists: artists,
+                    Composers: composers,
+                    Conductors: conductors
                 )
             );
         }

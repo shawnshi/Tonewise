@@ -187,4 +187,211 @@ public sealed class DesktopEditAndUndoTests
         Assert.Equal(NotifyCollectionChangedAction.Replace, actions[0]);
         Assert.Equal("Song 2 Edited", list[1].Title);
     }
+
+    private static byte[] BuildMinimalFlacBytes()
+    {
+        using var ms = new MemoryStream();
+        ms.Write("fLaC"u8);
+        ms.WriteByte(0x00); // STREAMINFO (not last)
+        ms.Write([0x00, 0x00, 0x22]); // 34 bytes
+        var streamInfo = new byte[34];
+        streamInfo[10] = 0x0A;
+        streamInfo[11] = 0xC4;
+        streamInfo[12] = 0x42;
+        streamInfo[13] = 0xF0;
+        ms.Write(streamInfo);
+        ms.WriteByte(0x81); // PADDING (last)
+        ms.Write([0x00, 0x00, 0x80]); // 128 bytes
+        ms.Write(new byte[128]);
+        var audio = new byte[4096];
+        Array.Fill(audio, (byte)0xAA);
+        ms.Write(audio);
+        return ms.ToArray();
+    }
+
+    [Fact]
+    public void StagingDiffStore_MissingPhysicalFile_FailsByDefaultWithoutDbPhantomCommit()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "tw_missing_file_" + Guid.NewGuid().ToString("N"));
+        string tonewiseDir = Path.Combine(tempRoot, ".tonewise");
+        Directory.CreateDirectory(tonewiseDir);
+        string dbPath = Path.Combine(tonewiseDir, "manifest.db");
+
+        try
+        {
+            string schemaSql = File.ReadAllText(Path.Combine(FindRepoRoot(), "protocol", "schemas", "manifest.sql"));
+            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                conn.Open();
+                using var setup = conn.CreateCommand();
+                setup.CommandText = schemaSql;
+                setup.ExecuteNonQuery();
+
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO tracks (
+                        track_uid, audio_frame_blake3, header_size, header_blake3, padding_bytes,
+                        rel_path, file_size, mtime_ms, codec, sample_rate_hz, duration_ms,
+                        title, genre
+                    ) VALUES (
+                        'u_missing_1', X'01', 44, X'02', 0,
+                        'Missing/ghost.flac', 1024, 1000, 'flac', 44100, 1000,
+                        'Original Ghost', 'Pop'
+                    );
+                    """;
+                ins.ExecuteNonQuery();
+            }
+
+            var store = new StagingDiffStore(dbPath, tempRoot);
+            var res = store.ApplyDirectCuratedEdits(
+                ["u_missing_1"],
+                new Dictionary<string, string?> { ["genre"] = "Rock" });
+
+            Assert.Equal(0, res.CommittedCount);
+            Assert.NotNull(res.PhysicalWriteFailures);
+            Assert.Contains("Missing/ghost.flac", Assert.Single(res.PhysicalWriteFailures!));
+
+            using (var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT genre FROM tracks WHERE track_uid = 'u_missing_1';";
+                Assert.Equal("Pop", Convert.ToString(cmd.ExecuteScalar()));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StagingDiffStore_ApplyDirectCuratedEdits_CanonicalizesGenreInBothFlacAndDb()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "tw_genre_sync_" + Guid.NewGuid().ToString("N"));
+        string tonewiseDir = Path.Combine(tempRoot, ".tonewise");
+        Directory.CreateDirectory(tonewiseDir);
+        string dbPath = Path.Combine(tonewiseDir, "manifest.db");
+        string audioRel = "Artist/genre01.flac";
+        string audioFull = Path.Combine(tempRoot, "Artist", "genre01.flac");
+        Directory.CreateDirectory(Path.GetDirectoryName(audioFull)!);
+        File.WriteAllBytes(audioFull, BuildMinimalFlacBytes());
+
+        try
+        {
+            string schemaSql = File.ReadAllText(Path.Combine(FindRepoRoot(), "protocol", "schemas", "manifest.sql"));
+            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                conn.Open();
+                using var setup = conn.CreateCommand();
+                setup.CommandText = schemaSql;
+                setup.ExecuteNonQuery();
+
+                using var ins = conn.CreateCommand();
+                ins.CommandText = """
+                    INSERT INTO tracks (
+                        track_uid, audio_frame_blake3, header_size, header_blake3, padding_bytes,
+                        rel_path, file_size, mtime_ms, codec, sample_rate_hz, duration_ms,
+                        title, genre
+                    ) VALUES (
+                        'u_genre_1', X'01', 170, X'02', 128,
+                        $rel, $fsize, 1000, 'flac', 44100, 1000,
+                        'Track G', 'Pop'
+                    );
+                    """;
+                ins.Parameters.AddWithValue("$rel", audioRel);
+                ins.Parameters.AddWithValue("$fsize", new FileInfo(audioFull).Length);
+                ins.ExecuteNonQuery();
+            }
+
+            var store = new StagingDiffStore(dbPath, tempRoot);
+            var res = store.ApplyDirectCuratedEdits(
+                ["u_genre_1"],
+                new Dictionary<string, string?> { ["genre"] = "hip hop" });
+
+            Assert.Equal(1, res.CommittedCount);
+            Assert.Equal(1, res.PhysicalFilesUpdated);
+
+            using (var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT genre FROM tracks WHERE track_uid = 'u_genre_1';";
+                Assert.Equal("Hip-Hop", Convert.ToString(cmd.ExecuteScalar()));
+            }
+
+            var embedded = LibraryFolderOrganizerService.ReadEmbeddedHeaderTags(audioFull);
+            Assert.Equal("Hip-Hop", embedded.Genre);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void GroupForwardUpdatesBySignature_GroupsIdenticalTrackUpdatesIntoSingleBatch()
+    {
+        var fwd = new Dictionary<string, Dictionary<string, string?>>
+        {
+            ["u1"] = new(StringComparer.OrdinalIgnoreCase) { ["genre"] = "Classical", ["year"] = "1985" },
+            ["u2"] = new(StringComparer.OrdinalIgnoreCase) { ["year"] = "1985", ["genre"] = "Classical" },
+            ["u3"] = new(StringComparer.OrdinalIgnoreCase) { ["genre"] = "Jazz", ["year"] = "1985" },
+        };
+
+        var groups = StagingDiffStore.GroupForwardUpdatesBySignature(fwd);
+        Assert.Equal(2, groups.Count);
+        Assert.Equal(["u1", "u2"], groups[0].TrackUids);
+        Assert.Equal(["u3"], groups[1].TrackUids);
+    }
+
+    [Fact]
+    public void GenreCanonicalizer_CanonicalGenres_ReturnsDistinctSortedCanonicalTargets()
+    {
+        var canonical = Tonewise.SyncHost.Workbench.GenreCanonicalizer.CanonicalGenres;
+        Assert.True(canonical.Count >= 30);
+        Assert.Contains("Classical", canonical);
+        Assert.Contains("Hip-Hop", canonical);
+        Assert.Contains("Mandopop", canonical);
+        Assert.Contains("J-Pop", canonical);
+        Assert.Contains("Opera", canonical);
+        Assert.Contains("Chamber", canonical);
+        Assert.Equal(canonical.Count, canonical.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+    }
+
+    [Fact]
+    public void TrackItem_ArtistsEditText_PreservesCommasInsideArtistNamesOnRoundTrip()
+    {
+        var track = new TrackItem(
+            TrackUid: "u_comma",
+            AudioFrameBlake3Hex: "h1",
+            RelPath: "a.flac",
+            FullPath: "D:\\a.flac",
+            Title: "September",
+            Album: "Best Of",
+            ArtistsDisplay: "Earth, Wind & Fire, Chicago",
+            ComposersDisplay: "",
+            ConductorsDisplay: "",
+            WorkDisplay: "",
+            Genre: "R&B",
+            Year: 1978,
+            SampleRateHz: 44100,
+            DurationMs: 215000,
+            ReplayGainTrackDb: null,
+            DjScene: [],
+            DjVocals: "vocal",
+            DjEnergy: "high",
+            TempoBpm: 126,
+            TempoBucket: "Fast",
+            Moods: [],
+            Rating: 5,
+            LastPlayedTsMs: 0,
+            Artists: ["Earth, Wind & Fire", "Chicago"]);
+
+        Assert.Equal("Earth, Wind & Fire; Chicago", track.ArtistsEditText);
+        var roundTripped = Tonewise.SyncHost.Workbench.ArtistEntitySplitter.SplitPerformers(track.ArtistsEditText);
+        Assert.Equal(["Earth, Wind & Fire", "Chicago"], roundTripped);
+    }
 }

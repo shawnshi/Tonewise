@@ -40,6 +40,8 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer _progressTimer;
     private readonly DispatcherTimer _searchDebounceTimer;
     private string _pendingSearchText = "";
+    private bool _isSearchImeComposing;
+    private TextBox? _globalSearchInnerTextBox;
     private Win32GlobalHotkeyService? _globalHotkeys;
     private DeskClockWidgetWindow? _oledWidget;
     private MediaPlayer? _smtcPlayer;
@@ -315,12 +317,17 @@ public sealed partial class MainWindow : Window
         ApplyAppTheme();
         ApplyInspectorState();
 
-        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(240) };
         _searchDebounceTimer.Tick += (_, _) =>
         {
             _searchDebounceTimer.Stop();
-            ViewModel.UpdateSearchSuggestions(_pendingSearchText);
-            ViewModel.ApplySearchSuggestionOrQuery(_pendingSearchText);
+            if (_isSearchImeComposing)
+            {
+                return;
+            }
+            string liveText = GlobalSearchBox?.Text ?? _pendingSearchText;
+            ViewModel.UpdateSearchSuggestions(liveText);
+            ViewModel.ApplySearchSuggestionOrQuery(liveText, syncSearchBoxText: false);
         };
 
         ViewModel.SubTabsChanged += SyncSubSelectorBarItems;
@@ -334,6 +341,7 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.IsPlaying))
             {
+                SyncWindowTaskbarTitle();
                 SyncSeekSliderFromEngine();
                 SyncSmtcPlaybackState();
                 if (!ViewModel.IsPlaying) RestoreNowPlayingChrome();
@@ -341,6 +349,7 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.CurrentTrack))
             {
+                SyncWindowTaskbarTitle();
                 SyncCurrentTrackVisuals();
                 SyncSeekSliderFromEngine();
             }
@@ -507,6 +516,7 @@ public sealed partial class MainWindow : Window
 
         ViewModel.LibraryLoaded += () =>
         {
+            SyncWindowTaskbarTitle();
             UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
             UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
             UpdateCoverArtImage(InspectedCoverImage, ViewModel.InspectedTrack?.CoverArtPath);

@@ -53,7 +53,7 @@ public sealed class CurationEngineP2Tests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath);
+            var store = new StagingDiffStore(dbPath, failOnMissingPhysicalFile: false);
 
             // Iron Rule 1: Existing curated dj_scene_json=["focus"] must NOT be overwritten when unlocked=false
             Assert.Null(StagingDiffStore.TryCreateProposal("uid_1", "dj_scene", "[\"focus\"]", "[\"pop\"]", 0.95, "Test"));

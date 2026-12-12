@@ -174,7 +174,7 @@ public sealed class ArtistNormalizationTests
             Assert.Equal(1, report.TracksWithChanges);
             Assert.Equal(4, report.TotalProposals);
 
-            var store = new StagingDiffStore(dbPath);
+            var store = new StagingDiffStore(dbPath, failOnMissingPhysicalFile: false);
             store.EnqueueProposals(report.Proposals, forceOverwriteUnlocked: true);
             var commit = store.CommitApprovedBatch(autoApproveThreshold: 0.90, maxPhysicalFiles: 0);
             Assert.Equal(4, commit.CommittedCount);

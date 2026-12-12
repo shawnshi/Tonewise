@@ -411,6 +411,7 @@ public sealed partial class MainWindow : Window
 
     private bool IsInteractiveInputFocused(bool includeComboBox = true)
     {
+        if (_isSearchImeComposing || GlobalSearchBox?.IsSuggestionListOpen == true) return true;
         if (RootWorkbench?.XamlRoot is null) return false;
         object? focused = FocusManager.GetFocusedElement(RootWorkbench.XamlRoot);
         if (focused is TextBox or PasswordBox or RichEditBox or AutoSuggestBox or NumberBox

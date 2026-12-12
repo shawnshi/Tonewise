@@ -657,6 +657,8 @@ public sealed partial class MainViewModel
         NavigateToPrimary("collection", "tracks");
     }
 
+    public static bool ContainsCjk(string? text) => SearchQueryDslParser.ContainsCjk(text);
+
     public void UpdateSearchSuggestions(string? rawInput)
     {
         string input = (rawInput ?? "").Trim();
@@ -704,7 +706,7 @@ public sealed partial class MainViewModel
                 TryAddSuggestion($"Track: {t.Title}");
         }
 
-        if (input.Length >= 2 && !string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+        if (!ContainsCjk(input) && input.Length >= 2 && !string.IsNullOrWhiteSpace(_store.ManifestDbPath))
         {
             var ftsUids = LibraryStore.SearchTrackUidsFts5(_store.ManifestDbPath, input, limit: 200);
             if (ftsUids is { Count: > 0 })
@@ -729,10 +731,18 @@ public sealed partial class MainViewModel
         }
     }
 
-    public void ApplySearchSuggestionOrQuery(string? rawQuery)
+    public void ApplySearchSuggestionOrQuery(string? rawQuery, bool syncSearchBoxText = true)
     {
         string raw = rawQuery ?? "";
-        SearchBoxText = raw;
+        if (syncSearchBoxText)
+        {
+            SearchBoxText = raw;
+        }
+        else
+        {
+            // Keep backing field in sync during live typing without triggering OneWay PropertyChanged push back into IME TextBox.
+            SetSearchBoxTextSilent(raw);
+        }
         var parsed = SearchQueryDslParser.Parse(raw);
 
         void CommitSearchNavTarget()

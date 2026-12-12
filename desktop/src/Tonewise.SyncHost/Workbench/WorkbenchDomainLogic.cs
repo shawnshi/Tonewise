@@ -162,6 +162,15 @@ public static class GenreCanonicalizer
 
     public static IReadOnlyDictionary<string, string> CanonicalAliases => LazyAliases.Value;
 
+    private static readonly Lazy<IReadOnlyList<string>> LazyCanonicalGenres = new(() =>
+        LazyAliases.Value.Values
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(v => v, StringComparer.OrdinalIgnoreCase)
+            .ToList());
+
+    public static IReadOnlyList<string> CanonicalGenres => LazyCanonicalGenres.Value;
+
     public static string NormalizeGenre(string? rawGenre)
     {
         if (string.IsNullOrWhiteSpace(rawGenre))
@@ -1092,6 +1101,22 @@ public static class SearchQueryDslParser
         }
 
         return new ParsedSearchDsl("text", clean);
+    }
+
+    public static bool ContainsCjk(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        foreach (char ch in text)
+        {
+            if ((ch >= '\u3400' && ch <= '\u9FFF')
+                || (ch >= '\uF900' && ch <= '\uFAFF')
+                || (ch >= '\u3040' && ch <= '\u30FF')
+                || (ch >= '\uAC00' && ch <= '\uD7AF'))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
 
@@ -2256,5 +2281,112 @@ public static class ReplayGainResolver
         }
 
         return targetDb;
+    }
+}
+
+public static class WindowTitleFormatter
+{
+    private const int MaxTrackLabelLength = 120;
+
+    /// <summary>
+    /// Resolves display title and artist line identically for SMTC and taskbar window title,
+    /// using structured classical presentation when work or composer tags are present.
+    /// </summary>
+    public static (string Title, string Artist) ResolveTrackDisplayParts(
+        string? title,
+        string? artistsDisplay,
+        bool isClassical,
+        string? workName,
+        string? movementName,
+        int? movementNumber,
+        string? album,
+        string? composersDisplay,
+        string? conductorsDisplay,
+        int? year)
+    {
+        string rawTitle = title?.Trim() ?? "";
+        string rawArtist = artistsDisplay?.Trim() ?? "";
+        if (string.IsNullOrEmpty(rawTitle))
+        {
+            return ("", "");
+        }
+
+        string resolvedTitle = rawTitle;
+        string resolvedArtist = rawArtist;
+        if (isClassical && (!string.IsNullOrWhiteSpace(workName) || !string.IsNullOrWhiteSpace(composersDisplay)))
+        {
+            var formatted = ClassicalMetadataEngine.FormatClassicalNowPlaying(
+                rawTitle,
+                string.IsNullOrWhiteSpace(workName) ? null : workName,
+                string.IsNullOrWhiteSpace(movementName) ? null : movementName,
+                movementNumber,
+                album ?? "",
+                ArtistEntitySplitter.SplitComposers(composersDisplay),
+                ArtistEntitySplitter.SplitPerformers(artistsDisplay),
+                ArtistEntitySplitter.SplitPerformers(conductorsDisplay),
+                year is > 0 ? year : null);
+            if (!string.IsNullOrWhiteSpace(formatted.Line2)
+                && !string.Equals(formatted.Line2, album, StringComparison.Ordinal))
+            {
+                resolvedTitle = $"{formatted.Line1} · {formatted.Line2}";
+            }
+            else if (!string.IsNullOrWhiteSpace(formatted.Line1))
+            {
+                resolvedTitle = formatted.Line1;
+            }
+            string? credit = formatted.Line3Tiers.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t));
+            if (!string.IsNullOrWhiteSpace(credit))
+            {
+                resolvedArtist = credit.Trim();
+            }
+        }
+
+        return (resolvedTitle, resolvedArtist);
+    }
+
+    /// <summary>
+    /// Formats the desktop window / taskbar title for the active track and playback state.
+    /// </summary>
+    public static string FormatTaskbarWindowTitle(
+        string? title,
+        string? artistsDisplay,
+        bool isClassical,
+        string? workName,
+        string? movementName,
+        int? movementNumber,
+        string? album,
+        string? composersDisplay,
+        string? conductorsDisplay,
+        int? year,
+        bool isPlaying)
+    {
+        var (resolvedTitle, resolvedArtist) = ResolveTrackDisplayParts(
+            title,
+            artistsDisplay,
+            isClassical,
+            workName,
+            movementName,
+            movementNumber,
+            album,
+            composersDisplay,
+            conductorsDisplay,
+            year);
+
+        if (string.IsNullOrWhiteSpace(resolvedTitle))
+        {
+            return "Tonewise";
+        }
+
+        string trackLabel = string.IsNullOrWhiteSpace(resolvedArtist)
+            ? resolvedTitle
+            : $"{resolvedTitle} - {resolvedArtist}";
+        if (trackLabel.Length > MaxTrackLabelLength)
+        {
+            trackLabel = string.Concat(trackLabel.AsSpan(0, MaxTrackLabelLength - 1), "…");
+        }
+
+        return isPlaying
+            ? $"{trackLabel} · Tonewise"
+            : $"{trackLabel} (已暂停) · Tonewise";
     }
 }

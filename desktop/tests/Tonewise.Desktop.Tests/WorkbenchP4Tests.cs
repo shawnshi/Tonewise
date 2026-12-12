@@ -355,7 +355,7 @@ public sealed class WorkbenchP4Tests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath);
+            var store = new StagingDiffStore(dbPath, failOnMissingPhysicalFile: false);
             var updates = new Dictionary<string, string?>
             {
                 ["dj_scene"] = "[\"focus\",\"coding\"]",
@@ -438,7 +438,7 @@ public sealed class WorkbenchP4Tests
                 setup.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath);
+            var store = new StagingDiffStore(dbPath, failOnMissingPhysicalFile: false);
 
             using (var conn = new SqliteConnection($"Data Source={dbPath}"))
             {
@@ -664,7 +664,7 @@ public sealed class WorkbenchP4Tests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath, tempDir);
+            var store = new StagingDiffStore(dbPath, tempDir, failOnMissingPhysicalFile: false);
             var edits = new Dictionary<string, string?>
             {
                 ["title"] = "Symphony No. 5: I. Allegro con brio",

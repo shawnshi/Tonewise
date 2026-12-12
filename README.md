@@ -41,7 +41,7 @@
 
 ### 3. 双端 Zune / Metro 界面体系（`v1.0.13`）
 
-* **Windows 11 桌面端（WinUI 3 / `.NET 11`）**：纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台，集成启动首帧主题预载、DWM / 任务栏双图标绑定、`ZuneTokens` 语义令牌（方向感知枢纽切换、微阻尼弹簧动效、对齐音轨表头与 `0.1` 步进音量百分比微调）；顶部 **`quickplay · collection · now playing · studio`** 四大枢纽及 9 维馆藏子视图（支持默认`艺人 → 作品/专辑 → 乐章`排序、全键盘多选与异步歌单编辑），内置三行自适应古典舞台、黑胶唱盘 / 半抽出封套双态切换（`纯黑 / 封面同色 / 透明彩胶`）、SMTC 古典时间线、支持封面主色联动与波形指针拖拽的 `F11` OLED 黑胶壁挂钟，以及带实时 Skia 频响画布的发烧机架面板（重采样 / DoP / 卷积 / 等响度 / Headroom / Crossfeed / Night DRC / PEQ）。
+* **Windows 11 桌面端（WinUI 3 / `.NET 11`）**：纯黑 `#000000` / 纯白 `#FFFFFF` 双场高对比工作台，集成启动首帧主题预载、DWM / 任务栏双图标绑定与动态播放曲目窗口标题联动（支持古典作品格式与暂停态标识）、`ZuneTokens` 语义令牌（方向感知枢纽切换、微阻尼弹簧动效、对齐音轨表头与 `0.1` 步进音量百分比微调）；顶部 **`quickplay · collection · now playing · studio`** 四大枢纽及 9 维馆藏子视图（支持默认`艺人 → 作品/专辑 → 乐章`排序、中文 IME 组字防打断与 CJK 子串全局检索、全键盘多选与异步歌单编辑），内置三行自适应古典舞台、黑胶唱盘 / 半抽出封套双态切换（`纯黑 / 封面同色 / 透明彩胶`）、SMTC 古典时间线、支持封面主色联动与波形指针拖拽的 `F11` OLED 黑胶壁挂钟，以及带实时 Skia 频响画布的发烧机架面板（重采样 / DoP / 卷积 / 等响度 / Headroom / Crossfeed / Night DRC / PEQ）。
 * **Android 移动端（Kotlin / Jetpack Compose + Material 3）**：全系列 `.Black` 纯黑主题背景与动态派生容器色（`TonewiseComposeTheme`），顶部 **`quickplay · collection · autodj`** 三大枢纽（`quickplay` 启用 `sync_kv` 快照首帧直出与 5 槽位场景接力条 `Relay Slots`，`collection` 涵盖 `albums · tracks · artists · genres · classical · conductors · playlists` 七维视图及可水平滚动古典面包屑）；播放页采用双瓣 `+28°` 光影背景、离屏缓存黑胶唱盘（零闪烁切态、三质感切换与可摆动唱臂）、独立状态胶囊与精细拖拽 `WavySlider`；`SignalPathDialog` 与三分页 `DspControlDialog`（`PEQ / Stage / Auto-EQ`，含滑块防手势穿透）全面适配三键系统导航栏 Edge-to-Edge 避让与 48 dp TalkBack 无障碍交互。
 
 ---
@@ -74,7 +74,7 @@
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `18,381,359` bytes（~`17.53` MiB） | `60391ca28c703e1b7111d729b554409cabfdf7f55dcd93c4c3f000fc7b2df725` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,368,690` bytes（~`48.99` MiB） | `ad764fb632f8d512d9273dd66b3707f25b91ab528c915689dbf42a22f9dc6da7` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,377,374` bytes（~`49.00` MiB） | `566fbe12264d6f11794476884f9d498bd6f943654935d8cf20125b4588004c5c` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
 * **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。

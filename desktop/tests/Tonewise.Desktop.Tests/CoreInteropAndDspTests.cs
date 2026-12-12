@@ -531,14 +531,19 @@ public sealed class CoreInteropAndDspTests
         using var http = new HttpClient(handler);
         var svc = new BasicMetadataLookupService(http);
 
-        // 1. Complete query with cover present -> zero MusicBrainz / Douban / iTunes requests
+        // 1. Complete solo-piano Classical query with cover present -> zero MusicBrainz / Douban / iTunes requests (even when conductor is empty)
         var completeQ = new BasicMetadataQuery(
             "u1", "", "Martha Argerich/Live/24 Preludes.flac", "24 Preludes", "Martha Argerich", "Live",
-            "", "", "", "", "Classical", 2020, "DG", 210_000, "", "cover.jpg");
+            "Frédéric Chopin", "", "24 Preludes, Op. 28", "", "Classical", 2020, "DG", 210_000, "", "cover.jpg");
         var (updComplete, _) = await svc.ResolveMissingMetadataAsync(completeQ);
         Assert.Empty(hitUrls);
-        // Must NOT infer performer folder "Martha Argerich" as composer
         Assert.False(updComplete.ContainsKey("composers_json"));
+
+        // 1b. Performer folder "Martha Argerich" must NOT be inferred locally as composer even when Composer is empty
+        var performerFolderQ = completeQ with { TrackUid = "u1b", Composers = "", WorkName = "24 Preludes, Op. 28" };
+        var (updPerfFolder, _) = await svc.ResolveMissingMetadataAsync(performerFolderQ);
+        Assert.False(updPerfFolder.ContainsKey("composers_json"));
+        hitUrls.Clear();
 
         // 2. Unrelated Douban + duration-only iTunes hit must both be rejected
         var missingQ = new BasicMetadataQuery(

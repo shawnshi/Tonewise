@@ -885,16 +885,94 @@ public sealed partial class MainWindow : Window
 
     private void OnInspectorPaneClosed(SplitView sender, object args) => SyncInspectorToggle();
 
+    private static T? FindVisualDescendant<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T typed)
+            {
+                return typed;
+            }
+            var nested = FindVisualDescendant<T>(child);
+            if (nested is not null)
+            {
+                return nested;
+            }
+        }
+        return null;
+    }
+
+    private void OnGlobalSearchBoxLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not AutoSuggestBox box)
+        {
+            return;
+        }
+        box.ApplyTemplate();
+        var innerTextBox = FindVisualDescendant<TextBox>(box);
+        if (innerTextBox is null || ReferenceEquals(_globalSearchInnerTextBox, innerTextBox))
+        {
+            return;
+        }
+        if (_globalSearchInnerTextBox is not null)
+        {
+            _globalSearchInnerTextBox.TextCompositionStarted -= OnSearchInnerTextCompositionStarted;
+            _globalSearchInnerTextBox.TextCompositionEnded -= OnSearchInnerTextCompositionEnded;
+        }
+        _globalSearchInnerTextBox = innerTextBox;
+        _globalSearchInnerTextBox.TextCompositionStarted += OnSearchInnerTextCompositionStarted;
+        _globalSearchInnerTextBox.TextCompositionEnded += OnSearchInnerTextCompositionEnded;
+    }
+
+    private void OnGlobalSearchBoxLostFocus(object sender, RoutedEventArgs e)
+    {
+        _isSearchImeComposing = false;
+    }
+
+    private void OnSearchInnerTextCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args)
+    {
+        _isSearchImeComposing = true;
+        _searchDebounceTimer.Stop();
+        if (GlobalSearchBox is not null)
+        {
+            GlobalSearchBox.IsSuggestionListOpen = false;
+        }
+    }
+
+    private void OnSearchInnerTextCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
+    {
+        _isSearchImeComposing = false;
+        string liveText = GlobalSearchBox?.Text ?? sender.Text ?? "";
+        _pendingSearchText = liveText;
+        _searchDebounceTimer.Stop();
+        if (string.IsNullOrWhiteSpace(liveText))
+        {
+            ViewModel.UpdateSearchSuggestions("");
+            ViewModel.ApplySearchSuggestionOrQuery("", syncSearchBoxText: false);
+        }
+        else
+        {
+            _searchDebounceTimer.Start();
+        }
+    }
+
     private void OnGlobalSearchTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
         if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
         {
             _pendingSearchText = sender.Text;
+            if (_isSearchImeComposing)
+            {
+                _searchDebounceTimer.Stop();
+                return;
+            }
             if (string.IsNullOrWhiteSpace(sender.Text))
             {
                 _searchDebounceTimer.Stop();
                 ViewModel.UpdateSearchSuggestions("");
-                ViewModel.ApplySearchSuggestionOrQuery("");
+                ViewModel.ApplySearchSuggestionOrQuery("", syncSearchBoxText: false);
             }
             else
             {
@@ -908,16 +986,21 @@ public sealed partial class MainWindow : Window
     {
         if (args.SelectedItem is string suggestion)
         {
+            _isSearchImeComposing = false;
             _searchDebounceTimer.Stop();
-            ViewModel.ApplySearchSuggestionOrQuery(suggestion);
+            ViewModel.ApplySearchSuggestionOrQuery(suggestion, syncSearchBoxText: true);
         }
     }
 
     private void OnGlobalSearchQuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
     {
+        if (_isSearchImeComposing)
+        {
+            return;
+        }
         _searchDebounceTimer.Stop();
         string q = args.ChosenSuggestion as string ?? args.QueryText;
-        ViewModel.ApplySearchSuggestionOrQuery(q);
+        ViewModel.ApplySearchSuggestionOrQuery(q, syncSearchBoxText: true);
     }
 
     private void OnPrimaryNavShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -946,12 +1029,16 @@ public sealed partial class MainWindow : Window
         string? Title,
         string Artists,
         string Album,
+        string AlbumArtist,
         string Composers,
         string Conductors,
         string Year,
         string Publisher,
         string Genre,
+        string DiscNumber,
+        string TrackNumber,
         string Work,
+        string MovementNumber,
         string Movement,
         double TempoBpm,
         string TempoBucketTag,
@@ -975,12 +1062,16 @@ public sealed partial class MainWindow : Window
             Title: _inlineTargets.Count == 1 ? InlineTitleBox.Text : null,
             Artists: InlineArtistsBox.Text,
             Album: InlineAlbumBox.Text,
+            AlbumArtist: InlineAlbumArtistBox.Text,
             Composers: InlineComposersBox.Text,
             Conductors: InlineConductorsBox.Text,
             Year: InlineYearBox.Text,
             Publisher: InlinePublisherBox.Text,
             Genre: InlineGenreBox.Text,
+            DiscNumber: InlineDiscNumberBox.Text,
+            TrackNumber: InlineTrackNumberBox.Text,
             Work: InlineWorkBox.Text,
+            MovementNumber: InlineMovementNumberBox.Text,
             Movement: InlineMovementBox.Text,
             TempoBpm: InlineTempoBpmBox.Value,
             TempoBucketTag: GetComboSelectedTag(InlineTempoBucketCombo) ?? "",
@@ -995,12 +1086,16 @@ public sealed partial class MainWindow : Window
         if (draft.Title is not null && InlineTitleBox.IsEnabled) InlineTitleBox.Text = draft.Title;
         InlineArtistsBox.Text = draft.Artists;
         InlineAlbumBox.Text = draft.Album;
+        InlineAlbumArtistBox.Text = draft.AlbumArtist;
         InlineComposersBox.Text = draft.Composers;
         InlineConductorsBox.Text = draft.Conductors;
         InlineYearBox.Text = draft.Year;
         InlinePublisherBox.Text = draft.Publisher;
         InlineGenreBox.Text = draft.Genre;
+        InlineDiscNumberBox.Text = draft.DiscNumber;
+        InlineTrackNumberBox.Text = draft.TrackNumber;
         InlineWorkBox.Text = draft.Work;
+        InlineMovementNumberBox.Text = draft.MovementNumber;
         InlineMovementBox.Text = draft.Movement;
         InlineTempoBpmBox.Value = draft.TempoBpm;
         SelectComboByTag(InlineTempoBucketCombo, draft.TempoBucketTag);
@@ -1066,8 +1161,9 @@ public sealed partial class MainWindow : Window
     {
         TextBox[] textBoxes =
         [
-            InlineTitleBox, InlineArtistsBox, InlineAlbumBox, InlineComposersBox, InlineConductorsBox,
-            InlineYearBox, InlinePublisherBox, InlineGenreBox, InlineWorkBox, InlineMovementBox,
+            InlineTitleBox, InlineArtistsBox, InlineAlbumBox, InlineAlbumArtistBox, InlineComposersBox, InlineConductorsBox,
+            InlineYearBox, InlinePublisherBox, InlineDiscNumberBox, InlineTrackNumberBox,
+            InlineWorkBox, InlineMovementNumberBox, InlineMovementBox,
         ];
         bool batch = targets.Count > 1;
         var keepVisibility = batch ? Visibility.Visible : Visibility.Collapsed;
@@ -1077,6 +1173,7 @@ public sealed partial class MainWindow : Window
 
         bool editable = targets.Count > 0;
         foreach (var tb in textBoxes) tb.IsEnabled = editable;
+        InlineGenreBox.IsEnabled = editable;
         InlineTempoBpmBox.IsEnabled = editable;
         InlineTempoBucketCombo.IsEnabled = editable;
         InlineVocalsCombo.IsEnabled = editable;
@@ -1101,6 +1198,8 @@ public sealed partial class MainWindow : Window
                 tb.Text = "";
                 tb.PlaceholderText = "";
             }
+            InlineGenreBox.Text = "";
+            InlineGenreBox.PlaceholderText = "";
             InlineTempoBpmBox.Value = double.NaN;
             InlineSceneBox.Text = "";
             InlineMoodBox.Text = "";
@@ -1125,21 +1224,29 @@ public sealed partial class MainWindow : Window
             InlineTitleBox.PlaceholderText = "";
             InlineTitleBox.Text = first.Title;
             InlineArtistsBox.PlaceholderText = "多名艺人用 ; 或 / 分隔";
-            InlineArtistsBox.Text = first.ArtistsDisplay;
+            InlineArtistsBox.Text = first.ArtistsEditText;
             InlineAlbumBox.PlaceholderText = "";
             InlineAlbumBox.Text = first.Album;
+            InlineAlbumArtistBox.PlaceholderText = "";
+            InlineAlbumArtistBox.Text = first.AlbumArtist;
             InlineComposersBox.PlaceholderText = "多名作曲家用 ; 分隔";
-            InlineComposersBox.Text = first.ComposersDisplay;
+            InlineComposersBox.Text = first.ComposersEditText;
             InlineConductorsBox.PlaceholderText = "多名指挥家用 ; 分隔";
-            InlineConductorsBox.Text = first.ConductorsDisplay;
+            InlineConductorsBox.Text = first.ConductorsEditText;
             InlineYearBox.PlaceholderText = "如 1986";
             InlineYearBox.Text = first.Year.HasValue && first.Year.Value > 0 ? first.Year.Value.ToString() : "";
             InlinePublisherBox.PlaceholderText = "如 Deutsche Grammophon";
             InlinePublisherBox.Text = first.Publisher;
             InlineGenreBox.PlaceholderText = "";
             InlineGenreBox.Text = first.Genre;
+            InlineDiscNumberBox.PlaceholderText = "如 1";
+            InlineDiscNumberBox.Text = first.DiscNumber > 0 ? first.DiscNumber.ToString() : "";
+            InlineTrackNumberBox.PlaceholderText = "如 1";
+            InlineTrackNumberBox.Text = first.TrackNumber > 0 ? first.TrackNumber.ToString() : "";
             InlineWorkBox.PlaceholderText = "如 Symphony No. 5";
             InlineWorkBox.Text = first.WorkName;
+            InlineMovementNumberBox.PlaceholderText = "序号";
+            InlineMovementNumberBox.Text = first.MovementNumber is > 0 ? first.MovementNumber.Value.ToString() : "";
             InlineMovementBox.PlaceholderText = "如 I. Allegro con brio";
             InlineMovementBox.Text = first.MovementName;
             InlineTempoBpmBox.PlaceholderText = "未设置";
@@ -1186,14 +1293,20 @@ public sealed partial class MainWindow : Window
             InlineTitleBox.Text = "";
             InlineTitleBox.PlaceholderText = "标题仅支持单曲编辑";
 
-            FillSharedBox(InlineArtistsBox, targets, t => t.ArtistsDisplay, mixedHint);
+            FillSharedBox(InlineArtistsBox, targets, t => t.ArtistsEditText, mixedHint);
             FillSharedBox(InlineAlbumBox, targets, t => t.Album, mixedHint);
-            FillSharedBox(InlineComposersBox, targets, t => t.ComposersDisplay, mixedHint);
-            FillSharedBox(InlineConductorsBox, targets, t => t.ConductorsDisplay, mixedHint);
+            FillSharedBox(InlineAlbumArtistBox, targets, t => t.AlbumArtist, mixedHint);
+            FillSharedBox(InlineComposersBox, targets, t => t.ComposersEditText, mixedHint);
+            FillSharedBox(InlineConductorsBox, targets, t => t.ConductorsEditText, mixedHint);
             FillSharedBox(InlineYearBox, targets, t => t.Year.HasValue && t.Year.Value > 0 ? t.Year.Value.ToString() : "", mixedHint);
             FillSharedBox(InlinePublisherBox, targets, t => t.Publisher, mixedHint);
-            FillSharedBox(InlineGenreBox, targets, t => t.Genre, mixedHint);
+            string? sharedGenre = GetSharedValue(targets, t => t.Genre);
+            InlineGenreBox.Text = sharedGenre ?? "";
+            InlineGenreBox.PlaceholderText = sharedGenre is null ? mixedHint : "";
+            FillSharedBox(InlineDiscNumberBox, targets, t => t.DiscNumber > 0 ? t.DiscNumber.ToString() : "", mixedHint);
+            FillSharedBox(InlineTrackNumberBox, targets, t => t.TrackNumber > 0 ? t.TrackNumber.ToString() : "", mixedHint);
             FillSharedBox(InlineWorkBox, targets, t => t.WorkName, mixedHint);
+            FillSharedBox(InlineMovementNumberBox, targets, t => t.MovementNumber is > 0 ? t.MovementNumber.Value.ToString() : "", mixedHint);
             FillSharedBox(InlineMovementBox, targets, t => t.MovementName, mixedHint);
 
             InlineTempoBpmBox.Value = double.NaN;
@@ -1305,6 +1418,41 @@ public sealed partial class MainWindow : Window
         return (prefix, token, existing);
     }
 
+    private void OnInlineGenreBoxTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
+        {
+            string token = (sender.Text ?? "").Trim();
+            string canonicalAlias = GenreCanonicalizer.NormalizeGenre(token);
+            sender.ItemsSource = ViewModel.GetKnownGenres()
+                .Where(g => token.Length == 0
+                            || g.Contains(token, StringComparison.OrdinalIgnoreCase)
+                            || (!string.IsNullOrEmpty(canonicalAlias) && g.Contains(canonicalAlias, StringComparison.OrdinalIgnoreCase)))
+                .OrderBy(g => token.Length > 0 && g.StartsWith(token, StringComparison.OrdinalIgnoreCase) ? 0
+                            : (!string.IsNullOrEmpty(canonicalAlias) && g.Equals(canonicalAlias, StringComparison.OrdinalIgnoreCase) ? 1 : 2))
+                .ThenBy(g => g, StringComparer.OrdinalIgnoreCase)
+                .Take(12)
+                .ToList();
+        }
+        if (!_syncingInlineEditor) UpdateInlineDirtyState();
+    }
+
+    private void OnInlineGenreBoxSuggestionChosen(AutoSuggestBox sender, AutoSuggestBoxSuggestionChosenEventArgs args)
+    {
+        if (args.SelectedItem is string chosen)
+        {
+            sender.Text = chosen;
+        }
+    }
+
+    private void OnInlineGenreBoxQuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        if (args.ChosenSuggestion is null)
+        {
+            _ = SaveInlineInspectorMetadataAsync();
+        }
+    }
+
     private void OnInlineTagBoxTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
         if (args.Reason == AutoSuggestionBoxTextChangeReason.UserInput)
@@ -1368,9 +1516,9 @@ public sealed partial class MainWindow : Window
         bool allowBatchClear = InlineBatchClearEmptyCheckBox?.IsChecked == true;
         var first = targets[0];
 
-        void TextField(TextBox box, Func<TrackItem, string> selector, string key)
+        void TextValueField(string rawValue, Func<TrackItem, string> selector, string key)
         {
-            string v = box.Text.Trim();
+            string v = rawValue.Trim();
             if (isSingle)
             {
                 if (v != selector(first).Trim()) updates[key] = v;
@@ -1393,23 +1541,57 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        void TextField(TextBox box, Func<TrackItem, string> selector, string key) =>
+            TextValueField(box.Text, selector, key);
+
+        bool TryPositiveIntField(TextBox box, Func<TrackItem, string> selector, string key, string label, string? clearValue, out string? fieldError)
+        {
+            fieldError = null;
+            string text = box.Text.Trim();
+            bool explicitClear = !isSingle && string.Equals(text, "__clear__", StringComparison.OrdinalIgnoreCase);
+            string? origShared = isSingle ? selector(first) : GetSharedValue(targets, selector);
+            bool changed = isSingle
+                ? text != (origShared ?? "")
+                : (explicitClear || (origShared is not null
+                    ? (text != origShared && (!string.IsNullOrWhiteSpace(text) || (allowBatchClear && !string.IsNullOrEmpty(origShared))))
+                    : !string.IsNullOrWhiteSpace(text)));
+            if (!changed) return true;
+
+            if (explicitClear || string.IsNullOrEmpty(text))
+            {
+                updates[key] = clearValue;
+                return true;
+            }
+            if (int.TryParse(text, out int num) && num is >= 1 and <= 9999)
+            {
+                updates[key] = num.ToString();
+                return true;
+            }
+            fieldError = $"{label}格式无效“{text}”，请输入 1–9999 之间的正整数。";
+            return false;
+        }
+
         if (isSingle && InlineTitleBox.Text.Trim() != first.Title)
             updates["title"] = InlineTitleBox.Text.Trim();
-        TextField(InlineArtistsBox, t => t.ArtistsDisplay, "artists_json");
+        TextField(InlineArtistsBox, t => t.ArtistsEditText, "artists_json");
         TextField(InlineAlbumBox, t => t.Album, "album");
-        TextField(InlineComposersBox, t => t.ComposersDisplay, "composers_json");
-        TextField(InlineConductorsBox, t => t.ConductorsDisplay, "conductors_json");
+        TextField(InlineAlbumArtistBox, t => t.AlbumArtist, "album_artist");
+        TextField(InlineComposersBox, t => t.ComposersEditText, "composers_json");
+        TextField(InlineConductorsBox, t => t.ConductorsEditText, "conductors_json");
 
         string yearText = InlineYearBox.Text.Trim();
+        bool yearExplicitClear = !isSingle && string.Equals(yearText, "__clear__", StringComparison.OrdinalIgnoreCase);
         string? origYearShared = isSingle
             ? (first.Year.HasValue && first.Year.Value > 0 ? first.Year.Value.ToString() : "")
             : GetSharedValue(targets, t => t.Year.HasValue && t.Year.Value > 0 ? t.Year.Value.ToString() : "");
         bool yearChanged = isSingle
             ? yearText != (origYearShared ?? "")
-            : (origYearShared is not null ? (yearText != origYearShared && !string.IsNullOrWhiteSpace(yearText)) : !string.IsNullOrWhiteSpace(yearText));
+            : (yearExplicitClear || (origYearShared is not null
+                ? (yearText != origYearShared && (!string.IsNullOrWhiteSpace(yearText) || (allowBatchClear && !string.IsNullOrEmpty(origYearShared))))
+                : !string.IsNullOrWhiteSpace(yearText)));
         if (yearChanged)
         {
-            if (string.IsNullOrEmpty(yearText) && isSingle)
+            if (yearExplicitClear || string.IsNullOrEmpty(yearText))
                 updates["year"] = null;
             else if (int.TryParse(yearText, out int y) && y is >= 1000 and <= 2100)
                 updates["year"] = y.ToString();
@@ -1421,8 +1603,14 @@ public sealed partial class MainWindow : Window
         }
 
         TextField(InlinePublisherBox, t => t.Publisher, "publisher");
-        TextField(InlineGenreBox, t => t.Genre, "genre");
+        TextValueField(InlineGenreBox.Text ?? "", t => t.Genre, "genre");
+        if (!TryPositiveIntField(InlineDiscNumberBox, t => t.DiscNumber > 0 ? t.DiscNumber.ToString() : "", "disc_number", "碟号", "0", out error))
+            return null;
+        if (!TryPositiveIntField(InlineTrackNumberBox, t => t.TrackNumber > 0 ? t.TrackNumber.ToString() : "", "track_number", "音轨号", "0", out error))
+            return null;
         TextField(InlineWorkBox, t => t.WorkName, "work_name");
+        if (!TryPositiveIntField(InlineMovementNumberBox, t => t.MovementNumber is > 0 ? t.MovementNumber.Value.ToString() : "", "movement_number", "乐章号", null, out error))
+            return null;
         TextField(InlineMovementBox, t => t.MovementName, "movement_name");
 
         double bpmValue = InlineTempoBpmBox.Value;
@@ -1434,7 +1622,7 @@ public sealed partial class MainWindow : Window
             if (!isSingle || origBpm is null || Math.Abs(parsedBpm.Value - origBpm.Value) > 0.05)
                 updates["tempo_bpm"] = parsedBpm.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
         }
-        else if (isSingle && origBpm is not null)
+        else if ((isSingle && origBpm is not null) || (!isSingle && allowBatchClear && targets.Any(t => t.TempoBpm is > 0)))
         {
             updates["tempo_bpm"] = null;
         }
@@ -1447,7 +1635,7 @@ public sealed partial class MainWindow : Window
                 updates["tempo_bucket"] = bucketTag == "" ? null : bucketTag;
         }
         if (parsedBpm.HasValue && updates.ContainsKey("tempo_bpm") && !updates.ContainsKey("tempo_bucket")
-            && (!isSingle || string.IsNullOrWhiteSpace(first.TempoBucket)))
+            && (isSingle ? string.IsNullOrWhiteSpace(first.TempoBucket) : targets.All(t => string.IsNullOrWhiteSpace(t.TempoBucket))))
         {
             updates["tempo_bucket"] = Acoustic5DInferenceService.MapBpmToTempoBucket(parsedBpm);
         }
@@ -1505,6 +1693,10 @@ public sealed partial class MainWindow : Window
         {
             updates["rating"] = newRating.ToString();
         }
+        else if (allowBatchClear && targets.Any(t => t.Rating > 0))
+        {
+            updates["rating"] = "0";
+        }
 
         return updates;
     }
@@ -1541,16 +1733,25 @@ public sealed partial class MainWindow : Window
         var savedUids = targets.Select(t => t.TrackUid).ToHashSet(StringComparer.Ordinal);
         double? savedScrollOffset = FindDescendantScrollViewer(TrackListView)?.VerticalOffset;
         string savedKey = BuildInlineTargetsKey(targets);
-        if (!string.IsNullOrEmpty(savedKey))
-        {
-            _inlineUnsavedDrafts.Remove(savedKey);
-        }
-        _lastEscRevertPromptUtc = DateTime.MinValue;
-        _inlineDirtyCount = 0;
 
         try
         {
-            await ViewModel.ApplyLexiconTagsToTracksAsync(targets, updates);
+            bool savedOk = await ViewModel.ApplyLexiconTagsToTracksAsync(targets, updates);
+            if (!savedOk)
+            {
+                if (!string.IsNullOrEmpty(savedKey))
+                {
+                    _inlineUnsavedDrafts[savedKey] = CaptureInlineDraftSnapshot();
+                }
+                return;
+            }
+
+            if (!string.IsNullOrEmpty(savedKey))
+            {
+                _inlineUnsavedDrafts.Remove(savedKey);
+            }
+            _lastEscRevertPromptUtc = DateTime.MinValue;
+            _inlineDirtyCount = 0;
 
             // Ensure selection & scroll position remain intact even if Filter/Sort triggered a view update
             if (ViewModel.IsNavClassicalWorks && ViewModel.IsClassicalComposerDetailOpen)

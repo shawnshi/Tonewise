@@ -439,7 +439,7 @@ public sealed class StabilityAndSyncRegressionTests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath, tempRoot, ensureSchemaImmediately: false);
+            var store = new StagingDiffStore(dbPath, tempRoot, ensureSchemaImmediately: false, failOnMissingPhysicalFile: false);
             using var cts = new CancellationTokenSource();
             var readerTask = Task.Run(() =>
             {

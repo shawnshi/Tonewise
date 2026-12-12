@@ -269,7 +269,7 @@ public sealed class ClassicalUpgradeBenchmarkTests
                 cmd.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath, tempDir);
+            var store = new StagingDiffStore(dbPath, tempDir, failOnMissingPhysicalFile: false);
             var (fillCount, cleanupCount) = ClassicalAuditAndMaintenanceService.EnqueueAuditProposals(store, report, includeOptInCleanups: true);
             Assert.True(cleanupCount >= 3);
 

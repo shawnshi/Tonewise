@@ -162,7 +162,9 @@
                     Background="Transparent"
                     QueryIcon="Find"
                     ItemsSource="{x:Bind ViewModel.SearchSuggestions, Mode=OneWay}"
-                    Text="{x:Bind ViewModel.SearchBoxText, Mode=TwoWay}"
+                    Text="{x:Bind ViewModel.SearchBoxText, Mode=OneWay}"
+                    Loaded="OnGlobalSearchBoxLoaded"
+                    LostFocus="OnGlobalSearchBoxLostFocus"
                     TextChanged="OnGlobalSearchTextChanged"
                     SuggestionChosen="OnGlobalSearchSuggestionChosen"
                     QuerySubmitted="OnGlobalSearchQuerySubmitted"
@@ -3629,15 +3631,30 @@
                                             <TextBox x:Name="InlineTitleBox" Header="标题" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
                                             <TextBox x:Name="InlineArtistsBox" Header="艺人（多人用 ; 或 / 分隔）" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
                                             <TextBox x:Name="InlineAlbumBox" Header="专辑" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                            <TextBox x:Name="InlineAlbumArtistBox" Header="专辑艺人" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
                                             <Grid ColumnSpacing="8">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="96" />
                                                     <ColumnDefinition Width="*" />
                                                 </Grid.ColumnDefinitions>
                                                 <TextBox x:Name="InlineYearBox" Grid.Column="0" Header="年份" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
-                                                <TextBox x:Name="InlineGenreBox" Grid.Column="1" Header="流派" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                                <AutoSuggestBox
+                                                    x:Name="InlineGenreBox"
+                                                    Grid.Column="1"
+                                                    Header="流派"
+                                                    TextChanged="OnInlineGenreBoxTextChanged"
+                                                    SuggestionChosen="OnInlineGenreBoxSuggestionChosen"
+                                                    QuerySubmitted="OnInlineGenreBoxQuerySubmitted" />
                                             </Grid>
                                             <TextBox x:Name="InlinePublisherBox" Header="唱片厂牌" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="InlineDiscNumberBox" Grid.Column="0" Header="碟号" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                                <TextBox x:Name="InlineTrackNumberBox" Grid.Column="1" Header="音轨号" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                            </Grid>
                                         </StackPanel>
                                     </Expander>
 
@@ -3646,7 +3663,14 @@
                                             <TextBox x:Name="InlineComposersBox" Header="作曲家（; 分隔）" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
                                             <TextBox x:Name="InlineConductorsBox" Header="指挥家（; 分隔）" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
                                             <TextBox x:Name="InlineWorkBox" Header="作品" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
-                                            <TextBox x:Name="InlineMovementBox" Header="乐章" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                            <Grid ColumnSpacing="8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="84" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBox x:Name="InlineMovementNumberBox" Grid.Column="0" Header="乐章号" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                                <TextBox x:Name="InlineMovementBox" Grid.Column="1" Header="乐章" KeyDown="OnInlineEditorFieldKeyDown" TextChanged="OnInlineFieldTextChanged" />
+                                            </Grid>
                                         </StackPanel>
                                     </Expander>
 

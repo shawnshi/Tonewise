@@ -859,8 +859,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _hasNoLibraryTracks = true;
 
-    [ObservableProperty]
     private string _searchBoxText = "";
+
+    public string SearchBoxText
+    {
+        get => _searchBoxText;
+        set => SetProperty(ref _searchBoxText, value);
+    }
+
+    internal void SetSearchBoxTextSilent(string value) => _searchBoxText = value;
 
     [ObservableProperty]
     private string _musicRootDisplayPath = "尚未打开本地曲库目录";
@@ -2218,6 +2225,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             // Already completed
         }
         BusyText = "正在取消，当前批次完成后停止...";
+    }
+
+    public IReadOnlyList<string> GetKnownGenres()
+    {
+        var list = new List<string>(GenreCanonicalizer.CanonicalGenres);
+        var seen = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+        foreach (string genre in _allTracks
+            .Select(t => t.Genre?.Trim() ?? "")
+            .Where(g => !string.IsNullOrEmpty(g))
+            .OrderBy(g => g, StringComparer.OrdinalIgnoreCase))
+        {
+            if (seen.Add(genre))
+            {
+                list.Add(genre);
+            }
+        }
+        return list;
     }
 
     public IReadOnlyList<string> GetKnownSceneTags() =>

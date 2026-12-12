@@ -89,10 +89,16 @@ public sealed record TrackItem(
     int TrackNumber = 0,
     string AlbumArtist = "",
     long MtimeMs = 0,
-    double? ReplayGainPeak = null
+    double? ReplayGainPeak = null,
+    IReadOnlyList<string>? Artists = null,
+    IReadOnlyList<string>? Composers = null,
+    IReadOnlyList<string>? Conductors = null
 )
 {
     public bool IsLoved => Rating >= 5;
+    public string ArtistsEditText => Artists is { Count: > 0 } ? string.Join("; ", Artists) : ArtistsDisplay;
+    public string ComposersEditText => Composers is { Count: > 0 } ? string.Join("; ", Composers) : ComposersDisplay;
+    public string ConductorsEditText => Conductors is { Count: > 0 } ? string.Join("; ", Conductors) : ConductorsDisplay;
     public string AccessibilitySummary =>
         string.IsNullOrWhiteSpace(ArtistsDisplay)
             ? $"{Title} · {DurationDisplay}"

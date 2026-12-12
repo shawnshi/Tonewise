@@ -618,7 +618,7 @@ public sealed class MetadataAnd5DUpgradeBenchmarkTests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath, musicRoot: root);
+            var store = new StagingDiffStore(dbPath, musicRoot: root, failOnMissingPhysicalFile: false);
             var pScene = StagingDiffStore.TryCreateProposal("u-mask-1", "dj_scene_json", "[]", "[\"focus\",\"coding\"]", 0.92, "acoustic:5d_scene")!;
             var pMood = StagingDiffStore.TryCreateProposal("u-mask-1", "mood_json", "[]", "[\"Melancholic\",\"Serene\"]", 0.90, "acoustic:5d_mood")!;
             var pDisc = StagingDiffStore.TryCreateProposal("u-mask-1", "disc_number", null, "2", 0.95, "cue:sheet")!;
@@ -663,5 +663,240 @@ public sealed class MetadataAnd5DUpgradeBenchmarkTests
             SqliteConnection.ClearAllPools();
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task ClassicalTrack_WithBasic6FieldsFilled_StillTriggersOnlineLookupWhenComposerOrWorkMissing()
+    {
+        var handler = new StubHttpHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            if (url.Contains("musicbrainz.org/ws/2/recording/?", StringComparison.Ordinal))
+            {
+                string searchJson = """
+                    {
+                      "recordings": [
+                        {
+                          "id": "mb-rec-mozart-40",
+                          "score": 100,
+                          "title": "I. Molto allegro",
+                          "length": 480000,
+                          "artist-credit": [{"name": "Vienna Philharmonic"}],
+                          "releases": [
+                            {
+                              "title": "Mozart: Symphonies Nos. 40 & 41",
+                              "date": "1986",
+                              "status": "Official",
+                              "release-group": {"primary-type": "Album", "secondary-types": []},
+                              "label-info": [{"label": {"name": "Deutsche Grammophon"}}]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(searchJson, Encoding.UTF8, "application/json") };
+            }
+            if (url.Contains("musicbrainz.org/ws/2/recording/mb-rec-mozart-40", StringComparison.Ordinal))
+            {
+                string relJson = """
+                    {
+                      "id": "mb-rec-mozart-40",
+                      "genres": [{"name": "classical"}],
+                      "relations": [
+                        {"type": "conductor", "artist": {"name": "Leonard Bernstein"}},
+                        {
+                          "type": "performance",
+                          "work": {
+                            "title": "Symphony No. 40 in G minor, K. 550",
+                            "relations": [
+                              {"type": "composer", "artist": {"name": "Wolfgang Amadeus Mozart"}}
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(relJson, Encoding.UTF8, "application/json") };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var svc = new BasicMetadataLookupService(http);
+
+        var q = new BasicMetadataQuery(
+            TrackUid: "cl-missing-cw",
+            FullPath: "",
+            RelPath: "Classical/Mozart/01.flac",
+            Title: "I. Molto allegro",
+            Artists: "Vienna Philharmonic",
+            Album: "Mozart: Symphonies Nos. 40 & 41",
+            Composers: "",
+            Conductors: "",
+            WorkName: "",
+            MovementName: "",
+            Genre: "Classical",
+            Year: 1986,
+            Publisher: "Deutsche Grammophon",
+            DurationMs: 480_000,
+            AlbumDirectory: "",
+            CoverArtPath: "cover.jpg");
+
+        var outcome = await svc.ResolveMissingMetadataDetailedAsync(q);
+        Assert.NotEmpty(handler.RequestedUrls);
+        Assert.All(handler.RequestedUrls, u => Assert.Contains("musicbrainz.org", u, StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("Wolfgang Amadeus Mozart", outcome.Suggestions["composers_json"].Value);
+        Assert.Contains("Leonard Bernstein", outcome.Suggestions["conductors_json"].Value);
+        Assert.Contains("Symphony No. 40", outcome.Suggestions["work_name"].Value);
+    }
+
+    [Fact]
+    public async Task L0_ClassicalTitle_ExtractsMovementNumberSuggestion_ZeroNetwork()
+    {
+        var handler = new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound));
+        using var http = new HttpClient(handler);
+        var svc = new BasicMetadataLookupService(http);
+
+        var q = new BasicMetadataQuery(
+            TrackUid: "cl-mvt-num",
+            FullPath: "",
+            RelPath: "Classical/Beethoven/02.flac",
+            Title: "Symphony No. 5 in C minor, Op. 67: II. Andante con moto",
+            Artists: "Berlin Philharmonic",
+            Album: "Beethoven: Symphonies Nos. 5 & 7",
+            Composers: "Ludwig van Beethoven",
+            Conductors: "Carlos Kleiber",
+            WorkName: "Symphony No. 5 in C minor, Op. 67",
+            MovementName: "",
+            Genre: "Classical",
+            Year: 1975,
+            Publisher: "Deutsche Grammophon",
+            DurationMs: 600_000,
+            AlbumDirectory: "",
+            CoverArtPath: "cover.jpg",
+            MovementNumber: null);
+
+        var outcome = await svc.ResolveMissingMetadataDetailedAsync(q);
+        Assert.Empty(handler.RequestedUrls);
+        Assert.Equal("2", outcome.Suggestions["movement_number"].Value);
+        Assert.Equal("Andante con moto", outcome.Suggestions["movement_name"].Value);
+    }
+
+    [Fact]
+    public async Task BasicMetadataLookupService_ParallelL2Providers_AndPersistentInstanceCacheReuse()
+    {
+        int deezerAlbumCalls = 0;
+        int neteaseAlbumCalls = 0;
+
+        var handler = new StubHttpHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            if (url.Contains("itunes.apple.com", StringComparison.Ordinal))
+            {
+                string json = """
+                    {
+                      "results": [
+                        {
+                          "trackName": "Night Train",
+                          "artistName": "Oscar Peterson Trio",
+                          "collectionName": "Night Train",
+                          "primaryGenreName": "Jazz",
+                          "releaseDate": "1963-01-01T00:00:00Z",
+                          "trackTimeMillis": 292000
+                        }
+                      ]
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            if (url.Contains("api.deezer.com/search", StringComparison.Ordinal))
+            {
+                string json = """
+                    {
+                      "data": [
+                        {
+                          "id": 1001,
+                          "title": "Night Train",
+                          "duration": 292,
+                          "bpm": 118.0,
+                          "disk_number": 1,
+                          "track_position": 1,
+                          "artist": {"name": "Oscar Peterson Trio"},
+                          "album": {"id": 4455, "title": "Night Train"}
+                        }
+                      ]
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            if (url.Contains("api.deezer.com/album/4455", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref deezerAlbumCalls);
+                string json = """
+                    {
+                      "id": 4455,
+                      "title": "Night Train",
+                      "label": "Verve Records",
+                      "release_date": "1963-01-01",
+                      "artist": {"name": "Oscar Peterson Trio"},
+                      "genres": {"data": [{"name": "Jazz"}]}
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            if (url.Contains("music.163.com/api/search/get/web", StringComparison.Ordinal))
+            {
+                string json = """
+                    {
+                      "result": {
+                        "songs": [
+                          {
+                            "name": "Night Train",
+                            "duration": 292000,
+                            "no": 1,
+                            "artists": [{"name": "Oscar Peterson Trio"}],
+                            "album": {"id": 3344, "name": "Night Train", "publishTime": -220924800000}
+                          }
+                        ]
+                      }
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            if (url.Contains("music.163.com/api/album/3344", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref neteaseAlbumCalls);
+                string json = """
+                    {
+                      "album": {
+                        "name": "Night Train",
+                        "company": "Verve Records",
+                        "publishTime": -220924800000,
+                        "artist": {"name": "Oscar Peterson Trio"}
+                      }
+                    }
+                    """;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var persistentSvc = new BasicMetadataLookupService(http);
+
+        var q1 = new BasicMetadataQuery("p1", "", "Unknown/01.flac", "Night Train", "Oscar Peterson Trio", "", "", "", "", "", "", null, "", 292_000, "", "cover.jpg");
+        var q2 = q1 with { TrackUid = "p2" };
+
+        var r1 = await persistentSvc.ResolveMissingMetadataDetailedAsync(q1);
+        var r2 = await persistentSvc.ResolveMissingMetadataDetailedAsync(q2);
+
+        Assert.Equal("Verve Records", r1.Suggestions["publisher"].Value);
+        Assert.Equal("Verve Records", r2.Suggestions["publisher"].Value);
+        Assert.Equal("Jazz", r1.Suggestions["genre"].Value);
+        Assert.Equal("1963", r1.Suggestions["year"].Value);
+        Assert.Equal(118.0, r1.OnlineBpm);
+        Assert.Equal(1, deezerAlbumCalls);
+        Assert.Equal(1, neteaseAlbumCalls);
     }
 }

@@ -435,7 +435,7 @@ public sealed class ZuneUiUpgradeTests
                     ins.ExecuteNonQuery();
                 }
             }
-            var diffStore = new Tonewise.SyncHost.Curation.StagingDiffStore(stageDb);
+            var diffStore = new Tonewise.SyncHost.Curation.StagingDiffStore(stageDb, failOnMissingPhysicalFile: false);
             diffStore.EnqueueProposals([
                 Tonewise.SyncHost.Curation.StagingDiffStore.TryCreateProposal("u1", "genre", null, "Classical", 0.95, "Test")!,
                 Tonewise.SyncHost.Curation.StagingDiffStore.TryCreateProposal("u2", "genre", null, "Jazz", 0.95, "Test")!,

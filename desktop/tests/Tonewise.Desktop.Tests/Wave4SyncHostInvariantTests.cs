@@ -275,7 +275,7 @@ public sealed class Wave4SyncHostInvariantTests
                 ins.ExecuteNonQuery();
             }
 
-            var store = new StagingDiffStore(dbPath, tempRoot);
+            var store = new StagingDiffStore(dbPath, tempRoot, failOnMissingPhysicalFile: false);
             var prop = StagingDiffStore.TryCreateProposal("u1", "genre", "Pop", "Classical", 0.95, "Test", forceOverwriteUnlocked: true)!;
             Assert.Equal(1, store.EnqueueProposals([prop], forceOverwriteUnlocked: true));
             store.SetProposalApproval(prop.ProposalId, true);

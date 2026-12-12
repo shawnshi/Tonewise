@@ -152,34 +152,17 @@ public sealed partial class MainWindow : Window
         {
             var updater = _smtc.DisplayUpdater;
             updater.Type = MediaPlaybackType.Music;
-            string smtcTitle = track.Title;
-            string smtcArtist = track.ArtistsDisplay;
-            if (track.IsClassical && (!string.IsNullOrWhiteSpace(track.WorkName) || !string.IsNullOrWhiteSpace(track.ComposersDisplay)))
-            {
-                var formatted = ClassicalMetadataEngine.FormatClassicalNowPlaying(
-                    track.Title,
-                    string.IsNullOrWhiteSpace(track.WorkName) ? null : track.WorkName,
-                    string.IsNullOrWhiteSpace(track.MovementName) ? null : track.MovementName,
-                    track.MovementNumber,
-                    track.Album,
-                    MainViewModel.SplitComposers(track.ComposersDisplay),
-                    MainViewModel.SplitPerformers(track.ArtistsDisplay),
-                    MainViewModel.SplitPerformers(track.ConductorsDisplay),
-                    track.Year > 0 ? track.Year : null);
-                if (!string.IsNullOrWhiteSpace(formatted.Line2) && !string.Equals(formatted.Line2, track.Album, StringComparison.Ordinal))
-                {
-                    smtcTitle = $"{formatted.Line1} · {formatted.Line2}";
-                }
-                else if (!string.IsNullOrWhiteSpace(formatted.Line1))
-                {
-                    smtcTitle = formatted.Line1;
-                }
-                string? credit = formatted.Line3Tiers.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t));
-                if (!string.IsNullOrWhiteSpace(credit))
-                {
-                    smtcArtist = credit;
-                }
-            }
+            var (smtcTitle, smtcArtist) = WindowTitleFormatter.ResolveTrackDisplayParts(
+                track.Title,
+                track.ArtistsDisplay,
+                track.IsClassical,
+                track.WorkName,
+                track.MovementName,
+                track.MovementNumber,
+                track.Album,
+                track.ComposersDisplay,
+                track.ConductorsDisplay,
+                track.Year);
             updater.MusicProperties.Title = smtcTitle;
             updater.MusicProperties.Artist = smtcArtist;
             updater.MusicProperties.AlbumTitle = track.Album;
@@ -1460,8 +1443,33 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void SyncWindowTaskbarTitle()
+    {
+        var track = ViewModel.CurrentTrack;
+        string nextTitle = track is null
+            ? "Tonewise"
+            : WindowTitleFormatter.FormatTaskbarWindowTitle(
+                track.Title,
+                track.ArtistsDisplay,
+                track.IsClassical,
+                track.WorkName,
+                track.MovementName,
+                track.MovementNumber,
+                track.Album,
+                track.ComposersDisplay,
+                track.ConductorsDisplay,
+                track.Year,
+                ViewModel.IsPlaying);
+
+        if (!string.Equals(Title, nextTitle, StringComparison.Ordinal))
+        {
+            Title = nextTitle;
+        }
+    }
+
     private void SyncCurrentTrackVisuals()
     {
+        SyncWindowTaskbarTitle();
         string? uid = ViewModel.CurrentTrack?.TrackUid;
         string? coverPath = ViewModel.CurrentTrack?.CoverArtPath;
         if (!string.Equals(_lastUiCurrentTrackUid, uid, StringComparison.Ordinal))
@@ -1524,6 +1532,7 @@ public sealed partial class MainWindow : Window
             if (currentChanged)
             {
                 _lastUiCurrentTrackUid = curUid;
+                SyncWindowTaskbarTitle();
                 UpdateCoverArtImage(TransportCoverImage, ViewModel.CurrentTrack?.CoverArtPath);
                 UpdateCoverArtImage(NowPlayingCoverImage, ViewModel.CurrentTrack?.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
                 if (ViewModel.IsNowPlayingViewVisible && NowPlayingCoverImage is not null)
