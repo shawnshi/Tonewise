@@ -37,7 +37,7 @@ import timber.log.Timber as L
  */
 interface UISettings : Settings<UISettings.Listener> {
     /** The current theme. Represented by the AppCompatDelegate constants. */
-    val theme: Int
+    var theme: Int
     /** Whether to use a black background when a dark theme is currently used. */
     val useBlackTheme: Boolean
     /** The current [Accent] (Color Scheme). */
@@ -45,13 +45,13 @@ interface UISettings : Settings<UISettings.Listener> {
     /** Whether to round additional UI elements that require album covers to be rounded. */
     val roundMode: Boolean
     /** Whether to dynamically derive a high-contrast accent tint from the playing album cover. */
-    val enableDynamicCoverAccent: Boolean
+    var enableDynamicCoverAccent: Boolean
     /** Whether Now Playing displays the vinyl turntable stage instead of the cover pager. */
     var playbackVinylMode: Boolean
     /** Selected surface finish for [com.shawnshi.tonewise.playback.ui.VinylTurntableView]. */
     var playbackVinylStyle: VinylStyle
     /** Whether Now Playing uses a soft cover-derived radial glow instead of the album mosaic. */
-    val useAmbientPlaybackBackdrop: Boolean
+    var useAmbientPlaybackBackdrop: Boolean
 
     interface Listener {
         /** Called when [roundMode] changes. */
@@ -67,12 +67,18 @@ interface UISettings : Settings<UISettings.Listener> {
 
 class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
     Settings.Impl<UISettings.Listener>(context), UISettings {
-    override val theme: Int
+    override var theme: Int
         get() =
             sharedPreferences.getInt(
                 getString(R.string.set_key_theme),
                 AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
             )
+        set(value) {
+            sharedPreferences.edit {
+                putInt(getString(R.string.set_key_theme), value)
+                apply()
+            }
+        }
 
     override val useBlackTheme: Boolean
         get() = sharedPreferences.getBoolean(getString(R.string.set_key_black_theme), true)
@@ -92,12 +98,18 @@ class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
     override val roundMode: Boolean
         get() = sharedPreferences.getBoolean(getString(R.string.set_key_round_mode), false)
 
-    override val enableDynamicCoverAccent: Boolean
+    override var enableDynamicCoverAccent: Boolean
         get() =
             sharedPreferences.getBoolean(
                 getString(R.string.set_key_dynamic_cover_accent),
                 false,
             )
+        set(value) {
+            sharedPreferences.edit {
+                putBoolean(getString(R.string.set_key_dynamic_cover_accent), value)
+                apply()
+            }
+        }
 
     override var playbackVinylMode: Boolean
         get() =
@@ -127,12 +139,18 @@ class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
             }
         }
 
-    override val useAmbientPlaybackBackdrop: Boolean
+    override var useAmbientPlaybackBackdrop: Boolean
         get() =
             sharedPreferences.getBoolean(
                 getString(R.string.set_key_playback_ambient_backdrop),
                 true,
             )
+        set(value) {
+            sharedPreferences.edit {
+                putBoolean(getString(R.string.set_key_playback_ambient_backdrop), value)
+                apply()
+            }
+        }
 
     override fun migrate() {
         if (sharedPreferences.contains(OLD_KEY_ACCENT3)) {

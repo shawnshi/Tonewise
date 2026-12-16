@@ -441,14 +441,17 @@ public sealed class StabilityAndSyncRegressionTests
 
             var store = new StagingDiffStore(dbPath, tempRoot, ensureSchemaImmediately: false, failOnMissingPhysicalFile: false);
             using var cts = new CancellationTokenSource();
+            using var readerStarted = new ManualResetEventSlim(false);
             var readerTask = Task.Run(() =>
             {
+                readerStarted.Set();
                 while (!cts.IsCancellationRequested)
                 {
                     _ = store.GetPendingProposalCounts();
                     _ = store.GetPendingProposals(limit: 50);
                 }
-            }, cts.Token);
+            });
+            readerStarted.Wait(TimeSpan.FromSeconds(5));
 
             for (int i = 1; i <= 12; i++)
             {

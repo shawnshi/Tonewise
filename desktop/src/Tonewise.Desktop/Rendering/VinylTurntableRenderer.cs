@@ -54,12 +54,16 @@ public sealed class VinylTurntableRenderer : IDisposable
 
     private readonly object _lock = new();
     private CoverImageSnapshot? _coverSnapshot;
+    private CoverImageSnapshot? _prevCoverSnapshot;
     private string? _loadedCoverPath;
     private CancellationTokenSource? _loadCts;
     private int _disposed;
 
     private float _discAngleDeg;
+    private float _angularVelocityDegPerSec;
     private float _tonearmAngleDeg = TonearmParkedDeg;
+    private float _trackProgress01;
+    private float _labelCrossfadeAlpha = 1f;
     private float _sleeveEjection = 0.34f;
     private float _parallaxDeg;
     private float _targetParallaxDeg;
@@ -125,6 +129,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         if (normalized is null)
         {
             SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
             onReady();
             return;
         }
@@ -142,6 +147,7 @@ public sealed class VinylTurntableRenderer : IDisposable
                 if (!File.Exists(normalized))
                 {
                     SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
                     onReady();
                     return;
                 }
@@ -152,6 +158,7 @@ public sealed class VinylTurntableRenderer : IDisposable
                     if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
                     {
                         SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
                         onReady();
                     }
                     return;
@@ -181,6 +188,7 @@ public sealed class VinylTurntableRenderer : IDisposable
                     if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
                     {
                         SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
                         onReady();
                     }
                     return;
@@ -202,6 +210,7 @@ public sealed class VinylTurntableRenderer : IDisposable
                 if (!token.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
                 {
                     SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
                     onReady();
                 }
             }
@@ -210,13 +219,35 @@ public sealed class VinylTurntableRenderer : IDisposable
 
     private void SwapCoverSnapshot(CoverImageSnapshot? next)
     {
-        CoverImageSnapshot? old;
+        CoverImageSnapshot? oldPrev = null;
+        CoverImageSnapshot? oldCurrent = null;
         lock (_lock)
         {
-            old = _coverSnapshot;
+            if (_coverSnapshot is not null && next is not null && !ReferenceEquals(_coverSnapshot, next))
+            {
+                oldPrev = _prevCoverSnapshot;
+                _prevCoverSnapshot = _coverSnapshot;
+                _labelCrossfadeAlpha = 0f;
+            }
+            else
+            {
+                oldPrev = _prevCoverSnapshot;
+                oldCurrent = ReferenceEquals(_coverSnapshot, next) ? null : _coverSnapshot;
+                _prevCoverSnapshot = null;
+                _labelCrossfadeAlpha = 1f;
+            }
             _coverSnapshot = next;
         }
-        old?.Release();
+        oldPrev?.Release();
+        if (oldCurrent is not null && !ReferenceEquals(oldCurrent, oldPrev))
+        {
+            oldCurrent.Release();
+        }
+    }
+
+    public void SetTrackProgress(float progress01)
+    {
+        _trackProgress01 = float.IsFinite(progress01) ? Math.Clamp(progress01, 0f, 1f) : 0f;
     }
 
     public void SetPointerParallaxTarget(float targetDeg)
@@ -231,7 +262,7 @@ public sealed class VinylTurntableRenderer : IDisposable
 
     public bool NeedsAnimation(bool isPlaying, bool motionEnabled)
     {
-        float targetArm = isPlaying ? TonearmPlayingDeg : TonearmParkedDeg;
+        float targetArm = isPlaying ? TonearmPlayingDeg + _trackProgress01 * 14f : TonearmParkedDeg;
         float targetEjection = isPlaying ? 0.62f : 0.34f;
         if (!motionEnabled)
         {
@@ -241,6 +272,8 @@ public sealed class VinylTurntableRenderer : IDisposable
         }
 
         return isPlaying
+            || _angularVelocityDegPerSec > 0.25f
+            || _labelCrossfadeAlpha < 0.995f
             || MathF.Abs(_tonearmAngleDeg - targetArm) >= 0.05f
             || MathF.Abs(_sleeveEjection - targetEjection) >= 0.005f
             || MathF.Abs(_parallaxDeg - _targetParallaxDeg) >= 0.05f;
@@ -249,26 +282,55 @@ public sealed class VinylTurntableRenderer : IDisposable
     public bool AdvanceFrame(double dtSeconds, bool isPlaying, bool motionEnabled)
     {
         double clampedDt = double.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0.0, 0.1) : 0.016;
+        float targetArm = isPlaying ? TonearmPlayingDeg + _trackProgress01 * 14f : TonearmParkedDeg;
         if (!motionEnabled)
         {
-            _tonearmAngleDeg = isPlaying ? TonearmPlayingDeg : TonearmParkedDeg;
+            _angularVelocityDegPerSec = 0f;
+            _tonearmAngleDeg = targetArm;
             _sleeveEjection = isPlaying ? 0.62f : 0.34f;
             _parallaxDeg = 0f;
             _targetParallaxDeg = 0f;
+            _labelCrossfadeAlpha = 1f;
+            ReleasePrevCoverSnapshot();
             return false;
         }
 
-        if (isPlaying)
+        float targetVel = isPlaying ? 20f : 0f;
+        _angularVelocityDegPerSec = VinylMaterialMath.StepDampedValue(
+            _angularVelocityDegPerSec,
+            targetVel,
+            clampedDt,
+            halfLifeSec: isPlaying ? 0.16f : 0.22f);
+        if (_angularVelocityDegPerSec > 0.05f)
         {
-            // 18s per revolution -> 20 deg/s smooth showcase spin
-            _discAngleDeg = (_discAngleDeg + (float)(clampedDt * 20.0)) % 360f;
+            _discAngleDeg = (_discAngleDeg + (float)(clampedDt * _angularVelocityDegPerSec)) % 360f;
         }
 
-        _tonearmAngleDeg = VinylMaterialMath.StepTonearmAngle(_tonearmAngleDeg, isPlaying, clampedDt);
+        if (_labelCrossfadeAlpha < 1f)
+        {
+            _labelCrossfadeAlpha = MathF.Min(1f, _labelCrossfadeAlpha + (float)(clampedDt / 0.26));
+            if (_labelCrossfadeAlpha >= 1f)
+            {
+                ReleasePrevCoverSnapshot();
+            }
+        }
+
+        _tonearmAngleDeg = VinylMaterialMath.StepDampedValue(_tonearmAngleDeg, targetArm, clampedDt, halfLifeSec: 0.11f);
         _sleeveEjection = VinylMaterialMath.StepSleeveEjection(_sleeveEjection, isPlaying, clampedDt);
         _parallaxDeg = VinylMaterialMath.StepDampedValue(_parallaxDeg, _targetParallaxDeg, clampedDt, halfLifeSec: 0.10f);
 
         return NeedsAnimation(isPlaying, motionEnabled: true);
+    }
+
+    private void ReleasePrevCoverSnapshot()
+    {
+        CoverImageSnapshot? prev;
+        lock (_lock)
+        {
+            prev = _prevCoverSnapshot;
+            _prevCoverSnapshot = null;
+        }
+        prev?.Release();
     }
 
     public void Render(
@@ -289,11 +351,16 @@ public sealed class VinylTurntableRenderer : IDisposable
         canvas.Clear(SKColors.Transparent);
 
         CoverImageSnapshot? coverSnap = null;
+        CoverImageSnapshot? prevSnap = null;
         lock (_lock)
         {
             if (_coverSnapshot is { } cur && cur.TryAddRef())
             {
                 coverSnap = cur;
+            }
+            if (_labelCrossfadeAlpha < 1f && _prevCoverSnapshot is { } prev && prev.TryAddRef())
+            {
+                prevSnap = prev;
             }
         }
 
@@ -307,16 +374,17 @@ public sealed class VinylTurntableRenderer : IDisposable
 
             if (layoutMode == VinylLayoutMode.HalfEjectedSleeve)
             {
-                RenderHalfEjectedSleeve(canvas, width, height, safeScale, style, coverSeedRgb, coverSnap?.Image, isDarkTheme, drawSleeveShadow);
+                RenderHalfEjectedSleeve(canvas, width, height, safeScale, style, coverSeedRgb, coverSnap?.Image, prevSnap?.Image, isDarkTheme, drawSleeveShadow);
             }
             else
             {
-                RenderFullTurntable(canvas, width, height, safeScale, style, coverSeedRgb, coverSnap?.Image, isDarkTheme);
+                RenderFullTurntable(canvas, width, height, safeScale, style, coverSeedRgb, coverSnap?.Image, prevSnap?.Image, isDarkTheme);
             }
         }
         finally
         {
             coverSnap?.Release();
+            prevSnap?.Release();
         }
     }
 
@@ -328,6 +396,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         DesktopVinylStyle style,
         (byte R, byte G, byte B)? coverSeedRgb,
         SKImage? coverImg,
+        SKImage? prevCoverImg,
         bool isDarkTheme)
     {
         float cx = width * 0.46f;
@@ -335,7 +404,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         float discRadius = MathF.Max(28f * scale, MathF.Min(width, height) * 0.445f);
         float labelRadius = discRadius * 0.36f;
 
-        DrawPlatterAndOverlays(canvas, cx, cy, discRadius, labelRadius, scale, style, coverSeedRgb, coverImg, isDarkTheme);
+        DrawPlatterAndOverlays(canvas, cx, cy, discRadius, labelRadius, scale, style, coverSeedRgb, coverImg, prevCoverImg, isDarkTheme);
 
         float pivotX = width * 0.87f;
         float pivotY = height * 0.13f;
@@ -354,6 +423,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         DesktopVinylStyle style,
         (byte R, byte G, byte B)? coverSeedRgb,
         SKImage? coverImg,
+        SKImage? prevCoverImg,
         bool isDarkTheme,
         bool drawSleeveShadow)
     {
@@ -372,7 +442,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         float labelRadius = discRadius * 0.36f;
 
         // Disc slides out behind the crisp 0px square Zune album sleeve
-        DrawPlatterAndOverlays(canvas, discCx, discCy, discRadius, labelRadius, scale, style, coverSeedRgb, coverImg, isDarkTheme);
+        DrawPlatterAndOverlays(canvas, discCx, discCy, discRadius, labelRadius, scale, style, coverSeedRgb, coverImg, prevCoverImg, isDarkTheme);
 
         // Soft sleeve edge shadow cast onto the ejected disc
         if (drawSleeveShadow)
@@ -430,6 +500,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         DesktopVinylStyle style,
         (byte R, byte G, byte B)? coverSeedRgb,
         SKImage? coverImg,
+        SKImage? prevCoverImg,
         bool isDarkTheme)
     {
         int radiusPx = Math.Max(16, (int)MathF.Round(discRadius));
@@ -504,22 +575,40 @@ public sealed class VinylTurntableRenderer : IDisposable
 
         _overlayPaint.Shader = null;
 
-        // Rotating circular center label artwork
+        // Rotating circular center label artwork (with smooth crossfade on track transitions)
         canvas.Save();
         canvas.RotateDegrees(_discAngleDeg, cx, cy);
-        if (coverImg is not null)
+        if (coverImg is not null || prevCoverImg is not null)
         {
             _clipCirclePath.Reset();
             _clipCirclePath.AddCircle(cx, cy, labelRadius);
             canvas.Save();
             canvas.ClipPath(_clipCirclePath, antialias: true);
             var labelRect = new SKRect(cx - labelRadius, cy - labelRadius, cx + labelRadius, cy + labelRadius);
-            canvas.DrawImage(
-                coverImg,
-                new SKRect(0, 0, coverImg.Width, coverImg.Height),
-                labelRect,
-                HighSampling,
-                _bitmapPaint);
+            if (prevCoverImg is not null && _labelCrossfadeAlpha < 1f)
+            {
+                _bitmapPaint.Color = new SKColor(255, 255, 255, (byte)Math.Clamp(Math.Round((1f - _labelCrossfadeAlpha) * 255f), 0, 255));
+                canvas.DrawImage(
+                    prevCoverImg,
+                    new SKRect(0, 0, prevCoverImg.Width, prevCoverImg.Height),
+                    labelRect,
+                    HighSampling,
+                    _bitmapPaint);
+            }
+            if (coverImg is not null)
+            {
+                byte alpha = _labelCrossfadeAlpha < 1f
+                    ? (byte)Math.Clamp(Math.Round(_labelCrossfadeAlpha * 255f), 0, 255)
+                    : (byte)255;
+                _bitmapPaint.Color = new SKColor(255, 255, 255, alpha);
+                canvas.DrawImage(
+                    coverImg,
+                    new SKRect(0, 0, coverImg.Width, coverImg.Height),
+                    labelRect,
+                    HighSampling,
+                    _bitmapPaint);
+            }
+            _bitmapPaint.Color = SKColors.White;
             canvas.Restore();
         }
         else
@@ -897,6 +986,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         _loadCts?.Dispose();
         _loadCts = null;
         SwapCoverSnapshot(null);
+        ReleasePrevCoverSnapshot();
 
         _cachedPlatterBase?.Dispose();
         _cachedPlatterBase = null;

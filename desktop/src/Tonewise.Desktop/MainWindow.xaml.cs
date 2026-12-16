@@ -366,6 +366,7 @@ public sealed partial class MainWindow : Window
             else if (args.PropertyName is nameof(MainViewModel.NowPlayingStageMode)
                 or nameof(MainViewModel.VinylFinishStyle)
                 or nameof(MainViewModel.VinylUseAmbientBackdrop)
+                or nameof(MainViewModel.NowPlayingBackdropMode)
                 or nameof(MainViewModel.IsNowPlayingQueueOpen))
             {
                 if (args.PropertyName == nameof(MainViewModel.NowPlayingStageMode))
@@ -379,7 +380,9 @@ public sealed partial class MainWindow : Window
                     ZuneMotionHelper.PlayDrawerSlide(NowPlayingQueuePanel, offsetX: 22f, durationMs: 180);
                 }
                 SyncNowPlayingVinylHostSize();
-                if (ViewModel.IsNowPlayingVinylMode && _latestRawCoverSeedRgb is null && !string.IsNullOrWhiteSpace(ViewModel.CurrentTrack?.CoverArtPath))
+                if ((ViewModel.IsNowPlayingVinylMode || string.Equals(ViewModel.EffectiveNowPlayingBackdropMode, NowPlayingBackdropModeCodec.ModeAmbient, StringComparison.Ordinal))
+                    && _latestRawCoverSeedRgb is null
+                    && !string.IsNullOrWhiteSpace(ViewModel.CurrentTrack?.CoverArtPath))
                 {
                     _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
                 }
@@ -489,10 +492,8 @@ public sealed partial class MainWindow : Window
         _mosaicAnimTimer.Tick += (_, _) =>
         {
             if (ViewModel.IsNowPlayingViewVisible
-                && ViewModel.IsPlaying
                 && ZuneMotionHelper.IsMotionEnabled()
-                && !_accessibilitySettings.HighContrast
-                && _mosaicRenderer.HasCovers)
+                && !_accessibilitySettings.HighContrast)
             {
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
                 long prev = _lastMosaicTickTimestamp;
@@ -500,9 +501,25 @@ public sealed partial class MainWindow : Window
                 double dt = prev > 0
                     ? (double)(now - prev) / System.Diagnostics.Stopwatch.Frequency
                     : 0.036;
-                if (_mosaicRenderer.AdvanceFrame(dt))
+
+                bool isMosaicMode = string.Equals(ViewModel.EffectiveNowPlayingBackdropMode, NowPlayingBackdropModeCodec.ModeMosaic, StringComparison.Ordinal);
+                bool changed = false;
+                if (isMosaicMode && ViewModel.IsPlaying && _mosaicRenderer.HasCovers)
+                {
+                    changed = _mosaicRenderer.AdvanceFrame(dt);
+                }
+                else if (_mosaicRenderer.IsAmbientTransitioning)
+                {
+                    _mosaicRenderer.StepAmbientBackdrop(dt);
+                    changed = true;
+                }
+                if (changed)
                 {
                     NowPlayingMosaicCanvas?.Invalidate();
+                }
+                if (!isMosaicMode && !_mosaicRenderer.IsAmbientTransitioning)
+                {
+                    _mosaicAnimTimer.Stop();
                 }
             }
         };
@@ -913,8 +930,11 @@ public sealed partial class MainWindow : Window
         }
 
         bool activeNowPlaying = activePlaying && ViewModel.IsNowPlayingViewVisible;
-        bool useAmbientVinylBg = ViewModel.IsNowPlayingVinylMode && ViewModel.VinylUseAmbientBackdrop;
-        bool animateMosaic = activeNowPlaying && !useAmbientVinylBg && ZuneMotionHelper.IsMotionEnabled() && !_accessibilitySettings.HighContrast;
+        bool isMosaicMode = string.Equals(ViewModel.EffectiveNowPlayingBackdropMode, NowPlayingBackdropModeCodec.ModeMosaic, StringComparison.Ordinal);
+        bool animateMosaic = ViewModel.IsNowPlayingViewVisible
+            && ZuneMotionHelper.IsMotionEnabled()
+            && !_accessibilitySettings.HighContrast
+            && ((activeNowPlaying && isMosaicMode) || _mosaicRenderer.IsAmbientTransitioning);
         if (animateMosaic)
         {
             if (!_mosaicAnimTimer.IsEnabled)

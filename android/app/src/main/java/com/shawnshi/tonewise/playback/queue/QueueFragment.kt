@@ -19,13 +19,22 @@
 package com.shawnshi.tonewise.playback.queue
 
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
@@ -36,12 +45,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.isInvisible
 import androidx.fragment.app.activityViewModels
@@ -69,6 +81,9 @@ import com.shawnshi.tonewise.sync.SceneBanner
 import com.shawnshi.tonewise.sync.SessionSlotItem
 import com.shawnshi.tonewise.sync.SessionSlotStore
 import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
+import com.shawnshi.tonewise.ui.QueueTelemetry
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.ui.ViewBindingFragment
@@ -113,6 +128,13 @@ class QueueFragment : ViewBindingFragment<FragmentQueueBinding>(), EditClickList
                 val currentQueue by queueModel.queue.collectAsStateWithLifecycle()
                 val currentQueueIdx by queueModel.index.collectAsStateWithLifecycle()
                 val hasUpcoming = currentQueueIdx in 0 until currentQueue.lastIndex
+                val queueTelemetry =
+                    remember(currentQueue, currentQueueIdx) {
+                        MobileUiExperienceLogic.computeQueueTelemetry(
+                            durationsMs = currentQueue.map { it.durationMs },
+                            currentIndex = currentQueueIdx,
+                        )
+                    }
                 val presetScenes =
                     remember(scenes) {
                         scenes.filterNot { it.id == "44444444-4444-4444-8444-444444444444" }.take(5)
@@ -127,6 +149,8 @@ class QueueFragment : ViewBindingFragment<FragmentQueueBinding>(), EditClickList
                         presetScenes = presetScenes,
                         activeSlotIndex = activeSlotIndex,
                         hasUpcoming = hasUpcoming,
+                        queueTelemetry = queueTelemetry,
+                        onLocatePlaying = { scrollToCurrentPlaying() },
                         onSelectSlot = { slotIdx, existing, presetScene ->
                             handleSlotChipClick(
                                 targetSlotIndex = slotIdx,
@@ -199,7 +223,20 @@ class QueueFragment : ViewBindingFragment<FragmentQueueBinding>(), EditClickList
     }
 
     override fun onClick(item: Song, viewHolder: RecyclerView.ViewHolder) {
+        viewHolder.itemView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         queueModel.goto(viewHolder.bindingAdapterPosition)
+    }
+
+    private fun scrollToCurrentPlaying() {
+        val b = binding ?: return
+        val idx = queueModel.index.value
+        if (idx !in queueModel.queue.value.indices) return
+        val offsetPx = (48f * resources.displayMetrics.density).toInt()
+        (b.queueRecycler.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(
+            idx,
+            offsetPx,
+        )
+        b.queueRecycler.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
     }
 
     override fun onPickUp(viewHolder: RecyclerView.ViewHolder) {
@@ -385,16 +422,73 @@ private fun QueuePersistentSlotBar(
     presetScenes: List<SceneBanner>,
     activeSlotIndex: Int,
     hasUpcoming: Boolean,
+    queueTelemetry: QueueTelemetry,
+    onLocatePlaying: () -> Unit,
     onSelectSlot: (Int, SessionSlotItem?, SceneBanner?) -> Unit,
     onSaveCurrent: () -> Unit,
     onClearUpcoming: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = androidx.compose.ui.graphics.Color.Transparent,
     ) {
-        androidx.compose.foundation.layout.Column(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (queueTelemetry.totalCount > 0) {
+                val summaryText =
+                    MobileUiExperienceLogic.formatQueueSummary(
+                        queueTelemetry,
+                        stringResource(R.string.lbl_queue_remaining_suffix),
+                    )
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier =
+                                Modifier.width(2.5.dp)
+                                    .height(12.dp)
+                                    .background(accentInk)
+                        )
+                        Text(
+                            text = summaryText,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier.defaultMinSize(minHeight = 36.dp)
+                                .clip(MaterialTheme.shapes.small)
+                                .border(
+                                    1.dp,
+                                    accentInk.copy(alpha = 0.55f),
+                                    MaterialTheme.shapes.small,
+                                )
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onLocatePlaying()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.lbl_queue_locate_playing),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = accentInk,
+                        )
+                    }
+                }
+            }
             Row(
                 modifier =
                     Modifier.fillMaxWidth()

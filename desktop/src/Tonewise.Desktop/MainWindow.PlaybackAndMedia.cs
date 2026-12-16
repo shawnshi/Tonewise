@@ -993,6 +993,8 @@ public sealed partial class MainWindow : Window
 
     private static readonly Windows.UI.ViewManagement.AccessibilitySettings _accessibilitySettings = new();
 
+    private bool _isNowPlayingDrawerHovered;
+
     private void OnPaintNowPlayingMosaic(object? sender, SKPaintSurfaceEventArgs e)
     {
         if (_accessibilitySettings.HighContrast)
@@ -1001,9 +1003,19 @@ public sealed partial class MainWindow : Window
             return;
         }
         bool isDark = RootWorkbench?.ActualTheme != ElementTheme.Light;
-        if (ViewModel.IsNowPlayingVinylMode && ViewModel.VinylUseAmbientBackdrop)
+        string mode = ViewModel.EffectiveNowPlayingBackdropMode;
+        if (string.Equals(mode, NowPlayingBackdropModeCodec.ModePure, StringComparison.Ordinal))
         {
-            _mosaicRenderer.RenderAmbientBackdrop(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb);
+            _mosaicRenderer.RenderAmbientBackdrop(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: true);
+        }
+        else if (string.Equals(mode, NowPlayingBackdropModeCodec.ModeAmbient, StringComparison.Ordinal))
+        {
+            _mosaicRenderer.RenderAmbientBackdrop(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: false);
+            if (_mosaicRenderer.IsAmbientTransitioning && !_mosaicAnimTimer.IsEnabled && ZuneMotionHelper.IsMotionEnabled())
+            {
+                _lastMosaicTickTimestamp = Stopwatch.GetTimestamp();
+                _mosaicAnimTimer.Start();
+            }
         }
         else
         {
@@ -1084,6 +1096,7 @@ public sealed partial class MainWindow : Window
         var layoutMode = ViewModel.IsNowPlayingQueueOpen
             ? VinylTurntableRenderer.VinylLayoutMode.HalfEjectedSleeve
             : VinylTurntableRenderer.VinylLayoutMode.FullTurntable;
+        _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
         _vinylRenderer.Render(
             e.Surface.Canvas,
             e.Info.Width,
@@ -1138,6 +1151,7 @@ public sealed partial class MainWindow : Window
         _lastVinylTickTimestamp = now;
         double dt = prev > 0 ? (double)(now - prev) / Stopwatch.Frequency : 0.016;
 
+        _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
         bool keepGoing = _vinylRenderer.AdvanceFrame(dt, ViewModel.IsPlaying, motionEnabled);
         NowPlayingVinylCanvas?.Invalidate();
         if (!keepGoing)
@@ -1298,7 +1312,7 @@ public sealed partial class MainWindow : Window
     private void UpdateNowPlayingChromeAutoFade()
     {
         if (TopHeaderContainer is null) return;
-        if (ViewModel.IsNowPlayingViewVisible && ViewModel.IsPlaying)
+        if (ViewModel.IsNowPlayingViewVisible && ViewModel.IsPlaying && !_isNowPlayingDrawerHovered)
         {
             if (!_isNowPlayingChromeFaded && (DateTime.UtcNow - _lastNowPlayingActivityUtc).TotalSeconds >= 4.0)
             {
@@ -1310,6 +1324,56 @@ public sealed partial class MainWindow : Window
         else if (_isNowPlayingChromeFaded)
         {
             RestoreNowPlayingChrome();
+        }
+    }
+
+    private void OnNowPlayingDrawerPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _isNowPlayingDrawerHovered = true;
+        RestoreNowPlayingChrome();
+    }
+
+    private void OnNowPlayingDrawerPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _isNowPlayingDrawerHovered = false;
+        _lastNowPlayingActivityUtc = DateTime.UtcNow;
+    }
+
+    private void OnNowPlayingLoveClick(object sender, RoutedEventArgs e)
+    {
+        ZuneMotionHelper.PulseScale(NowPlayingLoveIcon, 0.84f);
+    }
+
+    private void OnNowPlayingMovementChipClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is NowPlayingMovementItem item)
+        {
+            ViewModel.JumpToWorkMovement(item);
+        }
+    }
+
+    private void OnNowPlayingMicroTagClick(object sender, RoutedEventArgs e)
+    {
+        if ((sender as FrameworkElement)?.Tag is not NowPlayingMicroTagItem tag) return;
+        if (tag.Kind is "scene" or "mood")
+        {
+            ViewModel.ApplySearchSuggestionOrQuery(tag.Payload, syncSearchBoxText: true);
+            ViewModel.NavigateToPrimary("collection", "tracks");
+        }
+        else
+        {
+            OnTransportTrackInfoClick(sender, e);
+        }
+    }
+
+    private void OnScrollToCurrentQueueTrackClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.CurrentTrack is null || NowPlayingUpNextListView is null) return;
+        var match = ViewModel.PlaybackQueue.FirstOrDefault(t =>
+            string.Equals(t.TrackUid, ViewModel.CurrentTrack.TrackUid, StringComparison.Ordinal));
+        if (match is not null)
+        {
+            NowPlayingUpNextListView.ScrollIntoView(match);
         }
     }
 
@@ -1897,10 +1961,11 @@ public sealed partial class MainWindow : Window
     private void OnPaintWaveform(object? sender, SKPaintSurfaceEventArgs e)
     {
         var canvas = e.Surface.Canvas;
-        canvas.Clear(SKColors.Transparent);
-
         int w = e.Info.Width;
         int h = e.Info.Height;
+        double hoverFraction = _seekHoverFraction;
+        canvas.Clear(SKColors.Transparent);
+
         if (w <= 0 || h <= 0) return;
 
         float[]? envelope = ViewModel.CurrentWaveform;
@@ -1909,7 +1974,7 @@ public sealed partial class MainWindow : Window
         float barW = Math.Clamp(step * 0.58f, 1.5f, 4f);
         float centerY = h / 2f;
         double effectiveProgress =
-            _isSeekDragging && SeekSlider is not null && SeekSlider.Maximum > 0
+            (_isSeekDragging && SeekSlider is not null && SeekSlider.Maximum > 0)
                 ? Math.Clamp(SeekSlider.Value / SeekSlider.Maximum, 0.0, 1.0)
                 : Math.Clamp(ViewModel.PlaybackProgress, 0.0, 1.0);
         float progressX = (float)(effectiveProgress * w);
@@ -1945,10 +2010,10 @@ public sealed partial class MainWindow : Window
                 canvas.DrawRect(rect, cx <= progressX ? activePaint : (hcInactivePaint ?? InactiveBarPaint));
             }
 
-            if (_seekHoverFraction >= 0.0 && _seekHoverFraction <= 1.0)
+            if (hoverFraction >= 0.0 && hoverFraction <= 1.0)
             {
                 bool isLightHover = RootWorkbench?.ActualTheme == ElementTheme.Light;
-                float hoverX = (float)(_seekHoverFraction * w);
+                float hoverX = (float)(hoverFraction * w);
                 using var hoverPaint = new SKPaint
                 {
                     Color = isLightHover ? new SKColor(0x00, 0x00, 0x00, 0x78) : new SKColor(0xFF, 0xFF, 0xFF, 0x88),

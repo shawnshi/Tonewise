@@ -163,6 +163,12 @@ public sealed class StagingDiffStore
         if (string.Equals(originalValue?.Trim(), suggestedValue.Trim(), StringComparison.OrdinalIgnoreCase)) return null;
 
         string normalizedField = ResolveColumnName(fieldName);
+        if (!forceOverwriteUnlocked
+            && normalizedField is "dj_vocals" or "dj_energy"
+            && suggestedValue.Trim().Equals("unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
         return new TagDiffProposal(
             ProposalId: $"{trackUid}:{normalizedField}",
             TrackUid: trackUid,
@@ -226,6 +232,12 @@ public sealed class StagingDiffStore
             if (!forceOverwriteUnlocked && !IsFieldMissing(p.OriginalValue)) continue;
 
             string col = ResolveColumnName(p.FieldName);
+            if (!forceOverwriteUnlocked
+                && col is "dj_vocals" or "dj_energy"
+                && p.SuggestedValue.Trim().Equals("unknown", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             long ts = p.CreatedAtMs > 0 ? p.CreatedAtMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             string id = string.IsNullOrWhiteSpace(p.ProposalId) ? $"{p.TrackUid}:{col}" : p.ProposalId;
 

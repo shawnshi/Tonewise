@@ -1299,6 +1299,7 @@ public sealed partial class MainViewModel
         IsNowPlayingUpNextTab = norm == "upnext";
         IsNowPlayingBookletTab = norm == "booklet";
         IsNowPlayingAlternatesTab = norm == "alternates";
+        IsNowPlayingNotesTab = norm == "notes";
     }
 
     private void UpdateNavigationState()

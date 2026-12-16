@@ -309,13 +309,19 @@ public static partial class Acoustic5DInferenceService
             if (p is not null) list.Add(p);
         }
 
-        AddIfProposed("dj_vocals", existing.DjVocals, inferred.DjVocals, inferred.VocalsConfidence, "Acoustic5D-Vocals");
+        if (!string.Equals(inferred.DjVocals?.Trim(), "unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            AddIfProposed("dj_vocals", existing.DjVocals, inferred.DjVocals, inferred.VocalsConfidence, "Acoustic5D-Vocals");
+        }
         if (inferred.TempoBpm is { } bpm)
         {
             AddIfProposed("tempo_bpm", existing.TempoBpm?.ToString(CultureInfo.InvariantCulture), bpm.ToString("0.0", CultureInfo.InvariantCulture), inferred.TempoConfidence, "Acoustic5D-TempoCNN");
         }
         AddIfProposed("tempo_bucket", existing.TempoBucket, inferred.TempoBucket, inferred.TempoConfidence, "Acoustic5D-TempoBucket");
-        AddIfProposed("dj_energy", existing.DjEnergy, inferred.DjEnergy, inferred.EnergyConfidence, "Acoustic5D-EnergyLUFS");
+        if (!string.Equals(inferred.DjEnergy?.Trim(), "unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            AddIfProposed("dj_energy", existing.DjEnergy, inferred.DjEnergy, inferred.EnergyConfidence, "Acoustic5D-EnergyLUFS");
+        }
         if (inferred.Moods.Count > 0)
         {
             AddIfProposed("mood_json", existing.MoodsJson, JsonSerializer.Serialize(inferred.Moods), inferred.MoodConfidence, "Acoustic5D-Mood");

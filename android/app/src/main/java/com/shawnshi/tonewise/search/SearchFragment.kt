@@ -18,24 +18,71 @@
  
 package com.shawnshi.tonewise.search
 
+import android.content.Context
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.View
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.postDelayed
 import androidx.core.widget.addTextChangedListener
 import androidx.fragment.app.activityViewModels
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.recyclerview.widget.GridLayoutManager
 import com.google.android.material.transition.MaterialSharedAxis
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentSearchBinding
 import com.shawnshi.tonewise.detail.DetailViewModel
@@ -46,13 +93,20 @@ import com.shawnshi.tonewise.list.ListViewModel
 import com.shawnshi.tonewise.list.PlainDivider
 import com.shawnshi.tonewise.list.PlainHeader
 import com.shawnshi.tonewise.list.menu.Menu
+import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.MusicType
 import com.shawnshi.tonewise.music.MusicViewModel
 import com.shawnshi.tonewise.music.PlaylistDecision
 import com.shawnshi.tonewise.music.PlaylistMessage
+import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackDecision
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.sync.LanSyncRepository
+import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.FadingToolbarOffsetListener
+import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
+import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.collect
 import com.shawnshi.tonewise.util.collectImmediately
@@ -81,6 +135,9 @@ import timber.log.Timber as L
 @AndroidEntryPoint
 class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var musicRepository: MusicRepository
+    @Inject lateinit var lanSyncRepository: LanSyncRepository
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
     private val searchModel: SearchViewModel by viewModels()
     private val detailModel: DetailViewModel by activityViewModels()
     override val listModel: ListViewModel by activityViewModels()
@@ -88,6 +145,7 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     override val musicModel: MusicViewModel by activityViewModels()
     private val args: SearchFragmentArgs by navArgs()
     private val searchAdapter = SearchAdapter(this)
+    private val recentQueriesFlow = MutableStateFlow<List<String>>(emptyList())
     private var getContentLauncher: ActivityResultLauncher<String>? = null
     private var pendingImportTarget: Playlist? = null
     private var imm: InputMethodManager? = null
@@ -110,6 +168,7 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
         super.onBindingCreated(binding, savedInstanceState)
 
         imm = binding.context.getSystemServiceCompat(InputMethodManager::class)
+        recentQueriesFlow.value = loadRecentQueries(binding.context)
 
         getContentLauncher =
             registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -139,10 +198,79 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             setOnMenuItemClickListener(this@SearchFragment)
         }
 
+        binding.searchClearBtn.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            binding.searchEditText.setText("")
+            showKeyboard(binding.searchEditText)
+        }
+
+        binding.searchDiscoveryPanel.apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                val recentQueries by recentQueriesFlow.collectAsStateWithLifecycle()
+                val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
+                val libraryRevision by musicRepository.libraryRevision.collectAsStateWithLifecycle()
+                val scenes by lanSyncRepository.scenes.collectAsStateWithLifecycle()
+                val ctx = LocalContext.current
+                val quickSuggestions =
+                    remember(libraryRevision, scenes) {
+                        val topGenres =
+                            musicRepository.library
+                                ?.genres
+                                ?.sortedByDescending { it.songs.size }
+                                ?.take(5)
+                                ?.map { it.name.resolve(ctx) }
+                                .orEmpty()
+                        val topComposers =
+                            musicRepository.composers
+                                .sortedByDescending { it.songs.size }
+                                .take(5)
+                                .map { it.name.resolve(ctx) }
+                        val sceneTitles = scenes.take(5).map { it.title }
+                        MobileUiExperienceLogic.buildQuickSearchSuggestions(
+                            topGenres = topGenres,
+                            topComposers = topComposers,
+                            sceneTitles = sceneTitles,
+                        )
+                    }
+
+                TonewiseComposeTheme(
+                    roundMode = uiSettings.roundMode,
+                    dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
+                ) {
+                    SearchDiscoveryContent(
+                        recentQueries = recentQueries,
+                        quickSuggestions = quickSuggestions,
+                        onSelectQuery = { term ->
+                            binding.searchEditText.setText(term)
+                            binding.searchEditText.setSelection(term.length)
+                            hideKeyboard()
+                        },
+                        onClearHistory = { clearRecentQueries(ctx) },
+                    )
+                }
+            }
+        }
+
         binding.searchEditText.apply {
             addTextChangedListener { text ->
+                val trimmed = text?.toString()?.trim()
+                binding.searchClearBtn.isVisible = !trimmed.isNullOrEmpty()
+                binding.searchDiscoveryPanel.isVisible = trimmed.isNullOrEmpty()
                 // Run the search with the updated text as the query
-                searchModel.search(text?.toString()?.trim())
+                searchModel.search(trimmed)
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    val trimmed = text?.toString()?.trim().orEmpty()
+                    if (trimmed.length >= 2) {
+                        saveRecentQuery(context, trimmed)
+                    }
+                    hideKeyboard()
+                    true
+                } else {
+                    false
+                }
             }
 
             val initialQuery = args.query
@@ -150,12 +278,18 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
                 if (text.isNullOrEmpty()) {
                     setText(initialQuery)
                 }
+                binding.searchClearBtn.isVisible = true
+                binding.searchDiscoveryPanel.isVisible = false
                 launchedKeyboard = true
-            } else if (!launchedKeyboard) {
-                // Auto-open the keyboard when this view is shown
-                L.d("Keyboard is not shown yet")
-                showKeyboard(this)
-                launchedKeyboard = true
+            } else {
+                binding.searchClearBtn.isVisible = false
+                binding.searchDiscoveryPanel.isVisible = true
+                if (!launchedKeyboard) {
+                    // Auto-open the keyboard when this view is shown
+                    L.d("Keyboard is not shown yet")
+                    showKeyboard(this)
+                    launchedKeyboard = true
+                }
             }
         }
 
@@ -177,7 +311,8 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
         binding.searchFilterGenres.isChecked = MusicType.GENRES in filters
         binding.searchFilterPlaylists.isChecked = MusicType.PLAYLISTS in filters
         binding.searchFilters.apply {
-            setOnCheckedStateChangeListener { _, ids ->
+            setOnCheckedStateChangeListener { group, ids ->
+                group.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 val filters =
                     ids.mapNotNullTo(mutableSetOf()) {
                         when (it) {
@@ -230,6 +365,10 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     }
 
     override fun onRealClick(item: Music) {
+        val currentQuery = binding?.searchEditText?.text?.toString()?.trim().orEmpty()
+        if (currentQuery.length >= 2) {
+            saveRecentQuery(requireContext(), currentQuery)
+        }
         when (item) {
             is Song -> playbackModel.play(item, searchModel.playWith)
             is Album -> detailModel.showAlbum(item)
@@ -450,5 +589,176 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
         L.d("Hiding keyboard")
         requireNotNull(imm) { "InputMethodManager was not available" }
             .hideSoftInputFromWindow(requireView().windowToken, InputMethodManager.HIDE_NOT_ALWAYS)
+    }
+
+    private fun loadRecentQueries(context: Context): List<String> {
+        val prefs = context.getSharedPreferences(PREFS_SEARCH_HISTORY, Context.MODE_PRIVATE)
+        return MobileUiExperienceLogic.parseRecentQueries(prefs.getString(KEY_RECENT_QUERIES, null))
+    }
+
+    private fun saveRecentQuery(context: Context, query: String) {
+        val next = MobileUiExperienceLogic.recordRecentQuery(recentQueriesFlow.value, query)
+        recentQueriesFlow.value = next
+        context.getSharedPreferences(PREFS_SEARCH_HISTORY, Context.MODE_PRIVATE).edit {
+            putString(KEY_RECENT_QUERIES, MobileUiExperienceLogic.serializeRecentQueries(next))
+        }
+    }
+
+    private fun clearRecentQueries(context: Context) {
+        recentQueriesFlow.value = emptyList()
+        context.getSharedPreferences(PREFS_SEARCH_HISTORY, Context.MODE_PRIVATE).edit {
+            remove(KEY_RECENT_QUERIES)
+        }
+    }
+
+    private companion object {
+        const val PREFS_SEARCH_HISTORY = "tonewise_search_history"
+        const val KEY_RECENT_QUERIES = "recent_queries"
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchDiscoveryContent(
+    recentQueries: List<String>,
+    quickSuggestions: List<String>,
+    onSelectQuery: (String) -> Unit,
+    onClearHistory: () -> Unit,
+) {
+    val nestedScroll = rememberNestedScrollInteropConnection()
+    val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
+
+    Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
+        Column(
+            modifier =
+                Modifier.fillMaxSize()
+                    .nestedScroll(nestedScroll)
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            if (recentQueries.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SearchDiscoveryHeader(stringResource(R.string.lbl_search_recent), accentInk)
+                        TextButton(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onClearHistory()
+                            }
+                        ) {
+                            Text(
+                                text = stringResource(R.string.lbl_clear_history),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (query in recentQueries) {
+                            SearchDiscoveryChip(
+                                label = query,
+                                accentInk = accentInk,
+                                highlighted = false,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectQuery(query)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (quickSuggestions.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SearchDiscoveryHeader(stringResource(R.string.lbl_search_discover), accentInk)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (term in quickSuggestions) {
+                            SearchDiscoveryChip(
+                                label = term,
+                                accentInk = accentInk,
+                                highlighted = true,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onSelectQuery(term)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchDiscoveryHeader(title: String, accentInk: Color) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier =
+                Modifier.width(2.5.dp)
+                    .height(14.dp)
+                    .background(accentInk)
+        )
+        Text(
+            text = title,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.6.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SearchDiscoveryChip(
+    label: String,
+    accentInk: Color,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier =
+            Modifier.defaultMinSize(minHeight = 48.dp)
+                .clip(MaterialTheme.shapes.small)
+                .border(
+                    width = 1.dp,
+                    color =
+                        if (highlighted) accentInk.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    shape = MaterialTheme.shapes.small,
+                )
+                .background(
+                    if (highlighted) accentInk.copy(alpha = 0.08f)
+                    else MaterialTheme.colorScheme.surfaceContainerLow
+                )
+                .clickable(onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (highlighted) FontWeight.Medium else FontWeight.Normal,
+            color = if (highlighted) accentInk else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

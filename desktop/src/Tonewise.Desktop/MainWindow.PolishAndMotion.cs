@@ -82,11 +82,15 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement card) return;
         if (card.FindName("QuickplayHoverBadge") is UIElement badge)
         {
-            badge.Opacity = 1.0;
+            ZuneMotionHelper.AnimateOpacity(badge, 1.0f, durationMs: 120);
         }
-        if (!_accessibilitySettings.HighContrast && card.FindName("QuickplayCoverFrame") is Border frame)
+        if (card.FindName("QuickplayCoverFrame") is Border frame)
         {
-            frame.BorderBrush = GetCachedAccentBorderBrush();
+            if (!_accessibilitySettings.HighContrast)
+            {
+                frame.BorderBrush = GetCachedAccentBorderBrush();
+            }
+            ZuneMotionHelper.AnimateHoverLift(frame, lifted: true, liftScale: 1.022f, liftY: -2f);
         }
     }
 
@@ -95,11 +99,15 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement card) return;
         if (card.FindName("QuickplayHoverBadge") is UIElement badge)
         {
-            badge.Opacity = 0.0;
+            ZuneMotionHelper.AnimateOpacity(badge, 0.0f, durationMs: 120);
         }
-        if (!_accessibilitySettings.HighContrast && card.FindName("QuickplayCoverFrame") is Border frame)
+        if (card.FindName("QuickplayCoverFrame") is Border frame)
         {
-            frame.BorderBrush = GetCachedHairlineBorderBrush();
+            if (!_accessibilitySettings.HighContrast)
+            {
+                frame.BorderBrush = GetCachedHairlineBorderBrush();
+            }
+            ZuneMotionHelper.AnimateHoverLift(frame, lifted: false);
         }
     }
 
@@ -109,6 +117,10 @@ public sealed partial class MainWindow : Window
         {
             NowPlayingCoverHost.BorderBrush = GetCachedAccentBorderBrush();
         }
+        if (NowPlayingCoverHoverOverlay is not null)
+        {
+            ZuneMotionHelper.AnimateOpacity(NowPlayingCoverHoverOverlay, 1.0f, durationMs: 140);
+        }
     }
 
     private void OnNowPlayingCoverPointerExited(object sender, PointerRoutedEventArgs e)
@@ -116,6 +128,10 @@ public sealed partial class MainWindow : Window
         if (!_accessibilitySettings.HighContrast && NowPlayingCoverHost is not null)
         {
             NowPlayingCoverHost.BorderBrush = GetCachedHairlineBorderBrush();
+        }
+        if (NowPlayingCoverHoverOverlay is not null)
+        {
+            ZuneMotionHelper.AnimateOpacity(NowPlayingCoverHoverOverlay, 0.0f, durationMs: 140);
         }
     }
 
@@ -282,6 +298,7 @@ public sealed partial class MainWindow : Window
         }
 
         _cachedTrackPlayingAccentBrush = null;
+        _cachedRowPlayingTintBrush = null;
         RefreshTrackListPlayingHighlights();
     }
 
@@ -319,6 +336,10 @@ public sealed partial class MainWindow : Window
             && ViewModel.CurrentTrack is not null
             && string.Equals(track.TrackUid, ViewModel.CurrentTrack.TrackUid, StringComparison.Ordinal);
 
+        if (root.FindName("RowRootBorder") is Border rowBorder && !_accessibilitySettings.HighContrast)
+        {
+            rowBorder.Background = isPlayingRow ? GetRowPlayingTintBrush() : _transparentHeaderBrush;
+        }
         if (root.FindName("RowPlayingBar") is FrameworkElement bar)
         {
             bar.Visibility = isPlayingRow ? Visibility.Visible : Visibility.Collapsed;
@@ -531,14 +552,23 @@ public sealed partial class MainWindow : Window
     private void SetEntityCardHighlighted(object sender, bool highlighted)
     {
         if (sender is not FrameworkElement card) return;
+        float targetOpacity = highlighted ? 1.0f : 0.0f;
+        if (card.FindName("EntityCoverHoverScrim") is UIElement scrim)
+        {
+            ZuneMotionHelper.AnimateOpacity(scrim, targetOpacity, durationMs: 130);
+        }
         if (card.FindName("EntityQuickPlayButton") is UIElement quickBtn)
         {
-            quickBtn.Opacity = highlighted ? 1.0 : 0.0;
+            ZuneMotionHelper.AnimateOpacity(quickBtn, targetOpacity, durationMs: 130);
             quickBtn.IsHitTestVisible = highlighted;
         }
-        if (!_accessibilitySettings.HighContrast && card.FindName("EntityCoverFrame") is Border frame)
+        if (card.FindName("EntityCoverFrame") is Border frame)
         {
-            frame.BorderBrush = highlighted ? GetCachedAccentBorderBrush() : GetCachedHairlineBorderBrush();
+            if (!_accessibilitySettings.HighContrast)
+            {
+                frame.BorderBrush = highlighted ? GetCachedAccentBorderBrush() : GetCachedHairlineBorderBrush();
+            }
+            ZuneMotionHelper.AnimateHoverLift(frame, highlighted, liftScale: 1.022f, liftY: -2f);
         }
     }
 
@@ -634,8 +664,11 @@ public sealed partial class MainWindow : Window
 
         AddSection(
             "导航与视图",
+            ("Ctrl + E", "打开全局快速命令面板"),
             ("Ctrl + K", "聚焦全局搜索框"),
+            ("Ctrl + L", "定位当前播放曲目"),
             ("Ctrl + I", "展开 / 收起右侧检查器"),
+            ("Ctrl + Shift + T", "快速切换深色 / 浅色主题"),
             ("Alt + 1 ~ 5 / I", "切换一级视图与声学设置"),
             ("F1", "打开本快捷键一览")
         );

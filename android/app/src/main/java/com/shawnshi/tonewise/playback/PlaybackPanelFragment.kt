@@ -34,6 +34,8 @@ import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.TouchDelegate
 import android.view.View
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,6 +69,7 @@ import com.shawnshi.tonewise.detail.WorkRecordingsDialog
 import com.shawnshi.tonewise.list.ListViewModel
 import com.shawnshi.tonewise.music.ClassicalMetadataEngine
 import com.shawnshi.tonewise.music.MusicRepository
+import com.shawnshi.tonewise.music.WorkRecording
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
 import com.shawnshi.tonewise.playback.audio.SignalPathDialog
@@ -138,6 +141,10 @@ class PlaybackPanelFragment :
     private var isCurrentSongClassical: Boolean = false
     private var isMovementTitleExpanded: Boolean = false
     private var lastBoundSongUid: String? = null
+    private var currentWorkRecording: WorkRecording? = null
+    private var currentMovementChips: List<NowPlayingMovementChip> = emptyList()
+    private var lastParentTitle: String? = null
+    private var lastSleepTimerState: SleepTimerState = SleepTimerState()
     private val interRegularTypeface: Typeface by lazy(LazyThreadSafetyMode.NONE) {
         ResourcesCompat.getFont(requireContext(), R.font.inter_regular) ?: Typeface.DEFAULT
     }
@@ -199,7 +206,17 @@ class PlaybackPanelFragment :
 
         binding.playbackComposer.setOnClickListener { v ->
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            playbackModel.song.value?.composers?.firstOrNull()?.let(detailModel::showComposer)
+            val song = playbackModel.song.value ?: return@setOnClickListener
+            if (isCurrentSongClassical) {
+                val composer = ClassicalPlaybackActions.resolvePrimaryCredit(song.composers)
+                if (composer != null) {
+                    detailModel.showComposer(composer)
+                } else {
+                    detailModel.showAlbum(song)
+                }
+            } else {
+                detailModel.showAlbum(song)
+            }
         }
         defaultArtistTextColors = binding.playbackArtist.textColors
         binding.playbackSong.apply {
@@ -425,6 +442,9 @@ class PlaybackPanelFragment :
         creditLayoutListener?.let { binding.playbackMeta.removeOnLayoutChangeListener(it) }
         creditLayoutListener = null
         pendingCreditTiers = emptyList()
+        currentWorkRecording = null
+        currentMovementChips = emptyList()
+        binding.playbackMovementStrip?.removeAllViews()
         binding.playbackSong.isSelected = false
         binding.playbackArtist.isSelected = false
         binding.playbackAlbum.isSelected = false
@@ -451,6 +471,9 @@ class PlaybackPanelFragment :
         b.playbackActionBooklet?.setBackgroundResource(bgRes)
         b.playbackActionDsp?.setBackgroundResource(bgRes)
         b.playbackActionQueue?.setBackgroundResource(bgRes)
+        if (currentMovementChips.isNotEmpty()) {
+            renderMovementChips(currentMovementChips)
+        }
     }
 
     override fun onVinylStyleChanged() {
@@ -462,6 +485,22 @@ class PlaybackPanelFragment :
     }
 
     override fun onMenuItemClick(item: MenuItem): Boolean {
+        if (item.itemId == R.id.action_toggle_backdrop) {
+            binding?.playbackToolbar?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            val nextAmbient = !uiSettings.useAmbientPlaybackBackdrop
+            uiSettings.useAmbientPlaybackBackdrop = nextAmbient
+            applyBackdropStyle()
+            Toast.makeText(
+                    requireContext().applicationContext,
+                    getString(
+                        if (nextAmbient) R.string.lbl_backdrop_ambient_enabled
+                        else R.string.lbl_backdrop_mosaic_enabled
+                    ),
+                    Toast.LENGTH_SHORT,
+                )
+                .show()
+            return true
+        }
         if (item.itemId == R.id.action_desk_clock) {
             if (parentFragmentManager.findFragmentByTag(DeskClockDialog.TAG) == null) {
                 DeskClockDialog.newInstance().show(parentFragmentManager, DeskClockDialog.TAG)
@@ -566,7 +605,7 @@ class PlaybackPanelFragment :
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 isSelected = false
-                text = formatted.line1
+                text = formatted.workTitle
             }
             binding.playbackArtist.apply {
                 typeface = interRegularTypeface
@@ -633,6 +672,33 @@ class PlaybackPanelFragment :
         }
         updateLoveButton(song)
         val classicalWork = if (isSongClassical) musicRepository.findWorkForSong(song) else null
+        val recordingPair =
+            classicalWork?.let { work ->
+                NowPlayingStageLogic.resolveRecordingMovements(
+                    currentSongUid = songUidStr,
+                    recordings = work.recordings,
+                    movementTitleResolver = { mov -> mov.movementName ?: mov.name.resolve(context) },
+                )
+            }
+        currentWorkRecording = recordingPair?.first
+        currentMovementChips = recordingPair?.second ?: emptyList()
+        val activeMovementIdx = currentMovementChips.indexOfFirst { it.isActive }
+        val eyebrow =
+            NowPlayingStageLogic.buildEyebrow(
+                isClassical = isSongClassical,
+                composers = song.composers,
+                genre = genreNames.firstOrNull(),
+                year = song.date?.year,
+                movementIndexOneBased = if (activeMovementIdx >= 0) activeMovementIdx + 1 else 0,
+                movementTotalCount = currentMovementChips.size,
+            )
+        binding.playbackComposer.apply {
+            isVisible = !eyebrow.isNullOrBlank()
+            text = eyebrow ?: ""
+            setTextColor(resolveAccentInkColor())
+        }
+        renderMovementChips(currentMovementChips)
+
         val recCount = classicalWork?.recordings?.size ?: 0
         binding.playbackActionRecordings?.apply {
             isVisible = recCount > 1
@@ -645,6 +711,108 @@ class PlaybackPanelFragment :
         binding.playbackSeekBar?.durationDs = song.durationMs.msToDs()
         refreshMosaicBackdrop()
         updateDynamicCoverAccent(song)
+    }
+
+    private fun resolveAccentInkColor(): Int {
+        val isDark = requireContext().isNight
+        val rawAccent =
+            if (uiSettings.enableDynamicCoverAccent) {
+                dynamicAccentController.activeAccentArgb.value
+            } else {
+                null
+            } ?: MaterialColors.getColor(
+                requireBinding().playbackPlayPause,
+                androidx.appcompat.R.attr.colorPrimary,
+                if (isDark) ZuneColorMath.DEFAULT_DARK_MAGENTA else ZuneColorMath.DEFAULT_LIGHT_MAGENTA,
+            )
+        return ZuneColorMath.clampAccentInkForTheme(rawAccent, isDark)
+    }
+
+    private fun renderMovementChips(chips: List<NowPlayingMovementChip>) {
+        val b = binding ?: return
+        val scroll = b.playbackMovementScroll ?: return
+        val strip = b.playbackMovementStrip ?: return
+        strip.removeAllViews()
+        if (chips.size < 2) {
+            scroll.isVisible = false
+            return
+        }
+        scroll.isVisible = true
+
+        val ctx = requireContext()
+        val density = resources.displayMetrics.density
+        val badgeBgRes =
+            if (uiSettings.roundMode) R.drawable.bg_status_badge_pill
+            else R.drawable.bg_status_badge_rect
+        val accentInk = resolveAccentInkColor()
+        val secondaryInk =
+            MaterialColors.getColor(
+                strip,
+                MaterialR.attr.colorOnSurfaceVariant,
+                if (ctx.isNight) Color.LTGRAY else Color.DKGRAY,
+            )
+        val horizPad = (10f * density).toInt()
+        val gapPx = (6f * density).toInt()
+        val minWidthPx = (44f * density).toInt()
+        val minHeightPx = (48f * density).toInt()
+        var activeView: View? = null
+
+        chips.forEachIndexed { i, chip ->
+            val tv =
+                TextView(ctx).apply {
+                    setBackgroundResource(badgeBgRes)
+                    isClickable = true
+                    isFocusable = true
+                    minWidth = minWidthPx
+                    minHeight = minHeightPx
+                    gravity = android.view.Gravity.CENTER
+                    setPadding(horizPad, 0, horizPad, 0)
+                    maxLines = 1
+                    textSize = 11f
+                    typeface = if (chip.isActive) interSemiboldTypeface else interRegularTypeface
+                    text = "${chip.romanLabel} · ${chip.durationLabel}"
+                    setTextColor(if (chip.isActive) accentInk else secondaryInk)
+                    alpha = if (chip.isActive) 1.0f else 0.78f
+                    contentDescription = "${chip.romanLabel}. ${chip.title} (${chip.durationLabel})"
+                    setOnClickListener { v ->
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onMovementChipClicked(chip)
+                    }
+                }
+            val lp =
+                LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    )
+                    .apply { if (i < chips.lastIndex) marginEnd = gapPx }
+            strip.addView(tv, lp)
+            if (chip.isActive) {
+                activeView = tv
+            }
+        }
+
+        activeView?.let { target ->
+            scroll.post {
+                if (binding === b && scroll.isAttachedToWindow) {
+                    val centerOffset = (target.left + target.width / 2) - (scroll.width / 2)
+                    scroll.smoothScrollTo(centerOffset.coerceAtLeast(0), 0)
+                }
+            }
+        }
+    }
+
+    private fun onMovementChipClicked(chip: NowPlayingMovementChip) {
+        if (chip.isActive) return
+        val queue = playbackModel.pagerQueue.value.queue
+        val queueIdx = queue.indexOfFirst { it.uid.toString() == chip.songUid }
+        if (queueIdx >= 0) {
+            queueModel.goto(queueIdx)
+            return
+        }
+        val rec = currentWorkRecording ?: return
+        if (chip.index in rec.movements.indices) {
+            playbackModel.playClassicalRecording(rec.movements, chip.index)
+        }
     }
 
     private fun applyStageVisualMode(animate: Boolean = true) {
@@ -881,6 +1049,12 @@ class PlaybackPanelFragment :
         b.playbackActionDsp?.setTextColor(accentInkColor)
         b.playbackBitPerfectBadge?.setTextColor(accentInkColor)
         b.playbackActionRecordings?.setTextColor(accentInkColor)
+        if (b.playbackComposer.isVisible) {
+            b.playbackComposer.setTextColor(accentInkColor)
+        }
+        if (currentMovementChips.isNotEmpty()) {
+            renderMovementChips(currentMovementChips)
+        }
         if (effective != null) {
             val surfaceColor =
                 MaterialColors.getColor(
@@ -910,10 +1084,28 @@ class PlaybackPanelFragment :
     }
 
     private fun updateParent(parent: MusicParent?) {
-        val binding = requireBinding()
         val context = requireContext()
-        binding.playbackToolbar.subtitle =
+        lastParentTitle =
             parent?.run { name.resolve(context) } ?: context.getString(R.string.lbl_all_songs)
+        refreshToolbarSubtitle()
+    }
+
+    private fun refreshToolbarSubtitle() {
+        val b = binding ?: return
+        val baseTitle = lastParentTitle ?: getString(R.string.lbl_all_songs)
+        val sleep = lastSleepTimerState
+        b.playbackToolbar.subtitle =
+            when (sleep.mode) {
+                SleepTimerMode.COUNTDOWN ->
+                    if (sleep.remainingMs > 0L) {
+                        "$baseTitle · ${NowPlayingStageLogic.formatCompactDurationMs(sleep.remainingMs)}"
+                    } else {
+                        baseTitle
+                    }
+                SleepTimerMode.END_OF_TRACK -> "$baseTitle · ${getString(R.string.lbl_sleep_end_track)}"
+                SleepTimerMode.END_OF_WORK -> "$baseTitle · ${getString(R.string.lbl_sleep_end_work)}"
+                SleepTimerMode.OFF -> baseTitle
+            }
     }
 
     private fun updatePosition(positionDs: Long) {
@@ -947,6 +1139,8 @@ class PlaybackPanelFragment :
     }
 
     private fun updateSleepClockBadge(state: SleepTimerState) {
+        lastSleepTimerState = state
+        refreshToolbarSubtitle()
         val b = binding ?: return
         val clockItem = b.playbackToolbar.menu.findItem(R.id.action_desk_clock) ?: return
         val icon = clockItem.icon?.mutate() ?: return
@@ -991,6 +1185,24 @@ class PlaybackPanelFragment :
         b.playbackSeekBar?.setWaveEnabled(
             isPlaying && playbackModel.isPlaybackSheetExpanded.value
         )
+        if (!uiSettings.playbackVinylMode) {
+            val targetScale = if (isPlaying) 1.0f else 0.95f
+            if (b.root.isShown && ValueAnimator.areAnimatorsEnabled()) {
+                b.playbackPager
+                    .animate()
+                    .scaleX(targetScale)
+                    .scaleY(targetScale)
+                    .setDuration(220L)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator())
+                    .start()
+            } else {
+                b.playbackPager.scaleX = targetScale
+                b.playbackPager.scaleY = targetScale
+            }
+        } else {
+            b.playbackPager.scaleX = 1.0f
+            b.playbackPager.scaleY = 1.0f
+        }
     }
 
     private fun updateShuffled(isShuffled: Boolean) {
@@ -1017,6 +1229,7 @@ class PlaybackPanelFragment :
                 (b.playbackShuffleLockBadge?.isVisible == true) ||
                 (b.playbackActionRecordings?.isVisible == true)
         b.playbackStatusBadges?.isVisible = anyVisible
+        b.playbackStatusBadgesScroll?.isVisible = anyVisible
         if (anyVisible) {
             applySignalBadgesGeometry()
         } else {

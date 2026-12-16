@@ -722,6 +722,8 @@ public sealed partial class MainViewModel
         }
     }
 
+    private FolderOrganizePlan? _pendingOrganizePlan;
+
     public async Task<FolderOrganizeSummary?> PreviewOrganizeLibraryFoldersAsync()
     {
         if (string.IsNullOrWhiteSpace(_store.MusicRoot) || string.IsNullOrWhiteSpace(_store.ManifestDbPath))
@@ -733,7 +735,9 @@ public sealed partial class MainViewModel
 
         string root = _store.MusicRoot;
         string dbPath = _store.ManifestDbPath;
-        return await Task.Run(() => LibraryFolderOrganizerService.OrganizeLibraryFolders(root, dbPath, dryRun: true));
+        var plan = await Task.Run(() => LibraryFolderOrganizerService.BuildOrganizePlan(root, dbPath));
+        _pendingOrganizePlan = plan;
+        return plan.Summary;
     }
 
     [RelayCommand]
@@ -748,23 +752,133 @@ public sealed partial class MainViewModel
 
         string root = _store.MusicRoot;
         string dbPath = _store.ManifestDbPath;
+        FolderOrganizePlan? cachedPlan = Interlocked.Exchange(ref _pendingOrganizePlan, null);
+
         BeginBusy("正在按 <Album Artist>\\<Album>\\<Disc-Track#> <Title> 整理曲库文件夹...");
         try
         {
             using var _watchGuard = _libraryWatcher?.SuspendWatching();
-            var res = await Task.Run(() =>
+
+            string normRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(root)).TrimEnd('\\', '/');
+            long currentDbMtimeTicks = 0;
+            try { currentDbMtimeTicks = File.GetLastWriteTimeUtc(dbPath).Ticks; } catch { }
+
+            bool canReusePlan = cachedPlan is not null
+                && string.Equals(cachedPlan.MusicRoot, normRoot, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(cachedPlan.ManifestDbPath, dbPath, StringComparison.OrdinalIgnoreCase)
+                && (DateTime.UtcNow - cachedPlan.CreatedUtc) < TimeSpan.FromSeconds(60)
+                && cachedPlan.ManifestMtimeUtcTicks == currentDbMtimeTicks;
+
+            var plan = canReusePlan
+                ? cachedPlan!
+                : await Task.Run(() => LibraryFolderOrganizerService.BuildOrganizePlan(root, dbPath));
+
+            var execRes = await Task.Run(() =>
             {
-                using var _ = _engine.SuspendIfPlayingFile(_allTracks.Select(t => t.FullPath));
-                return LibraryFolderOrganizerService.OrganizeLibraryFolders(root, dbPath);
+                using var _ = plan.PlannedMoves.Count > 0
+                    ? _engine.SuspendIfPlayingFile(plan.PlannedMoves.Select(m => m.SourceFull))
+                    : null;
+                return LibraryFolderOrganizerService.ExecuteOrganizePlan(plan);
             });
 
-            _allTracks = await Task.Run(() => _store.LoadFromMusicRoot(root).ToList());
-            var libRefs = GetLibraryRefs();
-            var rematchSummary = await Task.Run(() => PlaylistStore.RematchAllPlaylists(root, libRefs));
-            UpdateClassicalAdaptiveState();
-            RefreshPlaylists();
-            TriggerFilterRefresh();
-            RefreshStagingProposals();
+            var res = execRes.Summary;
+            PlaylistBatchRematchSummary rematchSummary = new(0, 0, 0, 0, 0, 0);
+
+            if (res.MovedCount > 0 || res.StaleRemovedCount > 0)
+            {
+                var currentSnapshot = _allTracks;
+                var removedSet = new HashSet<string>(execRes.RemovedStaleUids, StringComparer.Ordinal);
+                var movedByUid = execRes.AppliedMoves.ToDictionary(m => m.Uid, StringComparer.Ordinal);
+
+                var patchedTracks = await Task.Run(() =>
+                {
+                    var targetAssets = new Dictionary<string, (string? Cover, string? Booklet)>(StringComparer.OrdinalIgnoreCase);
+                    var assetCacheRows = new List<(string AlbumDir, long DirMtimeMs, string? CoverPath, string? BookletPath)>();
+
+                    foreach (var move in execRes.AppliedMoves)
+                    {
+                        if (string.IsNullOrWhiteSpace(move.TargetDir) || targetAssets.ContainsKey(move.TargetDir))
+                            continue;
+                        var assets = LibraryStore.DiscoverAlbumAssets(move.TargetDir, root);
+                        targetAssets[move.TargetDir] = assets;
+                        if (assets.Cover is not null || assets.Booklet is not null)
+                        {
+                            long dirMt = 0;
+                            try
+                            {
+                                string ioDir = LongPathHelper.ToExtendedIfLong(move.TargetDir);
+                                if (Directory.Exists(ioDir))
+                                    dirMt = new DateTimeOffset(Directory.GetLastWriteTimeUtc(ioDir)).ToUnixTimeMilliseconds();
+                            }
+                            catch { }
+                            assetCacheRows.Add((move.TargetDir, dirMt, assets.Cover, assets.Booklet));
+                        }
+                    }
+
+                    if (assetCacheRows.Count > 0)
+                    {
+                        try
+                        {
+                            string stateDbPath = DesktopStateStore.ResolveStateDbPath(dbPath);
+                            DesktopStateStore.UpsertAlbumAssetCache(stateDbPath, assetCacheRows);
+                        }
+                        catch { }
+                    }
+
+                    var nextList = new List<TrackItem>(currentSnapshot.Count);
+                    foreach (var track in currentSnapshot)
+                    {
+                        if (removedSet.Contains(track.TrackUid))
+                            continue;
+
+                        if (movedByUid.TryGetValue(track.TrackUid, out var move))
+                        {
+                            targetAssets.TryGetValue(move.TargetDir, out var assets);
+                            string updatedArtist = string.IsNullOrWhiteSpace(track.AlbumArtist)
+                                ? move.NewAlbumArtist
+                                : track.AlbumArtist;
+                            nextList.Add(track with
+                            {
+                                RelPath = move.TargetRelPosix,
+                                FullPath = move.TargetFull,
+                                AlbumDirectory = move.TargetDir,
+                                AlbumArtist = updatedArtist,
+                                CoverArtPath = assets.Cover ?? track.CoverArtPath,
+                                BookletPdfPath = assets.Booklet ?? track.BookletPdfPath,
+                            });
+                        }
+                        else
+                        {
+                            nextList.Add(track);
+                        }
+                    }
+
+                    nextList.Sort(static (a, b) =>
+                    {
+                        int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Album, b.Album);
+                        return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.RelPath, b.RelPath);
+                    });
+                    return nextList;
+                });
+
+                _allTracks = patchedTracks;
+                if (CurrentTrack is not null && movedByUid.ContainsKey(CurrentTrack.TrackUid))
+                {
+                    var rebound = _allTracks.FirstOrDefault(t => string.Equals(t.TrackUid, CurrentTrack.TrackUid, StringComparison.Ordinal));
+                    if (rebound is not null)
+                    {
+                        CurrentTrack = rebound;
+                    }
+                }
+
+                var libRefs = GetLibraryRefs();
+                rematchSummary = await Task.Run(() => PlaylistStore.RematchAllPlaylists(root, libRefs));
+                BumpLibraryDataVersion();
+                UpdateClassicalAdaptiveState();
+                RefreshPlaylists();
+                TriggerFilterRefresh();
+                RefreshStagingProposals();
+            }
 
             string rematchNote = rematchSummary.PlaylistsUpdated > 0
                 ? $"，同步修复 {rematchSummary.PlaylistsUpdated} 个歌单（新匹配 +{rematchSummary.NewlyMatchedCount}，路径修复 {rematchSummary.PathRepairedCount}）"
@@ -787,6 +901,69 @@ public sealed partial class MainViewModel
     }
 
     [RelayCommand]
+    private async Task FetchMissingCoversForLibraryAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_store.MusicRoot) || _allTracks.Count == 0)
+        {
+            StatusMessage = "请先打开曲库，再补全缺失封面。";
+            return;
+        }
+        if (IsBusy)
+        {
+            Notify("已有后台任务在执行，请等待完成后再抓取封面。", "warning");
+            return;
+        }
+
+        string root = _store.MusicRoot;
+        string tonewiseDir = Path.Combine(root, ".tonewise");
+        string? lfmApiKey = LastFmAccountConfig.Load(tonewiseDir)?.ApiKey;
+        var coverService = new CoverArtWaterfallService();
+        var albumRequests = BuildMissingAlbumCoverRequests(_allTracks);
+        if (albumRequests.Count == 0)
+        {
+            Notify("当前曲库所有专辑目录均已有封面，无需抓取。", "info");
+            return;
+        }
+
+        var token = BeginBusy($"正在并发补全 {albumRequests.Count} 张专辑缺失封面（内嵌提取 + 多源检索）...", indeterminate: false, cancellable: true);
+        BatchCoverFetchSummary summary;
+        try
+        {
+            var progress = new Progress<(int Done, int Total, int Saved)>(p =>
+                ReportBusyProgress(100.0 * p.Done / Math.Max(1, p.Total),
+                    $"正在补全专辑封面 ({p.Done}/{p.Total}) · 已保存 {p.Saved} 张"));
+
+            summary = await coverService.FetchMissingCoversBatchAsync(
+                albumRequests,
+                lastFmApiKey: lfmApiKey,
+                maxConcurrency: 8,
+                progress: progress,
+                ct: token);
+        }
+        catch (OperationCanceledException)
+        {
+            EndBusy();
+            Notify("已取消专辑封面抓取。", "info");
+            return;
+        }
+        catch (Exception ex)
+        {
+            EndBusy();
+            Notify($"封面抓取失败: {ex.Message}", "error");
+            return;
+        }
+
+        if (summary.SavedAlbumDirectories.Count > 0)
+        {
+            await ApplySavedAlbumCoversIncrementallyAsync(root, summary.SavedAlbumDirectories);
+        }
+        EndBusy();
+        string summaryMsg = $"封面补全完成：新增 {summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount} 张（内嵌零延迟提取 {summary.ExtractedEmbeddedCount} · 在线高清下载 {summary.DownloadedOnlineCount} · 已有跳过 {summary.SkippedAlreadyHadCover}）。";
+        StatusMessage = summaryMsg;
+        Notify(summaryMsg, summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount > 0 ? "success" : "info");
+    }
+
+    [RelayCommand]
     private async Task EnrichLibraryCoversAndBiosAsync()
     {
         if (string.IsNullOrWhiteSpace(_store.MusicRoot) || _allTracks.Count == 0)
@@ -795,67 +972,116 @@ public sealed partial class MainViewModel
             return;
         }
 
-        string tonewiseDir = Path.Combine(_store.MusicRoot, ".tonewise");
+        string root = _store.MusicRoot;
+        string tonewiseDir = Path.Combine(root, ".tonewise");
         string? lfmApiKey = LastFmAccountConfig.Load(tonewiseDir)?.ApiKey;
         var coverService = new CoverArtWaterfallService();
         var encService = _store.GetEncyclopediaService()
                          ?? new EncyclopediaService(Path.Combine(tonewiseDir, "encyclopedia.db"));
 
-        StatusMessage = "正在抓取缺失的专辑封面与人物传记…";
+        StatusMessage = "正在并发抓取缺失的专辑封面与人物传记…";
         int coversSaved = 0;
         int biosCached = 0;
-        var enrichToken = BeginBusy("正在抓取缺失封面与人物传记...", indeterminate: false, cancellable: true);
+        var enrichToken = BeginBusy("正在并发抓取缺失封面与人物传记...", indeterminate: false, cancellable: true);
         var enrichSnapshot = _allTracks.ToList();
+        IReadOnlyList<string> savedDirs = [];
 
-        await Task.Run(async () =>
+        try
         {
-            var seenAlbums = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var seenEntities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            int idx = 0;
-
-            foreach (var t in enrichSnapshot)
+            var albumRequests = await Task.Run(() => BuildMissingAlbumCoverRequests(enrichSnapshot), enrichToken);
+            var missingEntities = await Task.Run(() =>
             {
-                if (enrichToken.IsCancellationRequested) break;
-                idx++;
-                if (idx % 25 == 0)
+                var list = new List<(string EntityType, string EntityName)>();
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var t in enrichSnapshot)
                 {
-                    ReportBusyProgress(100.0 * idx / Math.Max(1, enrichSnapshot.Count),
-                        $"正在抓取封面与传记 ({idx}/{enrichSnapshot.Count}) · 封面 +{coversSaved} · 传记 +{biosCached}");
-                }
-                if (!string.IsNullOrWhiteSpace(t.AlbumDirectory) && seenAlbums.Add(t.AlbumDirectory))
-                {
-                    string coverPath = Path.Combine(t.AlbumDirectory, "cover.jpg");
-                    if (!File.Exists(coverPath))
+                    string entityType = t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
+                        ? EncyclopediaEntityType.Composer
+                        : EncyclopediaEntityType.Artist;
+                    string entityName = (t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
+                        ? t.ComposersDisplay
+                        : t.ArtistsDisplay).Split([',', ';', '/'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+                    if (string.IsNullOrWhiteSpace(entityName) || !seen.Add($"{entityType}:{entityName}"))
+                        continue;
+
+                    if (encService.GetBiography(entityType, entityName) is null)
                     {
-                        var fetched = await coverService.FetchBestCoverAsync(t.ArtistsDisplay, t.Album, null, lfmApiKey);
-                        if (fetched.Success && fetched.ImageBytes is not null)
-                        {
-                            var outcome = coverService.SaveFolderCoverIfMissing(t.AlbumDirectory, fetched.ImageBytes);
-                            if (outcome.Saved) coversSaved++;
-                        }
-                        await Task.Delay(250);
+                        list.Add((entityType, entityName));
                     }
                 }
+                return list;
+            }, enrichToken);
 
-                string entityType = t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
-                    ? EncyclopediaEntityType.Composer
-                    : EncyclopediaEntityType.Artist;
-                string entityName = (t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
-                    ? t.ComposersDisplay
-                    : t.ArtistsDisplay).Split(',')[0].Trim();
+            int totalUnits = Math.Max(1, albumRequests.Count + missingEntities.Count);
+            int doneCovers = 0;
+            int doneBios = 0;
 
-                if (!string.IsNullOrWhiteSpace(entityName) && seenEntities.Add($"{entityType}:{entityName}"))
-                {
-                    var bio = await encService.FetchAndCacheBiographyAsync(entityType, entityName, null, lfmApiKey);
-                    if (bio is not null) biosCached++;
-                    await Task.Delay(250);
-                }
+            void UpdateCombinedProgress()
+            {
+                int totalDone = Volatile.Read(ref doneCovers) + Volatile.Read(ref doneBios);
+                ReportBusyProgress(100.0 * totalDone / totalUnits,
+                    $"并发补全封面与传记 ({totalDone}/{totalUnits}) · 封面 +{Volatile.Read(ref coversSaved)} · 传记 +{Volatile.Read(ref biosCached)}");
             }
-        });
 
-        _allTracks = _store.LoadFromMusicRoot(_store.MusicRoot).ToList();
-        RefreshInboxAuditCounts();
-        ApplyFiveDimFilter();
+            if (albumRequests.Count > 0)
+            {
+                var covProgress = new Progress<(int Done, int Total, int Saved)>(p =>
+                {
+                    Volatile.Write(ref doneCovers, p.Done);
+                    Volatile.Write(ref coversSaved, p.Saved);
+                    UpdateCombinedProgress();
+                });
+                var covSummary = await coverService.FetchMissingCoversBatchAsync(
+                    albumRequests,
+                    lastFmApiKey: lfmApiKey,
+                    maxConcurrency: 8,
+                    progress: covProgress,
+                    ct: enrichToken);
+                savedDirs = covSummary.SavedAlbumDirectories;
+                coversSaved = covSummary.ExtractedEmbeddedCount + covSummary.DownloadedOnlineCount;
+            }
+
+            if (missingEntities.Count > 0)
+            {
+                using var bioGate = new SemaphoreSlim(6, 6);
+                var bioTasks = new Task[missingEntities.Count];
+                for (int i = 0; i < missingEntities.Count; i++)
+                {
+                    var (eType, eName) = missingEntities[i];
+                    bioTasks[i] = Task.Run(async () =>
+                    {
+                        await bioGate.WaitAsync(enrichToken).ConfigureAwait(false);
+                        try
+                        {
+                            enrichToken.ThrowIfCancellationRequested();
+                            var bio = await encService.FetchAndCacheBiographyAsync(eType, eName, null, lfmApiKey).ConfigureAwait(false);
+                            if (bio is not null) Interlocked.Increment(ref biosCached);
+                        }
+                        finally
+                        {
+                            bioGate.Release();
+                            Interlocked.Increment(ref doneBios);
+                            UpdateCombinedProgress();
+                        }
+                    }, enrichToken);
+                }
+                await Task.WhenAll(bioTasks).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Keep partial saved results
+        }
+
+        if (savedDirs.Count > 0)
+        {
+            await ApplySavedAlbumCoversIncrementallyAsync(root, savedDirs);
+        }
+        else
+        {
+            RefreshInboxAuditCounts();
+            ApplyFiveDimFilter();
+        }
         if (CurrentTrack is not null)
         {
             var refreshed = _allTracks.FirstOrDefault(x => x.TrackUid == CurrentTrack.TrackUid);
@@ -865,8 +1091,120 @@ public sealed partial class MainViewModel
         EndBusy();
         StatusMessage = enrichCancelled
             ? $"已取消抓取: {coversSaved} 张封面已保存, {biosCached} 条传记已缓存。"
-            : $"抓取完成：新增 {coversSaved} 张封面，缓存 {biosCached} 条传记。";
+            : $"并发抓取完成：新增 {coversSaved} 张封面，缓存 {biosCached} 条传记。";
+        Notify(StatusMessage, enrichCancelled ? "warning" : "success");
     }
+
+    private static List<AlbumCoverRequest> BuildMissingAlbumCoverRequests(IReadOnlyList<TrackItem> tracks)
+    {
+        var grouped = new Dictionary<string, (string Dir, string Artist, string Album, List<string> AudioPaths)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var t in tracks)
+        {
+            if (string.IsNullOrWhiteSpace(t.AlbumDirectory)) continue;
+            string dirKey = t.AlbumDirectory.TrimEnd('\\', '/');
+            if (!grouped.TryGetValue(dirKey, out var entry))
+            {
+                entry = (t.AlbumDirectory, t.AlbumArtist is { Length: > 0 } ? t.AlbumArtist : t.ArtistsDisplay, t.Album, new List<string>(2));
+                grouped[dirKey] = entry;
+            }
+            if (entry.AudioPaths.Count < 2 && !string.IsNullOrWhiteSpace(t.FullPath))
+            {
+                entry.AudioPaths.Add(t.FullPath);
+            }
+        }
+
+        var missing = new List<AlbumCoverRequest>(grouped.Count);
+        foreach (var (_, entry) in grouped)
+        {
+            if (!Directory.Exists(LongPathHelper.ToExtendedIfLong(entry.Dir)))
+                continue;
+            if (CoverArtWaterfallService.HasExistingFolderCover(entry.Dir))
+                continue;
+
+            missing.Add(new AlbumCoverRequest(
+                AlbumDirectory: entry.Dir,
+                Artist: entry.Artist,
+                Album: entry.Album,
+                SampleAudioPaths: entry.AudioPaths));
+        }
+        return missing;
+    }
+
+    private async Task ApplySavedAlbumCoversIncrementallyAsync(string musicRoot, IReadOnlyList<string> savedAlbumDirs)
+    {
+        if (savedAlbumDirs.Count == 0) return;
+        var resolvedCoverByDir = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var assetCacheEntries = new List<(string AlbumDir, long DirMtimeMs, string? CoverPath, string? BookletPath)>(savedAlbumDirs.Count);
+
+        await Task.Run(() =>
+        {
+            foreach (string dir in savedAlbumDirs)
+            {
+                string normDir = dir.TrimEnd('\\', '/');
+                string? coverPath = CoverArtWaterfallService.FindExistingFolderCover(dir);
+                if (!string.IsNullOrWhiteSpace(coverPath))
+                {
+                    resolvedCoverByDir[normDir] = coverPath;
+                    long dirMt = 0;
+                    try { dirMt = new DateTimeOffset(new DirectoryInfo(LongPathHelper.ToExtendedIfLong(dir)).LastWriteTimeUtc).ToUnixTimeMilliseconds(); } catch { }
+                    string? booklet = _allTracks.FirstOrDefault(t =>
+                        string.Equals((t.AlbumDirectory ?? "").TrimEnd('\\', '/'), normDir, StringComparison.OrdinalIgnoreCase))?.BookletPdfPath;
+                    assetCacheEntries.Add((normDir, dirMt, coverPath, booklet));
+                }
+            }
+
+            if (assetCacheEntries.Count > 0 && !string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+            {
+                try
+                {
+                    string stateDbPath = DesktopStateStore.ResolveStateDbPath(_store.ManifestDbPath);
+                    DesktopStateStore.UpsertAlbumAssetCache(stateDbPath, assetCacheEntries);
+                }
+                catch
+                {
+                    // Non-fatal cache sync
+                }
+            }
+        });
+
+        if (resolvedCoverByDir.Count == 0) return;
+
+        for (int i = 0; i < _allTracks.Count; i++)
+        {
+            var tr = _allTracks[i];
+            if (string.IsNullOrWhiteSpace(tr.AlbumDirectory)) continue;
+            string normDir = tr.AlbumDirectory.TrimEnd('\\', '/');
+            if (resolvedCoverByDir.TryGetValue(normDir, out string? coverPath))
+            {
+                _allTracks[i] = tr with { CoverArtPath = coverPath };
+            }
+        }
+
+        CoverArtImageCache.Clear();
+        BumpLibraryDataVersion();
+        RefreshInboxAuditCounts();
+        ApplyFiveDimFilter();
+    }
+
+    private static bool HasMissingBasicMetadata(TrackItem t) =>
+        string.IsNullOrWhiteSpace(t.ArtistsDisplay)
+        || string.IsNullOrWhiteSpace(t.AlbumArtist)
+        || string.IsNullOrWhiteSpace(t.Album)
+        || t.Year is null or <= 0
+        || string.IsNullOrWhiteSpace(t.Genre)
+        || string.IsNullOrWhiteSpace(t.Publisher)
+        || string.IsNullOrWhiteSpace(t.CoverArtPath)
+        || ((t.IsClassical || TrackItem.IsClassicalGenre(t.Genre))
+            && (string.IsNullOrWhiteSpace(t.ComposersDisplay) || string.IsNullOrWhiteSpace(t.WorkName)));
+
+    private static bool HasMissing5DTags(TrackItem t) =>
+        !t.TempoBpm.HasValue
+        || string.IsNullOrWhiteSpace(t.TempoBucket)
+        || string.IsNullOrWhiteSpace(t.DjVocals)
+        || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase)
+        || string.IsNullOrWhiteSpace(t.DjEnergy)
+        || t.Moods.Count == 0
+        || t.DjScene.Count == 0;
 
     [RelayCommand]
     private async Task FetchMissingBasicInfoForCurrentListAsync()
@@ -876,11 +1214,19 @@ public sealed partial class MainViewModel
             Notify("当前列表为空，无可补全曲目。", "warning");
             return;
         }
-        if (FilteredTracks.Count > 200)
+
+        var missingOnly = FilteredTracks.Where(HasMissingBasicMetadata).ToList();
+        if (missingOnly.Count == 0)
         {
-            Notify($"当前列表共 {FilteredTracks.Count} 首，本次优先处理前 200 首缺失基础信息的曲目；剩余曲目请筛选或框选后继续。", "info");
+            Notify("当前列表所有曲目的基础信息与封面均已完整。", "info");
+            return;
         }
-        var targets = FilteredTracks.Take(200).ToList();
+        const int maxBatch = 1500;
+        if (missingOnly.Count > maxBatch)
+        {
+            Notify($"当前列表共 {missingOnly.Count} 首缺失基础信息，本次优先处理前 {maxBatch} 首；完成后可再次点击继续。", "info");
+        }
+        var targets = missingOnly.Take(maxBatch).ToList();
         await FetchMissingBasicInfoForTracksAsync(targets);
     }
 
@@ -892,7 +1238,19 @@ public sealed partial class MainViewModel
             Notify("当前列表为空，无可分析曲目。", "warning");
             return;
         }
-        var targets = FilteredTracks.Take(200).ToList();
+
+        var missingOnly = FilteredTracks.Where(HasMissing5DTags).ToList();
+        if (missingOnly.Count == 0)
+        {
+            Notify("当前列表所有曲目的五维标签均已完整。", "info");
+            return;
+        }
+        const int maxBatch = 2000;
+        if (missingOnly.Count > maxBatch)
+        {
+            Notify($"当前列表共 {missingOnly.Count} 首缺失五维标签，本次优先处理前 {maxBatch} 首。", "info");
+        }
+        var targets = missingOnly.Take(maxBatch).ToList();
         await FetchMissing5DTagsForTracksAsync(targets);
     }
 
@@ -963,6 +1321,7 @@ public sealed partial class MainViewModel
                 musicRoot: _store.MusicRoot,
                 lastFmApiKey: lfmApiKey,
                 acoustIdApiKey: null,
+                stateDbPath: !string.IsNullOrWhiteSpace(_store.ManifestDbPath) ? DesktopStateStore.ResolveStateDbPath(_store.ManifestDbPath) : null,
                 progress: progress,
                 ct: token);
 
@@ -1020,6 +1379,7 @@ public sealed partial class MainViewModel
             }
             if (coverUpdatedUids.Count > 0)
             {
+                CoverArtImageCache.Clear();
                 string root = _store.MusicRoot;
                 var refreshedMap = await Task.Run(() => _store.LoadTracksByUids(root, coverUpdatedUids));
                 RefreshTracksFromPartialMap(refreshedMap);
@@ -1069,142 +1429,275 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var token = BeginBusy($"正在多核分析 {targets.Count} 首曲目缺失的五维标签...", indeterminate: targets.Count <= 1, cancellable: targets.Count > 1);
+        var token = BeginBusy($"正在极速分析 {targets.Count} 首曲目缺失的五维标签...", indeterminate: targets.Count <= 1, cancellable: targets.Count > 1);
         int proposedTracks = 0;
         int enqueuedTotal = 0;
-        var proposalBag = new System.Collections.Concurrent.ConcurrentBag<TagDiffProposal>();
+        int zeroDecodeCount = 0;
+        int cacheHitCount = 0;
+        int fastDecodedCount = 0;
+        var proposals = new List<TagDiffProposal>();
+        string? stateDbPath = !string.IsNullOrWhiteSpace(_store.ManifestDbPath)
+            ? DesktopStateStore.ResolveStateDbPath(_store.ManifestDbPath)
+            : null;
 
         try
         {
-            int doneCount = 0;
-            int maxWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
-            using var gate = new SemaphoreSlim(maxWorkers, maxWorkers);
-            var tasks = new Task[targets.Count];
+            var allUids = targets.Select(t => t.TrackUid).Distinct(StringComparer.Ordinal).ToList();
 
-            for (int i = 0; i < targets.Count; i++)
+            // 1. Batch-load SQLite acoustic feature cache & online 5D hints (0ms network)
+            var acousticCache = stateDbPath is not null
+                ? await Task.Run(() => DesktopStateStore.LoadAcousticFeatureCache(stateDbPath, allUids, Acoustic5DInferenceService.Fast5DAnalysisVersion), token)
+                : new Dictionary<string, DesktopStateStore.CachedAcousticFeatureEntry>(StringComparer.Ordinal);
+
+            var onlineHintsByUid = new Dictionary<string, (double? Bpm, IReadOnlyList<string>? Tags)>(StringComparer.Ordinal);
+            if (stateDbPath is not null)
             {
-                var t = targets[i];
-                tasks[i] = Task.Run(async () =>
+                var hintKeys = allUids.Select(u => $"track_5d_hints:{u}").ToList();
+                var rawHints = await Task.Run(() => DesktopStateStore.LoadMetadataLookupCacheBatch(stateDbPath, hintKeys, 30L * 24 * 3600 * 1000, 24L * 3600 * 1000), token);
+                foreach (string uid in allUids)
                 {
-                    await gate.WaitAsync(token);
-                    try
+                    if (rawHints.TryGetValue($"track_5d_hints:{uid}", out var h) && !h.IsNegative && !string.IsNullOrWhiteSpace(h.PayloadJson))
                     {
-                        token.ThrowIfCancellationRequested();
-                        bool isClassical = TrackItem.IsClassicalGenre(t.Genre) || t.IsClassical;
-                        var ctx = new Track5DContext(
-                            TrackUid: t.TrackUid,
-                            AudioFilePath: t.FullPath,
-                            Title: t.Title,
-                            Artists: t.ArtistsDisplay,
-                            Album: t.Album,
-                            Genre: t.Genre,
-                            WorkName: t.WorkName,
-                            MovementName: t.MovementName,
-                            IsClassicalHint: isClassical,
-                            ExistingBpm: t.TempoBpm,
-                            ReplayGainTrackDb: t.ReplayGainTrackDb);
-
-                        Acoustic5DResult inferred;
-                        bool decodedFromAudio = false;
-                        if (File.Exists(t.FullPath))
+                        try
                         {
-                            try
-                            {
-                                inferred = Acoustic5DInferenceService.AnalyzeAndInfer5D(ctx);
-                                decodedFromAudio = true;
-                            }
-                            catch
-                            {
-                                inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
-                            }
+                            using var doc = JsonDocument.Parse(h.PayloadJson);
+                            double? obpm = doc.RootElement.TryGetProperty("bpm", out var bEl) && bEl.ValueKind == JsonValueKind.Number ? bEl.GetDouble() : null;
+                            var otags = doc.RootElement.TryGetProperty("tags", out var tEl) && tEl.ValueKind == JsonValueKind.Array
+                                ? tEl.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToList()
+                                : null;
+                            onlineHintsByUid[uid] = (obpm, otags);
                         }
-                        else
-                        {
-                            inferred = Acoustic5DInferenceService.Infer5DFromSignals(ctx, null);
-                        }
-
-                        var fieldProposals = new List<(string Field, string Value, double Conf, string Source)>();
-                        if (!t.TempoBpm.HasValue && inferred.TempoBpm is > 0)
-                        {
-                            fieldProposals.Add(("tempo_bpm", inferred.TempoBpm.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture), inferred.TempoConfidence, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
-                        }
-                        if (string.IsNullOrWhiteSpace(t.TempoBucket))
-                        {
-                            string? bucket = inferred.TempoBucket ?? Acoustic5DInferenceService.MapBpmToTempoBucket(t.TempoBpm);
-                            if (!string.IsNullOrWhiteSpace(bucket))
-                                fieldProposals.Add(("tempo_bucket", bucket, inferred.TempoConfidence > 0 ? inferred.TempoConfidence : 0.80, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
-                        }
-                        if (string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase))
-                        {
-                            if (!string.IsNullOrWhiteSpace(inferred.DjVocals))
-                                fieldProposals.Add(("dj_vocals", inferred.DjVocals, inferred.VocalsConfidence, decodedFromAudio ? "acoustic:5d_vocals" : "prior:5d_vocals"));
-                        }
-                        if (string.IsNullOrWhiteSpace(t.DjEnergy) && !string.IsNullOrWhiteSpace(inferred.DjEnergy))
-                        {
-                            fieldProposals.Add(("dj_energy", inferred.DjEnergy, inferred.EnergyConfidence, decodedFromAudio ? "acoustic:5d_energy" : "prior:5d_energy"));
-                        }
-                        if (t.Moods.Count == 0 && inferred.Moods.Count > 0)
-                        {
-                            fieldProposals.Add(("mood_json", JsonSerializer.Serialize(inferred.Moods), inferred.MoodConfidence, decodedFromAudio ? "acoustic:5d_mood" : "prior:5d_mood"));
-                        }
-                        if (t.DjScene.Count == 0)
-                        {
-                            var scenes = inferred.DjScenes.Count > 0
-                                ? inferred.DjScenes
-                                : Acoustic5DInferenceService.DeriveDjScenesDeterministic(
-                                    fieldProposals.FirstOrDefault(x => x.Field == "dj_vocals").Value ?? t.DjVocals,
-                                    fieldProposals.FirstOrDefault(x => x.Field == "dj_energy").Value ?? t.DjEnergy,
-                                    fieldProposals.FirstOrDefault(x => x.Field == "tempo_bucket").Value ?? t.TempoBucket,
-                                    t.Moods.Count > 0 ? t.Moods : inferred.Moods);
-                            if (scenes.Count > 0)
-                                fieldProposals.Add(("dj_scene_json", JsonSerializer.Serialize(scenes), inferred.SceneConfidence > 0 ? inferred.SceneConfidence : 0.78, decodedFromAudio ? "acoustic:5d_scene" : "prior:5d_scene"));
-                        }
-
-                        bool trackHasProposal = false;
-                        foreach (var (field, suggested, conf, src) in fieldProposals)
-                        {
-                            if (string.IsNullOrWhiteSpace(suggested)) continue;
-                            string? originalValue = GetOriginalProposalValue(t, field);
-                            double finalConf = decodedFromAudio ? Math.Clamp(conf, 0.55, 0.97) : Math.Min(conf, 0.65);
-                            var proposal = StagingDiffStore.TryCreateProposal(
-                                trackUid: t.TrackUid,
-                                fieldName: field,
-                                originalValue: originalValue,
-                                suggestedValue: suggested,
-                                confidence: finalConf,
-                                sourceTag: src);
-                            if (proposal is not null)
-                            {
-                                proposalBag.Add(proposal);
-                                trackHasProposal = true;
-                            }
-                        }
-                        if (trackHasProposal) Interlocked.Increment(ref proposedTracks);
+                        catch { }
                     }
-                    finally
-                    {
-                        gate.Release();
-                        int done = Interlocked.Increment(ref doneCount);
-                        if (targets.Count > 1)
-                        {
-                            ReportBusyProgress(100.0 * done / targets.Count, $"正在多核分析五维标签 ({done}/{targets.Count})：{t.Title}");
-                        }
-                    }
-                }, token);
+                }
             }
 
-            await Task.WhenAll(tasks);
+            // 2. Classify tracks into Tier-0 (zero-decode deterministic), Tier-1 (cache hit), and Tier-2 (needs Rust fast batch DSP)
+            var analysisByUid = new Dictionary<string, NativeAudioAnalysisDto?>(targets.Count, StringComparer.Ordinal);
+            var lyricsByUid = new Dictionary<string, string?>(targets.Count, StringComparer.Ordinal);
+            var decodedFlagByUid = new Dictionary<string, bool>(targets.Count, StringComparer.Ordinal);
+            var needDecodeTracks = new List<TrackItem>();
 
-            if (!proposalBag.IsEmpty)
+            foreach (var t in targets)
             {
-                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposalBag), token);
+                bool missBpm = !t.TempoBpm.HasValue;
+                bool missBucket = string.IsNullOrWhiteSpace(t.TempoBucket);
+                bool missVocals = string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase);
+                bool missEnergy = string.IsNullOrWhiteSpace(t.DjEnergy);
+                bool missMoods = t.Moods.Count == 0;
+                bool missScene = t.DjScene.Count == 0;
+
+                if (Acoustic5DInferenceService.CanDerive5DWithoutAudioDecode(
+                    missBpm, missBucket, missVocals, missEnergy, missMoods, missScene,
+                    t.TempoBpm, t.DjVocals, t.DjEnergy, t.Moods.Count))
+                {
+                    analysisByUid[t.TrackUid] = null;
+                    lyricsByUid[t.TrackUid] = null;
+                    decodedFlagByUid[t.TrackUid] = true; // Deterministic mathematical derivation retains full confidence
+                    zeroDecodeCount++;
+                    continue;
+                }
+
+                if (acousticCache.TryGetValue(t.TrackUid, out var cached)
+                    && (t.MtimeMs <= 0 || cached.FileMtimeMs <= 0 || Math.Abs(cached.FileMtimeMs - t.MtimeMs) <= 2000))
+                {
+                    try
+                    {
+                        var dto = JsonSerializer.Deserialize<NativeAudioAnalysisDto>(cached.PayloadJson);
+                        if (dto is not null)
+                        {
+                            analysisByUid[t.TrackUid] = dto;
+                            lyricsByUid[t.TrackUid] = cached.LyricsHint ?? CueSheetAndSiblingResolver.DetectSidecarLrcHint(t.FullPath);
+                            decodedFlagByUid[t.TrackUid] = true;
+                            cacheHitCount++;
+                            continue;
+                        }
+                    }
+                    catch { }
+                }
+
+                if (!string.IsNullOrWhiteSpace(t.FullPath) && LongPathHelper.FileExists(t.FullPath))
+                {
+                    needDecodeTracks.Add(t);
+                }
+                else
+                {
+                    analysisByUid[t.TrackUid] = null;
+                    lyricsByUid[t.TrackUid] = null;
+                    decodedFlagByUid[t.TrackUid] = false;
+                }
+            }
+
+            // 3. Execute Tier-2 Rust Rayon multi-core windowed 5D DSP in responsive chunks & persist to cache
+            int completedTotal = zeroDecodeCount + cacheHitCount;
+            if (targets.Count > 1)
+            {
+                ReportBusyProgress(100.0 * completedTotal / targets.Count,
+                    $"五维快速命中 {completedTotal}/{targets.Count}（零解码 {zeroDecodeCount} · 缓存 {cacheHitCount}）...");
+            }
+
+            int chunkSize = Math.Clamp(Environment.ProcessorCount * 2, 8, 32);
+            for (int offset = 0; offset < needDecodeTracks.Count; offset += chunkSize)
+            {
+                token.ThrowIfCancellationRequested();
+                var chunk = needDecodeTracks.GetRange(offset, Math.Min(chunkSize, needDecodeTracks.Count - offset));
+                var ioPaths = chunk.Select(c => LongPathHelper.ToExtendedIfLong(c.FullPath)).ToList();
+
+                var batchResults = await Task.Run(() => TonewiseCoreClient.AnalyzeAudio5DBatch(ioPaths), token);
+                var byPath = new Dictionary<string, Batch5DAnalysisItemDto>(batchResults.Count, StringComparer.Ordinal);
+                foreach (var br in batchResults)
+                {
+                    byPath[br.Path] = br;
+                }
+
+                var toCache = new List<DesktopStateStore.CachedAcousticFeatureEntry>(chunk.Count);
+                for (int j = 0; j < chunk.Count; j++)
+                {
+                    var tr = chunk[j];
+                    string ioPath = ioPaths[j];
+                    if (byPath.TryGetValue(ioPath, out var item) && item.Analysis is not null)
+                    {
+                        analysisByUid[tr.TrackUid] = item.Analysis;
+                        string? sidecarLrc = CueSheetAndSiblingResolver.DetectSidecarLrcHint(tr.FullPath);
+                        lyricsByUid[tr.TrackUid] = !string.IsNullOrWhiteSpace(item.LyricsHint) ? item.LyricsHint : sidecarLrc;
+                        decodedFlagByUid[tr.TrackUid] = true;
+                        fastDecodedCount++;
+
+                        if (stateDbPath is not null)
+                        {
+                            toCache.Add(new DesktopStateStore.CachedAcousticFeatureEntry(
+                                tr.TrackUid,
+                                tr.MtimeMs,
+                                Acoustic5DInferenceService.Fast5DAnalysisVersion,
+                                JsonSerializer.Serialize(item.Analysis),
+                                item.LyricsHint));
+                        }
+                    }
+                    else
+                    {
+                        analysisByUid[tr.TrackUid] = null;
+                        lyricsByUid[tr.TrackUid] = null;
+                        decodedFlagByUid[tr.TrackUid] = false;
+                    }
+                }
+
+                if (stateDbPath is not null && toCache.Count > 0)
+                {
+                    await Task.Run(() => DesktopStateStore.UpsertAcousticFeatureCacheBatch(stateDbPath, toCache), token);
+                }
+
+                completedTotal += chunk.Count;
+                if (targets.Count > 1)
+                {
+                    ReportBusyProgress(Math.Min(98.0, 100.0 * completedTotal / targets.Count),
+                        $"Rust 多核声学 5D 解码 ({completedTotal}/{targets.Count}) · 已解 {fastDecodedCount} 首...");
+                }
+            }
+
+            // 4. Multi-modal batch inference with intra-album coherence
+            var inferInputs = new List<(Track5DContext Context, NativeAudioAnalysisDto? Analysis, string? AlbumDirectory)>(targets.Count);
+            foreach (var t in targets)
+            {
+                bool isClassical = TrackItem.IsClassicalGenre(t.Genre) || t.IsClassical;
+                onlineHintsByUid.TryGetValue(t.TrackUid, out var oh);
+                var ctx = new Track5DContext(
+                    TrackUid: t.TrackUid,
+                    AudioFilePath: t.FullPath,
+                    Title: t.Title,
+                    Artists: t.ArtistsDisplay,
+                    Album: t.Album,
+                    Genre: t.Genre,
+                    WorkName: t.WorkName,
+                    MovementName: t.MovementName,
+                    IsClassicalHint: isClassical,
+                    ExistingBpm: t.TempoBpm,
+                    ReplayGainTrackDb: t.ReplayGainTrackDb,
+                    EmbeddedLyricsHint: lyricsByUid.GetValueOrDefault(t.TrackUid),
+                    SidecarLrcHint: null,
+                    OnlineBpm: oh.Bpm,
+                    OnlineTags: oh.Tags);
+                inferInputs.Add((ctx, analysisByUid.GetValueOrDefault(t.TrackUid), t.AlbumDirectory));
+            }
+
+            var inferredByUid = await Task.Run(() => Acoustic5DInferenceService.InferBatch5DWithAlbumCoherence(inferInputs), token);
+
+            foreach (var t in targets)
+            {
+                if (!inferredByUid.TryGetValue(t.TrackUid, out var inferred)) continue;
+                bool decodedFromAudio = decodedFlagByUid.GetValueOrDefault(t.TrackUid);
+
+                var fieldProposals = new List<(string Field, string Value, double Conf, string Source)>();
+                if (!t.TempoBpm.HasValue && inferred.TempoBpm is > 0)
+                {
+                    fieldProposals.Add(("tempo_bpm", inferred.TempoBpm.Value.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture), inferred.TempoConfidence, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
+                }
+                if (string.IsNullOrWhiteSpace(t.TempoBucket))
+                {
+                    string? bucket = inferred.TempoBucket ?? Acoustic5DInferenceService.MapBpmToTempoBucket(t.TempoBpm);
+                    if (!string.IsNullOrWhiteSpace(bucket))
+                        fieldProposals.Add(("tempo_bucket", bucket, inferred.TempoConfidence > 0 ? inferred.TempoConfidence : 0.85, decodedFromAudio ? "acoustic:5d_tempo" : "prior:5d_tempo"));
+                }
+                if (string.IsNullOrWhiteSpace(t.DjVocals) || string.Equals(t.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(inferred.DjVocals)
+                        && !string.Equals(inferred.DjVocals.Trim(), "unknown", StringComparison.OrdinalIgnoreCase))
+                        fieldProposals.Add(("dj_vocals", inferred.DjVocals, inferred.VocalsConfidence, decodedFromAudio ? "acoustic:5d_vocals" : "prior:5d_vocals"));
+                }
+                if (string.IsNullOrWhiteSpace(t.DjEnergy)
+                    && !string.IsNullOrWhiteSpace(inferred.DjEnergy)
+                    && !string.Equals(inferred.DjEnergy.Trim(), "unknown", StringComparison.OrdinalIgnoreCase))
+                {
+                    fieldProposals.Add(("dj_energy", inferred.DjEnergy, inferred.EnergyConfidence, decodedFromAudio ? "acoustic:5d_energy" : "prior:5d_energy"));
+                }
+                if (t.Moods.Count == 0 && inferred.Moods.Count > 0)
+                {
+                    fieldProposals.Add(("mood_json", JsonSerializer.Serialize(inferred.Moods), inferred.MoodConfidence, decodedFromAudio ? "acoustic:5d_mood" : "prior:5d_mood"));
+                }
+                if (t.DjScene.Count == 0)
+                {
+                    var scenes = inferred.DjScenes.Count > 0
+                        ? inferred.DjScenes
+                        : Acoustic5DInferenceService.DeriveDjScenesDeterministic(
+                            fieldProposals.FirstOrDefault(x => x.Field == "dj_vocals").Value ?? t.DjVocals,
+                            fieldProposals.FirstOrDefault(x => x.Field == "dj_energy").Value ?? t.DjEnergy,
+                            fieldProposals.FirstOrDefault(x => x.Field == "tempo_bucket").Value ?? t.TempoBucket,
+                            t.Moods.Count > 0 ? t.Moods : inferred.Moods);
+                    if (scenes.Count > 0)
+                        fieldProposals.Add(("dj_scene_json", JsonSerializer.Serialize(scenes), inferred.SceneConfidence > 0 ? inferred.SceneConfidence : 0.80, decodedFromAudio ? "acoustic:5d_scene" : "prior:5d_scene"));
+                }
+
+                bool trackHasProposal = false;
+                foreach (var (field, suggested, conf, src) in fieldProposals)
+                {
+                    if (string.IsNullOrWhiteSpace(suggested)) continue;
+                    string? originalValue = GetOriginalProposalValue(t, field);
+                    double finalConf = decodedFromAudio ? Math.Clamp(conf, 0.55, 0.97) : Math.Min(conf, 0.65);
+                    var proposal = StagingDiffStore.TryCreateProposal(
+                        trackUid: t.TrackUid,
+                        fieldName: field,
+                        originalValue: originalValue,
+                        suggestedValue: suggested,
+                        confidence: finalConf,
+                        sourceTag: src);
+                    if (proposal is not null)
+                    {
+                        proposals.Add(proposal);
+                        trackHasProposal = true;
+                    }
+                }
+                if (trackHasProposal) proposedTracks++;
+            }
+
+            if (proposals.Count > 0)
+            {
+                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposals), token);
             }
         }
         catch (OperationCanceledException)
         {
-            if (!proposalBag.IsEmpty)
+            if (proposals.Count > 0)
             {
-                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposalBag));
+                enqueuedTotal = await Task.Run(() => diffStore.EnqueueProposals(proposals));
             }
             await RefreshStagingProposalsAsync();
             Notify($"已取消分析（已生成 {enqueuedTotal} 条五维待审建议）。", "warning");
@@ -1222,7 +1715,7 @@ public sealed partial class MainViewModel
         EndBusy();
         if (enqueuedTotal > 0)
         {
-            Notify($"已生成 {enqueuedTotal} 条五维标签建议（涉及 {proposedTracks} 首曲目）进入待审队列，请审阅后应用。", "success");
+            Notify($"完成 {targets.Count} 首分析（零解码秒出 {zeroDecodeCount} · 缓存命中 {cacheHitCount} · 极速解码 {fastDecodedCount}），生成 {enqueuedTotal} 条五维建议（涉及 {proposedTracks} 首）进入待审队列。", "success");
         }
         else
         {
@@ -1600,6 +2093,313 @@ public sealed partial class MainViewModel
         }
         StatusMessage = $"元数据编辑已写入 {uids.Count} 首曲目 ({result.CommittedCount} 项字段 · 物理文件更新 {result.PhysicalFilesUpdated} 个 · 批次 {result.BatchId})";
         return true;
+    }
+
+    public async Task<DuplicateAuditReport?> AnalyzeLibraryDuplicatesAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_store.MusicRoot) || string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+        {
+            StatusMessage = "请先打开曲库。";
+            Notify("请先打开曲库，再检查重复曲目。", "warning");
+            return null;
+        }
+        if (IsBusy)
+        {
+            Notify("已有后台任务在执行，请等待完成后再扫描重复曲目。", "warning");
+            return null;
+        }
+
+        string root = _store.MusicRoot;
+        string dbPath = _store.ManifestDbPath;
+        BeginBusy("正在扫描分析曲库重复曲目...");
+        try
+        {
+            return await Task.Run(() => LibraryDuplicateAuditService.AnalyzeLibraryDuplicates(root, dbPath));
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"重复曲目分析失败：{ex.Message}";
+            Notify(StatusMessage, "error");
+            return null;
+        }
+        finally
+        {
+            EndBusy();
+        }
+    }
+
+    public async Task<(int IndexedDeleted, int DiskCopiesDeleted, int FailedCount)> ExecuteDuplicateCleanupAsync(
+        IReadOnlyList<DuplicateTrackEntry> selectedEntries,
+        bool permanentDelete,
+        CancellationToken ct = default)
+    {
+        if (selectedEntries is null || selectedEntries.Count == 0)
+            return (0, 0, 0);
+
+        string? root = _store.MusicRoot;
+        string? dbPath = _store.ManifestDbPath;
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            Notify("请先打开曲库后再执行清理。", "warning");
+            return (0, 0, selectedEntries.Count);
+        }
+
+        var tracksByUid = _allTracks
+            .Where(t => !string.IsNullOrWhiteSpace(t.TrackUid))
+            .GroupBy(t => t.TrackUid, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+
+        var indexedToDelete = new List<TrackItem>();
+        var unindexedRelPaths = new List<string>();
+        foreach (var entry in selectedEntries)
+        {
+            if (entry.IsUnindexedDiskCopy)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.RelPath))
+                    unindexedRelPaths.Add(entry.RelPath);
+            }
+            else if (tracksByUid.TryGetValue(entry.TrackUid, out var track))
+            {
+                indexedToDelete.Add(track);
+            }
+        }
+
+        int indexedDeleted = 0;
+        int diskCopiesDeleted = 0;
+        int failedCount = 0;
+
+        if (indexedToDelete.Count > 0)
+        {
+            var delRes = await DeleteTracksAsync(
+                indexedToDelete,
+                permanentDelete: permanentDelete,
+                cleanExclusiveAlbumFolders: false,
+                ct: ct);
+            indexedDeleted = delRes.DeletedTrackUids.Count + delRes.AlreadyMissingTrackUids.Count;
+            failedCount += delRes.Failures.Count;
+        }
+
+        if (unindexedRelPaths.Count > 0)
+        {
+            bool gateHeld = false;
+            BeginBusy(permanentDelete
+                ? $"正在永久删除 {unindexedRelPaths.Count} 个未入库重复副本..."
+                : $"正在将 {unindexedRelPaths.Count} 个未入库重复副本移至回收站...");
+            try
+            {
+                await _curationWriteGate.WaitAsync(ct);
+                Interlocked.Increment(ref _curationWriteInProgress);
+                gateHeld = true;
+
+                using (_libraryWatcher?.SuspendWatching())
+                {
+                    var diskRes = await Task.Run(
+                        () => LibraryDuplicateAuditService.DeleteUnindexedDuplicateFiles(
+                            root,
+                            dbPath,
+                            unindexedRelPaths,
+                            permanentDelete),
+                        ct);
+                    diskCopiesDeleted = diskRes.RemovedRelPaths.Count;
+                    failedCount += diskRes.Failures.Count;
+
+                    if (indexedToDelete.Count == 0)
+                    {
+                        if (diskRes.Failures.Count == 0)
+                        {
+                            string verb = permanentDelete ? "永久删除" : "移至回收站";
+                            Notify($"已将 {diskCopiesDeleted} 个未入库重复文件{verb}。", "success");
+                        }
+                        else
+                        {
+                            Notify($"部分未入库重复文件清理失败：{diskRes.Failures[0].Reason}", "warning");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (gateHeld)
+                {
+                    Interlocked.Decrement(ref _curationWriteInProgress);
+                    _curationWriteGate.Release();
+                }
+                EndBusy();
+            }
+        }
+
+        if (indexedToDelete.Count > 0 && unindexedRelPaths.Count > 0)
+        {
+            string verb = permanentDelete ? "永久删除" : "移至回收站";
+            string failNote = failedCount > 0 ? $"，{failedCount} 个失败" : "";
+            Notify($"重复项清理完成：已{verb} {indexedDeleted} 首索引曲目 + {diskCopiesDeleted} 个未入库副本{failNote}。",
+                failedCount == 0 ? "success" : "warning");
+        }
+
+        return (indexedDeleted, diskCopiesDeleted, failedCount);
+    }
+
+    public async Task<OggConversionPlanPreview?> PreviewOggToFlacConversionAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_store.MusicRoot) || string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+        {
+            StatusMessage = "请先打开曲库。";
+            Notify("请先打开曲库，再扫描 OGG 曲目。", "warning");
+            return null;
+        }
+
+        string root = _store.MusicRoot;
+        string dbPath = _store.ManifestDbPath;
+        return await Task.Run(() => OggToFlacConversionService.AnalyzeOggTracks(root, dbPath));
+    }
+
+    public async Task<OggConversionResult?> ExecuteOggToFlacConversionAsync(
+        IReadOnlyCollection<string> selectedTrackUids,
+        bool permanentDeleteOriginal)
+    {
+        if (string.IsNullOrWhiteSpace(_store.MusicRoot) || string.IsNullOrWhiteSpace(_store.ManifestDbPath))
+        {
+            StatusMessage = "请先打开曲库。";
+            Notify("请先打开曲库，再执行 OGG 转 FLAC。", "warning");
+            return null;
+        }
+        if (selectedTrackUids is null || selectedTrackUids.Count == 0)
+        {
+            Notify("未选择需要转换的 OGG 曲目。", "warning");
+            return null;
+        }
+        if (IsBusy)
+        {
+            Notify("已有后台任务在执行，请等待完成后再执行格式转换。", "warning");
+            return null;
+        }
+
+        string root = _store.MusicRoot;
+        string dbPath = _store.ManifestDbPath;
+        var uidSet = selectedTrackUids as HashSet<string> ?? new HashSet<string>(selectedTrackUids, StringComparer.Ordinal);
+        string? oldCurrentUid = CurrentTrack is not null && uidSet.Contains(CurrentTrack.TrackUid)
+            ? CurrentTrack.TrackUid
+            : null;
+
+        ReleasePlaybackHandlesForDeletedTracks(uidSet);
+
+        var pathsToSuppress = _allTracks
+            .Where(t => uidSet.Contains(t.TrackUid) && !string.IsNullOrWhiteSpace(t.FullPath))
+            .SelectMany(t =>
+            {
+                string flacTarget = t.FullPath.EndsWith(".ogg", StringComparison.OrdinalIgnoreCase)
+                    ? t.FullPath[..^4] + ".flac"
+                    : t.FullPath + ".flac";
+                return new[] { t.FullPath, flacTarget };
+            })
+            .ToList();
+
+        var token = BeginBusy($"正在转换 {uidSet.Count} 首 OGG 曲目为 FLAC...", indeterminate: false, cancellable: true);
+        var syncStore = EnsureSyncStore();
+        bool gateHeld = false;
+        OggConversionResult result;
+        try
+        {
+            await _curationWriteGate.WaitAsync(token);
+            Interlocked.Increment(ref _curationWriteInProgress);
+            gateHeld = true;
+
+            var progress = new Progress<OggConversionProgress>(p =>
+            {
+                double pct = p.TotalCount > 0 ? Math.Min(99.0, 100.0 * p.CompletedCount / p.TotalCount) : 0.0;
+                string name = string.IsNullOrWhiteSpace(p.CurrentRelPath) ? "" : Path.GetFileName(p.CurrentRelPath);
+                ReportBusyProgress(pct, $"OGG → FLAC ({p.CompletedCount}/{p.TotalCount}) {name}");
+            });
+
+            using (_libraryWatcher?.SuspendWatching())
+            {
+                result = await Task.Run(
+                    () => OggToFlacConversionService.ConvertOggTracks(
+                        musicRoot: root,
+                        manifestDbPath: dbPath,
+                        selectedTrackUids: uidSet,
+                        permanentDeleteOriginal: permanentDeleteOriginal,
+                        syncStore: syncStore,
+                        progress: progress,
+                        cancellationToken: token),
+                    token);
+            }
+
+            _libraryWatcher?.SuppressPathsTemporarily(pathsToSuppress, durationMs: 5000);
+            ReportBusyProgress(100.0);
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消 OGG → FLAC 转换。";
+            Notify(StatusMessage, "info");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"OGG 转 FLAC 失败：{ex.Message}";
+            Notify(StatusMessage, "error");
+            return null;
+        }
+        finally
+        {
+            if (gateHeld)
+            {
+                Interlocked.Decrement(ref _curationWriteInProgress);
+                _curationWriteGate.Release();
+            }
+            EndBusy();
+        }
+
+        if (result.Converted.Count > 0)
+        {
+            _allTracks = await Task.Run(() => _store.LoadFromMusicRoot(root).ToList());
+            var libRefs = GetLibraryRefs();
+            var rematchSummary = await Task.Run(() => PlaylistStore.RematchAllPlaylists(root, libRefs));
+
+            if (!string.IsNullOrWhiteSpace(oldCurrentUid))
+            {
+                var mapped = result.Converted.FirstOrDefault(c => string.Equals(c.OldTrackUid, oldCurrentUid, StringComparison.Ordinal));
+                if (mapped is not null)
+                {
+                    var rebound = _allTracks.FirstOrDefault(t => string.Equals(t.TrackUid, mapped.NewTrackUid, StringComparison.Ordinal));
+                    if (rebound is not null)
+                    {
+                        CurrentTrack = rebound;
+                    }
+                }
+            }
+
+            BumpLibraryDataVersion();
+            UpdateClassicalAdaptiveState();
+            RefreshInboxAuditCounts();
+            RefreshPlaylists();
+            TriggerFilterRefresh();
+            RefreshStagingProposals();
+            RefreshLanSyncUiState();
+            ScheduleQuickplayBackgroundMaterialize(immediate: true);
+
+            string playlistNote = rematchSummary.PlaylistsUpdated > 0
+                ? $"，同步更新 {rematchSummary.PlaylistsUpdated} 个歌单路径"
+                : "";
+            string failNote = result.SkippedOrFailed.Count > 0
+                ? $"；跳过/失败 {result.SkippedOrFailed.Count} 首（{result.SkippedOrFailed[0].Reason}）"
+                : "";
+            string cancelNote = result.WasCancelled ? "（用户取消前已完成部分转换）" : "";
+            string oldMb = $"{result.TotalSourceBytesReplaced / (1024.0 * 1024.0):F1} MB";
+            string newMb = $"{result.TotalFlacBytesWritten / (1024.0 * 1024.0):F1} MB";
+            StorageOrganizeStatus =
+                $"OGG → FLAC 完成：成功转换 {result.Converted.Count} 首（{oldMb} → {newMb}）{playlistNote}{failNote}{cancelNote}。";
+            StatusMessage = StorageOrganizeStatus;
+            Notify(StorageOrganizeStatus, result.SkippedOrFailed.Count == 0 ? "success" : "warning");
+        }
+        else if (result.SkippedOrFailed.Count > 0)
+        {
+            StorageOrganizeStatus = $"OGG → FLAC 未完成：{result.SkippedOrFailed[0].Reason}";
+            StatusMessage = StorageOrganizeStatus;
+            Notify(StorageOrganizeStatus, "warning");
+        }
+
+        return result;
     }
 
 }

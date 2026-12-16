@@ -624,6 +624,9 @@
     <string name="fmt_now_playing_queue_count">Queue (%d)</string>
     <string name="lbl_badge_bit_perfect">BIT_PERFECT</string>
     <string name="lbl_badge_shuffle_lock">SHUFFLE LOCK</string>
+    <string name="lbl_toggle_playback_backdrop">Switch stage backdrop</string>
+    <string name="lbl_backdrop_ambient_enabled">Stage backdrop: Ambient cover glow</string>
+    <string name="lbl_backdrop_mosaic_enabled">Stage backdrop: Album mosaic</string>
     <string name="desc_toggle_cover_mode">Switch to album cover view</string>
     <string name="lbl_desk_clock">OLED Desk Clock</string>
     <string name="lbl_open_desk_clock">Open OLED Desk Clock</string>
@@ -811,4 +814,20 @@
     <string name="lbl_dsp_ns_off">Flat TPDF</string>
     <string name="lbl_dsp_ns_lipshitz">2nd Lipshitz</string>
     <string name="lbl_dsp_ns_ath5">5th ATH</string>
+    <string name="lbl_greeting_morning">good morning</string>
+    <string name="lbl_greeting_afternoon">good afternoon</string>
+    <string name="lbl_greeting_evening">good evening</string>
+    <string name="lbl_greeting_late_night">late night</string>
+    <string name="lbl_continue_listening">Continue</string>
+    <string name="lbl_drawer_theme_title">appearance</string>
+    <string name="lbl_theme_quick_system">System</string>
+    <string name="lbl_theme_quick_light">Light</string>
+    <string name="lbl_theme_quick_dark">Dark</string>
+    <string name="lbl_cover_tint_toggle">Cover tint</string>
+    <string name="lbl_search_recent">recent searches</string>
+    <string name="lbl_search_discover">quick jump</string>
+    <string name="lbl_clear_history">Clear</string>
+    <string name="lbl_queue_locate_playing">Locate</string>
+    <string name="lbl_queue_remaining_suffix">left</string>
+    <string name="fmt_library_stats_compact">%1$d albums · %2$d tracks</string>
 </resources>

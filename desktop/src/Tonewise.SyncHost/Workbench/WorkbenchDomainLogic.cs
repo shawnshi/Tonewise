@@ -1182,7 +1182,8 @@ public sealed record DesktopUserSettings(
     string NoiseShapingMode = "Ath5th",
     int SampleRateResyncDelayMs = 0,
     bool UseHardwareEndpointVolume = false,
-    bool IncludeLfeInDownmix = false
+    bool IncludeLfeInDownmix = false,
+    string NowPlayingBackdropMode = "auto"
 );
 
 public static class DesktopSettingsStore
@@ -1210,8 +1211,12 @@ public static class DesktopSettingsStore
         try
         {
             string json = File.ReadAllText(path, Encoding.UTF8);
-            return JsonSerializer.Deserialize<DesktopUserSettings>(json, JsonOptions)
+            var loaded = JsonSerializer.Deserialize<DesktopUserSettings>(json, JsonOptions)
                 ?? new DesktopUserSettings();
+            return loaded with
+            {
+                NowPlayingBackdropMode = NowPlayingBackdropModeCodec.Normalize(loaded.NowPlayingBackdropMode),
+            };
         }
         catch
         {

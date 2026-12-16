@@ -116,6 +116,7 @@ class ClassicalMetadataEngineTest {
                 year = 1963,
             )
         assertEquals("Ludwig van Beethoven - Symphony No. 9 in D minor, Op. 125", sym.line1)
+        assertEquals("Symphony No. 9 in D minor, Op. 125", sym.workTitle)
         assertEquals("IV. Presto", sym.line2)
         assertEquals(
             listOf(
@@ -139,6 +140,7 @@ class ClassicalMetadataEngineTest {
                 year = 2015,
             )
         assertEquals("Robert Schumann - Symphonic Etudes, Op. 13", solo.line1)
+        assertEquals("Symphonic Etudes, Op. 13", solo.workTitle)
         assertEquals("Thema. Andante", solo.line2)
         assertEquals("Ivo Pogorelich · 2015", solo.line3Tiers[0])
         assertEquals(
@@ -148,6 +150,33 @@ class ClassicalMetadataEngineTest {
                 "Beethoven: Symphony No. 5",
             ),
         )
+        assertEquals(
+            "Symphony No. 5",
+            ClassicalMetadataEngine.stripLeadingComposerPrefix(
+                "Beethoven: Symphony No. 5",
+                listOf("Ludwig van Beethoven"),
+            ),
+        )
+        assertEquals(
+            "Symphony No. 5",
+            ClassicalMetadataEngine.stripLeadingComposerPrefix(
+                "Ludwig van Beethoven - Symphony No. 5",
+                listOf("Ludwig van Beethoven"),
+            ),
+        )
+        val prefixedWork =
+            ClassicalMetadataEngine.formatClassicalNowPlaying(
+                rawTitle = "Beethoven: Symphony No. 5: I. Allegro con brio",
+                explicitWork = "Beethoven: Symphony No. 5",
+                explicitMovement = "I. Allegro con brio",
+                explicitMovementNumber = 1,
+                album = "Beethoven 5",
+                composers = listOf("Ludwig van Beethoven"),
+                artists = listOf("Wiener Philharmoniker"),
+                conductors = listOf("Carlos Kleiber"),
+                year = 1975,
+            )
+        assertEquals("Symphony No. 5", prefixedWork.workTitle)
     }
 
     private class MiniJson(private val src: String) {

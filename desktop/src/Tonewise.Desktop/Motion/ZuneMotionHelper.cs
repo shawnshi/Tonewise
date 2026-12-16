@@ -341,6 +341,114 @@ public static class ZuneMotionHelper
         }
     }
 
+    public static void AnimateHoverLift(
+        FrameworkElement? target,
+        bool lifted,
+        float liftScale = 1.022f,
+        float liftY = -2f,
+        int durationMs = 150)
+    {
+        if (target is null) return;
+        if (!IsMotionEnabled())
+        {
+            SnapVisual(target, 1f);
+            return;
+        }
+
+        try
+        {
+            var counter = ElementGenerations.GetOrCreateValue(target);
+            int generation = ++counter.Value;
+
+            ElementCompositionPreview.SetIsTranslationEnabled(target, true);
+            var visual = ElementCompositionPreview.GetElementVisual(target);
+            var compositor = visual.Compositor;
+            var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+            float w = (float)Math.Max(1.0, target.ActualWidth);
+            float h = (float)Math.Max(1.0, target.ActualHeight);
+            visual.CenterPoint = new Vector3(w * 0.5f, h * 0.5f, 0f);
+
+            int clamped = Math.Clamp(durationMs, 80, 260);
+            Vector3 targetScale = lifted ? new Vector3(liftScale, liftScale, 1f) : Vector3.One;
+            Vector3 targetTranslation = lifted ? new Vector3(0f, liftY, 0f) : Vector3.Zero;
+
+            var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+            scaleAnim.InsertKeyFrame(1.0f, targetScale, ease);
+            scaleAnim.Duration = TimeSpan.FromMilliseconds(clamped);
+
+            var transAnim = compositor.CreateVector3KeyFrameAnimation();
+            transAnim.InsertKeyFrame(1.0f, targetTranslation, ease);
+            transAnim.Duration = TimeSpan.FromMilliseconds(clamped);
+
+            var batch = compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            visual.StartAnimation("Scale", scaleAnim);
+            visual.StartAnimation("Translation", transAnim);
+            batch.End();
+
+            batch.Completed += (_, _) =>
+            {
+                try
+                {
+                    if (counter.Value != generation) return;
+                    if (!lifted)
+                    {
+                        visual.StopAnimation("Scale");
+                        visual.StopAnimation("Translation");
+                        visual.Scale = Vector3.One;
+                        visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                        ElementCompositionPreview.SetIsTranslationEnabled(target, false);
+                    }
+                }
+                catch
+                {
+                    // Non-fatal hover restore
+                }
+                finally
+                {
+                    batch.Dispose();
+                }
+            };
+        }
+        catch
+        {
+            // Non-fatal hover animation
+        }
+    }
+
+    public static void PlayHighlightPulse(FrameworkElement? target, int durationMs = 360)
+    {
+        if (target is null || !IsMotionEnabled()) return;
+        try
+        {
+            var visual = ElementCompositionPreview.GetElementVisual(target);
+            float w = (float)Math.Max(1.0, target.ActualWidth);
+            float h = (float)Math.Max(1.0, target.ActualHeight);
+            visual.CenterPoint = new Vector3(w * 0.5f, h * 0.5f, 0f);
+            var compositor = visual.Compositor;
+            var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+            int clamped = Math.Clamp(durationMs, 180, 600);
+
+            var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+            scaleAnim.InsertKeyFrame(0.0f, Vector3.One);
+            scaleAnim.InsertKeyFrame(0.35f, new Vector3(1.015f, 1.015f, 1f), ease);
+            scaleAnim.InsertKeyFrame(1.0f, Vector3.One, ease);
+            scaleAnim.Duration = TimeSpan.FromMilliseconds(clamped);
+
+            var opAnim = compositor.CreateScalarKeyFrameAnimation();
+            opAnim.InsertKeyFrame(0.0f, 1.0f);
+            opAnim.InsertKeyFrame(0.25f, 0.65f, ease);
+            opAnim.InsertKeyFrame(1.0f, 1.0f, ease);
+            opAnim.Duration = TimeSpan.FromMilliseconds(clamped);
+
+            visual.StartAnimation("Scale", scaleAnim);
+            visual.StartAnimation("Opacity", opAnim);
+        }
+        catch
+        {
+            // Non-fatal highlight pulse
+        }
+    }
+
     private static void SnapVisual(UIElement? element, float opacity)
     {
         if (element is null) return;

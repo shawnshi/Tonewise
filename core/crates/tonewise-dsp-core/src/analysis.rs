@@ -5,10 +5,11 @@ use std::path::Path;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 use thiserror::Error;
 use tonewise_metadata::{TempoBucket, bpm_to_tempo_bucket};
 
@@ -869,13 +870,7 @@ fn analyze_hop_features(
     let mean_high = ((sum_high_e / active_count as f64).sqrt() as f32).max(1e-5);
 
     // 1. Multi-band onset flux for BPM & onset rate
-    let mut flux = Vec::with_capacity(hops.len().saturating_sub(1));
-    for w in hops.windows(2) {
-        let d_low = ((w[1].low_rms - w[0].low_rms).max(0.0)) / mean_low;
-        let d_mid = ((w[1].formant_rms - w[0].formant_rms).max(0.0)) / mean_formant;
-        let d_high = ((w[1].high_rms - w[0].high_rms).max(0.0)) / mean_high;
-        flux.push(0.46 * d_low + 0.36 * d_mid + 0.18 * d_high);
-    }
+    let flux = build_windowed_onset_flux(hops, &[], mean_low, mean_formant, mean_high);
     let (bpm, bpm_conf, onset_rate_hz) = estimate_tempo_from_onset_flux(&flux, env_rate);
 
     // 2. Spectral brightness (0..=1) from 3-band energy balance + active ZCR
@@ -1333,6 +1328,555 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     })
 }
 
+fn build_windowed_onset_flux(
+    hops: &[HopFeature],
+    window_breaks: &[usize],
+    mean_low: f32,
+    mean_formant: f32,
+    mean_high: f32,
+) -> Vec<f32> {
+    let mut flux = Vec::with_capacity(hops.len().saturating_sub(1));
+    for (idx, w) in hops.windows(2).enumerate() {
+        let next_idx = idx + 1;
+        if window_breaks.contains(&next_idx) {
+            flux.push(0.0);
+        } else {
+            let d_low = ((w[1].low_rms - w[0].low_rms).max(0.0)) / mean_low;
+            let d_mid = ((w[1].formant_rms - w[0].formant_rms).max(0.0)) / mean_formant;
+            let d_high = ((w[1].high_rms - w[0].high_rms).max(0.0)) / mean_high;
+            flux.push(0.46 * d_low + 0.36 * d_mid + 0.18 * d_high);
+        }
+    }
+    flux
+}
+
+fn analyze_hop_features_with_breaks(
+    hops: &[HopFeature],
+    window_breaks: &[usize],
+    env_rate: f32,
+    has_stereo: bool,
+) -> (
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+    Option<f32>,
+) {
+    if window_breaks.is_empty() {
+        return analyze_hop_features(hops, env_rate, has_stereo);
+    }
+    if hops.len() < 100 || env_rate <= 0.0 {
+        return (None, None, None, None, None, None);
+    }
+
+    let max_full = hops.iter().map(|h| h.full_rms).fold(0.0f32, f32::max);
+    if max_full <= 1e-6 {
+        return (None, None, None, None, None, None);
+    }
+    let active_gate = (max_full * 0.04).max(1.5e-4);
+
+    let mut active_count = 0usize;
+    let mut sum_low_e = 0.0f64;
+    let mut sum_formant_e = 0.0f64;
+    let mut sum_high_e = 0.0f64;
+    let mut sum_side_formant_e = 0.0f64;
+    let mut sum_side_outer_e = 0.0f64;
+    let mut sum_zcr = 0.0f64;
+    let mut sum_zcr_sq = 0.0f64;
+
+    for h in hops {
+        if h.full_rms >= active_gate {
+            active_count += 1;
+            sum_low_e += (h.low_rms as f64) * (h.low_rms as f64);
+            sum_formant_e += (h.formant_rms as f64) * (h.formant_rms as f64);
+            sum_high_e += (h.high_rms as f64) * (h.high_rms as f64);
+            sum_side_formant_e += (h.side_formant_rms as f64) * (h.side_formant_rms as f64);
+            sum_side_outer_e += (h.side_outer_rms as f64) * (h.side_outer_rms as f64);
+            sum_zcr += h.zcr_hz as f64;
+            sum_zcr_sq += (h.zcr_hz as f64) * (h.zcr_hz as f64);
+        }
+    }
+
+    if active_count < 6 {
+        return (None, None, None, None, None, None);
+    }
+
+    let mean_low = ((sum_low_e / active_count as f64).sqrt() as f32).max(1e-5);
+    let mean_formant = ((sum_formant_e / active_count as f64).sqrt() as f32).max(1e-5);
+    let mean_high = ((sum_high_e / active_count as f64).sqrt() as f32).max(1e-5);
+
+    let flux = build_windowed_onset_flux(hops, window_breaks, mean_low, mean_formant, mean_high);
+    let (bpm, bpm_conf, onset_rate_hz) = estimate_tempo_from_onset_flux(&flux, env_rate);
+
+    let total_band_e = (sum_low_e + sum_formant_e + sum_high_e).max(1e-12);
+    let low_share = sum_low_e / total_band_e;
+    let formant_share = sum_formant_e / total_band_e;
+    let high_share = sum_high_e / total_band_e;
+    let mean_zcr = sum_zcr / active_count as f64;
+    let zcr_var = (sum_zcr_sq / active_count as f64 - mean_zcr * mean_zcr).max(0.0);
+    let zcr_std = zcr_var.sqrt();
+
+    let energy_brightness = (0.38 * formant_share + 2.8 * high_share)
+        / (low_share + 0.45 * formant_share + 2.8 * high_share + 1e-9);
+    let zcr_brightness = (mean_zcr / 2800.0).clamp(0.0, 1.0);
+    let brightness = (0.68 * energy_brightness + 0.32 * zcr_brightness).clamp(0.03, 0.97) as f32;
+
+    let flux_mean = flux.iter().sum::<f32>() / flux.len().max(1) as f32;
+    let flux_std = (flux
+        .iter()
+        .map(|&v| (v - flux_mean) * (v - flux_mean))
+        .sum::<f32>()
+        / flux.len().max(1) as f32)
+        .sqrt();
+    let turbulence =
+        0.55 * (flux_std / 0.55).clamp(0.0, 1.0) + 0.45 * (zcr_std as f32 / 1400.0).clamp(0.0, 1.0);
+    let tonal_stability = (1.0 - turbulence).clamp(0.05, 0.98);
+
+    let formant_score = ((formant_share - 0.18) / 0.48).clamp(0.0, 1.0);
+
+    let mut log_formant = Vec::with_capacity(hops.len() / 2);
+    for pair in hops.chunks_exact(2) {
+        let f_avg = 0.5 * (pair[0].formant_rms + pair[1].formant_rms);
+        log_formant.push((f_avg.max(1e-5)).ln());
+    }
+    let syllabic_score = if log_formant.len() >= 25 {
+        let n = log_formant.len();
+        let mut pref = Vec::with_capacity(n + 1);
+        pref.push(0.0f32);
+        for &v in &log_formant {
+            pref.push(pref.last().copied().unwrap_or(0.0) + v);
+        }
+        let mut mod_sq = 0.0f64;
+        for i in 0..n {
+            let ma_fast = (pref[(i + 2).min(n)] - pref[i.saturating_sub(1)])
+                / (((i + 2).min(n) - i.saturating_sub(1)) as f32);
+            let ma_slow = (pref[(i + 6).min(n)] - pref[i.saturating_sub(6)])
+                / (((i + 6).min(n) - i.saturating_sub(6)) as f32);
+            let bp = (ma_fast - ma_slow) as f64;
+            mod_sq += bp * bp;
+        }
+        let mod_rms = (mod_sq / n as f64).sqrt();
+        ((mod_rms - 0.08) / 0.34).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut sibilance_alternation = 0.0f64;
+    if hops.len() >= 10 {
+        let mut sib_hits = 0usize;
+        for w in hops.windows(4) {
+            let high_lead = w[0].high_rms / (w[0].formant_rms + 1e-4) > 0.48 && w[0].zcr_hz > 1500.0;
+            let vowel_follow =
+                w[2].formant_rms > w[0].formant_rms * 1.15 && w[2].high_rms < w[2].formant_rms * 0.45;
+            if high_lead && vowel_follow {
+                sib_hits += 1;
+            }
+        }
+        let sib_rate_hz = (sib_hits as f64) / (hops.len() as f64 / env_rate as f64);
+        sibilance_alternation = (sib_rate_hz / 1.8).clamp(0.0, 1.0);
+    }
+
+    let vocal_likelihood = if has_stereo && sum_side_outer_e + sum_side_formant_e > 1e-9 {
+        let side_formant_ratio = sum_side_formant_e / (sum_formant_e + 1e-9);
+        let side_outer_ratio = sum_side_outer_e / (sum_low_e + sum_high_e + 1e-9);
+        let center_bulge = ((side_outer_ratio - side_formant_ratio + 0.12) / 0.42).clamp(0.0, 1.0);
+        (0.32 * formant_score
+            + 0.36 * syllabic_score
+            + 0.16 * sibilance_alternation
+            + 0.16 * center_bulge)
+            .clamp(0.02, 0.98) as f32
+    } else {
+        (0.36 * formant_score + 0.44 * syllabic_score + 0.20 * sibilance_alternation)
+            .clamp(0.02, 0.98) as f32
+    };
+
+    (
+        bpm,
+        bpm_conf,
+        Some(vocal_likelihood),
+        Some(brightness),
+        Some(onset_rate_hz),
+        Some(tonal_stability),
+    )
+}
+
+#[inline]
+fn process_pcm_chunk_5d_fast(
+    interleaved: &[f32],
+    start_frame: usize,
+    chunk_frames: usize,
+    ch_count: usize,
+    stride: usize,
+    acc: &mut StreamingFeatureAccumulator,
+) -> f64 {
+    let mut sum_sq = 0.0f64;
+    let step = stride.max(1);
+    match ch_count {
+        1 => {
+            let slice = &interleaved[start_frame..start_frame + chunk_frames];
+            let mut idx = 0usize;
+            while idx < slice.len() {
+                let raw_s = slice[idx];
+                let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                let sd = s as f64;
+                sum_sq += sd * sd;
+                acc.push_frame_channels(&[s], s, 0.0, false);
+                idx += step;
+            }
+        }
+        2 => {
+            let start = start_frame * 2;
+            let end = start + chunk_frames * 2;
+            let slice = &interleaved[start..end];
+            let mut idx = 0usize;
+            let step2 = step * 2;
+            while idx + 1 < slice.len() {
+                let raw0 = slice[idx];
+                let raw1 = slice[idx + 1];
+                let s0 = if raw0.is_finite() { raw0 } else { 0.0 };
+                let s1 = if raw1.is_finite() { raw1 } else { 0.0 };
+                let mono = (s0 + s1) * 0.5;
+                let side = (s0 - s1) * 0.5;
+                let md = mono as f64;
+                sum_sq += md * md;
+                acc.push_frame_channels(&[s0, s1], mono, side, true);
+                idx += step2;
+            }
+        }
+        _ => {
+            let inv_ch = 1.0 / (ch_count as f32);
+            let start = start_frame * ch_count;
+            let end = start + chunk_frames * ch_count;
+            let slice = &interleaved[start..end];
+            let mut idx = 0usize;
+            let step_ch = step * ch_count;
+            while idx + ch_count <= slice.len() {
+                let frame = &slice[idx..idx + ch_count];
+                let mut ch_sum = 0.0f32;
+                for &raw_s in frame {
+                    let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                    ch_sum += s;
+                }
+                let f0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                let f1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                let mono = ch_sum * inv_ch;
+                let side = (f0 - f1) * 0.5;
+                let md = mono as f64;
+                sum_sq += md * md;
+                acc.push_frame_channels(frame, mono, side, true);
+                idx += step_ch;
+            }
+        }
+    }
+    sum_sq
+}
+
+/// High-speed 5D acoustic analyzer optimized for batch metadata tagging:
+/// - Skips 4x polyphase true-peak oversampling (saves ~70% inner-loop MACs).
+/// - Decimates Hi-Res streams (>50 kHz) to <=48 kHz effective rate for filter stability & 2-4x speedup.
+/// - On long tracks (>75s), seeks to 3 representative windows (18%/18s, 46%/24s, 74%/18s = 60s max)
+///   and isolates onset-flux differences across seek boundaries.
+pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAnalysisError> {
+    let file_meta_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let fmt_opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &fmt_opts,
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AudioAnalysisError::Decode(e.to_string()))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or(AudioAnalysisError::NoAudioTrack)?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+
+    let mut sample_rate_hz = codec_params.sample_rate.filter(|&sr| sr > 0).unwrap_or(44100);
+    let has_header_sr = codec_params.sample_rate.is_some_and(|sr| sr > 0);
+    let bit_depth = codec_params.bits_per_sample;
+    let total_frames_hint = codec_params.n_frames;
+    let codec_name = format!("{:?}", codec_params.codec);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| AudioAnalysisError::Decode(e.to_string()))?;
+
+    let header_duration_ms = total_frames_hint
+        .map(|n| n * 1000 / sample_rate_hz.max(1) as u64)
+        .unwrap_or(0);
+
+    let mut stride = if sample_rate_hz > 50_000 {
+        (sample_rate_hz / 44_100).max(1) as usize
+    } else {
+        1usize
+    };
+    let mut eff_sr = (sample_rate_hz / stride as u32).max(8_000);
+    let mut feature_acc = StreamingFeatureAccumulator::new(eff_sr, total_frames_hint);
+    let mut env_rate = eff_sr as f32 / feature_acc.hop_frames as f32;
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut processed_eff_frames: u64 = 0;
+    let mut decoded_raw_frames: u64 = 0;
+    let mut global_sum_sq = 0.0f64;
+    let mut seen_first_packet = false;
+    let mut window_breaks: Vec<usize> = Vec::new();
+
+    // Helper closure-style decode loop bounded by `max_raw_frames`
+    let decode_window = |format: &mut Box<dyn symphonia::core::formats::FormatReader>,
+                         decoder: &mut Box<dyn symphonia::core::codecs::Decoder>,
+                         sample_buf: &mut Option<SampleBuffer<f32>>,
+                         feature_acc: &mut StreamingFeatureAccumulator,
+                         sample_rate_hz: &mut u32,
+                         stride: &mut usize,
+                         eff_sr: &mut u32,
+                         env_rate: &mut f32,
+                         seen_first_packet: &mut bool,
+                         max_raw_frames: u64,
+                         global_sum_sq: &mut f64,
+                         processed_eff_frames: &mut u64|
+     -> Result<u64, AudioAnalysisError> {
+        let mut window_raw_frames = 0u64;
+        while window_raw_frames < max_raw_frames {
+            let packet = match format.next_packet() {
+                Ok(p) => p,
+                Err(SymphoniaError::IoError(ref err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(AudioAnalysisError::Decode(e.to_string())),
+            };
+
+            if packet.track_id() != track_id {
+                continue;
+            }
+
+            let decoded = match decoder.decode(&packet) {
+                Ok(d) => d,
+                Err(SymphoniaError::DecodeError(_)) => continue,
+                Err(SymphoniaError::ResetRequired) => {
+                    decoder.reset();
+                    continue;
+                }
+                Err(e) => return Err(AudioAnalysisError::Decode(e.to_string())),
+            };
+
+            let spec = *decoded.spec();
+            if !*seen_first_packet && !has_header_sr && spec.rate > 0 && spec.rate != *sample_rate_hz {
+                *sample_rate_hz = spec.rate;
+                *stride = if *sample_rate_hz > 50_000 {
+                    (*sample_rate_hz / 44_100).max(1) as usize
+                } else {
+                    1usize
+                };
+                *eff_sr = (*sample_rate_hz / *stride as u32).max(8_000);
+                feature_acc.reset_sample_rate(*eff_sr);
+                *env_rate = *eff_sr as f32 / feature_acc.hop_frames as f32;
+            }
+            *seen_first_packet = true;
+
+            let ch_count = spec.channels.count().max(1);
+            let frames = decoded.frames();
+            if frames == 0 {
+                continue;
+            }
+
+            let buf = sample_buf
+                .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+            if buf.capacity() < frames * ch_count {
+                *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            }
+            buf.copy_interleaved_ref(decoded);
+            let interleaved = buf.samples();
+
+            let take_frames = frames.min((max_raw_frames - window_raw_frames) as usize);
+            let chunk_sq = process_pcm_chunk_5d_fast(
+                interleaved,
+                0,
+                take_frames,
+                ch_count,
+                *stride,
+                feature_acc,
+            );
+            *global_sum_sq += chunk_sq;
+            window_raw_frames += take_frames as u64;
+            *processed_eff_frames += ((take_frames + *stride - 1) / *stride) as u64;
+        }
+        Ok(window_raw_frames)
+    };
+
+    if header_duration_ms > 75_000 {
+        let windows_spec = [
+            ((header_duration_ms * 18) / 100, 18u64),
+            ((header_duration_ms * 46) / 100, 24u64),
+            ((header_duration_ms * 74) / 100, 18u64),
+        ];
+        let mut any_seek_succeeded = false;
+        for &(start_ms, len_sec) in &windows_spec {
+            let target_time = Time::new(start_ms / 1000, (start_ms % 1000) as f64 / 1000.0);
+            let seek_to = SeekTo::Time {
+                time: target_time,
+                track_id: Some(track_id),
+            };
+            if format.seek(SeekMode::Coarse, seek_to).is_ok() {
+                decoder.reset();
+                any_seek_succeeded = true;
+                if !feature_acc.hops.is_empty() {
+                    window_breaks.push(feature_acc.hops.len());
+                }
+                feature_acc.cur_count = 0;
+                feature_acc.cur_full_sq = 0.0;
+                feature_acc.cur_low_sq = 0.0;
+                feature_acc.cur_formant_sq = 0.0;
+                feature_acc.cur_high_sq = 0.0;
+                feature_acc.cur_side_formant_sq = 0.0;
+                feature_acc.cur_side_outer_sq = 0.0;
+                feature_acc.cur_zero_crossings = 0;
+                feature_acc.cur_sub_count = 0;
+                feature_acc.cur_sub_ch_sq = [0.0; MAX_LOUDNESS_CHANNELS];
+
+                let max_frames = sample_rate_hz as u64 * len_sec;
+                decoded_raw_frames += decode_window(
+                    &mut format,
+                    &mut decoder,
+                    &mut sample_buf,
+                    &mut feature_acc,
+                    &mut sample_rate_hz,
+                    &mut stride,
+                    &mut eff_sr,
+                    &mut env_rate,
+                    &mut seen_first_packet,
+                    max_frames,
+                    &mut global_sum_sq,
+                    &mut processed_eff_frames,
+                )?;
+            } else if !any_seek_succeeded {
+                // Container is unseekable: decode sequential 65s cap once and stop
+                let max_frames = sample_rate_hz as u64 * 65;
+                decoded_raw_frames += decode_window(
+                    &mut format,
+                    &mut decoder,
+                    &mut sample_buf,
+                    &mut feature_acc,
+                    &mut sample_rate_hz,
+                    &mut stride,
+                    &mut eff_sr,
+                    &mut env_rate,
+                    &mut seen_first_packet,
+                    max_frames,
+                    &mut global_sum_sq,
+                    &mut processed_eff_frames,
+                )?;
+                break;
+            }
+        }
+    } else {
+        let max_frames = sample_rate_hz as u64 * 80;
+        decoded_raw_frames += decode_window(
+            &mut format,
+            &mut decoder,
+            &mut sample_buf,
+            &mut feature_acc,
+            &mut sample_rate_hz,
+            &mut stride,
+            &mut eff_sr,
+            &mut env_rate,
+            &mut seen_first_packet,
+            max_frames,
+            &mut global_sum_sq,
+            &mut processed_eff_frames,
+        )?;
+    }
+
+    let duration_ms = if header_duration_ms > 0 {
+        header_duration_ms
+    } else if decoded_raw_frames > 0 {
+        decoded_raw_frames * 1000 / sample_rate_hz.max(1) as u64
+    } else {
+        0
+    };
+
+    let bitrate_kbps = (file_meta_len * 8)
+        .checked_div(duration_ms)
+        .map(|v| v as u32);
+
+    let (gated_lufs, short_term_p95_lufs, dynamic_range_db) = feature_acc.finalize_loudness();
+
+    let (
+        estimated_bpm,
+        bpm_confidence,
+        vocal_likelihood,
+        spectral_brightness,
+        onset_rate_hz,
+        tonal_stability,
+    ) = if processed_eff_frames >= eff_sr as u64 * 3 {
+        analyze_hop_features_with_breaks(&feature_acc.hops, &window_breaks, env_rate, feature_acc.has_stereo)
+    } else {
+        (None, None, None, None, None, None)
+    };
+    let tempo_bucket = estimated_bpm
+        .filter(|_| bpm_confidence.unwrap_or(0.0) >= 0.22)
+        .and_then(bpm_to_tempo_bucket);
+    let filtered_bpm = estimated_bpm.filter(|_| bpm_confidence.unwrap_or(0.0) >= 0.22);
+
+    let replaygain_track_db = if let Some(lufs) = gated_lufs {
+        let gain = (-18.0 - lufs).clamp(-24.0, 24.0);
+        Some(((gain * 100.0).round() / 100.0) as f32)
+    } else if processed_eff_frames > 0 {
+        let rms = (global_sum_sq / processed_eff_frames as f64).sqrt();
+        if rms > 1e-8 {
+            let dbfs = 20.0 * rms.log10();
+            let gain = (-18.0 - dbfs).clamp(-24.0, 24.0);
+            Some(((gain * 100.0).round() / 100.0) as f32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(AudioAnalysisResult {
+        codec: codec_name,
+        duration_ms,
+        sample_rate_hz,
+        bit_depth,
+        bitrate_kbps,
+        waveform_150: vec![0u8; ENVELOPE_POINTS],
+        estimated_bpm: filtered_bpm,
+        tempo_bucket,
+        replaygain_track_db,
+        peak_linear: 0.0,
+        bpm_confidence,
+        gated_lufs,
+        short_term_p95_lufs,
+        dynamic_range_db,
+        vocal_likelihood,
+        spectral_brightness,
+        onset_rate_hz,
+        tonal_stability,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1597,5 +2141,50 @@ mod tests {
             (lufs_51 - lufs_m).abs() <= 0.15,
             "expected LFE channel to be excluded in BS.1770-4: mono={lufs_m}, 5.1={lufs_51}"
         );
+    }
+
+    #[test]
+    fn fast_5d_windowed_analysis_matches_full_analysis_on_long_track() {
+        let sr = 44_100u32;
+        let duration_secs = 96u32; // >75s triggers 3-window fast seek mode
+        let total_frames = (sr * duration_secs) as usize;
+        let beat_interval = (sr / 2) as usize; // 120 BPM
+
+        let mut stereo = Vec::with_capacity(total_frames * 2);
+        for i in 0..total_frames {
+            let pos = i % beat_interval;
+            let val = if pos < 1200 {
+                let env = (-(pos as f32) / 300.0).exp();
+                let t = i as f32 / sr as f32;
+                0.65 * env * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            } else {
+                let t = i as f32 / sr as f32;
+                0.04 * (2.0 * std::f32::consts::PI * 220.0 * t).sin()
+            };
+            stereo.push(val);
+            stereo.push(val);
+        }
+
+        let tmp = std::env::temp_dir().join("tw_test_fast_5d_96s.wav");
+        write_pcm16_wav(&tmp, sr, 2, &stereo);
+
+        let full = analyze_audio_file(&tmp).unwrap();
+        let fast = analyze_audio_5d_fast(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(full.duration_ms, fast.duration_ms);
+        let full_bpm = full.estimated_bpm.unwrap();
+        let fast_bpm = fast.estimated_bpm.unwrap();
+        assert!(
+            (full_bpm - fast_bpm).abs() <= 1.5,
+            "BPM mismatch: full={full_bpm}, fast={fast_bpm}"
+        );
+        let full_lufs = full.gated_lufs.unwrap();
+        let fast_lufs = fast.gated_lufs.unwrap();
+        assert!(
+            (full_lufs - fast_lufs).abs() <= 1.0,
+            "LUFS mismatch: full={full_lufs}, fast={fast_lufs}"
+        );
+        assert_eq!(full.tempo_bucket, fast.tempo_bucket);
     }
 }

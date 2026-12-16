@@ -167,6 +167,39 @@ public sealed record BatchProbeItemDto(
     [property: JsonPropertyName("error")] string? Error
 );
 
+public sealed record Fast5DAnalysisDto(
+    [property: JsonPropertyName("analysis")] NativeAudioAnalysisDto? Analysis,
+    [property: JsonPropertyName("lyrics_hint")] string? LyricsHint
+);
+
+public sealed record Batch5DAnalysisItemDto(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("analysis")] NativeAudioAnalysisDto? Analysis,
+    [property: JsonPropertyName("lyrics_hint")] string? LyricsHint,
+    [property: JsonPropertyName("error")] string? Error
+);
+
+public sealed record FastHeaderTagsDto(
+    [property: JsonPropertyName("album_artist")] string? AlbumArtist,
+    [property: JsonPropertyName("artist")] string? Artist,
+    [property: JsonPropertyName("album")] string? Album,
+    [property: JsonPropertyName("title")] string? Title,
+    [property: JsonPropertyName("disc_number")] uint? DiscNumber,
+    [property: JsonPropertyName("track_number")] uint? TrackNumber
+);
+
+public sealed record BatchHeaderTagsItemDto(
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("tags")] FastHeaderTagsDto? Tags,
+    [property: JsonPropertyName("error")] string? Error
+);
+
+internal sealed record EmbeddedCoverDto(
+    [property: JsonPropertyName("found")] bool Found,
+    [property: JsonPropertyName("mime_type")] string? MimeType,
+    [property: JsonPropertyName("bytes_base64")] string? BytesBase64
+);
+
 public static class TonewiseCoreClient
 {
     private const uint ExpectedAbiVersion = 1;
@@ -424,6 +457,77 @@ public static class TonewiseCoreClient
         }
     }
 
+    public static Fast5DAnalysisDto AnalyzeAudio5DFast(string filePath)
+    {
+        EnsureAbiVersion();
+        IntPtr pPath = TonewiseCoreNative.AllocUtf8(filePath);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_analyze_audio_5d_fast_path(pPath)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<Fast5DAnalysisDto>(json)
+                ?? throw new InvalidOperationException("Empty fast 5D analysis result from tonewise_core");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pPath);
+        }
+    }
+
+    public static List<Batch5DAnalysisItemDto> AnalyzeAudio5DBatch(IReadOnlyList<string> filePaths)
+    {
+        if (filePaths.Count == 0) return [];
+        EnsureAbiVersion();
+        string req = JsonSerializer.Serialize(filePaths);
+        IntPtr pReq = TonewiseCoreNative.AllocUtf8(req);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_analyze_audio_5d_batch_json(pReq)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<List<Batch5DAnalysisItemDto>>(json) ?? [];
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pReq);
+        }
+    }
+
+    public static byte[]? TryExtractEmbeddedCoverBytes(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath)) return null;
+        try
+        {
+            EnsureAbiVersion();
+            IntPtr pPath = TonewiseCoreNative.AllocUtf8(filePath);
+            try
+            {
+                string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                    TonewiseCoreNative.tonewise_extract_embedded_cover_json(pPath)
+                );
+                if (json.StartsWith("{\"error\"", StringComparison.Ordinal))
+                    return null;
+                var dto = JsonSerializer.Deserialize<EmbeddedCoverDto>(json);
+                if (dto is { Found: true, BytesBase64.Length: > 0 })
+                {
+                    return Convert.FromBase64String(dto.BytesBase64);
+                }
+                return null;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pPath);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static NativeTrackProbeDto ProbeTrack(string filePath)
     {
         EnsureAbiVersion();
@@ -456,6 +560,26 @@ public static class TonewiseCoreClient
             );
             ThrowIfError(json);
             return JsonSerializer.Deserialize<List<BatchProbeItemDto>>(json) ?? [];
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(pReq);
+        }
+    }
+
+    public static List<BatchHeaderTagsItemDto> ReadHeaderTagsBatch(IReadOnlyList<string> filePaths)
+    {
+        if (filePaths.Count == 0) return [];
+        EnsureAbiVersion();
+        string req = JsonSerializer.Serialize(filePaths);
+        IntPtr pReq = TonewiseCoreNative.AllocUtf8(req);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_read_header_tags_batch_json(pReq)
+            );
+            ThrowIfError(json);
+            return JsonSerializer.Deserialize<List<BatchHeaderTagsItemDto>>(json) ?? [];
         }
         finally
         {

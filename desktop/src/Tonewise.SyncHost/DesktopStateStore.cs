@@ -137,6 +137,24 @@ public static class DesktopStateStore
                 peaks_blob    BLOB NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS acoustic_features_cache (
+                track_uid        TEXT PRIMARY KEY,
+                file_mtime_ms    INTEGER NOT NULL,
+                analysis_version INTEGER NOT NULL,
+                payload_json     TEXT NOT NULL,
+                lyrics_hint      TEXT,
+                updated_at_ms    INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS metadata_lookup_cache (
+                cache_key     TEXT PRIMARY KEY,
+                provider      TEXT NOT NULL,
+                payload_json  TEXT,
+                is_negative   INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_metadata_lookup_cache_updated ON metadata_lookup_cache (updated_at_ms);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -570,6 +588,17 @@ public static class DesktopStateStore
                 }
                 pinsPruned += delPin.ExecuteNonQuery();
             }
+
+            using (var delAcoustic = conn.CreateCommand())
+            {
+                delAcoustic.Transaction = tx;
+                delAcoustic.CommandText = $"DELETE FROM acoustic_features_cache WHERE track_uid IN ({inClause});";
+                for (int i = 0; i < count; i++)
+                {
+                    delAcoustic.Parameters.AddWithValue(paramNames[i], uids[offset + i]);
+                }
+                delAcoustic.ExecuteNonQuery();
+            }
         }
 
         if (albums.Count > 0)
@@ -609,5 +638,291 @@ public static class DesktopStateStore
 
         tx.Commit();
         return (stagingDeleted, pinsPruned);
+    }
+
+    public static (int StagingUpdated, int PinsUpdated) RemapTrackUids(
+        string stateDbPath,
+        IReadOnlyDictionary<string, string> oldToNewTrackUids)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath)
+            || !File.Exists(stateDbPath)
+            || oldToNewTrackUids is null
+            || oldToNewTrackUids.Count == 0)
+        {
+            return (0, 0);
+        }
+
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        EnsureSchema(conn);
+        using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+
+        int stagingUpdated = 0;
+        int pinsUpdated = 0;
+
+        foreach (var (oldUid, newUid) in oldToNewTrackUids)
+        {
+            if (string.IsNullOrWhiteSpace(oldUid)
+                || string.IsNullOrWhiteSpace(newUid)
+                || string.Equals(oldUid, newUid, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            using (var updStaging = conn.CreateCommand())
+            {
+                updStaging.Transaction = tx;
+                updStaging.CommandText = "UPDATE staging_diff_queue SET track_uid = $newUid WHERE track_uid = $oldUid;";
+                updStaging.Parameters.AddWithValue("$newUid", newUid);
+                updStaging.Parameters.AddWithValue("$oldUid", oldUid);
+                stagingUpdated += updStaging.ExecuteNonQuery();
+            }
+
+            using (var updPins = conn.CreateCommand())
+            {
+                updPins.Transaction = tx;
+                updPins.CommandText = "UPDATE quickplay_pins SET target_key = $newUid WHERE lower(kind) = 'track' AND target_key = $oldUid;";
+                updPins.Parameters.AddWithValue("$newUid", newUid);
+                updPins.Parameters.AddWithValue("$oldUid", oldUid);
+                pinsUpdated += updPins.ExecuteNonQuery();
+            }
+
+            using (var updAcoustic = conn.CreateCommand())
+            {
+                updAcoustic.Transaction = tx;
+                updAcoustic.CommandText = "UPDATE OR IGNORE acoustic_features_cache SET track_uid = $newUid WHERE track_uid = $oldUid;";
+                updAcoustic.Parameters.AddWithValue("$newUid", newUid);
+                updAcoustic.Parameters.AddWithValue("$oldUid", oldUid);
+                updAcoustic.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
+        return (stagingUpdated, pinsUpdated);
+    }
+
+    public sealed record CachedAcousticFeatureEntry(
+        string TrackUid,
+        long FileMtimeMs,
+        int AnalysisVersion,
+        string PayloadJson,
+        string? LyricsHint);
+
+    public static Dictionary<string, CachedAcousticFeatureEntry> LoadAcousticFeatureCache(
+        string stateDbPath,
+        IReadOnlyCollection<string> trackUids,
+        int expectedVersion)
+    {
+        var map = new Dictionary<string, CachedAcousticFeatureEntry>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(stateDbPath) || !File.Exists(stateDbPath) || trackUids is null || trackUids.Count == 0)
+            return map;
+
+        EnsureSchemaOnce(stateDbPath);
+        var uidList = trackUids.Where(u => !string.IsNullOrWhiteSpace(u)).Distinct(StringComparer.Ordinal).ToList();
+        if (uidList.Count == 0) return map;
+
+        using var conn = TonewiseSqlite.OpenReadOnly(stateDbPath);
+        const int batchSize = 500;
+        for (int offset = 0; offset < uidList.Count; offset += batchSize)
+        {
+            int count = Math.Min(batchSize, uidList.Count - offset);
+            var pNames = Enumerable.Range(0, count).Select(i => $"$u{i}").ToArray();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT track_uid, file_mtime_ms, analysis_version, payload_json, lyrics_hint
+                FROM acoustic_features_cache
+                WHERE analysis_version = $ver AND track_uid IN ({string.Join(", ", pNames)});
+                """;
+            cmd.Parameters.AddWithValue("$ver", expectedVersion);
+            for (int i = 0; i < count; i++)
+            {
+                cmd.Parameters.AddWithValue(pNames[i], uidList[offset + i]);
+            }
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string uid = r.GetString(0);
+                long mt = r.GetInt64(1);
+                int ver = r.GetInt32(2);
+                string payload = r.GetString(3);
+                string? lyrics = r.IsDBNull(4) ? null : r.GetString(4);
+                map[uid] = new CachedAcousticFeatureEntry(uid, mt, ver, payload, lyrics);
+            }
+        }
+        return map;
+    }
+
+    public static void UpsertAcousticFeatureCacheBatch(
+        string stateDbPath,
+        IReadOnlyList<CachedAcousticFeatureEntry> entries)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || entries is null || entries.Count == 0)
+            return;
+
+        EnsureSchemaOnce(stateDbPath);
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO acoustic_features_cache (track_uid, file_mtime_ms, analysis_version, payload_json, lyrics_hint, updated_at_ms)
+            VALUES ($uid, $mt, $ver, $json, $lyr, $ts)
+            ON CONFLICT(track_uid) DO UPDATE SET
+                file_mtime_ms = excluded.file_mtime_ms,
+                analysis_version = excluded.analysis_version,
+                payload_json = excluded.payload_json,
+                lyrics_hint = excluded.lyrics_hint,
+                updated_at_ms = excluded.updated_at_ms;
+            """;
+        var pUid = cmd.Parameters.Add("$uid", SqliteType.Text);
+        var pMt = cmd.Parameters.Add("$mt", SqliteType.Integer);
+        var pVer = cmd.Parameters.Add("$ver", SqliteType.Integer);
+        var pJson = cmd.Parameters.Add("$json", SqliteType.Text);
+        var pLyr = cmd.Parameters.Add("$lyr", SqliteType.Text);
+        var pTs = cmd.Parameters.Add("$ts", SqliteType.Integer);
+
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrWhiteSpace(e.TrackUid) || string.IsNullOrWhiteSpace(e.PayloadJson))
+                continue;
+            pUid.Value = e.TrackUid;
+            pMt.Value = e.FileMtimeMs;
+            pVer.Value = e.AnalysisVersion;
+            pJson.Value = e.PayloadJson;
+            pLyr.Value = (object?)e.LyricsHint ?? DBNull.Value;
+            pTs.Value = nowMs;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
+    }
+
+    public static (bool Hit, bool IsNegative, string? PayloadJson) TryGetMetadataLookupCache(
+        string stateDbPath,
+        string cacheKey,
+        long positiveTtlMs,
+        long negativeTtlMs)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || !File.Exists(stateDbPath) || string.IsNullOrWhiteSpace(cacheKey))
+            return (false, false, null);
+
+        var dict = LoadMetadataLookupCacheBatch(stateDbPath, [cacheKey], positiveTtlMs, negativeTtlMs);
+        return dict.TryGetValue(cacheKey, out var entry)
+            ? (true, entry.IsNegative, entry.PayloadJson)
+            : (false, false, null);
+    }
+
+    public static Dictionary<string, (bool IsNegative, string? PayloadJson)> LoadMetadataLookupCacheBatch(
+        string stateDbPath,
+        IReadOnlyCollection<string> cacheKeys,
+        long positiveTtlMs,
+        long negativeTtlMs)
+    {
+        var result = new Dictionary<string, (bool IsNegative, string? PayloadJson)>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(stateDbPath) || !File.Exists(stateDbPath) || cacheKeys is null || cacheKeys.Count == 0)
+            return result;
+
+        EnsureSchemaOnce(stateDbPath);
+        var keys = cacheKeys.Where(k => !string.IsNullOrWhiteSpace(k)).Distinct(StringComparer.Ordinal).ToList();
+        if (keys.Count == 0) return result;
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        using var conn = TonewiseSqlite.OpenReadOnly(stateDbPath);
+        const int batchSize = 400;
+        for (int offset = 0; offset < keys.Count; offset += batchSize)
+        {
+            int count = Math.Min(batchSize, keys.Count - offset);
+            var pNames = Enumerable.Range(0, count).Select(i => $"$k{i}").ToArray();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"""
+                SELECT cache_key, payload_json, is_negative, updated_at_ms
+                FROM metadata_lookup_cache
+                WHERE cache_key IN ({string.Join(", ", pNames)});
+                """;
+            for (int i = 0; i < count; i++)
+            {
+                cmd.Parameters.AddWithValue(pNames[i], keys[offset + i]);
+            }
+
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                string key = r.GetString(0);
+                string? payload = r.IsDBNull(1) ? null : r.GetString(1);
+                bool isNeg = r.GetInt32(2) != 0;
+                long updatedAt = r.GetInt64(3);
+                long ttl = isNeg ? negativeTtlMs : positiveTtlMs;
+                if (ttl <= 0 || nowMs - updatedAt <= ttl)
+                {
+                    result[key] = (isNeg, payload);
+                }
+            }
+        }
+        return result;
+    }
+
+    public static void UpsertMetadataLookupCacheBatch(
+        string stateDbPath,
+        IReadOnlyList<(string CacheKey, string Provider, string? PayloadJson, bool IsNegative)> entries)
+    {
+        if (string.IsNullOrWhiteSpace(stateDbPath) || entries is null || entries.Count == 0)
+            return;
+
+        EnsureSchemaOnce(stateDbPath);
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        using var conn = TonewiseSqlite.OpenReadWrite(stateDbPath);
+        using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO metadata_lookup_cache (cache_key, provider, payload_json, is_negative, updated_at_ms)
+            VALUES ($key, $prov, $json, $neg, $ts)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                provider = excluded.provider,
+                payload_json = excluded.payload_json,
+                is_negative = excluded.is_negative,
+                updated_at_ms = excluded.updated_at_ms;
+            """;
+        var pKey = cmd.Parameters.Add("$key", SqliteType.Text);
+        var pProv = cmd.Parameters.Add("$prov", SqliteType.Text);
+        var pJson = cmd.Parameters.Add("$json", SqliteType.Text);
+        var pNeg = cmd.Parameters.Add("$neg", SqliteType.Integer);
+        var pTs = cmd.Parameters.Add("$ts", SqliteType.Integer);
+
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrWhiteSpace(e.CacheKey)) continue;
+            pKey.Value = e.CacheKey;
+            pProv.Value = e.Provider;
+            pJson.Value = (object?)e.PayloadJson ?? DBNull.Value;
+            pNeg.Value = e.IsNegative ? 1 : 0;
+            pTs.Value = nowMs;
+            cmd.ExecuteNonQuery();
+        }
+
+        // Keep cache bounded to 25,000 rows
+        using (var countCmd = conn.CreateCommand())
+        {
+            countCmd.Transaction = tx;
+            countCmd.CommandText = "SELECT COUNT(*) FROM metadata_lookup_cache;";
+            long total = Convert.ToInt64(countCmd.ExecuteScalar() ?? 0);
+            if (total > 25_000)
+            {
+                using var pruneCmd = conn.CreateCommand();
+                pruneCmd.Transaction = tx;
+                pruneCmd.CommandText = """
+                    DELETE FROM metadata_lookup_cache
+                    WHERE cache_key IN (
+                        SELECT cache_key FROM metadata_lookup_cache
+                        ORDER BY updated_at_ms ASC
+                        LIMIT $excess
+                    );
+                    """;
+                pruneCmd.Parameters.AddWithValue("$excess", total - 22_000);
+                pruneCmd.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
     }
 }

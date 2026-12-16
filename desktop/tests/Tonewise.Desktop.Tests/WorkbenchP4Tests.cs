@@ -1256,6 +1256,8 @@ public sealed class WorkbenchP4Tests
         Assert.Equal("Cantopop", GenreCanonicalizer.NormalizeGenre("Cantopop/HK-Pop"));
         Assert.Equal("Mandopop", GenreCanonicalizer.NormalizeGenre("C-Pop"));
         Assert.Equal("Mandopop", GenreCanonicalizer.NormalizeGenre("中国风"));
+        Assert.Equal("Mandopop", GenreCanonicalizer.NormalizeGenre("中国音楽"));
+        Assert.Equal("Mandopop", GenreCanonicalizer.NormalizeGenre("中国音乐"));
         Assert.Equal("Latin", GenreCanonicalizer.NormalizeGenre("reggaetón"));
         Assert.Equal("R&B", GenreCanonicalizer.NormalizeGenre("R&B/Soul"));
         Assert.Equal("Hip-Hop", GenreCanonicalizer.NormalizeGenre("ヒップホップ／ラップ"));

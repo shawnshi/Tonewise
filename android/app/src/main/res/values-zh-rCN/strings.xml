@@ -470,6 +470,9 @@
     <string name="fmt_now_playing_queue_count">队列 (%d)</string>
     <string name="lbl_badge_bit_perfect">BIT_PERFECT</string>
     <string name="lbl_badge_shuffle_lock">乐章序锁</string>
+    <string name="lbl_toggle_playback_backdrop">切换播放页背景氛围</string>
+    <string name="lbl_backdrop_ambient_enabled">播放背景：封面氛围光晕</string>
+    <string name="lbl_backdrop_mosaic_enabled">播放背景：专辑拼贴画廊</string>
     <string name="desc_toggle_cover_mode">切换回唱片封面视图</string>
     <string name="lbl_desk_clock">OLED 桌面时钟</string>
     <string name="lbl_open_desk_clock">进入 OLED 桌面时钟模式</string>
@@ -657,4 +660,20 @@
     <string name="lbl_dsp_ns_off">关闭 (平坦 TPDF)</string>
     <string name="lbl_dsp_ns_lipshitz">2阶 Lipshitz</string>
     <string name="lbl_dsp_ns_ath5">5阶 ATH (自适应)</string>
+    <string name="lbl_greeting_morning">早安聆听</string>
+    <string name="lbl_greeting_afternoon">午后时光</string>
+    <string name="lbl_greeting_evening">晚间声场</string>
+    <string name="lbl_greeting_late_night">深夜静听</string>
+    <string name="lbl_continue_listening">继续播放</string>
+    <string name="lbl_drawer_theme_title">外观模式</string>
+    <string name="lbl_theme_quick_system">跟随系统</string>
+    <string name="lbl_theme_quick_light">浅色</string>
+    <string name="lbl_theme_quick_dark">深色</string>
+    <string name="lbl_cover_tint_toggle">封面取色</string>
+    <string name="lbl_search_recent">最近搜索</string>
+    <string name="lbl_search_discover">快捷直达</string>
+    <string name="lbl_clear_history">清空</string>
+    <string name="lbl_queue_locate_playing">定位在播</string>
+    <string name="lbl_queue_remaining_suffix">剩余</string>
+    <string name="fmt_library_stats_compact">%1$d 张专辑 · %2$d 首曲目</string>
 </resources>

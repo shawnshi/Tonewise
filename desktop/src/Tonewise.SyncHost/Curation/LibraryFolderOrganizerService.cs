@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -164,6 +165,40 @@ public sealed record FolderOrganizeSummary(
     IReadOnlyList<string> SampleMoves
 );
 
+public sealed record PlannedTrackMove(
+    string Uid,
+    string SourceFull,
+    string TargetFull,
+    string CurrentRelPosix,
+    string TargetRelPosix,
+    string NewAlbumArtist,
+    bool NeedsAlbumArtistUpdate,
+    string? OldDir,
+    string TargetDir,
+    bool WasAlreadyOverlong
+);
+
+public sealed record FolderOrganizePlan(
+    string MusicRoot,
+    string ManifestDbPath,
+    DateTime CreatedUtc,
+    long ManifestMtimeUtcTicks,
+    bool HasAlbumArtistCol,
+    int TotalChecked,
+    int LongPathFixedCount,
+    int SkippedCount,
+    IReadOnlyList<string> StaleUids,
+    IReadOnlyList<PlannedTrackMove> PlannedMoves,
+    FolderOrganizeSummary Summary
+);
+
+public sealed record FolderOrganizeExecutionResult(
+    FolderOrganizeSummary Summary,
+    IReadOnlyList<PlannedTrackMove> AppliedMoves,
+    IReadOnlyList<string> RemovedStaleUids,
+    IReadOnlyDictionary<string, string> TouchedTargetDirectories
+);
+
 /// <summary>
 /// Organizes non-compliant library files into `&lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt;`,
 /// safely shortens overlong multi-artist paths within Windows limits (&lt;= 235 chars), prunes stale DB entries,
@@ -175,8 +210,20 @@ public static partial class LibraryFolderOrganizerService
     private const int MaxSegmentArtistLength = 68;
     private const int MaxSegmentAlbumLength = 72;
     private const int MaxFileNameLength = 96;
+    private const int HeaderReadBatchSize = 512;
 
     private static readonly char[] InvalidFileChars = Path.GetInvalidFileNameChars();
+
+    private readonly record struct TrackManifestRow(
+        string Uid,
+        string RelPath,
+        string Title,
+        string Album,
+        string? AlbumArtist,
+        string ArtistsJson,
+        int DiscNumber,
+        int TrackNumber
+    );
 
     public static FolderOrganizeSummary OrganizeLibraryFolders(
         string musicRoot,
@@ -188,87 +235,335 @@ public static partial class LibraryFolderOrganizerService
         if (string.IsNullOrWhiteSpace(manifestDbPath) || !File.Exists(manifestDbPath))
             return new FolderOrganizeSummary(0, 0, 0, 0, 0, []);
 
-        string normalizedRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(musicRoot)).TrimEnd('\\', '/');
-
-        using var conn = dryRun
-            ? TonewiseSqlite.OpenReadOnly(manifestDbPath)
-            : TonewiseSqlite.OpenReadWrite(manifestDbPath);
-
-        string journalDir = Path.GetDirectoryName(Path.GetFullPath(manifestDbPath)) ?? Path.Combine(normalizedRoot, ".tonewise");
-        string journalPath = Path.Combine(journalDir, "organize_journal.json");
-        if (!dryRun)
+        if (dryRun)
         {
-            ReconcileStaleOrganizeJournal(conn, normalizedRoot, journalPath);
+            return BuildOrganizePlan(musicRoot, manifestDbPath).Summary;
         }
 
-        bool hasAlbumArtistCol = HasColumn(conn, "tracks", "album_artist");
-        var rows = new List<(string Uid, string RelPath, string Title, string Album, string? AlbumArtist, IReadOnlyList<string> Artists)>();
-        using (var cmd = conn.CreateCommand())
+        string normalizedRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(musicRoot)).TrimEnd('\\', '/');
+        string journalDir = Path.GetDirectoryName(Path.GetFullPath(manifestDbPath)) ?? Path.Combine(normalizedRoot, ".tonewise");
+        string journalPath = Path.Combine(journalDir, "organize_journal.json");
+        if (File.Exists(journalPath))
         {
+            using var recConn = TonewiseSqlite.OpenReadWrite(manifestDbPath);
+            ReconcileStaleOrganizeJournal(recConn, normalizedRoot, journalPath);
+        }
+
+        var plan = BuildOrganizePlan(musicRoot, manifestDbPath);
+        return ExecuteOrganizePlan(plan).Summary;
+    }
+
+    public static FolderOrganizePlan BuildOrganizePlan(string musicRoot, string manifestDbPath)
+    {
+        DateTime createdUtc = DateTime.UtcNow;
+        if (string.IsNullOrWhiteSpace(musicRoot) || !LongPathHelper.DirectoryExists(musicRoot)
+            || string.IsNullOrWhiteSpace(manifestDbPath) || !File.Exists(manifestDbPath))
+        {
+            var emptySummary = new FolderOrganizeSummary(0, 0, 0, 0, 0, []);
+            return new FolderOrganizePlan(
+                musicRoot ?? "",
+                manifestDbPath ?? "",
+                createdUtc,
+                0,
+                HasAlbumArtistCol: false,
+                TotalChecked: 0,
+                LongPathFixedCount: 0,
+                SkippedCount: 0,
+                StaleUids: [],
+                PlannedMoves: [],
+                Summary: emptySummary);
+        }
+
+        string normalizedRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(musicRoot)).TrimEnd('\\', '/');
+        long manifestMtimeTicks = 0;
+        try { manifestMtimeTicks = File.GetLastWriteTimeUtc(manifestDbPath).Ticks; } catch { }
+
+        bool hasAlbumArtistCol;
+        var rows = new List<TrackManifestRow>();
+        using (var conn = TonewiseSqlite.OpenReadOnly(manifestDbPath))
+        {
+            var colSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var colCmd = conn.CreateCommand())
+            {
+                colCmd.CommandText = "PRAGMA table_info('tracks');";
+                using var colReader = colCmd.ExecuteReader();
+                while (colReader.Read())
+                {
+                    if (!colReader.IsDBNull(1))
+                    {
+                        colSet.Add(colReader.GetString(1));
+                    }
+                }
+            }
+            hasAlbumArtistCol = colSet.Contains("album_artist");
+            bool hasDiscNumberCol = colSet.Contains("disc_number");
+            bool hasTrackNumberCol = colSet.Contains("track_number");
+
+            using var cmd = conn.CreateCommand();
             cmd.CommandText = $"""
-                SELECT track_uid, rel_path, title, album, {(hasAlbumArtistCol ? "album_artist" : "NULL")}, artists_json
+                SELECT track_uid, rel_path, title, album,
+                       {(hasAlbumArtistCol ? "album_artist" : "NULL")},
+                       artists_json,
+                       {(hasDiscNumberCol ? "disc_number" : "0")},
+                       {(hasTrackNumberCol ? "track_number" : "0")}
                 FROM tracks
                 ORDER BY rel_path;
                 """;
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                rows.Add((
-                    reader.GetString(0),
-                    reader.GetString(1),
-                    reader.IsDBNull(2) ? "" : reader.GetString(2),
-                    reader.IsDBNull(3) ? "" : reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetString(4),
-                    ParseStringArray(reader.IsDBNull(5) ? "[]" : reader.GetString(5))
+                rows.Add(new TrackManifestRow(
+                    Uid: reader.GetString(0),
+                    RelPath: reader.GetString(1),
+                    Title: reader.IsDBNull(2) ? "" : reader.GetString(2),
+                    Album: reader.IsDBNull(3) ? "" : reader.GetString(3),
+                    AlbumArtist: reader.IsDBNull(4) ? null : reader.GetString(4),
+                    ArtistsJson: reader.IsDBNull(5) ? "[]" : reader.GetString(5),
+                    DiscNumber: reader.IsDBNull(6) ? 0 : Convert.ToInt32(reader.GetValue(6)),
+                    TrackNumber: reader.IsDBNull(7) ? 0 : Convert.ToInt32(reader.GetValue(7))
                 ));
             }
         }
 
         int totalChecked = rows.Count;
-        int movedCount = 0;
+        if (totalChecked == 0)
+        {
+            var emptySummary = new FolderOrganizeSummary(0, 0, 0, 0, 0, []);
+            return new FolderOrganizePlan(
+                normalizedRoot,
+                manifestDbPath,
+                createdUtc,
+                manifestMtimeTicks,
+                hasAlbumArtistCol,
+                0, 0, 0,
+                [], [], emptySummary);
+        }
+
+        string rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
+        var currentRelPosixArr = new string[totalChecked];
+        var sourceFullArr = new string[totalChecked];
+        var inRootArr = new bool[totalChecked];
+        var uniqueSourceDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int i = 0; i < totalChecked; i++)
+        {
+            string relPosix = rows[i].RelPath.Replace('\\', '/').TrimStart('/');
+            currentRelPosixArr[i] = relPosix;
+            bool fastPath = !relPosix.Contains("..", StringComparison.Ordinal)
+                && !relPosix.Contains("/./", StringComparison.Ordinal)
+                && !relPosix.Contains(':')
+                && !relPosix.EndsWith("/.", StringComparison.Ordinal);
+            string sourceFull = fastPath
+                ? string.Concat(rootPrefix, relPosix.Replace('/', Path.DirectorySeparatorChar))
+                : Path.GetFullPath(Path.Combine(normalizedRoot, relPosix.Replace('/', Path.DirectorySeparatorChar)));
+            sourceFullArr[i] = sourceFull;
+
+            if (fastPath || sourceFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                inRootArr[i] = true;
+                string? dir = Path.GetDirectoryName(sourceFull);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    uniqueSourceDirs.Add(dir.TrimEnd('\\', '/'));
+                }
+            }
+        }
+
+        // Phase 1: Directory-grouped existence check (1 enumerate per source dir; parallel when >= 16 dirs)
+        var dirFilesMap = new ConcurrentDictionary<string, HashSet<string>?>(StringComparer.OrdinalIgnoreCase);
+        if (uniqueSourceDirs.Count > 0)
+        {
+            var dirEnumOpts = new EnumerationOptions
+            {
+                AttributesToSkip = 0,
+                IgnoreInaccessible = true,
+                RecurseSubdirectories = false,
+            };
+
+            void InspectSourceDir(string dir)
+            {
+                try
+                {
+                    if (!LongPathHelper.DirectoryExists(dir))
+                    {
+                        dirFilesMap[dir] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        return;
+                    }
+
+                    var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string file in Directory.EnumerateFiles(LongPathHelper.ToExtendedIfLong(dir), "*", dirEnumOpts))
+                    {
+                        string name = Path.GetFileName(file);
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            set.Add(name);
+                        }
+                    }
+                    dirFilesMap[dir] = set;
+                }
+                catch
+                {
+                    // Null sentinel falls back to per-file existence check for this folder only
+                    dirFilesMap[dir] = null;
+                }
+            }
+
+            if (uniqueSourceDirs.Count >= 16)
+            {
+                Parallel.ForEach(
+                    uniqueSourceDirs,
+                    new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 8) },
+                    InspectSourceDir);
+            }
+            else
+            {
+                foreach (string dir in uniqueSourceDirs)
+                {
+                    InspectSourceDir(dir);
+                }
+            }
+        }
+
+        // Phase 2: DB-first fast classification + selective batched header-only tag read
+        var artistSegCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var albumSegCache = new Dictionary<string, string>(StringComparer.Ordinal);
+        var existsArr = new bool[totalChecked];
+        var fastSkippedArr = new bool[totalChecked];
+        var pendingHeaderReads = new List<(int RowIndex, string IoPath)>();
+
+        for (int i = 0; i < totalChecked; i++)
+        {
+            if (!inRootArr[i]) continue;
+
+            string sourceFull = sourceFullArr[i];
+            string dirKey = (Path.GetDirectoryName(sourceFull) ?? "").TrimEnd('\\', '/');
+            bool exists;
+            if (dirFilesMap.TryGetValue(dirKey, out var dirFileSet) && dirFileSet is not null)
+            {
+                exists = dirFileSet.Contains(Path.GetFileName(sourceFull));
+            }
+            else
+            {
+                exists = LongPathHelper.FileExists(sourceFull);
+            }
+
+            existsArr[i] = exists;
+            if (!exists) continue;
+
+            var row = rows[i];
+            string currentFileName = Path.GetFileName(sourceFull);
+            string currentStem = Path.GetFileNameWithoutExtension(currentFileName);
+
+            bool hasDbArtist = !string.IsNullOrWhiteSpace(row.AlbumArtist);
+            bool hasDbAlbum = !string.IsNullOrWhiteSpace(row.Album);
+            bool hasDbTitle = !string.IsNullOrWhiteSpace(row.Title);
+            bool hasValidDiscTrackInStem = ValidDiscTrackPrefixRegex().IsMatch(currentStem);
+            bool hasDbTrackNumber = row.TrackNumber is >= 1 and <= 999;
+
+            if (hasDbArtist && hasDbAlbum && hasValidDiscTrackInStem)
+            {
+                string artistSeg = GetCachedArtistSeg(row.AlbumArtist!.Trim(), MaxSegmentArtistLength, artistSegCache);
+                string albumSeg = GetCachedAlbumSeg(row.Album.Trim(), MaxSegmentAlbumLength, albumSegCache);
+                if (IsPathCompliant(sourceFull, currentRelPosixArr[i], artistSeg, albumSeg, MaxTargetFullPathLength, stemAlreadyValidated: true))
+                {
+                    fastSkippedArr[i] = true;
+                    continue;
+                }
+            }
+
+            bool needsHeaderRead = !hasDbArtist || !hasDbAlbum || !hasDbTitle || (!hasValidDiscTrackInStem && !hasDbTrackNumber);
+            if (needsHeaderRead)
+            {
+                pendingHeaderReads.Add((i, LongPathHelper.ToExtendedIfLong(sourceFull)));
+            }
+        }
+
+        var embeddedTagsByRow = new EmbeddedHeaderTags[totalChecked];
+        if (pendingHeaderReads.Count > 0)
+        {
+            for (int offset = 0; offset < pendingHeaderReads.Count; offset += HeaderReadBatchSize)
+            {
+                int count = Math.Min(HeaderReadBatchSize, pendingHeaderReads.Count - offset);
+                var chunkPaths = new List<string>(count);
+                for (int k = 0; k < count; k++)
+                {
+                    chunkPaths.Add(pendingHeaderReads[offset + k].IoPath);
+                }
+
+                List<BatchHeaderTagsItemDto> batchResults;
+                try
+                {
+                    batchResults = TonewiseCoreClient.ReadHeaderTagsBatch(chunkPaths);
+                }
+                catch
+                {
+                    batchResults = [];
+                }
+
+                for (int k = 0; k < count; k++)
+                {
+                    int rowIdx = pendingHeaderReads[offset + k].RowIndex;
+                    if (k < batchResults.Count && batchResults[k].Tags is { } dto)
+                    {
+                        embeddedTagsByRow[rowIdx] = new EmbeddedHeaderTags(
+                            AlbumArtist: dto.AlbumArtist,
+                            Artist: dto.Artist,
+                            Album: dto.Album,
+                            Title: dto.Title,
+                            DiscNumber: dto.DiscNumber is > 0 ? (int)dto.DiscNumber.Value : null,
+                            TrackNumber: dto.TrackNumber is > 0 ? (int)dto.TrackNumber.Value : null);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Sequential deterministic plan construction (ORDER BY rel_path)
         int longPathFixedCount = 0;
         int skippedCount = 0;
         var staleUids = new List<string>();
-        var dbUpdates = new List<(string Uid, string NewRelPath, string NewAlbumArtist)>();
-        var samples = new List<string>();
-        var sourceAlbumDirsTouched = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var plannedMoves = new List<PlannedTrackMove>();
+        var samples = new List<string>(12);
         var albumSeqCounters = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var existingTargetDirFiles = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var reservedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        string rootPrefix = normalizedRoot + Path.DirectorySeparatorChar;
-        var movedPairs = new List<(string SourceFull, string TargetFull)>();
-
-        foreach (var row in rows)
+        for (int i = 0; i < totalChecked; i++)
         {
-            string currentRelPosix = row.RelPath.Replace('\\', '/').TrimStart('/');
-            string sourceFull = Path.GetFullPath(Path.Combine(normalizedRoot, currentRelPosix.Replace('/', Path.DirectorySeparatorChar)));
-            if (!sourceFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            if (!inRootArr[i])
+            {
+                skippedCount++;
+                continue;
+            }
+            if (!existsArr[i])
+            {
+                staleUids.Add(rows[i].Uid);
+                continue;
+            }
+            if (fastSkippedArr[i])
             {
                 skippedCount++;
                 continue;
             }
 
-            if (!LongPathHelper.FileExists(sourceFull))
-            {
-                staleUids.Add(row.Uid);
-                continue;
-            }
-
+            var row = rows[i];
+            string sourceFull = sourceFullArr[i];
+            string currentRelPosix = currentRelPosixArr[i];
             string ext = Path.GetExtension(sourceFull);
-            var embedded = ReadEmbeddedHeaderTags(sourceFull);
+            var embedded = embeddedTagsByRow[i];
 
-            string rawArtist = ResolveAlbumArtist(row.AlbumArtist, row.Artists, currentRelPosix, embedded);
+            string rawArtist = ResolveAlbumArtist(row.AlbumArtist, row.ArtistsJson, currentRelPosix, embedded);
             string rawAlbum = ResolveAlbumName(row.Album, currentRelPosix, embedded);
 
-            string artistSeg = CondenseArtistSegment(rawArtist, MaxSegmentArtistLength);
-            string albumSeg = SanitizeSegment(rawAlbum, MaxSegmentAlbumLength, "Unknown Album");
+            string artistSeg = GetCachedArtistSeg(rawArtist, MaxSegmentArtistLength, artistSegCache);
+            string albumSeg = GetCachedAlbumSeg(rawAlbum, MaxSegmentAlbumLength, albumSegCache);
 
             string currentFileName = Path.GetFileName(sourceFull);
             string currentStem = Path.GetFileNameWithoutExtension(currentFileName);
 
             bool wasAlreadyOverlong = sourceFull.Length > MaxTargetFullPathLength
-                || currentRelPosix.Split('/').Any(s => s.Length > 85);
+                || HasSegmentOverLength(currentRelPosix, 85);
 
-            string? discTrack = ResolveDiscTrackPrefix(currentStem, embedded);
+            string? discTrack = ResolveDiscTrackPrefix(currentStem, row.DiscNumber, row.TrackNumber, embedded);
             if (string.IsNullOrWhiteSpace(discTrack))
             {
                 string key = $"{artistSeg}|{albumSeg}";
@@ -325,7 +620,6 @@ public static partial class LibraryFolderOrganizerService
                 skippedCount++;
                 continue;
             }
-            string targetRelPosix = $"{artistSeg}/{albumSeg}/{targetFileName}";
 
             if (string.Equals(
                 LongPathHelper.StripExtendedPrefix(sourceFull),
@@ -336,108 +630,308 @@ public static partial class LibraryFolderOrganizerService
                 continue;
             }
 
-            if (dryRun)
+            string resolvedTargetFull = EnsureUniquePlannedTargetPath(
+                targetFull,
+                sourceFull,
+                existingTargetDirFiles,
+                reservedTargets);
+            targetFull = Path.GetFullPath(resolvedTargetFull);
+            if (!targetFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             {
-                movedCount++;
-                if (wasAlreadyOverlong)
-                {
-                    longPathFixedCount++;
-                }
-                if (samples.Count < 12)
-                {
-                    samples.Add($"{currentRelPosix} -> {targetRelPosix}");
-                }
+                skippedCount++;
                 continue;
             }
 
-            try
+            string targetRelPosix = Path.GetRelativePath(normalizedRoot, targetFull).Replace('\\', '/');
+            string finalTargetDir = Path.GetDirectoryName(targetFull) ?? targetDir;
+            string? oldDir = Path.GetDirectoryName(sourceFull);
+            if (!string.IsNullOrWhiteSpace(oldDir)
+                && string.Equals(oldDir.TrimEnd('\\', '/'), normalizedRoot, StringComparison.OrdinalIgnoreCase))
             {
-                LongPathHelper.EnsureDirectory(targetDir);
-                string finalTargetFull = EnsureUniqueTargetPath(targetFull, sourceFull);
-                if (!string.Equals(finalTargetFull, targetFull, StringComparison.OrdinalIgnoreCase))
-                {
-                    targetFull = Path.GetFullPath(finalTargetFull);
-                    if (!targetFull.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        skippedCount++;
-                        continue;
-                    }
-                    targetRelPosix = Path.GetRelativePath(normalizedRoot, targetFull).Replace('\\', '/');
-                }
-
-                AppendOrganizeJournalEntry(journalPath, sourceFull, targetFull);
-                File.Move(LongPathHelper.ToExtendedPath(sourceFull), LongPathHelper.ToExtendedPath(targetFull));
-                movedPairs.Add((sourceFull, targetFull));
-                movedCount++;
-                if (wasAlreadyOverlong)
-                {
-                    longPathFixedCount++;
-                }
-                if (samples.Count < 12)
-                {
-                    samples.Add($"{currentRelPosix} -> {targetRelPosix}");
-                }
-
-                dbUpdates.Add((row.Uid, targetRelPosix, string.IsNullOrWhiteSpace(row.AlbumArtist) ? artistSeg : row.AlbumArtist!));
-
-                string? oldDir = Path.GetDirectoryName(sourceFull);
-                if (!string.IsNullOrWhiteSpace(oldDir)
-                    && !string.Equals(oldDir.TrimEnd('\\', '/'), normalizedRoot, StringComparison.OrdinalIgnoreCase))
-                {
-                    sourceAlbumDirsTouched[oldDir] = targetDir;
-                }
+                oldDir = null;
             }
-            catch
+
+            bool needsAlbumArtistUpdate = hasAlbumArtistCol && string.IsNullOrWhiteSpace(row.AlbumArtist);
+            string newAlbumArtist = string.IsNullOrWhiteSpace(row.AlbumArtist) ? artistSeg : row.AlbumArtist!;
+
+            plannedMoves.Add(new PlannedTrackMove(
+                Uid: row.Uid,
+                SourceFull: sourceFull,
+                TargetFull: targetFull,
+                CurrentRelPosix: currentRelPosix,
+                TargetRelPosix: targetRelPosix,
+                NewAlbumArtist: newAlbumArtist,
+                NeedsAlbumArtistUpdate: needsAlbumArtistUpdate,
+                OldDir: oldDir,
+                TargetDir: finalTargetDir,
+                WasAlreadyOverlong: wasAlreadyOverlong));
+
+            if (wasAlreadyOverlong)
             {
-                skippedCount++;
+                longPathFixedCount++;
+            }
+            if (samples.Count < 12)
+            {
+                samples.Add($"{currentRelPosix} -> {targetRelPosix}");
             }
         }
 
-        if (dryRun)
+        var summary = new FolderOrganizeSummary(
+            totalChecked,
+            plannedMoves.Count,
+            longPathFixedCount,
+            staleUids.Count,
+            skippedCount,
+            samples);
+
+        return new FolderOrganizePlan(
+            normalizedRoot,
+            manifestDbPath,
+            createdUtc,
+            manifestMtimeTicks,
+            hasAlbumArtistCol,
+            totalChecked,
+            longPathFixedCount,
+            skippedCount,
+            staleUids,
+            plannedMoves,
+            summary);
+    }
+
+    public static FolderOrganizeExecutionResult ExecuteOrganizePlan(FolderOrganizePlan plan)
+    {
+        if (plan is null
+            || string.IsNullOrWhiteSpace(plan.MusicRoot)
+            || !LongPathHelper.DirectoryExists(plan.MusicRoot)
+            || string.IsNullOrWhiteSpace(plan.ManifestDbPath)
+            || !File.Exists(plan.ManifestDbPath))
         {
-            return new FolderOrganizeSummary(totalChecked, movedCount, longPathFixedCount, staleUids.Count, skippedCount, samples);
+            return new FolderOrganizeExecutionResult(
+                new FolderOrganizeSummary(0, 0, 0, 0, 0, []),
+                [],
+                [],
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
         }
 
-        if (staleUids.Count > 0 || dbUpdates.Count > 0)
+        string normalizedRoot = LongPathHelper.StripExtendedPrefix(Path.GetFullPath(plan.MusicRoot)).TrimEnd('\\', '/');
+        string journalDir = Path.GetDirectoryName(Path.GetFullPath(plan.ManifestDbPath)) ?? Path.Combine(normalizedRoot, ".tonewise");
+        string journalPath = Path.Combine(journalDir, "organize_journal.json");
+
+        using var conn = TonewiseSqlite.OpenReadWrite(plan.ManifestDbPath);
+        if (File.Exists(journalPath))
+        {
+            ReconcileStaleOrganizeJournal(conn, normalizedRoot, journalPath);
+        }
+
+        if (plan.PlannedMoves.Count == 0 && plan.StaleUids.Count == 0)
+        {
+            return new FolderOrganizeExecutionResult(
+                plan.Summary,
+                [],
+                [],
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        }
+
+        // Phase 4a: Pre-create deduplicated target directories once
+        var uniqueTargetDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var move in plan.PlannedMoves)
+        {
+            if (!string.IsNullOrWhiteSpace(move.TargetDir))
+            {
+                uniqueTargetDirs.Add(move.TargetDir);
+            }
+        }
+        foreach (string dir in uniqueTargetDirs)
+        {
+            try { LongPathHelper.EnsureDirectory(dir); } catch { }
+        }
+
+        // Phase 4b: Single write-ahead plan journal for all planned moves
+        if (plan.PlannedMoves.Count > 0)
+        {
+            WriteOrganizePlanJournal(journalPath, plan.PlannedMoves);
+        }
+
+        // Phase 4c: Execute file moves (bucketed by TargetDir to avoid NTFS directory lock contention)
+        var moveSucceeded = new bool[plan.PlannedMoves.Count];
+        bool allowParallelMoves = uniqueTargetDirs.Count >= 4 && plan.PlannedMoves.Count >= 64;
+        if (allowParallelMoves)
+        {
+            var sourceSet = new HashSet<string>(
+                plan.PlannedMoves.Select(m => LongPathHelper.StripExtendedPrefix(m.SourceFull)),
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var move in plan.PlannedMoves)
+            {
+                if (sourceSet.Contains(LongPathHelper.StripExtendedPrefix(move.TargetFull)))
+                {
+                    allowParallelMoves = false;
+                    break;
+                }
+            }
+        }
+
+        if (allowParallelMoves)
+        {
+            var bucketsByTargetDir = new Dictionary<string, List<int>>(uniqueTargetDirs.Count, StringComparer.OrdinalIgnoreCase);
+            for (int idx = 0; idx < plan.PlannedMoves.Count; idx++)
+            {
+                string targetDirKey = plan.PlannedMoves[idx].TargetDir ?? "";
+                if (!bucketsByTargetDir.TryGetValue(targetDirKey, out var bucket))
+                {
+                    bucket = new List<int>(8);
+                    bucketsByTargetDir[targetDirKey] = bucket;
+                }
+                bucket.Add(idx);
+            }
+
+            Parallel.ForEach(
+                bucketsByTargetDir.Values,
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount, 2, 4) },
+                bucket =>
+                {
+                    foreach (int idx in bucket)
+                    {
+                        var move = plan.PlannedMoves[idx];
+                        try
+                        {
+                            File.Move(LongPathHelper.ToExtendedPath(move.SourceFull), LongPathHelper.ToExtendedPath(move.TargetFull));
+                            moveSucceeded[idx] = true;
+                        }
+                        catch
+                        {
+                            moveSucceeded[idx] = false;
+                        }
+                    }
+                });
+        }
+        else
+        {
+            for (int idx = 0; idx < plan.PlannedMoves.Count; idx++)
+            {
+                var move = plan.PlannedMoves[idx];
+                try
+                {
+                    File.Move(LongPathHelper.ToExtendedPath(move.SourceFull), LongPathHelper.ToExtendedPath(move.TargetFull));
+                    moveSucceeded[idx] = true;
+                }
+                catch
+                {
+                    moveSucceeded[idx] = false;
+                }
+            }
+        }
+
+        var appliedMoves = new List<PlannedTrackMove>(plan.PlannedMoves.Count);
+        var samples = new List<string>(12);
+        int longPathFixedCount = 0;
+        int failedMoveCount = 0;
+        var sourceAlbumDirsTouched = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int idx = 0; idx < plan.PlannedMoves.Count; idx++)
+        {
+            var move = plan.PlannedMoves[idx];
+            if (!moveSucceeded[idx])
+            {
+                failedMoveCount++;
+                continue;
+            }
+
+            appliedMoves.Add(move);
+            if (move.WasAlreadyOverlong)
+            {
+                longPathFixedCount++;
+            }
+            if (samples.Count < 12)
+            {
+                samples.Add($"{move.CurrentRelPosix} -> {move.TargetRelPosix}");
+            }
+            if (!string.IsNullOrWhiteSpace(move.OldDir))
+            {
+                sourceAlbumDirsTouched[move.OldDir] = move.TargetDir;
+            }
+        }
+
+        // Phase 4d: Single prepared SQLite transaction (rel_path-only avoids firing tracks_au FTS5 trigger)
+        if (plan.StaleUids.Count > 0 || appliedMoves.Count > 0)
         {
             try
             {
                 using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
-                foreach (var upd in dbUpdates)
-                {
-                    using var cmd = conn.CreateCommand();
-                    cmd.Transaction = tx;
-                    cmd.CommandText = hasAlbumArtistCol
-                        ? "UPDATE tracks SET rel_path = $rel, album_artist = COALESCE(NULLIF(album_artist, ''), $aa) WHERE track_uid = $uid;"
-                        : "UPDATE tracks SET rel_path = $rel WHERE track_uid = $uid;";
-                    cmd.Parameters.AddWithValue("$rel", upd.NewRelPath);
-                    if (hasAlbumArtistCol) cmd.Parameters.AddWithValue("$aa", upd.NewAlbumArtist);
-                    cmd.Parameters.AddWithValue("$uid", upd.Uid);
-                    cmd.ExecuteNonQuery();
-                }
 
-                foreach (string staleUid in staleUids)
+                using var cmdRelOnly = conn.CreateCommand();
+                cmdRelOnly.Transaction = tx;
+                cmdRelOnly.CommandText = "UPDATE tracks SET rel_path = $rel WHERE track_uid = $uid;";
+                var pRelOnly = cmdRelOnly.Parameters.Add("$rel", SqliteType.Text);
+                var pUidOnly = cmdRelOnly.Parameters.Add("$uid", SqliteType.Text);
+                cmdRelOnly.Prepare();
+
+                SqliteCommand? cmdRelAndAa = null;
+                SqliteParameter? pRelAa = null;
+                SqliteParameter? pAa = null;
+                SqliteParameter? pUidAa = null;
+
+                try
                 {
-                    using var del = conn.CreateCommand();
-                    del.Transaction = tx;
-                    del.CommandText = "DELETE FROM tracks WHERE track_uid = $uid;";
-                    del.Parameters.AddWithValue("$uid", staleUid);
-                    del.ExecuteNonQuery();
+                    foreach (var upd in appliedMoves)
+                    {
+                        if (plan.HasAlbumArtistCol && upd.NeedsAlbumArtistUpdate)
+                        {
+                            if (cmdRelAndAa is null)
+                            {
+                                cmdRelAndAa = conn.CreateCommand();
+                                cmdRelAndAa.Transaction = tx;
+                                cmdRelAndAa.CommandText = "UPDATE tracks SET rel_path = $rel, album_artist = COALESCE(NULLIF(album_artist, ''), $aa) WHERE track_uid = $uid;";
+                                pRelAa = cmdRelAndAa.Parameters.Add("$rel", SqliteType.Text);
+                                pAa = cmdRelAndAa.Parameters.Add("$aa", SqliteType.Text);
+                                pUidAa = cmdRelAndAa.Parameters.Add("$uid", SqliteType.Text);
+                                cmdRelAndAa.Prepare();
+                            }
+                            pRelAa!.Value = upd.TargetRelPosix;
+                            pAa!.Value = upd.NewAlbumArtist;
+                            pUidAa!.Value = upd.Uid;
+                            cmdRelAndAa.ExecuteNonQuery();
+                        }
+                        else
+                        {
+                            pRelOnly.Value = upd.TargetRelPosix;
+                            pUidOnly.Value = upd.Uid;
+                            cmdRelOnly.ExecuteNonQuery();
+                        }
+                    }
+
+                    if (plan.StaleUids.Count > 0)
+                    {
+                        using var cmdDel = conn.CreateCommand();
+                        cmdDel.Transaction = tx;
+                        cmdDel.CommandText = "DELETE FROM tracks WHERE track_uid = $uid;";
+                        var pDelUid = cmdDel.Parameters.Add("$uid", SqliteType.Text);
+                        cmdDel.Prepare();
+                        foreach (string staleUid in plan.StaleUids)
+                        {
+                            pDelUid.Value = staleUid;
+                            cmdDel.ExecuteNonQuery();
+                        }
+                    }
+
+                    tx.Commit();
                 }
-                tx.Commit();
+                finally
+                {
+                    cmdRelAndAa?.Dispose();
+                }
             }
             catch
             {
-                for (int i = movedPairs.Count - 1; i >= 0; i--)
+                for (int i = appliedMoves.Count - 1; i >= 0; i--)
                 {
-                    var (src, dst) = movedPairs[i];
+                    var m = appliedMoves[i];
                     try
                     {
-                        string extSrc = LongPathHelper.ToExtendedPath(src);
-                        string extDst = LongPathHelper.ToExtendedPath(dst);
-                        if (LongPathHelper.FileExists(dst) && !LongPathHelper.FileExists(src))
+                        string extSrc = LongPathHelper.ToExtendedPath(m.SourceFull);
+                        string extDst = LongPathHelper.ToExtendedPath(m.TargetFull);
+                        if (LongPathHelper.FileExists(m.TargetFull) && !LongPathHelper.FileExists(m.SourceFull))
                         {
-                            string? parent = Path.GetDirectoryName(src);
+                            string? parent = Path.GetDirectoryName(m.SourceFull);
                             if (!string.IsNullOrWhiteSpace(parent)) LongPathHelper.EnsureDirectory(parent);
                             File.Move(extDst, extSrc);
                         }
@@ -456,14 +950,151 @@ public static partial class LibraryFolderOrganizerService
             try { File.Delete(journalPath); } catch { }
         }
 
-        // Preserve companion cover/booklet assets and prune empty source folders after DB commit succeeds
-        foreach (var (oldDir, newDir) in sourceAlbumDirsTouched)
+        // Phase 4e: Preserve companion cover/booklet assets and prune empty source folders
+        if (sourceAlbumDirsTouched.Count >= 8)
         {
-            CopyCompanionAssetsIfMissing(oldDir, newDir);
+            Parallel.ForEach(
+                sourceAlbumDirsTouched,
+                new ParallelOptions { MaxDegreeOfParallelism = 4 },
+                kv => CopyCompanionAssetsIfMissing(kv.Key, kv.Value));
+        }
+        else
+        {
+            foreach (var (oldDir, newDir) in sourceAlbumDirsTouched)
+            {
+                CopyCompanionAssetsIfMissing(oldDir, newDir);
+            }
+        }
+
+        foreach (string oldDir in sourceAlbumDirsTouched.Keys.OrderByDescending(static p => p.Length))
+        {
             TryCleanupEmptyDirectories(oldDir, normalizedRoot);
         }
 
-        return new FolderOrganizeSummary(totalChecked, movedCount, longPathFixedCount, staleUids.Count, skippedCount, samples);
+        var summary = new FolderOrganizeSummary(
+            plan.TotalChecked,
+            appliedMoves.Count,
+            longPathFixedCount,
+            plan.StaleUids.Count,
+            plan.SkippedCount + failedMoveCount,
+            samples);
+
+        return new FolderOrganizeExecutionResult(
+            summary,
+            appliedMoves,
+            plan.StaleUids,
+            sourceAlbumDirsTouched);
+    }
+
+    private static string GetCachedArtistSeg(string rawArtist, int maxLen, Dictionary<string, string> cache)
+    {
+        if (cache.TryGetValue(rawArtist, out string? cached)) return cached;
+        string val = CondenseArtistSegment(rawArtist, maxLen);
+        cache[rawArtist] = val;
+        return val;
+    }
+
+    private static string GetCachedAlbumSeg(string rawAlbum, int maxLen, Dictionary<string, string> cache)
+    {
+        if (cache.TryGetValue(rawAlbum, out string? cached)) return cached;
+        string val = SanitizeSegment(rawAlbum, maxLen, "Unknown Album");
+        cache[rawAlbum] = val;
+        return val;
+    }
+
+    private static bool HasSegmentOverLength(string relPosix, int maxSegmentLen)
+    {
+        int start = 0;
+        for (int i = 0; i <= relPosix.Length; i++)
+        {
+            if (i == relPosix.Length || relPosix[i] == '/')
+            {
+                if (i - start > maxSegmentLen) return true;
+                start = i + 1;
+            }
+        }
+        return false;
+    }
+
+    private static string EnsureUniquePlannedTargetPath(
+        string targetFull,
+        string sourceFull,
+        Dictionary<string, HashSet<string>> existingTargetDirFiles,
+        HashSet<string> reservedTargets)
+    {
+        if (string.Equals(LongPathHelper.StripExtendedPrefix(sourceFull), LongPathHelper.StripExtendedPrefix(targetFull), StringComparison.OrdinalIgnoreCase))
+            return targetFull;
+
+        string dir = Path.GetDirectoryName(targetFull)!;
+        if (!existingTargetDirFiles.TryGetValue(dir, out var dirFiles))
+        {
+            dirFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (LongPathHelper.DirectoryExists(dir))
+                {
+                    foreach (string f in Directory.EnumerateFiles(
+                        LongPathHelper.ToExtendedIfLong(dir),
+                        "*",
+                        new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true, RecurseSubdirectories = false }))
+                    {
+                        string name = Path.GetFileName(f);
+                        if (!string.IsNullOrEmpty(name)) dirFiles.Add(name);
+                    }
+                }
+            }
+            catch
+            {
+                // Keep empty on enumeration error
+            }
+            existingTargetDirFiles[dir] = dirFiles;
+        }
+
+        string fileName = Path.GetFileName(targetFull);
+        if (!dirFiles.Contains(fileName) && reservedTargets.Add(targetFull))
+        {
+            dirFiles.Add(fileName);
+            return targetFull;
+        }
+
+        string stem = Path.GetFileNameWithoutExtension(targetFull);
+        string ext = Path.GetExtension(targetFull);
+        for (int n = 2; n < 1000; n++)
+        {
+            string candName = $"{stem} ({n}){ext}";
+            string candFull = Path.Combine(dir, candName);
+            if (!dirFiles.Contains(candName) && reservedTargets.Add(candFull))
+            {
+                dirFiles.Add(candName);
+                return candFull;
+            }
+        }
+
+        string guidName = $"{stem}_{Guid.NewGuid():N}{ext}";
+        string guidFull = Path.Combine(dir, guidName);
+        reservedTargets.Add(guidFull);
+        dirFiles.Add(guidName);
+        return guidFull;
+    }
+
+    private static void WriteOrganizePlanJournal(string journalPath, IReadOnlyList<PlannedTrackMove> moves)
+    {
+        try
+        {
+            string? dir = Path.GetDirectoryName(journalPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var sb = new StringBuilder(moves.Count * 160);
+            foreach (var move in moves)
+            {
+                sb.Append(JsonSerializer.Serialize(new { source = move.SourceFull, target = move.TargetFull }));
+                sb.Append('\n');
+            }
+            File.WriteAllText(journalPath, sb.ToString(), new UTF8Encoding(false));
+        }
+        catch
+        {
+            // Best-effort crash-recovery journal write-ahead log
+        }
     }
 
     private static bool IsPathCompliant(
@@ -471,15 +1102,49 @@ public static partial class LibraryFolderOrganizerService
         string relPosix,
         string expectedArtistSeg,
         string expectedAlbumSeg,
-        int maxFullPath)
+        int maxFullPath,
+        bool stemAlreadyValidated = false)
     {
         if (fullPath.Length > maxFullPath) return false;
+
+        if (!relPosix.Contains("//", StringComparison.Ordinal))
+        {
+            int firstSlash = relPosix.IndexOf('/');
+            if (firstSlash <= 0) return false;
+            int secondSlash = relPosix.IndexOf('/', firstSlash + 1);
+            if (secondSlash <= firstSlash + 1) return false;
+            if (relPosix.IndexOf('/', secondSlash + 1) >= 0) return false;
+
+            ReadOnlySpan<char> s0 = relPosix.AsSpan(0, firstSlash);
+            ReadOnlySpan<char> s1 = relPosix.AsSpan(firstSlash + 1, secondSlash - firstSlash - 1);
+            ReadOnlySpan<char> s2 = relPosix.AsSpan(secondSlash + 1);
+            if (s0.Length > 80 || s1.Length > 80 || s2.Length > MaxFileNameLength || s2.IsEmpty) return false;
+
+            if (!stemAlreadyValidated)
+            {
+                ReadOnlySpan<char> fileStem = Path.GetFileNameWithoutExtension(s2);
+                if (!ValidDiscTrackPrefixRegex().IsMatch(fileStem)) return false;
+            }
+
+            bool directArtist = s0.Equals(expectedArtistSeg, StringComparison.OrdinalIgnoreCase)
+                || s0.Equals("Various Artists", StringComparison.OrdinalIgnoreCase);
+            bool directAlbum = s1.Equals(expectedAlbumSeg, StringComparison.OrdinalIgnoreCase);
+            if (directArtist && directAlbum) return true;
+
+            bool fallbackArtist = directArtist || SanitizeSegment(s0.ToString(), MaxSegmentArtistLength, "Unknown Artist").Equals(expectedArtistSeg, StringComparison.OrdinalIgnoreCase);
+            bool fallbackAlbum = directAlbum || SanitizeSegment(s1.ToString(), MaxSegmentAlbumLength, "Unknown Album").Equals(expectedAlbumSeg, StringComparison.OrdinalIgnoreCase);
+            return fallbackArtist && fallbackAlbum;
+        }
+
         string[] segs = relPosix.Split('/', StringSplitOptions.RemoveEmptyEntries);
         if (segs.Length != 3) return false;
         if (segs[0].Length > 80 || segs[1].Length > 80 || segs[2].Length > MaxFileNameLength) return false;
 
-        string fileStem = Path.GetFileNameWithoutExtension(segs[2]);
-        if (!ValidDiscTrackPrefixRegex().IsMatch(fileStem)) return false;
+        if (!stemAlreadyValidated)
+        {
+            string fileStem = Path.GetFileNameWithoutExtension(segs[2]);
+            if (!ValidDiscTrackPrefixRegex().IsMatch(fileStem)) return false;
+        }
 
         string actualArtistSeg = SanitizeSegment(segs[0], MaxSegmentArtistLength, "Unknown Artist");
         string actualAlbumSeg = SanitizeSegment(segs[1], MaxSegmentAlbumLength, "Unknown Album");
@@ -492,26 +1157,31 @@ public static partial class LibraryFolderOrganizerService
 
     private static string ResolveAlbumArtist(
         string? dbAlbumArtist,
-        IReadOnlyList<string> artists,
+        string artistsJson,
         string currentRelPosix,
         EmbeddedHeaderTags embedded)
     {
         if (!string.IsNullOrWhiteSpace(dbAlbumArtist)) return dbAlbumArtist.Trim();
         if (!string.IsNullOrWhiteSpace(embedded.AlbumArtist)) return embedded.AlbumArtist.Trim();
 
-        string[] segs = currentRelPosix.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (segs.Length >= 3 && segs[0].Equals("Various Artists", StringComparison.OrdinalIgnoreCase))
+        int firstSlash = currentRelPosix.IndexOf('/');
+        int secondSlash = firstSlash > 0 ? currentRelPosix.IndexOf('/', firstSlash + 1) : -1;
+        if (secondSlash > firstSlash + 1
+            && currentRelPosix.AsSpan(0, firstSlash).Equals("Various Artists", StringComparison.OrdinalIgnoreCase))
         {
             return "Various Artists";
         }
+
+        var artists = ParseStringArray(artistsJson);
         if (artists.Count > 0 && !string.IsNullOrWhiteSpace(artists[0]))
         {
             return artists[0].Trim();
         }
         if (!string.IsNullOrWhiteSpace(embedded.Artist)) return embedded.Artist.Trim();
-        if (segs.Length >= 3 && !segs[0].Contains("Unknown", StringComparison.OrdinalIgnoreCase))
+        if (secondSlash > firstSlash + 1
+            && !currentRelPosix.AsSpan(0, firstSlash).Contains("Unknown", StringComparison.OrdinalIgnoreCase))
         {
-            return segs[0].Trim();
+            return currentRelPosix[..firstSlash].Trim();
         }
         return "Unknown Artist";
     }
@@ -528,7 +1198,11 @@ public static partial class LibraryFolderOrganizerService
         return "Unknown Album";
     }
 
-    private static string? ResolveDiscTrackPrefix(string currentStem, EmbeddedHeaderTags embedded)
+    private static string? ResolveDiscTrackPrefix(
+        string currentStem,
+        int dbDiscNumber,
+        int dbTrackNumber,
+        EmbeddedHeaderTags embedded)
     {
         var m = ValidDiscTrackPrefixRegex().Match(currentStem);
         if (m.Success
@@ -538,6 +1212,16 @@ public static partial class LibraryFolderOrganizerService
             && t is >= 1 and <= 999)
         {
             return t >= 100 ? $"{d}-{t:D3}" : $"{d}-{t:D2}";
+        }
+
+        if (dbTrackNumber is >= 1 and <= 999)
+        {
+            int disc = dbDiscNumber is >= 1 and <= 99
+                ? dbDiscNumber
+                : (embedded.DiscNumber is >= 1 and <= 99 ? embedded.DiscNumber.Value : 1);
+            return dbTrackNumber >= 100
+                ? $"{disc}-{dbTrackNumber:D3}"
+                : $"{disc}-{dbTrackNumber:D2}";
         }
 
         if (embedded.TrackNumber is >= 1 and <= 999)
@@ -659,6 +1343,7 @@ public static partial class LibraryFolderOrganizerService
                 string name = Path.GetFileName(asset);
                 bool isAsset = name.Equals("cover.jpg", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("cover.png", StringComparison.OrdinalIgnoreCase)
+                    || name.Equals("cover.webp", StringComparison.OrdinalIgnoreCase)
                     || name.Equals("folder.jpg", StringComparison.OrdinalIgnoreCase)
                     || name.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
                 if (!isAsset) continue;

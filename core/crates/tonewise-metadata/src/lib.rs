@@ -870,6 +870,8 @@ mod tests {
         assert_eq!(normalize_genre("Cantopop/HK-Pop"), "Cantopop");
         assert_eq!(normalize_genre("C-Pop"), "Mandopop");
         assert_eq!(normalize_genre("中国风"), "Mandopop");
+        assert_eq!(normalize_genre("中国音楽"), "Mandopop");
+        assert_eq!(normalize_genre("中国音乐"), "Mandopop");
         assert_eq!(normalize_genre("reggaetón"), "Latin");
         assert_eq!(normalize_genre("R&B/Soul"), "R&B");
         assert_eq!(normalize_genre("ヒップホップ／ラップ"), "Hip-Hop");

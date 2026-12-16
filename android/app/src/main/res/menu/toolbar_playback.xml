@@ -2,6 +2,11 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_toggle_backdrop"
+        android:icon="@drawable/ic_accent_dynamic_24"
+        android:title="@string/lbl_toggle_playback_backdrop"
+        app:showAsAction="ifRoom" />
+    <item
         android:id="@+id/action_desk_clock"
         android:icon="@drawable/ic_time_24"
         android:title="@string/lbl_desk_clock"

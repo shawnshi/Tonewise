@@ -270,6 +270,12 @@ public sealed partial class MainWindow : Window
 
         if (!ctrl && !alt && !shift && e.Key == VirtualKey.Escape)
         {
+            if (CommandPaletteOverlay?.Visibility == Visibility.Visible)
+            {
+                CloseCommandPalette();
+                e.Handled = true;
+                return;
+            }
             if (_inlineDirtyCount > 0)
             {
                 TryHandleEscapeWithDirtyCheck();
@@ -383,17 +389,69 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (ViewModel.IsNowPlayingViewVisible && !ctrl && !alt && e.Key == VirtualKey.V)
+        if (ViewModel.IsNowPlayingViewVisible && !ctrl && !alt)
         {
-            if (shift)
+            if (e.Key == VirtualKey.V)
             {
-                ViewModel.CycleVinylFinishStyleCommand.Execute(null);
+                if (shift)
+                {
+                    ViewModel.CycleVinylFinishStyleCommand.Execute(null);
+                }
+                else
+                {
+                    ViewModel.ToggleNowPlayingStageModeCommand.Execute(null);
+                }
+                e.Handled = true;
+                return;
             }
-            else
+            if (!shift && !IsInteractiveNonListControlFocused())
             {
-                ViewModel.ToggleNowPlayingStageModeCommand.Execute(null);
+                switch (e.Key)
+                {
+                    case VirtualKey.M:
+                        ViewModel.CycleNowPlayingBackdropModeCommand.Execute(null);
+                        e.Handled = true;
+                        return;
+                    case VirtualKey.Q:
+                        ViewModel.ToggleNowPlayingQueueCommand.Execute(null);
+                        e.Handled = true;
+                        return;
+                    case VirtualKey.B:
+                        if (ViewModel.HasBookletPdf)
+                        {
+                            ViewModel.SetNowPlayingPanelTab("booklet");
+                            ViewModel.IsNowPlayingQueueOpen = true;
+                            e.Handled = true;
+                        }
+                        return;
+                    case VirtualKey.R:
+                        if (ViewModel.HasAlternateRecordings)
+                        {
+                            ViewModel.SetNowPlayingPanelTab("alternates");
+                            ViewModel.IsNowPlayingQueueOpen = true;
+                            e.Handled = true;
+                        }
+                        return;
+                    case VirtualKey.N:
+                        ViewModel.SetNowPlayingPanelTab("notes");
+                        ViewModel.IsNowPlayingQueueOpen = true;
+                        e.Handled = true;
+                        return;
+                    case VirtualKey.L:
+                        ViewModel.ToggleCurrentTrackLovedCommand.Execute(null);
+                        ZuneMotionHelper.PulseScale(NowPlayingLoveIcon, 0.84f);
+                        e.Handled = true;
+                        return;
+                    case (VirtualKey)219: // '['
+                        ViewModel.JumpAdjacentMovement(-1);
+                        e.Handled = true;
+                        return;
+                    case (VirtualKey)221: // ']'
+                        ViewModel.JumpAdjacentMovement(1);
+                        e.Handled = true;
+                        return;
+                }
             }
-            e.Handled = true;
         }
     }
 

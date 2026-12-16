@@ -20,6 +20,7 @@ package com.shawnshi.tonewise.playback.ui
 
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Typeface
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.HapticFeedbackConstants
@@ -50,6 +51,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private var showRemainingTime: Boolean = false
     private val defaultTrackActiveTint: ColorStateList = binding.seekBarSlider.trackActiveTintList
     private val defaultThumbTint: ColorStateList = binding.seekBarSlider.thumbTintList
+    private val defaultPositionTextColors: ColorStateList = binding.seekBarPosition.textColors
+    private val defaultPositionTypeface: Typeface? = binding.seekBarPosition.typeface
+    private var dynamicAccentColor: Int? = null
 
     init {
         binding.seekBarSlider.addOnSliderTouchListener(this)
@@ -94,6 +98,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
 
     /** Optionally overrides active waveform/thumb tint for Dynamic Cover Accent, or restores default on null. */
     fun setDynamicAccentColor(argb: Int?) {
+        dynamicAccentColor = argb
         if (argb != null) {
             val csl = ColorStateList.valueOf(argb)
             binding.seekBarSlider.trackActiveTintList = csl
@@ -101,6 +106,20 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         } else {
             binding.seekBarSlider.trackActiveTintList = defaultTrackActiveTint
             binding.seekBarSlider.thumbTintList = defaultThumbTint
+        }
+        if (isActivated) {
+            applySeekingPositionEmphasis(true)
+        }
+    }
+
+    private fun applySeekingPositionEmphasis(seeking: Boolean) {
+        if (seeking) {
+            val accent = dynamicAccentColor ?: binding.seekBarSlider.trackActiveTintList.defaultColor
+            binding.seekBarPosition.setTextColor(accent)
+            binding.seekBarPosition.setTypeface(defaultPositionTypeface, Typeface.BOLD)
+        } else {
+            binding.seekBarPosition.setTextColor(defaultPositionTextColors)
+            binding.seekBarPosition.setTypeface(defaultPositionTypeface, Typeface.NORMAL)
         }
     }
 
@@ -155,12 +174,14 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         // User has begun seeking, place the SeekBar into a "Suspended" mode in which no
         // position updates are sent and is indicated by the position value turning accented.
         isActivated = true
+        applySeekingPositionEmphasis(true)
     }
 
     override fun onStopTrackingTouch(slider: Slider) {
         L.d("Confirming seek")
         // End of seek event, send off new value to listener.
         isActivated = false
+        applySeekingPositionEmphasis(false)
         listener?.onSeekConfirmed(slider.value.toLong())
     }
 

@@ -9,14 +9,19 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -32,10 +37,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.painterResource
@@ -44,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.fragment.app.activityViewModels
@@ -54,7 +67,10 @@ import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.home.HomeViewModel
 import com.shawnshi.tonewise.home.focus.FocusFilterDialog
+import com.shawnshi.tonewise.image.CoverView
 import com.shawnshi.tonewise.music.MusicViewModel
+import com.shawnshi.tonewise.music.resolve
+import com.shawnshi.tonewise.music.resolveNames
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.dsp.DspControlDialog
 import com.shawnshi.tonewise.playback.ui.clock.DeskClockDialog
@@ -62,6 +78,7 @@ import com.shawnshi.tonewise.sync.ScenesAndSyncDialog
 import com.shawnshi.tonewise.util.showToast
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+import org.oxycblt.musikr.Song
 
 /**
  * Zune Metro `···` AppBar Drawer housing global utilities, LAN Sync/Last.fm,
@@ -103,13 +120,37 @@ class ZuneAppBarDrawerSheet : BackportBottomSheetDialogFragment() {
                 val activeAccent by
                     dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
                 val currentSong by playbackModel.song.collectAsStateWithLifecycle()
+                val isPlaying by playbackModel.isPlaying.collectAsStateWithLifecycle()
+                var selectedThemeMode by remember { mutableIntStateOf(uiSettings.theme) }
+                var dynamicAccentEnabled by remember {
+                    mutableStateOf(uiSettings.enableDynamicCoverAccent)
+                }
 
                 TonewiseComposeTheme(
                     roundMode = uiSettings.roundMode,
-                    dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
+                    dynamicAccentArgb = if (dynamicAccentEnabled) activeAccent else null,
                 ) {
                     ZuneDrawerContent(
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
                         hasActiveSong = currentSong != null,
+                        selectedThemeMode = selectedThemeMode,
+                        dynamicAccentEnabled = dynamicAccentEnabled,
+                        onTogglePlayPause = { playbackModel.togglePlaying() },
+                        onSelectThemeMode = { mode ->
+                            selectedThemeMode = mode
+                            uiSettings.theme = mode
+                            AppCompatDelegate.setDefaultNightMode(mode)
+                            dismissAllowingStateLoss()
+                        },
+                        onToggleDynamicAccent = {
+                            val next = !dynamicAccentEnabled
+                            dynamicAccentEnabled = next
+                            uiSettings.enableDynamicCoverAccent = next
+                            if (!next) {
+                                dynamicAccentController.clear()
+                            }
+                        },
                         onOpenNowPlaying = {
                             playbackModel.openPlayback()
                             dismissAllowingStateLoss()
@@ -169,7 +210,14 @@ class ZuneAppBarDrawerSheet : BackportBottomSheetDialogFragment() {
 
 @Composable
 private fun ZuneDrawerContent(
+    currentSong: Song?,
+    isPlaying: Boolean,
     hasActiveSong: Boolean,
+    selectedThemeMode: Int,
+    dynamicAccentEnabled: Boolean,
+    onTogglePlayPause: () -> Unit,
+    onSelectThemeMode: (Int) -> Unit,
+    onToggleDynamicAccent: () -> Unit,
     onOpenNowPlaying: () -> Unit,
     onOpenFocusFilter: () -> Unit,
     onOpenSyncAndLastFm: () -> Unit,
@@ -179,6 +227,10 @@ private fun ZuneDrawerContent(
     onOpenSettings: () -> Unit,
     onOpenAbout: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
+
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surface,
@@ -205,6 +257,192 @@ private fun ZuneDrawerContent(
                         .height(3.dp)
                         .background(MaterialTheme.colorScheme.outlineVariant)
             )
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (currentSong != null) {
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .height(IntrinsicSize.Min)
+                            .clip(MaterialTheme.shapes.small)
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                                MaterialTheme.shapes.small,
+                            )
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenNowPlaying()
+                            },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier.width(3.dp)
+                                .fillMaxHeight()
+                                .background(accentInk)
+                    )
+                    Box(
+                        modifier =
+                            Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp)
+                                .size(48.dp)
+                                .clip(MaterialTheme.shapes.extraSmall)
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                    ) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = {
+                                LayoutInflater.from(context)
+                                    .inflate(R.layout.view_zune_cover_tile, null) as CoverView
+                            },
+                            update = { coverView ->
+                                val key = "drawer:${currentSong.uid}"
+                                if (coverView.tag != key) {
+                                    coverView.tag = key
+                                    coverView.bind(currentSong)
+                                }
+                            },
+                        )
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = currentSong.name.resolve(context),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = currentSong.artists.resolveNames(context),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier =
+                            Modifier.size(48.dp)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onTogglePlayPause()
+                                },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            painter =
+                                painterResource(
+                                    if (isPlaying) R.drawable.ic_pause_24
+                                    else R.drawable.ic_play_24
+                                ),
+                            contentDescription =
+                                stringResource(
+                                    if (isPlaying) R.string.desc_pause else R.string.desc_play
+                                ),
+                            tint = accentInk,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.lbl_drawer_theme_title),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val themeModes =
+                        listOf(
+                            AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM to R.string.lbl_theme_quick_system,
+                            AppCompatDelegate.MODE_NIGHT_NO to R.string.lbl_theme_quick_light,
+                            AppCompatDelegate.MODE_NIGHT_YES to R.string.lbl_theme_quick_dark,
+                        )
+                    for ((mode, labelRes) in themeModes) {
+                        val selected = selectedThemeMode == mode
+                        Box(
+                            modifier =
+                                Modifier.weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .border(
+                                        width = 1.dp,
+                                        color =
+                                            if (selected) accentInk
+                                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                        shape = MaterialTheme.shapes.small,
+                                    )
+                                    .background(
+                                        if (selected) accentInk.copy(alpha = 0.14f)
+                                        else MaterialTheme.colorScheme.surfaceContainerLow
+                                    )
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onSelectThemeMode(mode)
+                                    }
+                                    .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.labelMedium,
+                                color =
+                                    if (selected) accentInk
+                                    else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier =
+                            Modifier.defaultMinSize(minHeight = 48.dp)
+                                .clip(MaterialTheme.shapes.small)
+                                .border(
+                                    width = 1.dp,
+                                    color =
+                                        if (dynamicAccentEnabled) accentInk
+                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                    shape = MaterialTheme.shapes.small,
+                                )
+                                .background(
+                                    if (dynamicAccentEnabled) accentInk.copy(alpha = 0.14f)
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onToggleDynamicAccent()
+                                }
+                                .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.lbl_cover_tint_toggle),
+                            style = MaterialTheme.typography.labelMedium,
+                            color =
+                                if (dynamicAccentEnabled) accentInk
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(6.dp))
 
             ZuneDrawerItem(

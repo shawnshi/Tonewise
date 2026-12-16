@@ -62,6 +62,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private val scrimPaint = Paint()
     private val ambientPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ambientSecondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ambientScrimPaint = Paint()
     private var lastScrimHeight = -1
     private var lastScrimBaseColor = 0
     private var cachedBaseColor: Int = Color.BLACK
@@ -294,9 +295,24 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                         floatArrayOf(0f, 0.52f, 1f),
                         Shader.TileMode.CLAMP,
                     )
+
+                val topScrim = ColorUtils.setAlphaComponent(baseColor, if (isDarkSurface) 105 else 90)
+                val midScrim = ColorUtils.setAlphaComponent(baseColor, if (isDarkSurface) 36 else 28)
+                val botScrim = ColorUtils.setAlphaComponent(baseColor, if (isDarkSurface) 150 else 135)
+                ambientScrimPaint.shader =
+                    LinearGradient(
+                        0f,
+                        0f,
+                        0f,
+                        h.toFloat(),
+                        intArrayOf(topScrim, midScrim, botScrim),
+                        floatArrayOf(0f, 0.44f, 1f),
+                        Shader.TileMode.CLAMP,
+                    )
             }
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), ambientPaint)
             canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), ambientSecondaryPaint)
+            canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), ambientScrimPaint)
             return
         }
 

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -35,7 +36,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,6 +53,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -89,11 +94,15 @@ import com.shawnshi.tonewise.sync.SceneBanner
 import com.shawnshi.tonewise.sync.SessionSlotItem
 import com.shawnshi.tonewise.sync.SessionSlotStore
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
 import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.TimeGreetingPeriod
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseDisplayFontFamily
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
 import dagger.hilt.android.AndroidEntryPoint
+import java.util.Calendar
 import javax.inject.Inject
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
@@ -135,6 +144,10 @@ class QuickplayFragment : Fragment() {
                 val libraryRevision by musicRepository.libraryRevision.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
                 val sections by homeModel.quickplaySections.collectAsStateWithLifecycle()
+                val currentSong by playbackModel.song.collectAsStateWithLifecycle()
+                val isPlaying by playbackModel.isPlaying.collectAsStateWithLifecycle()
+                val albumCount = remember(libraryRevision) { musicRepository.library?.albums?.size ?: 0 }
+                val songCount = remember(libraryRevision) { musicRepository.library?.songs?.size ?: 0 }
                 val presetScenes =
                     remember(scenes) {
                         scenes.filterNot { it.id == "44444444-4444-4444-8444-444444444444" }.take(5)
@@ -170,6 +183,22 @@ class QuickplayFragment : Fragment() {
                         activeSlotIndex = activeSlotIndex,
                         sections = sections,
                         libraryRevision = libraryRevision,
+                        currentSong = currentSong,
+                        isPlaying = isPlaying,
+                        albumCount = albumCount,
+                        songCount = songCount,
+                        onContinueListening = {
+                            if (currentSong != null) {
+                                if (!isPlaying) {
+                                    playbackModel.togglePlaying()
+                                } else {
+                                    playbackModel.openPlayback()
+                                }
+                            } else {
+                                launchTimeAwareAutoDj()
+                            }
+                        },
+                        onLaunchTimeAutoDj = { launchTimeAwareAutoDj() },
                         resolveCoverAlbum = { albumUid ->
                             val uid = Music.UID.fromString(albumUid)
                             uid?.let { musicRepository.library?.findAlbum(it) }
@@ -259,6 +288,32 @@ class QuickplayFragment : Fragment() {
                 if (rec != null && rec.movements.isNotEmpty()) {
                     playbackModel.playClassicalRecording(rec.movements, 0)
                 }
+            }
+        }
+    }
+
+    private fun launchTimeAwareAutoDj() {
+        viewLifecycleOwner.lifecycleScope.launch {
+            val (result, ordered) =
+                withContext(Dispatchers.Default) {
+                    lanSyncRepository.generateAutoDjPlaylist(
+                        scene = null,
+                        targetCount = AutoDjEngine.DEFAULT_TARGET_COUNT,
+                    )
+                }
+            if (!isAdded) return@launch
+            if (ordered.isNotEmpty()) {
+                val label = "Auto DJ · ${result.profile.periodLabel}"
+                sessionSlotStore.setActiveScene(label)
+                playbackModel.play(ordered)
+                Toast.makeText(
+                        requireContext().applicationContext,
+                        result.summaryText,
+                        Toast.LENGTH_SHORT,
+                    )
+                    .show()
+            } else {
+                requireContext().showToast(R.string.lbl_scene_no_matches)
             }
         }
     }
@@ -425,6 +480,12 @@ private fun QuickplayContent(
     activeSlotIndex: Int,
     sections: QuickplaySections,
     libraryRevision: Long,
+    currentSong: Song?,
+    isPlaying: Boolean,
+    albumCount: Int,
+    songCount: Int,
+    onContinueListening: () -> Unit,
+    onLaunchTimeAutoDj: () -> Unit,
     resolveCoverAlbum: (String) -> Album?,
     resolvePinCoverTarget: (QuickplayPinRecord) -> Any?,
     onTapPin: (QuickplayPinRecord) -> Unit,
@@ -483,6 +544,106 @@ private fun QuickplayContent(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            item(key = "sec_hero") {
+                val accentInk = LocalTonewiseAccentInk.current
+                val haptics = LocalHapticFeedback.current
+                val period =
+                    remember(libraryRevision) {
+                        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+                        MobileUiExperienceLogic.resolveTimeGreetingPeriod(hour)
+                    }
+                val greetingRes =
+                    when (period) {
+                        TimeGreetingPeriod.MORNING -> R.string.lbl_greeting_morning
+                        TimeGreetingPeriod.AFTERNOON -> R.string.lbl_greeting_afternoon
+                        TimeGreetingPeriod.EVENING -> R.string.lbl_greeting_evening
+                        TimeGreetingPeriod.LATE_NIGHT -> R.string.lbl_greeting_late_night
+                    }
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .clip(MaterialTheme.shapes.small)
+                            .border(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                                MaterialTheme.shapes.small,
+                            )
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier.width(3.dp)
+                                .fillMaxHeight()
+                                .background(accentInk)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(greetingRes),
+                            fontFamily = TonewiseDisplayFontFamily,
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Light,
+                            letterSpacing = (-0.5).sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (songCount > 0) {
+                            Text(
+                                text = stringResource(R.string.fmt_library_stats_compact, albumCount, songCount),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onContinueListening()
+                                },
+                                shape = MaterialTheme.shapes.small,
+                                colors =
+                                    ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.primary,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                                    ),
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text(
+                                    text =
+                                        if (currentSong != null) stringResource(R.string.lbl_continue_listening)
+                                        else stringResource(R.string.lbl_autodj_action),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (currentSong != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onLaunchTimeAutoDj()
+                                    },
+                                    shape = MaterialTheme.shapes.small,
+                                    modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.lbl_autodj_action),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item(key = "sec_pins") {
                 Column {
                     ZuneSectionTitle(stringResource(R.string.lbl_hub_pins))
@@ -619,39 +780,67 @@ private fun QuickplayContent(
                                                 .background(accentInk)
                                     )
                                 }
-                                Column(
-                                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.fmt_queue_slot, slotIdx),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isActive) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Text(
-                                        text =
-                                            if (hasTracks) existing.name
-                                            else presetScene?.title ?: existing?.name ?: stringResource(R.string.lbl_slot_empty),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        text =
-                                            if (hasTracks) "${existing.queueTrackUids.size} tracks"
-                                            else if (presetScene != null) {
-                                                val rawCount = sceneCounts[presetScene.id] ?: 0
-                                                val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
-                                                if (targetCount > 0) "Auto DJ · $targetCount tracks" else "Auto DJ"
-                                            } else {
-                                                stringResource(R.string.lbl_save_current_slot)
-                                            },
-                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                    )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.fmt_queue_slot, slotIdx),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isActive) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text =
+                                                if (hasTracks) existing.name
+                                                else presetScene?.title ?: existing?.name ?: stringResource(R.string.lbl_slot_empty),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text =
+                                                if (hasTracks) {
+                                                    val idxOneBased =
+                                                        existing.currentIndex.coerceIn(0, existing.queueTrackUids.lastIndex) + 1
+                                                    if (existing.currentIndex > 0) {
+                                                        "#$idxOneBased/${existing.queueTrackUids.size} · ${existing.queueTrackUids.size} tracks"
+                                                    } else {
+                                                        "${existing.queueTrackUids.size} tracks"
+                                                    }
+                                                } else if (presetScene != null) {
+                                                    val rawCount = sceneCounts[presetScene.id] ?: 0
+                                                    val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
+                                                    if (targetCount > 0) "Auto DJ · $targetCount tracks" else "Auto DJ"
+                                                } else {
+                                                    stringResource(R.string.lbl_save_current_slot)
+                                                },
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (hasTracks) {
+                                        val fraction =
+                                            ((existing.currentIndex + 1).toFloat() / existing.queueTrackUids.size.toFloat())
+                                                .coerceIn(0f, 1f)
+                                        Box(
+                                            modifier =
+                                                Modifier.fillMaxWidth()
+                                                    .height(2.dp)
+                                                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+                                        ) {
+                                            Box(
+                                                modifier =
+                                                    Modifier.fillMaxWidth(fraction)
+                                                        .fillMaxHeight()
+                                                        .background(if (isActive) accentInk else accentInk.copy(alpha = 0.5f))
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -801,10 +990,20 @@ private fun QuickplayAlbumTile(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     Column(
         modifier =
             Modifier.width(116.dp)
-                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                .combinedClickable(
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onClick()
+                    },
+                    onLongClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    },
+                )
     ) {
         Box(
             modifier =
@@ -822,11 +1021,29 @@ private fun QuickplayAlbumTile(
                 cachedCoverId = summary.coverId,
                 fallbackLabel = summary.albumTitle,
             )
+            Box(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .height(36.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f))
+                            )
+                        )
+            )
+            Text(
+                text = "▸",
+                fontSize = 11.sp,
+                color = Color.White.copy(alpha = 0.88f),
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+            )
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
             text = summary.albumTitle,
             style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

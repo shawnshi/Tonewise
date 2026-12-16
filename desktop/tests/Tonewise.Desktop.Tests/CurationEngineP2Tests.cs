@@ -516,6 +516,73 @@ public sealed class CurationEngineP2Tests
         }
     }
 
+    [Fact]
+    public void StagingDiffStore_And_Acoustic5D_RejectUnknownVocalsAndEnergyProposals()
+    {
+        Assert.Null(StagingDiffStore.TryCreateProposal("u1", "dj_vocals", null, "unknown", 0.55, "acoustic:5d_vocals"));
+        Assert.Null(StagingDiffStore.TryCreateProposal("u1", "dj_vocals", "unknown", "unknown", 0.55, "acoustic:5d_vocals"));
+        Assert.Null(StagingDiffStore.TryCreateProposal("u1", "dj_energy", null, "unknown", 0.55, "acoustic:5d_energy"));
+
+        var midVec = new AcousticFeatureVector(
+            TrackUid: "u1",
+            InstrumentalProbability: 0.52,
+            Bpm: 96.0,
+            BpmConfidence: 0.90,
+            Arousal: 0.48,
+            Valence: 0.50,
+            IntegratedLufs: -12.0,
+            TopGenre: "Pop",
+            MoodHeads: [("Warm", 0.78)]);
+        var snapshot = new TrackCurationSnapshot(
+            TrackUid: "u1",
+            Album: "Album",
+            Year: 2020,
+            Publisher: "Label",
+            Genre: "Pop",
+            DjVocals: null,
+            DjEnergy: null,
+            TempoBpm: null,
+            TempoBucket: null,
+            MoodsJson: "[]",
+            DjSceneJson: "[]");
+
+        var proposals = Acoustic5DInferenceService.GenerateMissing5DProposals(snapshot, midVec);
+        Assert.DoesNotContain(proposals, p => p.FieldName == "dj_vocals");
+        Assert.Contains(proposals, p => p.FieldName == "tempo_bpm");
+        Assert.Contains(proposals, p => p.FieldName == "tempo_bucket");
+        Assert.Contains(proposals, p => p.FieldName == "dj_energy");
+        Assert.Contains(proposals, p => p.FieldName == "mood_json");
+        Assert.Contains(proposals, p => p.FieldName == "dj_scene_json");
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "tw_p2_unk_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "manifest.db");
+        try
+        {
+            string schemaSql = File.ReadAllText(Path.Combine(FindRepoRoot(), "protocol", "schemas", "manifest.sql"));
+            using (var conn = new SqliteConnection($"Data Source={dbPath}"))
+            {
+                conn.Open();
+                using var setup = conn.CreateCommand();
+                setup.CommandText = schemaSql;
+                setup.ExecuteNonQuery();
+            }
+
+            var store = new StagingDiffStore(dbPath, failOnMissingPhysicalFile: false);
+            int enqueued = store.EnqueueProposals([
+                new TagDiffProposal("u1:dj_vocals", "u1", "dj_vocals", null, "unknown", 0.55, "acoustic:5d_vocals"),
+                new TagDiffProposal("u1:dj_energy", "u1", "dj_energy", null, "unknown", 0.55, "acoustic:5d_energy"),
+            ]);
+            Assert.Equal(0, enqueued);
+            Assert.Empty(store.GetPendingProposals());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private sealed class StubDoubanHttpHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

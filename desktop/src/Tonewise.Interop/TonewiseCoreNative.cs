@@ -74,6 +74,18 @@ internal static class TonewiseCoreNative
     internal static extern IntPtr tonewise_probe_tracks_batch_json(IntPtr pathsJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_read_header_tags_batch_json(IntPtr pathsJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_analyze_audio_5d_fast_path(IntPtr pathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_analyze_audio_5d_batch_json(IntPtr pathsJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_extract_embedded_cover_json(IntPtr pathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_write_audio_tags_json(IntPtr requestJson);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

@@ -96,6 +96,7 @@ public sealed record TrackItem(
 )
 {
     public bool IsLoved => Rating >= 5;
+    public string LoveHeartGlyph => IsLoved ? "\uEB52" : "\uEB51";
     public string ArtistsEditText => Artists is { Count: > 0 } ? string.Join("; ", Artists) : ArtistsDisplay;
     public string ComposersEditText => Composers is { Count: > 0 } ? string.Join("; ", Composers) : ComposersDisplay;
     public string ConductorsEditText => Conductors is { Count: > 0 } ? string.Join("; ", Conductors) : ConductorsDisplay;
@@ -484,6 +485,31 @@ public sealed record QueueSlotChipItem(
     string TooltipText,
     bool IsActive,
     bool IsPopulated
+)
+{
+    public override string ToString() => Label;
+}
+
+public sealed record NowPlayingMovementItem(
+    string TrackUid,
+    int Index,
+    string RomanLabel,
+    string MovementTitle,
+    string DurationDisplay,
+    bool IsCurrent,
+    bool IsCompleted,
+    TrackItem Track
+)
+{
+    public double LabelOpacity => IsCurrent ? 1.0 : (IsCompleted ? 0.56 : 0.84);
+    public string TooltipSummary => $"{RomanLabel}. {MovementTitle} ({DurationDisplay})";
+    public override string ToString() => TooltipSummary;
+}
+
+public sealed record NowPlayingMicroTagItem(
+    string Label,
+    string Kind,
+    string Payload
 )
 {
     public override string ToString() => Label;

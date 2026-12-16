@@ -22,6 +22,7 @@ data class ClassicalNowPlayingLines(
     val line1: String,
     val line2: String,
     val line3Tiers: List<String>,
+    val workTitle: String = line1,
 )
 
 /**
@@ -631,6 +632,40 @@ object ClassicalMetadataEngine {
             work.startsWith("$prefix – ", ignoreCase = true)
     }
 
+    fun stripLeadingComposerPrefix(workTitle: String?, composers: List<String>): String {
+        val trimmed = workTitle?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val cleanComposers = composers.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanComposers.isEmpty()) return trimmed
+
+        val rawCandidates = LinkedHashSet<String>()
+        if (cleanComposers.size > 1) {
+            rawCandidates.add(cleanComposers.joinToString(", "))
+        }
+        for (c in cleanComposers) {
+            rawCandidates.add(c)
+            val norm = normalizeComposerName(c)
+            if (norm.isNotEmpty()) rawCandidates.add(norm)
+            val surname = shortSurname(c)
+            if (surname.isNotEmpty()) rawCandidates.add(surname)
+        }
+
+        val orderedCandidates = rawCandidates.sortedByDescending { it.length }
+        val separators = listOf(":", "：", " - ", " — ", " – ")
+        for (prefix in orderedCandidates) {
+            for (sep in separators) {
+                val fullPrefix = "$prefix$sep"
+                if (trimmed.startsWith(fullPrefix, ignoreCase = true)) {
+                    val remainder = trimmed.substring(fullPrefix.length).trim()
+                    if (remainder.isNotEmpty()) {
+                        return remainder
+                    }
+                }
+            }
+        }
+        return trimmed
+    }
+
     fun buildClassicalPerformerCreditTiers(
         artists: List<String>,
         conductors: List<String>,
@@ -733,11 +768,13 @@ object ClassicalMetadataEngine {
         val composerCredit = cleanComposers.joinToString(", ")
 
         val line1 = formatClassicalComposerWorkLine(composerCredit, workTitle, fallbackTitle)
+        val cleanWorkTitle = stripLeadingComposerPrefix(workTitle, cleanComposers).ifEmpty { workTitle }
         val line3Tiers = buildClassicalPerformerCreditTiers(artists, conductors, year)
         return ClassicalNowPlayingLines(
             line1 = line1,
             line2 = movementLine,
             line3Tiers = line3Tiers,
+            workTitle = cleanWorkTitle,
         )
     }
 }

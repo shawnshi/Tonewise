@@ -478,6 +478,234 @@ fn analyze_audio_path_impl(_path: &str) -> String {
 }
 
 #[cfg(not(target_os = "android"))]
+fn extract_lyrics_hint_lightweight(path: &std::path::Path) -> Option<String> {
+    use lofty::config::{ParseOptions, ParsingMode};
+    use lofty::file::TaggedFileExt;
+    use lofty::probe::Probe;
+    use lofty::tag::ItemKey;
+
+    let tagged = Probe::open(path)
+        .ok()?
+        .options(
+            ParseOptions::new()
+                .read_properties(false)
+                .read_cover_art(false)
+                .parsing_mode(ParsingMode::Relaxed),
+        )
+        .read()
+        .ok()?;
+    let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    if let Some(lyr) = tag.get_string(&ItemKey::Lyrics)
+        && let Some(hint) = classify_lyrics_text(lyr)
+    {
+        return Some(hint.to_string());
+    }
+    if let Some(lyricist) = tag.get_string(&ItemKey::Lyricist).map(str::trim)
+        && !lyricist.is_empty()
+        && !lyricist.eq_ignore_ascii_case("none")
+        && !lyricist.eq_ignore_ascii_case("instrumental")
+        && !lyricist.contains("纯音乐")
+    {
+        return Some("vocal".to_string());
+    }
+    for item in tag.items() {
+        if let ItemKey::Unknown(k) = item.key() {
+            let up = k.to_ascii_uppercase();
+            if matches!(up.as_str(), "LYRICS" | "UNSYNCEDLYRICS" | "USLT" | "SYLT")
+                && let Some(val) = item.value().text()
+                && let Some(hint) = classify_lyrics_text(val)
+            {
+                return Some(hint.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(not(target_os = "android"))]
+fn analyze_audio_5d_fast_path_impl(path_str: &str) -> String {
+    #[derive(Serialize)]
+    struct Fast5DResponse {
+        analysis: tonewise_dsp_core::AudioAnalysisResult,
+        lyrics_hint: Option<String>,
+    }
+
+    let p = std::path::Path::new(path_str);
+    match tonewise_dsp_core::analyze_audio_5d_fast(p) {
+        Ok(analysis) => {
+            let lyrics_hint = extract_lyrics_hint_lightweight(p);
+            serde_json::to_string(&Fast5DResponse {
+                analysis,
+                lyrics_hint,
+            })
+            .unwrap_or_else(|e| json_error(&e.to_string()))
+        }
+        Err(e) => json_error(&format!("analyze 5d fast failed: {e}")),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn analyze_audio_5d_fast_path_impl(_path_str: &str) -> String {
+    json_error("analyze_audio_5d_fast is not enabled in Android slim build")
+}
+
+#[cfg(not(target_os = "android"))]
+fn analyze_audio_5d_batch_json_impl(paths_json: &str) -> String {
+    use rayon::prelude::*;
+
+    #[derive(Serialize)]
+    struct Batch5DItem {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        analysis: Option<tonewise_dsp_core::AudioAnalysisResult>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lyrics_hint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    let paths: Vec<String> = match serde_json::from_str(paths_json) {
+        Ok(p) => p,
+        Err(e) => return json_error(&format!("invalid 5d batch paths json: {e}")),
+    };
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let max_threads = cores.clamp(2, 16);
+    let run_item = |path: String| -> Batch5DItem {
+        let p = std::path::Path::new(&path);
+        match tonewise_dsp_core::analyze_audio_5d_fast(p) {
+            Ok(analysis) => {
+                let lyrics_hint = extract_lyrics_hint_lightweight(p);
+                Batch5DItem {
+                    path,
+                    analysis: Some(analysis),
+                    lyrics_hint,
+                    error: None,
+                }
+            }
+            Err(e) => Batch5DItem {
+                path,
+                analysis: None,
+                lyrics_hint: None,
+                error: Some(format!("{e}")),
+            },
+        }
+    };
+
+    let results: Vec<Batch5DItem> =
+        match rayon::ThreadPoolBuilder::new().num_threads(max_threads).build() {
+            Ok(pool) => pool.install(|| paths.into_par_iter().map(run_item).collect()),
+            Err(_) => paths.into_iter().map(run_item).collect(),
+        };
+
+    serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
+#[cfg(target_os = "android")]
+fn analyze_audio_5d_batch_json_impl(_paths_json: &str) -> String {
+    json_error("analyze_audio_5d_batch is not enabled in Android slim build")
+}
+
+#[cfg(not(target_os = "android"))]
+fn extract_embedded_cover_json_impl(path_str: &str) -> String {
+    use lofty::config::{ParseOptions, ParsingMode};
+    use lofty::file::TaggedFileExt;
+    use lofty::picture::PictureType;
+    use lofty::probe::Probe;
+
+    #[derive(Serialize)]
+    struct EmbeddedCoverResponse {
+        found: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes_base64: Option<String>,
+    }
+
+    let Ok(probe) = Probe::open(std::path::Path::new(path_str)) else {
+        return serde_json::json!({ "found": false }).to_string();
+    };
+    let Ok(tagged) = probe
+        .options(
+            ParseOptions::new()
+                .read_properties(false)
+                .read_cover_art(true)
+                .parsing_mode(ParsingMode::Relaxed),
+        )
+        .read()
+    else {
+        return serde_json::json!({ "found": false }).to_string();
+    };
+
+    let mut best_pic: Option<&lofty::picture::Picture> = None;
+    for tag in tagged.tags() {
+        for pic in tag.pictures() {
+            if pic.data().len() < 1024 {
+                continue;
+            }
+            let replace = match best_pic {
+                None => true,
+                Some(cur) => {
+                    let cur_front = cur.pic_type() == PictureType::CoverFront;
+                    let new_front = pic.pic_type() == PictureType::CoverFront;
+                    (new_front && !cur_front)
+                        || (new_front == cur_front && pic.data().len() > cur.data().len())
+                }
+            };
+            if replace {
+                best_pic = Some(pic);
+            }
+        }
+    }
+
+    match best_pic {
+        Some(pic) => {
+            let mime = pic.mime_type().map(|m| m.as_str().to_string());
+            let b64 = encode_base64(pic.data());
+            serde_json::to_string(&EmbeddedCoverResponse {
+                found: true,
+                mime_type: mime,
+                bytes_base64: Some(b64),
+            })
+            .unwrap_or_else(|e| json_error(&e.to_string()))
+        }
+        None => serde_json::json!({ "found": false }).to_string(),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn extract_embedded_cover_json_impl(_path_str: &str) -> String {
+    json_error("extract_embedded_cover is not enabled in Android slim build")
+}
+
+#[cfg(not(target_os = "android"))]
 fn parse_tag_list_value(v: &str) -> Vec<String> {
     if v.starts_with('[')
         && let Ok(arr) = serde_json::from_str::<Vec<String>>(v)
@@ -1521,6 +1749,152 @@ fn probe_tracks_batch_json_impl(paths_json: &str) -> String {
     serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(Serialize)]
+struct FastHeaderTags {
+    album_artist: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    title: Option<String>,
+    disc_number: Option<u32>,
+    track_number: Option<u32>,
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_header_tags_fast_for_path(path_str: &str) -> Result<FastHeaderTags, String> {
+    use lofty::config::{ParseOptions, ParsingMode};
+    use lofty::file::TaggedFileExt;
+    use lofty::probe::Probe;
+    use lofty::tag::{Accessor, ItemKey};
+    use tonewise_metadata::{normalize_album_artist, split_artists_preserving_whitelist};
+
+    let path = std::path::Path::new(path_str);
+    let opts = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Relaxed);
+    let tagged = Probe::open(path)
+        .map_err(|e| format!("open failed: {e}"))?
+        .options(opts)
+        .read()
+        .map_err(|e| format!("tag read failed: {e}"))?;
+
+    let primary_tag = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let Some(tag) = primary_tag else {
+        return Ok(FastHeaderTags {
+            album_artist: None,
+            artist: None,
+            album: None,
+            title: None,
+            disc_number: None,
+            track_number: None,
+        });
+    };
+
+    let title = tag
+        .title()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let album = tag
+        .album()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let album_artist = tag
+        .get_string(&ItemKey::AlbumArtist)
+        .or_else(|| {
+            tag.items().find_map(|it| match it.key() {
+                ItemKey::Unknown(k) if k.eq_ignore_ascii_case("ALBUM ARTIST") => {
+                    it.value().text()
+                }
+                _ => None,
+            })
+        })
+        .map(normalize_album_artist)
+        .filter(|s| !s.is_empty());
+
+    let mut artists = Vec::new();
+    for item in tag.get_strings(&ItemKey::TrackArtists) {
+        artists.extend(split_artists_preserving_whitelist(item));
+    }
+    if artists.is_empty()
+        && let Some(a) = tag.artist()
+    {
+        artists = split_artists_preserving_whitelist(&a);
+    }
+    let artist = if artists.is_empty() {
+        None
+    } else {
+        Some(artists.join(" / "))
+    };
+
+    let disc_number = tag.disk().filter(|&d| d > 0);
+    let track_number = tag.track().filter(|&t| t > 0);
+
+    Ok(FastHeaderTags {
+        album_artist,
+        artist,
+        album,
+        title,
+        disc_number,
+        track_number,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_header_tags_batch_json_impl(paths_json: &str) -> String {
+    use rayon::prelude::*;
+    use std::sync::OnceLock;
+
+    #[derive(Serialize)]
+    struct BatchHeaderTagsItem {
+        path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tags: Option<FastHeaderTags>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    static HEADER_TAG_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+    let paths: Vec<String> = match serde_json::from_str(paths_json) {
+        Ok(p) => p,
+        Err(e) => return json_error(&format!("invalid header tags batch paths json: {e}")),
+    };
+
+    let map_item = |path: String| match read_header_tags_fast_for_path(&path) {
+        Ok(tags) => BatchHeaderTagsItem {
+            path,
+            tags: Some(tags),
+            error: None,
+        },
+        Err(err) => BatchHeaderTagsItem {
+            path,
+            tags: None,
+            error: Some(err),
+        },
+    };
+
+    if paths.len() <= 2 {
+        let results: Vec<BatchHeaderTagsItem> = paths.into_iter().map(map_item).collect();
+        return serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()));
+    }
+
+    let pool_opt = HEADER_TAG_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let max_threads = cores.clamp(2, 8);
+        rayon::ThreadPoolBuilder::new().num_threads(max_threads).build().ok()
+    });
+
+    let results: Vec<BatchHeaderTagsItem> = if let Some(pool) = pool_opt {
+        pool.install(|| paths.into_par_iter().map(map_item).collect())
+    } else {
+        paths.into_iter().map(map_item).collect()
+    };
+    serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
 #[cfg(target_os = "android")]
 fn probe_track_path_impl(_path_str: &str) -> String {
     json_error("probe_track_path is not enabled in Android slim build")
@@ -1529,6 +1903,11 @@ fn probe_track_path_impl(_path_str: &str) -> String {
 #[cfg(target_os = "android")]
 fn probe_tracks_batch_json_impl(_paths_json: &str) -> String {
     json_error("probe_tracks_batch is not enabled in Android slim build")
+}
+
+#[cfg(target_os = "android")]
+fn read_header_tags_batch_json_impl(_paths_json: &str) -> String {
+    json_error("read_header_tags_batch_json is only supported on desktop")
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2017,6 +2396,54 @@ pub unsafe extern "C" fn tonewise_probe_tracks_batch_json(paths_json: *const c_c
         return into_c_string(json_error("null or invalid utf-8 input"));
     };
     ffi_catch(|| probe_tracks_batch_json_impl(paths))
+}
+
+/// # Safety
+/// `path_utf8` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_analyze_audio_5d_fast_path(
+    path_utf8: *const c_char,
+) -> *mut c_char {
+    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| analyze_audio_5d_fast_path_impl(path))
+}
+
+/// # Safety
+/// `paths_json` must be a valid NUL-terminated UTF-8 JSON array of path strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_analyze_audio_5d_batch_json(
+    paths_json: *const c_char,
+) -> *mut c_char {
+    let Some(paths) = (unsafe { read_c_str(paths_json) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| analyze_audio_5d_batch_json_impl(paths))
+}
+
+/// # Safety
+/// `path_utf8` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_extract_embedded_cover_json(
+    path_utf8: *const c_char,
+) -> *mut c_char {
+    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| extract_embedded_cover_json_impl(path))
+}
+
+/// # Safety
+/// `paths_json` must be a valid NUL-terminated UTF-8 JSON array of path strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_read_header_tags_batch_json(
+    paths_json: *const c_char,
+) -> *mut c_char {
+    let Some(paths) = (unsafe { read_c_str(paths_json) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| read_header_tags_batch_json_impl(paths))
 }
 
 /// # Safety
@@ -4404,5 +4831,155 @@ mod tests {
         assert_eq!(composed.filters[0].kind, FilterKind::Notch);
         assert_eq!(composed.filters[0].channel, ChannelScope::Left);
         assert_eq!(composed.filters[1].channel, ChannelScope::Right);
+    }
+
+    #[test]
+    fn fast_5d_batch_and_embedded_cover_extraction_work_on_flac() {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::probe::Probe;
+        use lofty::tag::{ItemKey, Tag};
+
+        let tmp_flac = std::env::temp_dir().join("tw_ffi_fast5d_cover.flac");
+        let audio = vec![0xAAu8; 4096];
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        // STREAMINFO (last block = false 0x00, length = 34): 44100 Hz, 2ch, 16-bit
+        flac.push(0x00);
+        flac.extend_from_slice(&[0, 0, 34]);
+        let mut si = [0u8; 34];
+        si[10] = 0x0A;
+        si[11] = 0xC4;
+        si[12] = 0x42;
+        si[13] = 0xF0;
+        flac.extend_from_slice(&si);
+        // PADDING (128 bytes), last = true
+        flac.push(0x81);
+        flac.extend_from_slice(&[0, 0, 128]);
+        flac.extend_from_slice(&[0u8; 128]);
+        flac.extend_from_slice(&audio);
+        std::fs::write(&tmp_flac, &flac).unwrap();
+
+        let mut tagged = Probe::open(&tmp_flac).unwrap().read().unwrap();
+        let tag_ty = tagged.primary_tag_type();
+        if tagged.primary_tag_mut().is_none() {
+            tagged.insert_tag(Tag::new(tag_ty));
+        }
+        let tag = tagged.primary_tag_mut().unwrap();
+        tag.insert_text(
+            ItemKey::Lyrics,
+            "Verse one lyrics long enough to clearly signal vocal singing across lines.\nChorus line repeating words.".to_string(),
+        );
+        let mut fake_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        fake_png.resize(2048, 0x42);
+        tag.push_picture(Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(MimeType::Png),
+            None,
+            fake_png.clone(),
+        ));
+        tagged.save_to_path(&tmp_flac, WriteOptions::default()).unwrap();
+
+        let cov_json = extract_embedded_cover_json_impl(tmp_flac.to_str().unwrap());
+        let cov_val: serde_json::Value = serde_json::from_str(&cov_json).unwrap();
+        assert_eq!(cov_val["found"], true);
+        let b64 = cov_val["bytes_base64"].as_str().unwrap();
+        assert_eq!(b64, encode_base64(&fake_png));
+
+        // Real WAV 5D batch test
+        let tmp_wav = std::env::temp_dir().join("tw_ffi_fast5d_batch.wav");
+        let sr = 44_100u32;
+        let frames = (sr * 6) as usize;
+        let mut wav_bytes = Vec::new();
+        let data_bytes = (frames * 2) as u32;
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&sr.to_le_bytes());
+        wav_bytes.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = (0.3 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32 / sr as f32)).sin()
+                * 32767.0) as i16;
+            wav_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&tmp_wav, &wav_bytes).unwrap();
+
+        let req = serde_json::to_string(&vec![tmp_wav.to_str().unwrap()]).unwrap();
+        let batch_json = analyze_audio_5d_batch_json_impl(&req);
+        let batch_arr: Vec<serde_json::Value> = serde_json::from_str(&batch_json).unwrap();
+        assert_eq!(batch_arr.len(), 1);
+        assert!(batch_arr[0]["error"].is_null());
+        assert!(batch_arr[0]["analysis"]["gated_lufs"].as_f64().is_some());
+
+        let _ = std::fs::remove_file(&tmp_flac);
+        let _ = std::fs::remove_file(&tmp_wav);
+    }
+
+    #[test]
+    fn read_header_tags_batch_extracts_tags_without_audio_hashing() {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::probe::Probe;
+        use lofty::tag::{ItemKey, Tag, TagType};
+
+        let tmp_flac = std::env::temp_dir().join("tw_ffi_fast_hdr_batch.flac");
+        let missing_path = std::env::temp_dir().join("tw_ffi_fast_hdr_missing_nonexistent.flac");
+        let mut flac = Vec::new();
+        flac.extend_from_slice(b"fLaC");
+        flac.push(0x00);
+        flac.extend_from_slice(&[0, 0, 34]);
+        let mut si = [0u8; 34];
+        si[10] = 0x0A;
+        si[11] = 0xC4;
+        si[12] = 0x42;
+        si[13] = 0xF0;
+        flac.extend_from_slice(&si);
+        flac.push(0x81);
+        flac.extend_from_slice(&[0, 0, 128]);
+        flac.extend_from_slice(&[0u8; 128]);
+        flac.extend_from_slice(&[0xAAu8; 2048]);
+        std::fs::write(&tmp_flac, &flac).unwrap();
+
+        let mut tagged = Probe::open(&tmp_flac).unwrap().read().unwrap();
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::AlbumArtist, "Herbert von Karajan".to_string());
+        tag.insert_text(ItemKey::TrackArtist, "Berliner Philharmoniker".to_string());
+        tag.insert_text(ItemKey::AlbumTitle, "Beethoven Symphonies".to_string());
+        tag.insert_text(ItemKey::TrackTitle, "Symphony No. 9".to_string());
+        tag.insert_text(ItemKey::DiscNumber, "2".to_string());
+        tag.insert_text(ItemKey::TrackNumber, "04".to_string());
+        tagged.insert_tag(tag);
+        tagged.save_to_path(&tmp_flac, WriteOptions::default()).unwrap();
+
+        let req = serde_json::to_string(&vec![
+            tmp_flac.to_str().unwrap(),
+            missing_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let out_json = read_header_tags_batch_json_impl(&req);
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&out_json).unwrap();
+        assert_eq!(arr.len(), 2);
+
+        assert!(arr[0]["error"].is_null());
+        let tags = &arr[0]["tags"];
+        assert_eq!(tags["album_artist"], "Herbert von Karajan");
+        assert_eq!(tags["artist"], "Berlin Philharmonic");
+        assert_eq!(tags["album"], "Beethoven Symphonies");
+        assert_eq!(tags["title"], "Symphony No. 9");
+        assert_eq!(tags["disc_number"], 2);
+        assert_eq!(tags["track_number"], 4);
+
+        assert!(arr[1]["tags"].is_null());
+        assert!(arr[1]["error"].as_str().is_some());
+
+        let _ = std::fs::remove_file(&tmp_flac);
     }
 }

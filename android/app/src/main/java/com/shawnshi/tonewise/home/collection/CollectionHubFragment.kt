@@ -20,6 +20,7 @@ import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.view.AccessibilityDelegateCompat
@@ -28,6 +29,7 @@ import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.R as MR
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentCollectionHubBinding
@@ -83,7 +85,10 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             }
             false
         }
-        binding.collectionSortButton.setOnClickListener { homeModel.openSortForCurrentPivot() }
+        binding.collectionSortButton.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            homeModel.openSortForCurrentPivot()
+        }
 
         collectImmediately(homeModel.visibleCollectionPivots) { pivots ->
             buildPivotStrip(binding, pivots)
@@ -131,7 +136,11 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
                     isFocusable = true
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        homeModel.selectCollectionPivot(pivot)
+                        if (homeModel.collectionPivot.value == pivot) {
+                            scrollActiveChildToTop()
+                        } else {
+                            homeModel.selectCollectionPivot(pivot)
+                        }
                     }
                 }
             ViewCompat.setAccessibilityDelegate(
@@ -261,5 +270,27 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             tx.add(R.id.collection_fragment_container, fragment, targetTag)
         }
         tx.commitNowAllowingStateLoss()
+    }
+
+    private fun scrollActiveChildToTop() {
+        val activeTag = "pivot_${homeModel.collectionPivot.value.name}"
+        val activeFragment =
+            childFragmentManager.findFragmentByTag(activeTag)
+                ?: childFragmentManager.fragments.firstOrNull { it.isVisible }
+                ?: return
+        val recycler = findFirstRecyclerView(activeFragment.view) ?: return
+        recycler.smoothScrollToPosition(0)
+    }
+
+    private fun findFirstRecyclerView(root: View?): RecyclerView? {
+        if (root == null) return null
+        if (root is RecyclerView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                val found = findFirstRecyclerView(root.getChildAt(i))
+                if (found != null) return found
+            }
+        }
+        return null
     }
 }

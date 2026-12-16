@@ -21,6 +21,27 @@ public sealed record BasicMetadataLookupOutcome(
 
 public sealed partial class BasicMetadataLookupService
 {
+    private sealed record AlbumTrackEntry(
+        string Title,
+        string? Artist,
+        int? TrackNumber,
+        int? DiscNumber,
+        int? DurationMs,
+        double? Bpm
+    );
+
+    private sealed record AlbumReleaseBundle(
+        string Source,
+        string? Album,
+        string? AlbumArtist,
+        int? Year,
+        string? Genre,
+        string? Publisher,
+        string? CoverUrl,
+        IReadOnlyList<AlbumTrackEntry> Tracks,
+        bool IsCompilationOrRemaster = false
+    );
+
     private sealed record ProviderTrackHit(
         string Source,
         double MatchScore,
@@ -40,7 +61,10 @@ public sealed partial class BasicMetadataLookupService
         string? CoverUrl = null,
         double? Bpm = null,
         IReadOnlyList<string>? Tags = null,
-        bool IsCompilationOrRemaster = false
+        bool IsCompilationOrRemaster = false,
+        string? AlbumId = null,
+        string? Storefront = null,
+        AlbumReleaseBundle? AlbumBundle = null
     );
 
     private sealed record DeezerAlbumInfo(
@@ -49,7 +73,8 @@ public sealed partial class BasicMetadataLookupService
         string? Label,
         int? Year,
         string? Genre,
-        string? CoverUrl
+        string? CoverUrl,
+        IReadOnlyList<AlbumTrackEntry> Tracks
     );
 
     private sealed record NetEaseAlbumInfo(
@@ -57,11 +82,23 @@ public sealed partial class BasicMetadataLookupService
         string? Artist,
         string? Company,
         int? Year,
-        string? CoverUrl
+        string? CoverUrl,
+        IReadOnlyList<AlbumTrackEntry> Tracks
+    );
+
+    private sealed record ItunesAlbumInfo(
+        string? Title,
+        string? Artist,
+        int? Year,
+        string? Genre,
+        string? Copyright,
+        string? CoverUrl,
+        IReadOnlyList<AlbumTrackEntry> Tracks
     );
 
     private readonly ConcurrentDictionary<string, DeezerAlbumInfo?> _deezerAlbumCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, NetEaseAlbumInfo?> _neteaseAlbumCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, ItunesAlbumInfo?> _itunesAlbumCache = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DoubanSubjectDetail?> _doubanCache = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -275,13 +312,13 @@ public sealed partial class BasicMetadataLookupService
             // 1) Direct ISRC lookup (deterministic, highest accuracy)
             if (!string.IsNullOrWhiteSpace(isrc))
             {
-                await WaitRateLimitAsync("deezer", 220, ct);
+                await WaitRateLimitAsync("deezer", 90, ct).ConfigureAwait(false);
                 string isrcUrl = $"https://api.deezer.com/track/isrc:{Uri.EscapeDataString(isrc.Trim())}";
-                using var resp = await _http.GetAsync(isrcUrl, ct);
+                using var resp = await _http.GetAsync(isrcUrl, ct).ConfigureAwait(false);
                 if (resp.IsSuccessStatusCode)
                 {
-                    await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-                    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                    await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object
                         && !doc.RootElement.TryGetProperty("error", out _)
                         && doc.RootElement.TryGetProperty("id", out _))
@@ -295,7 +332,7 @@ public sealed partial class BasicMetadataLookupService
             // 2) Structured search fallback
             if (chosenTrack is null && !string.IsNullOrWhiteSpace(title))
             {
-                await WaitRateLimitAsync("deezer", 220, ct);
+                await WaitRateLimitAsync("deezer", 90, ct).ConfigureAwait(false);
                 string query = string.IsNullOrWhiteSpace(queryArtist)
                     ? $"track:\"{title.Replace("\"", "")}\""
                     : $"artist:\"{queryArtist.Replace("\"", "")}\" track:\"{title.Replace("\"", "")}\"";
@@ -370,6 +407,19 @@ public sealed partial class BasicMetadataLookupService
             if (!string.IsNullOrWhiteSpace(dzGenre)) tags.Add(dzGenre);
 
             double baseConf = bestScore >= 9.0 ? 0.93 : (bestScore >= 6.0 ? 0.86 : 0.81);
+            AlbumReleaseBundle? bundle = albumInfo is { Tracks.Count: > 0 }
+                ? new AlbumReleaseBundle(
+                    Source: "deezer:album",
+                    Album: albumInfo.Title ?? dzAlbum,
+                    AlbumArtist: dzAlbumArtist ?? dzArtist,
+                    Year: dzYear,
+                    Genre: dzGenre,
+                    Publisher: dzPublisher,
+                    CoverUrl: dzCover,
+                    Tracks: albumInfo.Tracks,
+                    IsCompilationOrRemaster: isCompOrRemaster)
+                : null;
+
             return new ProviderTrackHit(
                 Source: bestScore >= 9.0 ? "deezer:isrc" : "deezer:search",
                 MatchScore: bestScore,
@@ -385,7 +435,9 @@ public sealed partial class BasicMetadataLookupService
                 CoverUrl: dzCover,
                 Bpm: dzBpm,
                 Tags: tags.Count > 0 ? tags : null,
-                IsCompilationOrRemaster: isCompOrRemaster);
+                IsCompilationOrRemaster: isCompOrRemaster,
+                AlbumId: albumId,
+                AlbumBundle: bundle);
         }
         catch (OperationCanceledException) { throw; }
         catch { return null; }
@@ -396,17 +448,17 @@ public sealed partial class BasicMetadataLookupService
         if (_deezerAlbumCache.TryGetValue(albumId, out var cached)) return cached;
         try
         {
-            await WaitRateLimitAsync("deezer", 220, ct);
+            await WaitRateLimitAsync("deezer", 90, ct).ConfigureAwait(false);
             string url = $"https://api.deezer.com/album/{Uri.EscapeDataString(albumId)}";
-            using var resp = await _http.GetAsync(url, ct);
+            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 if (_deezerAlbumCache.Count >= 512) _deezerAlbumCache.Clear();
                 _deezerAlbumCache[albumId] = null;
                 return null;
             }
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             var root = doc.RootElement;
             if (root.TryGetProperty("error", out _))
             {
@@ -436,7 +488,31 @@ public sealed partial class BasicMetadataLookupService
                 }
             }
 
-            var info = new DeezerAlbumInfo(title, artist, label, year, genre, cover);
+            var tracks = new List<AlbumTrackEntry>();
+            if (root.TryGetProperty("tracks", out var tObj)
+                && tObj.TryGetProperty("data", out var tArr)
+                && tArr.ValueKind == JsonValueKind.Array)
+            {
+                int fallbackIdx = 1;
+                foreach (var tr in tArr.EnumerateArray())
+                {
+                    string? trTitle = tr.TryGetProperty("title", out var tt) ? tt.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(trTitle)) continue;
+                    string? trArtist = tr.TryGetProperty("artist", out var ta) && ta.TryGetProperty("name", out var tan)
+                        ? tan.GetString()
+                        : artist;
+                    int? trNo = tr.TryGetProperty("track_position", out var tp) && tp.TryGetInt32(out int tpn) && tpn > 0
+                        ? tpn
+                        : fallbackIdx;
+                    int? dNo = tr.TryGetProperty("disk_number", out var dn) && dn.TryGetInt32(out int dnn) && dnn > 0 ? dnn : null;
+                    int? durMs = tr.TryGetProperty("duration", out var dEl) && dEl.TryGetInt32(out int ds) && ds > 0 ? ds * 1000 : null;
+                    double? bpm = tr.TryGetProperty("bpm", out var bpmEl) && bpmEl.TryGetDouble(out double bv) && bv is >= 40.0 and <= 240.0 ? bv : null;
+                    tracks.Add(new AlbumTrackEntry(trTitle.Trim(), trArtist, trNo, dNo, durMs, bpm));
+                    fallbackIdx++;
+                }
+            }
+
+            var info = new DeezerAlbumInfo(title, artist, label, year, genre, cover, tracks);
             if (_deezerAlbumCache.Count > 512) _deezerAlbumCache.Clear();
             _deezerAlbumCache[albumId] = info;
             return info;
@@ -462,7 +538,7 @@ public sealed partial class BasicMetadataLookupService
         if (string.IsNullOrWhiteSpace(title)) return null;
         try
         {
-            await WaitRateLimitAsync("netease", 350, ct);
+            await WaitRateLimitAsync("netease", 120, ct).ConfigureAwait(false);
             string term = string.IsNullOrWhiteSpace(queryArtist) ? title : $"{queryArtist} {title}";
             string url = $"https://music.163.com/api/search/get/web?s={Uri.EscapeDataString(term.Trim())}&type=1&limit=8";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
@@ -550,6 +626,19 @@ public sealed partial class BasicMetadataLookupService
             bool isCompOrRemaster = ReleaseDisambiguatorService.IsCompilationOrTributeAlbum(neAlbum, neArtist)
                 || ReleaseDisambiguatorService.IsRemasterAnnotatedTitle(neAlbum);
 
+            AlbumReleaseBundle? bundle = albumInfo is { Tracks.Count: > 0 }
+                ? new AlbumReleaseBundle(
+                    Source: "netease:album",
+                    Album: albumInfo.Title ?? neAlbum,
+                    AlbumArtist: neAlbumArtist ?? neArtist,
+                    Year: neYear,
+                    Genre: null,
+                    Publisher: nePublisher,
+                    CoverUrl: neCover,
+                    Tracks: albumInfo.Tracks,
+                    IsCompilationOrRemaster: isCompOrRemaster)
+                : null;
+
             return new ProviderTrackHit(
                 Source: "netease",
                 MatchScore: bestScore,
@@ -561,7 +650,9 @@ public sealed partial class BasicMetadataLookupService
                 Publisher: nePublisher,
                 TrackNumber: neTrackNo,
                 CoverUrl: neCover,
-                IsCompilationOrRemaster: isCompOrRemaster);
+                IsCompilationOrRemaster: isCompOrRemaster,
+                AlbumId: albumId,
+                AlbumBundle: bundle);
         }
         catch (OperationCanceledException) { throw; }
         catch { return null; }
@@ -572,20 +663,20 @@ public sealed partial class BasicMetadataLookupService
         if (_neteaseAlbumCache.TryGetValue(albumId, out var cached)) return cached;
         try
         {
-            await WaitRateLimitAsync("netease", 350, ct);
+            await WaitRateLimitAsync("netease", 120, ct).ConfigureAwait(false);
             string url = $"https://music.163.com/api/album/{Uri.EscapeDataString(albumId)}";
             using var req = new HttpRequestMessage(HttpMethod.Get, url);
             req.Headers.Referrer = new Uri("https://music.163.com/");
             req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-            using var resp = await _http.SendAsync(req, ct);
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 if (_neteaseAlbumCache.Count >= 512) _neteaseAlbumCache.Clear();
                 _neteaseAlbumCache[albumId] = null;
                 return null;
             }
-            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
             if (!doc.RootElement.TryGetProperty("album", out var alb) || alb.ValueKind != JsonValueKind.Object)
             {
                 if (_neteaseAlbumCache.Count >= 512) _neteaseAlbumCache.Clear();
@@ -602,9 +693,119 @@ public sealed partial class BasicMetadataLookupService
                 : null;
             string? cover = alb.TryGetProperty("picUrl", out var pic) ? pic.GetString() : null;
 
-            var info = new NetEaseAlbumInfo(title, artist, company, year, cover);
+            var tracks = new List<AlbumTrackEntry>();
+            if (alb.TryGetProperty("songs", out var songsArr) && songsArr.ValueKind == JsonValueKind.Array)
+            {
+                int fallbackNo = 1;
+                foreach (var s in songsArr.EnumerateArray())
+                {
+                    string? st = s.TryGetProperty("name", out var sn) ? sn.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(st)) continue;
+                    string? sa = artist;
+                    if (s.TryGetProperty("artists", out var sar) && sar.ValueKind == JsonValueKind.Array)
+                    {
+                        var names = sar.EnumerateArray()
+                            .Select(a => a.TryGetProperty("name", out var an2) ? an2.GetString() : null)
+                            .Where(x => !string.IsNullOrWhiteSpace(x))
+                            .Cast<string>()
+                            .ToList();
+                        if (names.Count > 0) sa = string.Join(" / ", names);
+                    }
+                    int? trNo = s.TryGetProperty("no", out var noEl) && noEl.TryGetInt32(out int tno) && tno > 0 ? tno : fallbackNo;
+                    int? durMs = s.TryGetProperty("duration", out var dEl) && dEl.TryGetInt32(out int dm) && dm > 0 ? dm : null;
+                    tracks.Add(new AlbumTrackEntry(st.Trim(), sa, trNo, null, durMs, null));
+                    fallbackNo++;
+                }
+            }
+
+            var info = new NetEaseAlbumInfo(title, artist, company, year, cover, tracks);
             if (_neteaseAlbumCache.Count > 512) _neteaseAlbumCache.Clear();
             _neteaseAlbumCache[albumId] = info;
+            return info;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return null; }
+    }
+
+    private async Task<ItunesAlbumInfo?> GetItunesAlbumCachedAsync(string collectionId, string country, CancellationToken ct)
+    {
+        string key = $"{country}:{collectionId}";
+        if (_itunesAlbumCache.TryGetValue(key, out var cached)) return cached;
+        try
+        {
+            await WaitRateLimitAsync("itunes", 120, ct).ConfigureAwait(false);
+            string url = $"https://itunes.apple.com/lookup?id={Uri.EscapeDataString(collectionId)}&entity=song&country={Uri.EscapeDataString(country)}";
+            using var resp = await _http.GetAsync(url, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                if (_itunesAlbumCache.Count >= 512) _itunesAlbumCache.Clear();
+                _itunesAlbumCache[key] = null;
+                return null;
+            }
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array)
+            {
+                if (_itunesAlbumCache.Count >= 512) _itunesAlbumCache.Clear();
+                _itunesAlbumCache[key] = null;
+                return null;
+            }
+
+            string? colTitle = null;
+            string? colArtist = null;
+            int? colYear = null;
+            string? colGenre = null;
+            string? colCopyright = null;
+            string? colCover = null;
+            var tracks = new List<AlbumTrackEntry>();
+
+            foreach (var item in arr.EnumerateArray())
+            {
+                string? wrapper = item.TryGetProperty("wrapperType", out var wt) ? wt.GetString() : null;
+                if (string.Equals(wrapper, "collection", StringComparison.OrdinalIgnoreCase))
+                {
+                    colTitle ??= item.TryGetProperty("collectionName", out var cn) ? cn.GetString() : null;
+                    colArtist ??= item.TryGetProperty("artistName", out var an) ? an.GetString() : null;
+                    colYear ??= ParseYearPrefix(item.TryGetProperty("releaseDate", out var rd) ? rd.GetString() : null);
+                    colGenre ??= item.TryGetProperty("primaryGenreName", out var pg) ? pg.GetString() : null;
+                    colCopyright ??= item.TryGetProperty("copyright", out var cp) ? cp.GetString() : null;
+                    string? art = item.TryGetProperty("artworkUrl100", out var aw) ? aw.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(art))
+                    {
+                        colCover ??= art.Replace("100x100bb", "1200x1200bb", StringComparison.OrdinalIgnoreCase)
+                                        .Replace("60x60bb", "1200x1200bb", StringComparison.OrdinalIgnoreCase);
+                    }
+                    continue;
+                }
+
+                string? trTitle = item.TryGetProperty("trackName", out var tn) ? tn.GetString() : null;
+                if (string.IsNullOrWhiteSpace(trTitle)) continue;
+
+                colTitle ??= item.TryGetProperty("collectionName", out var cn2) ? cn2.GetString() : null;
+                colArtist ??= item.TryGetProperty("collectionArtistName", out var can) ? can.GetString()
+                    : (item.TryGetProperty("artistName", out var an2) ? an2.GetString() : null);
+                colYear ??= ParseYearPrefix(item.TryGetProperty("releaseDate", out var rd2) ? rd2.GetString() : null);
+                colGenre ??= item.TryGetProperty("primaryGenreName", out var pg2) ? pg2.GetString() : null;
+
+                string? trArtist = item.TryGetProperty("artistName", out var ar) ? ar.GetString() : colArtist;
+                int? trNo = item.TryGetProperty("trackNumber", out var trn) && trn.TryGetInt32(out int tVal) && tVal > 0 ? tVal : null;
+                int? dNo = item.TryGetProperty("discNumber", out var dn) && dn.TryGetInt32(out int dVal) && dVal > 0 ? dVal : null;
+                int? durMs = item.TryGetProperty("trackTimeMillis", out var tm) && tm.TryGetInt32(out int dMs) && dMs > 0 ? dMs : null;
+
+                tracks.Add(new AlbumTrackEntry(trTitle.Trim(), trArtist, trNo, dNo, durMs, null));
+            }
+
+            if (tracks.Count == 0 && string.IsNullOrWhiteSpace(colTitle))
+            {
+                if (_itunesAlbumCache.Count >= 512) _itunesAlbumCache.Clear();
+                _itunesAlbumCache[key] = null;
+                return null;
+            }
+
+            var info = new ItunesAlbumInfo(colTitle, colArtist, colYear, colGenre, colCopyright, colCover, tracks);
+            if (_itunesAlbumCache.Count > 512) _itunesAlbumCache.Clear();
+            _itunesAlbumCache[key] = info;
             return info;
         }
         catch (OperationCanceledException) { throw; }

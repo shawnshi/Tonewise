@@ -44,6 +44,7 @@ import kotlinx.coroutines.launch
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentPlaybackBarBinding
 import com.shawnshi.tonewise.detail.DetailViewModel
+import com.shawnshi.tonewise.music.ClassicalMetadataEngine
 import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
@@ -78,6 +79,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
     private val detailModel: DetailViewModel by activityViewModels()
     private var latestSong: Song? = null
     private var latestScenePrefix: String? = null
+    private var lastBarSongUid: String? = null
 
     override fun onCreateBinding(inflater: LayoutInflater) =
         FragmentPlaybackBarBinding.inflate(inflater)
@@ -329,11 +331,52 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
 
         val context = requireContext()
         val binding = requireBinding()
+        val uidStr = song.uid.toString()
+        val trackChanged = lastBarSongUid != null && lastBarSongUid != uidStr
+        lastBarSongUid = uidStr
         latestSong = song
         binding.playbackCover.bind(song)
-        binding.playbackSong.text = song.name.resolve(context)
+
+        val rawTitle = song.name.resolve(context)
+        val genreNames = song.genres.map { it.name.resolve(context) }
+        val isClassical =
+            ClassicalPlaybackActions.isClassicalTrack(
+                workName = song.workName,
+                genreNames = genreNames,
+                conductors = song.conductors,
+                composers = song.composers,
+                title = rawTitle,
+            )
+        val displayTitle =
+            if (isClassical) {
+                val artistNames =
+                    song.artists.map { it.name.resolve(context) }.filter { it.isNotBlank() }
+                ClassicalMetadataEngine.formatClassicalNowPlaying(
+                        rawTitle = rawTitle,
+                        explicitWork = song.workName,
+                        explicitMovement = song.movementName,
+                        explicitMovementNumber = song.movementNumber,
+                        album = song.album.name.resolve(context),
+                        composers = song.composers,
+                        artists = artistNames,
+                        conductors = song.conductors,
+                        year = song.date?.year,
+                    )
+                    .workTitle
+                    .ifBlank { rawTitle }
+            } else {
+                rawTitle
+            }
+        binding.playbackSong.text = displayTitle
         refreshInfoLine()
         binding.playbackProgressBar.max = song.durationMs.msToDs().toInt()
+        if (trackChanged && binding.root.isShown && ValueAnimator.areAnimatorsEnabled()) {
+            for (v in arrayOf(binding.playbackSong, binding.playbackInfo)) {
+                v.animate().cancel()
+                v.alpha = 0.55f
+                v.animate().alpha(1f).setDuration(140L).start()
+            }
+        }
     }
 
     private fun updatePlaying(isPlaying: Boolean) {

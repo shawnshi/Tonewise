@@ -8,7 +8,8 @@ pub mod stream_decoder;
 #[cfg(feature = "analysis")]
 pub use analysis::{
     AudioAnalysisError, AudioAnalysisResult, ENVELOPE_POINTS, LOUDNESS_ANALYSIS_VERSION,
-    analyze_audio_file, estimate_bpm, estimate_track_replaygain_db, extract_150_rms_envelope,
+    analyze_audio_5d_fast, analyze_audio_file, estimate_bpm, estimate_track_replaygain_db,
+    extract_150_rms_envelope,
 };
 pub use auto_eq::{
     AutoEqCatalogEntry, AutoEqPolicy, AutoEqRuleOverride, CanonicalGenre, ResolvedAutoEq,

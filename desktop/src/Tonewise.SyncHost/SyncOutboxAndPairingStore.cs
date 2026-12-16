@@ -758,6 +758,69 @@ public sealed partial class SyncOutboxAndPairingStore
         }
     }
 
+    public int RemapTrackUids(IReadOnlyDictionary<string, string> oldToNewTrackUids)
+    {
+        if (oldToNewTrackUids is null || oldToNewTrackUids.Count == 0)
+            return 0;
+
+        lock (_gate)
+        {
+            var items = LoadOutboxUnlocked();
+            if (items.Count == 0)
+                return 0;
+
+            int modified = 0;
+            bool changed = false;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.TrackUids is not { Count: > 0 })
+                    continue;
+
+                bool itemChanged = false;
+                var remapped = new List<string>(item.TrackUids.Count);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string uid in item.TrackUids)
+                {
+                    string resolved = oldToNewTrackUids.TryGetValue(uid, out string? replacement) && !string.IsNullOrWhiteSpace(replacement)
+                        ? replacement
+                        : uid;
+                    if (!string.Equals(resolved, uid, StringComparison.Ordinal))
+                    {
+                        itemChanged = true;
+                    }
+                    if (seen.Add(resolved))
+                    {
+                        remapped.Add(resolved);
+                    }
+                }
+
+                if (!itemChanged)
+                    continue;
+
+                string nextTargetKey = string.Equals(item.Kind, "tracks", StringComparison.OrdinalIgnoreCase) && remapped.Count == 1
+                    ? remapped[0]
+                    : (item.TargetKey ?? "");
+
+                items[i] = item with
+                {
+                    TargetKey = nextTargetKey,
+                    TrackUids = remapped,
+                };
+                modified++;
+                changed = true;
+            }
+
+            if (changed)
+            {
+                SaveOutboxUnlocked(items);
+            }
+
+            return modified;
+        }
+    }
+
     public IReadOnlyList<string> PruneMissingPlaylistOutboxItems()
     {
         if (!Directory.Exists(_musicRoot)) return [];

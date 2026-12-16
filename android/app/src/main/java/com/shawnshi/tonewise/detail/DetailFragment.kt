@@ -18,7 +18,9 @@
  
 package com.shawnshi.tonewise.detail
 
+import android.animation.ValueAnimator
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.MenuItem
 import android.view.View
@@ -61,12 +63,19 @@ abstract class DetailFragment<P : MusicParent, C : Music> :
         super.onCreate(savedInstanceState)
         lastHadDualPane = savedInstanceState?.getBoolean(KEY_DUAL_PANE) ?: false
         lastWasScrolled = savedInstanceState?.getBoolean(KEY_SCROLLED) ?: false
-        // Detail transitions are always on the X axis. Shared element transitions are more
-        // semantically correct, but are also too buggy to be sensible.
-        enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
-        returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
-        exitTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
-        reenterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            // Detail transitions are always on the Z axis. Shared element transitions are more
+            // semantically correct, but are also too buggy to be sensible.
+            enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
+            returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
+            exitTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
+            reenterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
+        } else {
+            enterTransition = null
+            returnTransition = null
+            exitTransition = null
+            reenterTransition = null
+        }
     }
 
     override fun onCreateBinding(inflater: LayoutInflater) = FragmentDetailBinding.inflate(inflater)
@@ -180,10 +189,12 @@ abstract class DetailFragment<P : MusicParent, C : Music> :
         val parent = getToolbarParent() ?: return false
         return when (item.itemId) {
             R.id.action_play -> {
+                binding?.detailNormalToolbar?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 onPlayParent(parent)
                 true
             }
             R.id.action_shuffle -> {
+                binding?.detailNormalToolbar?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 onShuffleParent(parent)
                 true
             }

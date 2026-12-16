@@ -354,6 +354,15 @@ public sealed partial class MainViewModel
     private void UpdatePlaybackQueueSummary()
     {
         PlaybackQueueSummary = $"播放列表 ({PlaybackQueue.Count})";
+        if (PlaybackQueue.Count == 0)
+        {
+            NowPlayingQueueRemainingText = "";
+            return;
+        }
+        int curIdx = CurrentTrack is null ? -1 : FindQueueIndex(PlaybackQueue, CurrentTrack);
+        int startIdx = curIdx >= 0 ? curIdx : 0;
+        NowPlayingQueueRemainingText = NowPlayingStageFormatter.FormatQueueRemainingDuration(
+            PlaybackQueue.Skip(startIdx).Select(t => t.DurationMs));
     }
 
     public void EnqueueTrackNext(TrackItem track) => EnqueueTracksNext([track]);
@@ -620,6 +629,7 @@ public sealed partial class MainViewModel
         string rg = CurrentTrack?.ReplayGainBadge ?? "";
         string queueInfo = PlaybackQueue.Count > 0 ? $" · 队列 {PlaybackQueue.Count} 首" : "";
         CurrentTrackSpecsSubline = $"{TimeDisplay}{(string.IsNullOrEmpty(rg) || rg == "RG2 --" ? "" : $" · {rg}")}{queueInfo}";
+        RefreshNowPlayingStageTelemetry();
     }
 
     private void ScheduleOnDemandWaveformLoad(TrackItem track)
@@ -1502,6 +1512,7 @@ public sealed partial class MainViewModel
             {
                 IsPlaying = false;
             }
+            RefreshNowPlayingStageTelemetry();
             return;
         }
 
@@ -1533,6 +1544,7 @@ public sealed partial class MainViewModel
         {
             TruePeakClipCount = ispClips;
         }
+        RefreshNowPlayingStageTelemetry();
         AccumulateListeningTime();
         if (IsPlaying && _scrobbleTrack is not null && !_scrobbledCurrentTrack)
         {
@@ -1807,6 +1819,78 @@ public sealed partial class MainViewModel
         int? year) =>
         NowPlayingFormatter.FormatNonClassicalNowPlaying(title, artist, album, year);
 
+    public void RefreshNowPlayingStageTelemetry(bool force = false)
+    {
+        if (!force && !IsNowPlayingViewVisible) return;
+        var track = CurrentTrack;
+        var health = track is not null && _engine.CurrentFilePath is not null
+            ? _engine.GetHealthTelemetry()
+            : null;
+        var snap = NowPlayingStageFormatter.FormatSignalChainTelemetry(
+            hasTrack: track is not null,
+            isPlaying: IsPlaying,
+            peakTruePeakDb: health?.PeakTruePeakDb,
+            bufferFillRatio: health?.BufferFillRatio,
+            underrunCount: health?.UnderrunCount ?? 0L,
+            truePeakClipCount: health?.TruePeakClipCount ?? 0L,
+            replayGainTrackDb: track?.ReplayGainTrackDb,
+            replayGainAlbumDb: track?.ReplayGainAlbumDb,
+            replayGainMode: ReplayGainMode);
+        NowPlayingSignalPeakText = snap.PeakLabel;
+        NowPlayingSignalRgText = snap.RgLabel;
+        NowPlayingSignalBufferText = snap.BufferLabel;
+        NowPlayingSignalHasAlert = snap.HasAlert;
+        NowPlayingSignalAlertText = snap.AlertLabel;
+    }
+
+    public void JumpToWorkMovement(NowPlayingMovementItem? item)
+    {
+        if (item is null) return;
+        var inQueue = PlaybackQueue.FirstOrDefault(t => string.Equals(t.TrackUid, item.TrackUid, StringComparison.Ordinal));
+        if (inQueue is not null)
+        {
+            PlayQueueItem(inQueue);
+            return;
+        }
+        var movements = CurrentWorkMovements.Select(m => m.Track).ToList();
+        if (movements.Count > 0)
+        {
+            int idx = Math.Clamp(item.Index, 0, movements.Count - 1);
+            PlayClassicalRecording(movements, idx, CurrentTrack?.WorkDisplay);
+        }
+        else
+        {
+            PlayTrack(item.Track);
+        }
+    }
+
+    public void JumpAdjacentMovement(int delta)
+    {
+        if (CurrentWorkMovements.Count >= 2 && CurrentTrack is not null)
+        {
+            int curIdx = -1;
+            for (int i = 0; i < CurrentWorkMovements.Count; i++)
+            {
+                if (CurrentWorkMovements[i].IsCurrent)
+                {
+                    curIdx = i;
+                    break;
+                }
+            }
+            if (curIdx >= 0)
+            {
+                int target = curIdx + delta;
+                if (target >= 0 && target < CurrentWorkMovements.Count)
+                {
+                    JumpToWorkMovement(CurrentWorkMovements[target]);
+                    return;
+                }
+            }
+        }
+        if (delta > 0) NextTrack();
+        else if (delta < 0) PreviousTrack();
+    }
+
     public void RefreshNowPlayingPresentation(double maxCreditWidthPx = 460.0)
     {
         var track = CurrentTrack;
@@ -1820,8 +1904,90 @@ public sealed partial class MainViewModel
             NowPlayingLine1MaxLines = 1;
             NowPlayingLine2FontSize = 18.0;
             NowPlayingLine3Visible = false;
+            NowPlayingEyebrow = "NOW PLAYING";
+            NowPlayingPlayCountBadge = "";
+            HasNowPlayingPlayCountBadge = false;
+            CurrentWorkMovements.Clear();
+            HasCurrentWorkMovements = false;
+            CurrentWorkMovementsSummary = "";
+            NowPlayingMicroTags.Clear();
+            HasNowPlayingMicroTags = false;
+            RefreshNowPlayingStageTelemetry(force: true);
             return;
         }
+
+        IReadOnlyList<TrackItem> workCandidates =
+            track.IsClassical
+            && !string.IsNullOrWhiteSpace(track.WorkName)
+            && GetWorkNameIndex().TryGetValue(track.WorkName.Trim(), out var bucket)
+                ? bucket
+                : [];
+        var movements = NowPlayingWorkMovementResolver.ResolveMovements(
+            track,
+            workCandidates,
+            track.IsClassical,
+            t => t.TrackUid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.ConductorsDisplay,
+            t => t.AlbumArtist,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            t => t.MovementName,
+            t => t.Title,
+            t => t.DurationMs);
+
+        CurrentWorkMovements.Clear();
+        int activeMovementOneBased = 0;
+        int totalWorkMs = 0;
+        foreach (var mov in movements)
+        {
+            if (mov.IsCurrent) activeMovementOneBased = mov.Index + 1;
+            totalWorkMs += Math.Max(0, mov.Track.DurationMs);
+            CurrentWorkMovements.Add(new NowPlayingMovementItem(
+                TrackUid: mov.Track.TrackUid,
+                Index: mov.Index,
+                RomanLabel: mov.RomanLabel,
+                MovementTitle: mov.MovementTitle,
+                DurationDisplay: mov.DurationDisplay,
+                IsCurrent: mov.IsCurrent,
+                IsCompleted: mov.IsCompleted,
+                Track: mov.Track));
+        }
+        HasCurrentWorkMovements = CurrentWorkMovements.Count >= 2;
+        CurrentWorkMovementsSummary = HasCurrentWorkMovements
+            ? $"乐章 {activeMovementOneBased} / {CurrentWorkMovements.Count} · 全曲 {NowPlayingWorkMovementResolver.FormatCompactDurationMs(totalWorkMs)}"
+            : "";
+
+        NowPlayingEyebrow = NowPlayingStageFormatter.BuildEyebrow(
+            track.IsClassical,
+            track.ComposersDisplay,
+            track.Genre,
+            track.Publisher,
+            track.Year,
+            activeMovementOneBased,
+            CurrentWorkMovements.Count);
+
+        NowPlayingPlayCountBadge = track.EffectivePlayCount > 0
+            ? $"已播 {track.EffectivePlayCount} 次"
+            : "";
+        HasNowPlayingPlayCountBadge = !string.IsNullOrEmpty(NowPlayingPlayCountBadge);
+
+        NowPlayingMicroTags.Clear();
+        var microTagSeeds = NowPlayingStageFormatter.BuildAcousticMicroTags(
+            track.DjScene,
+            track.Moods,
+            track.VocalsBadge,
+            track.EnergyBadge,
+            track.TempoBpm,
+            track.Publisher,
+            maxCount: 4);
+        foreach (var seed in microTagSeeds)
+        {
+            NowPlayingMicroTags.Add(new NowPlayingMicroTagItem(seed.Label, seed.Kind, seed.Payload));
+        }
+        HasNowPlayingMicroTags = NowPlayingMicroTags.Count > 0;
 
         if (track.IsClassical)
         {
@@ -1864,6 +2030,8 @@ public sealed partial class MainViewModel
             NowPlayingLine2FontSize = 18.0;
             NowPlayingLine3Visible = !string.IsNullOrWhiteSpace(line3);
         }
+        UpdatePlaybackQueueSummary();
+        RefreshNowPlayingStageTelemetry(force: true);
     }
 
     public void NavigateToCurrentTrackComposer()

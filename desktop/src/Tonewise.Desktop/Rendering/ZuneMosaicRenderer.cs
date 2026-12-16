@@ -77,6 +77,8 @@ public sealed class ZuneMosaicRenderer : IDisposable
     private SKShader? _cachedLinearScrimShader;
     private SKShader? _cachedAccentGlowShader;
     private SKShader? _cachedAmbientShader;
+    private SKShader? _cachedAmbientSecondaryShader;
+    private SKShader? _cachedAmbientVignetteShader;
     private int _cachedScrimWidth = -1;
     private int _cachedScrimHeight = -1;
     private bool _cachedScrimDark;
@@ -84,7 +86,12 @@ public sealed class ZuneMosaicRenderer : IDisposable
     private int _cachedAmbientWidth = -1;
     private int _cachedAmbientHeight = -1;
     private bool _cachedAmbientDark;
+    private bool _cachedAmbientPure;
     private (byte R, byte G, byte B) _cachedAmbientSeedRgb;
+    private (byte R, byte G, byte B)? _currentAmbientRgb;
+    private (byte R, byte G, byte B)? _fromAmbientRgb;
+    private (byte R, byte G, byte B)? _targetAmbientRgb;
+    private float _ambientTransitionT = 1f;
 
     public bool HasCovers
     {
@@ -213,28 +220,65 @@ public sealed class ZuneMosaicRenderer : IDisposable
         }
     }
 
+    public bool IsAmbientTransitioning => _ambientTransitionT < 1f;
+
+    public bool StepAmbientBackdrop(double deltaSeconds)
+    {
+        if (_ambientTransitionT >= 1f || !double.IsFinite(deltaSeconds) || deltaSeconds <= 0.0)
+        {
+            return false;
+        }
+        _ambientTransitionT = MathF.Min(1f, _ambientTransitionT + (float)(Math.Clamp(deltaSeconds, 0.0, 0.1) / 0.36));
+        if (_ambientTransitionT >= 1f && _targetAmbientRgb is { } target)
+        {
+            _currentAmbientRgb = target;
+            _fromAmbientRgb = target;
+        }
+        return _ambientTransitionT < 1f;
+    }
+
     public void RenderAmbientBackdrop(
         SKCanvas canvas,
         int width,
         int height,
         bool isDarkTheme,
-        (byte R, byte G, byte B)? coverSeedRgb)
+        (byte R, byte G, byte B)? coverSeedRgb,
+        bool pureCanvas = false)
     {
         if (width <= 0 || height <= 0 || Volatile.Read(ref _disposed) != 0) return;
 
         var baseColor = isDarkTheme ? SKColors.Black : SKColors.White;
         canvas.Clear(baseColor);
 
-        var seed = coverSeedRgb ?? (isDarkTheme ? ((byte)0x8A, (byte)0x6D, (byte)0x3B) : ((byte)0x3B, (byte)0x6E, (byte)0x8C));
+        var rawSeed = coverSeedRgb ?? (isDarkTheme ? ((byte)0x8A, (byte)0x6D, (byte)0x3B) : ((byte)0x3B, (byte)0x6E, (byte)0x8C));
+        if (_targetAmbientRgb is null)
+        {
+            _currentAmbientRgb = rawSeed;
+            _fromAmbientRgb = rawSeed;
+            _targetAmbientRgb = rawSeed;
+            _ambientTransitionT = 1f;
+        }
+        else if (_targetAmbientRgb.Value != rawSeed)
+        {
+            _fromAmbientRgb = GetInterpolatedAmbientSeed(rawSeed);
+            _targetAmbientRgb = rawSeed;
+            _ambientTransitionT = 0f;
+        }
+
+        var seed = GetInterpolatedAmbientSeed(rawSeed);
         if (_cachedAmbientShader is null
             || _cachedAmbientWidth != width
             || _cachedAmbientHeight != height
             || _cachedAmbientDark != isDarkTheme
+            || _cachedAmbientPure != pureCanvas
             || _cachedAmbientSeedRgb != seed)
         {
             _cachedAmbientShader?.Dispose();
-            float glowWeight = isDarkTheme ? 0.24f : 0.15f;
-            float midWeight = isDarkTheme ? 0.10f : 0.06f;
+            _cachedAmbientSecondaryShader?.Dispose();
+            _cachedAmbientVignetteShader?.Dispose();
+            _cachedAmbientSecondaryShader = null;
+            _cachedAmbientVignetteShader = null;
+
             static SKColor BlendOverBase(SKColor bg, (byte R, byte G, byte B) fg, float weight) =>
                 new(
                     (byte)Math.Clamp(Math.Round(bg.Red + (fg.R - bg.Red) * weight), 0, 255),
@@ -242,25 +286,91 @@ public sealed class ZuneMosaicRenderer : IDisposable
                     (byte)Math.Clamp(Math.Round(bg.Blue + (fg.B - bg.Blue) * weight), 0, 255),
                     255);
 
-            _cachedAmbientShader = SKShader.CreateRadialGradient(
-                new SKPoint(width * 0.42f, height * 0.46f),
-                Math.Max(width, height) * 0.68f,
-                [
-                    BlendOverBase(baseColor, seed, glowWeight),
-                    BlendOverBase(baseColor, seed, midWeight),
-                    baseColor,
-                ],
-                [0f, 0.55f, 1f],
-                SKShaderTileMode.Clamp);
+            if (pureCanvas)
+            {
+                byte edgeAlpha = isDarkTheme ? (byte)0 : (byte)12;
+                _cachedAmbientShader = SKShader.CreateRadialGradient(
+                    new SKPoint(width * 0.5f, height * 0.5f),
+                    Math.Max(width, height) * 0.72f,
+                    [baseColor, new SKColor(0, 0, 0, edgeAlpha)],
+                    [0.62f, 1f],
+                    SKShaderTileMode.Clamp);
+            }
+            else
+            {
+                float glowWeight = isDarkTheme ? 0.28f : 0.16f;
+                float midWeight = isDarkTheme ? 0.11f : 0.065f;
+                _cachedAmbientShader = SKShader.CreateRadialGradient(
+                    new SKPoint(width * 0.28f, height * 0.44f),
+                    Math.Max(width, height) * 0.68f,
+                    [
+                        BlendOverBase(baseColor, seed, glowWeight),
+                        BlendOverBase(baseColor, seed, midWeight),
+                        baseColor,
+                    ],
+                    [0f, 0.54f, 1f],
+                    SKShaderTileMode.Clamp);
+
+                var (hNorm, s, l) = ZuneColorMath.RgbToHsl(seed.R, seed.G, seed.B);
+                var shifted = ZuneColorMath.HslToRgb((hNorm + 28.0 / 360.0) % 1.0, Math.Clamp(s * 0.85, 0.0, 1.0), l);
+                byte secAlpha = isDarkTheme ? (byte)46 : (byte)28;
+                byte secMidAlpha = isDarkTheme ? (byte)16 : (byte)10;
+                _cachedAmbientSecondaryShader = SKShader.CreateRadialGradient(
+                    new SKPoint(width * 0.78f, height * 0.68f),
+                    Math.Max(width, height) * 0.62f,
+                    [
+                        new SKColor(shifted.R, shifted.G, shifted.B, secAlpha),
+                        new SKColor(shifted.R, shifted.G, shifted.B, secMidAlpha),
+                        SKColors.Transparent,
+                    ],
+                    [0f, 0.52f, 1f],
+                    SKShaderTileMode.Clamp);
+
+                // Subtle editorial readability scrim across the center-right typography column
+                _cachedAmbientVignetteShader = SKShader.CreateLinearGradient(
+                    new SKPoint(0, 0),
+                    new SKPoint(width, height * 0.6f),
+                    isDarkTheme
+                        ? [new SKColor(0, 0, 0, 48), new SKColor(0, 0, 0, 88), new SKColor(0, 0, 0, 118)]
+                        : [new SKColor(255, 255, 255, 36), new SKColor(255, 255, 255, 68), new SKColor(255, 255, 255, 92)],
+                    [0f, 0.50f, 1f],
+                    SKShaderTileMode.Clamp);
+            }
+
             _cachedAmbientWidth = width;
             _cachedAmbientHeight = height;
             _cachedAmbientDark = isDarkTheme;
+            _cachedAmbientPure = pureCanvas;
             _cachedAmbientSeedRgb = seed;
         }
 
         _accentGlowPaint.Shader = _cachedAmbientShader;
         canvas.DrawRect(0, 0, width, height, _accentGlowPaint);
+        if (_cachedAmbientSecondaryShader is not null)
+        {
+            _accentGlowPaint.Shader = _cachedAmbientSecondaryShader;
+            canvas.DrawRect(0, 0, width, height, _accentGlowPaint);
+        }
+        if (_cachedAmbientVignetteShader is not null)
+        {
+            _accentGlowPaint.Shader = _cachedAmbientVignetteShader;
+            canvas.DrawRect(0, 0, width, height, _accentGlowPaint);
+        }
         _accentGlowPaint.Shader = _cachedAccentGlowShader;
+    }
+
+    private (byte R, byte G, byte B) GetInterpolatedAmbientSeed((byte R, byte G, byte B) fallback)
+    {
+        if (_ambientTransitionT >= 1f || _fromAmbientRgb is not { } from || _targetAmbientRgb is not { } to)
+        {
+            return _targetAmbientRgb ?? fallback;
+        }
+        float t = 1f - MathF.Pow(1f - Math.Clamp(_ambientTransitionT, 0f, 1f), 2f);
+        byte r = (byte)Math.Clamp(Math.Round(from.R + (to.R - from.R) * t), 0, 255);
+        byte g = (byte)Math.Clamp(Math.Round(from.G + (to.G - from.G) * t), 0, 255);
+        byte b = (byte)Math.Clamp(Math.Round(from.B + (to.B - from.B) * t), 0, 255);
+        _currentAmbientRgb = (r, g, b);
+        return (r, g, b);
     }
 
     public void Render(SKCanvas canvas, int width, int height, bool isDarkTheme, (byte R, byte G, byte B) accentRgb)
@@ -393,16 +503,16 @@ public sealed class ZuneMosaicRenderer : IDisposable
             // Gallery-grade editorial vignette: >= 7:1 contrast across both left hero art and right-column metadata
             SKColor[] stops = isDarkTheme
                 ? [
-                    new SKColor(0, 0, 0, 224),
-                    new SKColor(0, 0, 0, 178),
-                    new SKColor(0, 0, 0, 160),
+                    new SKColor(0, 0, 0, 228),
                     new SKColor(0, 0, 0, 196),
+                    new SKColor(0, 0, 0, 182),
+                    new SKColor(0, 0, 0, 210),
                   ]
                 : [
-                    new SKColor(255, 255, 255, 232),
-                    new SKColor(255, 255, 255, 192),
-                    new SKColor(255, 255, 255, 176),
-                    new SKColor(255, 255, 255, 208),
+                    new SKColor(255, 255, 255, 234),
+                    new SKColor(255, 255, 255, 204),
+                    new SKColor(255, 255, 255, 190),
+                    new SKColor(255, 255, 255, 218),
                   ];
 
             _cachedLinearScrimShader = SKShader.CreateLinearGradient(
@@ -521,6 +631,10 @@ public sealed class ZuneMosaicRenderer : IDisposable
         _cachedAccentGlowShader = null;
         _cachedAmbientShader?.Dispose();
         _cachedAmbientShader = null;
+        _cachedAmbientSecondaryShader?.Dispose();
+        _cachedAmbientSecondaryShader = null;
+        _cachedAmbientVignetteShader?.Dispose();
+        _cachedAmbientVignetteShader = null;
         _tilePaint.Dispose();
         _cellBorderPaint.Dispose();
         _scrimPaint.Dispose();

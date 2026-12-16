@@ -189,11 +189,29 @@ public static partial class Acoustic5DInferenceService
             ["punk"] = ("Energetic", -0.08, 0.26),
         };
 
+    public const int Fast5DAnalysisVersion = 3;
+
+    private static readonly (string Keyword, string MoodTag, double ValenceBias, double ArousalBias)[] CjkMoodKeywords =
+    [
+        ("摇篮曲", "Peaceful", 0.18, -0.24),
+        ("催眠", "Peaceful", 0.16, -0.24),
+        ("助眠", "Peaceful", 0.16, -0.24),
+        ("冥想", "Meditative", 0.10, -0.22),
+        ("禅", "Serene", 0.12, -0.22),
+        ("夜曲", "Serene", 0.04, -0.18),
+        ("离别", "Melancholic", -0.24, -0.12),
+        ("伤感", "Melancholic", -0.26, -0.12),
+        ("挽歌", "Solemn", -0.26, -0.14),
+        ("狂想", "Energetic", 0.04, 0.22),
+        ("进行曲", "Driving", 0.08, 0.18),
+        ("欢快", "Cheerful", 0.28, 0.14),
+        ("夏日", "Cheerful", 0.24, 0.10),
+    ];
+
     /// <summary>
-    /// Full multi-modal 5D analysis &amp; inference fusing Rust streaming DSP (BS.1770-4 gated LUFS, LRA,
-    /// harmonic-comb BPM + confidence, 3-band formant/M-S vocal likelihood, spectral brightness, onset rate,
-    /// tonal stability) with embedded lyrics, sidecar .lrc, classical vocal/instrumental &amp; tempo/expression
-    /// glossaries, and optional online BPM &amp; community tags.
+    /// High-speed multi-modal 5D analysis &amp; inference fusing Rust 5D windowed streaming DSP
+    /// (zero true-peak oversampling + hi-res decimation + multi-window seek) with header-only
+    /// lyrics detection, sidecar .lrc, classical glossaries, and optional online BPM/tags.
     /// </summary>
     public static Acoustic5DResult AnalyzeAndInfer5D(Track5DContext ctx)
     {
@@ -203,19 +221,31 @@ public static partial class Acoustic5DInferenceService
 
         if (!string.IsNullOrWhiteSpace(ctx.AudioFilePath) && File.Exists(ctx.AudioFilePath))
         {
-            analysis = TonewiseCoreClient.AnalyzeAudioFile(ctx.AudioFilePath);
+            string ioPath = LongPathHelper.ToExtendedIfLong(ctx.AudioFilePath);
             sidecarLrcHint ??= CueSheetAndSiblingResolver.DetectSidecarLrcHint(ctx.AudioFilePath);
 
-            if (string.IsNullOrWhiteSpace(embeddedLyricsHint) && string.IsNullOrWhiteSpace(sidecarLrcHint))
+            try
             {
-                try
+                var fast = TonewiseCoreClient.AnalyzeAudio5DFast(ioPath);
+                analysis = fast.Analysis;
+                if (string.IsNullOrWhiteSpace(embeddedLyricsHint) && !string.IsNullOrWhiteSpace(fast.LyricsHint))
                 {
-                    var probe = TonewiseCoreClient.ProbeTrack(ctx.AudioFilePath);
-                    embeddedLyricsHint = probe.LyricsHint;
+                    embeddedLyricsHint = fast.LyricsHint;
                 }
-                catch
+            }
+            catch
+            {
+                analysis = TonewiseCoreClient.AnalyzeAudioFile(ioPath);
+                if (string.IsNullOrWhiteSpace(embeddedLyricsHint) && string.IsNullOrWhiteSpace(sidecarLrcHint))
                 {
-                    // Non-fatal: continue with acoustic + metadata signals
+                    try
+                    {
+                        embeddedLyricsHint = TonewiseCoreClient.ProbeTrack(ioPath).LyricsHint;
+                    }
+                    catch
+                    {
+                        // Non-fatal: continue with acoustic + metadata signals
+                    }
                 }
             }
         }
@@ -223,6 +253,109 @@ public static partial class Acoustic5DInferenceService
         return Infer5DFromSignals(
             ctx with { EmbeddedLyricsHint = embeddedLyricsHint, SidecarLrcHint = sidecarLrcHint },
             analysis);
+    }
+
+    public static bool CanDerive5DWithoutAudioDecode(
+        bool missingBpm,
+        bool missingBucket,
+        bool missingVocals,
+        bool missingEnergy,
+        bool missingMoods,
+        bool missingScene,
+        double? existingBpm,
+        string? existingVocals,
+        string? existingEnergy,
+        int existingMoodCount)
+    {
+        if (missingBpm || missingVocals || missingEnergy || missingMoods)
+            return false;
+        if (missingBucket && !(existingBpm is > 20.0 and < 300.0))
+            return false;
+        if (missingScene
+            && string.IsNullOrWhiteSpace(existingVocals)
+            && string.IsNullOrWhiteSpace(existingEnergy)
+            && !(existingBpm is > 20.0 and < 300.0)
+            && existingMoodCount == 0)
+            return false;
+        return true;
+    }
+
+    public static Dictionary<string, Acoustic5DResult> InferBatch5DWithAlbumCoherence(
+        IReadOnlyList<(Track5DContext Context, NativeAudioAnalysisDto? Analysis, string? AlbumDirectory)> items)
+    {
+        var results = new Dictionary<string, Acoustic5DResult>(items.Count, StringComparer.Ordinal);
+        if (items.Count == 0) return results;
+
+        var byAlbum = new Dictionary<string, List<(Track5DContext Context, NativeAudioAnalysisDto? Analysis)>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (ctx, analysis, albumDir) in items)
+        {
+            results[ctx.TrackUid] = Infer5DFromSignals(ctx, analysis);
+            if (!string.IsNullOrWhiteSpace(albumDir))
+            {
+                string key = albumDir.TrimEnd('\\', '/');
+                if (!byAlbum.TryGetValue(key, out var list))
+                {
+                    list = [];
+                    byAlbum[key] = list;
+                }
+                list.Add((ctx, analysis));
+            }
+        }
+
+        foreach (var (_, members) in byAlbum)
+        {
+            if (members.Count < 3) continue;
+
+            int confidentInst = 0;
+            int confidentVocal = 0;
+            foreach (var (mCtx, _) in members)
+            {
+                var r = results[mCtx.TrackUid];
+                if (string.Equals(r.DjVocals, "instrumental", StringComparison.OrdinalIgnoreCase) && r.VocalsConfidence >= 0.80)
+                    confidentInst++;
+                else if (string.Equals(r.DjVocals, "vocal", StringComparison.OrdinalIgnoreCase) && r.VocalsConfidence >= 0.80)
+                    confidentVocal++;
+            }
+
+            int confidentTotal = confidentInst + confidentVocal;
+            if (confidentTotal < 3) continue;
+
+            string? dominantVocals = null;
+            if (confidentInst / (double)confidentTotal >= 0.80)
+                dominantVocals = "instrumental";
+            else if (confidentVocal / (double)confidentTotal >= 0.85)
+                dominantVocals = "vocal";
+
+            if (dominantVocals is null) continue;
+
+            foreach (var (mCtx, _) in members)
+            {
+                if (!string.IsNullOrWhiteSpace(mCtx.EmbeddedLyricsHint) || !string.IsNullOrWhiteSpace(mCtx.SidecarLrcHint))
+                    continue;
+
+                var cur = results[mCtx.TrackUid];
+                bool isBorderline = string.IsNullOrWhiteSpace(cur.DjVocals)
+                    || string.Equals(cur.DjVocals, "unknown", StringComparison.OrdinalIgnoreCase)
+                    || cur.VocalsConfidence < 0.78;
+                if (!isBorderline) continue;
+
+                var updatedScenes = DeriveDjScenesDeterministic(dominantVocals, cur.DjEnergy, cur.TempoBucket, cur.Moods);
+                double nextSceneConf = updatedScenes.Count > 0
+                    ? Math.Round(Math.Clamp(0.82 * 0.45 + cur.EnergyConfidence * 0.35 + cur.MoodConfidence * 0.20, 0.65, 0.92), 3)
+                    : 0.0;
+
+                results[mCtx.TrackUid] = cur with
+                {
+                    DjVocals = dominantVocals,
+                    VocalsConfidence = 0.82,
+                    DjScenes = updatedScenes,
+                    SceneConfidence = nextSceneConf,
+                };
+            }
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -321,6 +454,16 @@ public static partial class Acoustic5DInferenceService
             {
                 tagArousalBias /= tagHits;
                 tagValenceBias /= tagHits;
+            }
+        }
+
+        foreach (var (kw, moodTag, vBias, aBias) in CjkMoodKeywords)
+        {
+            if (combinedText.Contains(kw, StringComparison.Ordinal))
+            {
+                matchedTagMoods.Add((moodTag, 0.80));
+                tagValenceBias += vBias * 0.5;
+                tagArousalBias += aBias * 0.5;
             }
         }
 
@@ -717,25 +860,25 @@ public static partial class Acoustic5DInferenceService
         return leftOk && rightOk;
     }
 
-    [GeneratedRegex(@"\b(?:instrumental|off[\s_-]*vocal|karaoke|no[\s_-]*vocal|piano\s+ver(?:sion)?|orchestral\s+ver(?:sion)?)\b|纯音乐|伴奏|钢琴版|无人声", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:instrumental|off[\s_-]*vocal|karaoke|no[\s_-]*vocal|piano\s+(?:ver(?:sion)?|solo)|orchestral\s+ver(?:sion)?|lo-?fi)\b|纯音乐|轻音乐|钢琴曲|钢琴版|无人声|古筝|二胡|笛子|吉他独奏", RegexOptions.IgnoreCase)]
     private static partial Regex ExplicitInstrumentalTitleRegex();
 
-    [GeneratedRegex(@"\b(?:a\s*cap+el+a|vocal\s+ver(?:sion)?|feat\.|ft\.)\b|人声版|合唱版|演唱版", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:a\s*cap+el+a|vocal\s+ver(?:sion)?|feat\.|ft\.)\b|人声版|合唱版|演唱版|清唱|独唱|对唱", RegexOptions.IgnoreCase)]
     private static partial Regex ExplicitVocalTitleRegex();
 
     [GeneratedRegex(@"\b(?:opera|aria|choral|choir|chorus|cantata|oratorio|requiem|missa|mass\s+in|stabat\s+mater|magnificat|lied(?:er)?|song\s+cycle|soprano|mezzo[\s-]*soprano|tenor|baritone|countertenor|motet|madrigal|vespers)\b|歌剧|咏叹调|合唱|康塔塔|清唱剧|安魂曲|弥撒|艺术歌曲|女高音|男高音", RegexOptions.IgnoreCase)]
     private static partial Regex ClassicalFormVocalRegex();
 
-    [GeneratedRegex(@"\b(?:symphon(?:y|ie)|concerto|konzert|sonat(?:a|e)|quartet|quintet|sextet|octet|trio|nocturne|etude|étude|prelude|prélude|fugue|toccata|partita|suite|overture|ouvertüre|serenade|divertimento|scherzo|mazurka|polonaise|chamber|solo\s+(?:piano|violin|cello|guitar))\b|交响|协奏|奏鸣|四重奏|五重奏|三重奏|夜曲|练习曲|前奏曲|赋格|室内乐", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:symphon(?:y|ie)|concerto|konzert|sonat(?:a|e)|quartet|quintet|sextet|octet|trio|nocturne|etude|étude|prelude|prélude|fugue|toccata|partita|suite|overture|ouvertüre|serenade|divertimento|scherzo|mazurka|polonaise|chamber|solo\s+(?:piano|violin|cello|guitar))\b|交响|协奏|奏鸣|四重奏|五重奏|三重奏|夜曲|练习曲|前奏曲|赋格|室内乐|大提琴|小提琴", RegexOptions.IgnoreCase)]
     private static partial Regex ClassicalFormInstrumentalRegex();
 
     [GeneratedRegex(@"\b(?:classical|baroque|chamber|orchestral|symphonic)\b|古典|巴洛克", RegexOptions.IgnoreCase)]
     private static partial Regex ClassicalGenreRegex();
 
-    [GeneratedRegex(@"\b(?:ambient|new\s*age|post[\s-]*rock|instrumental|soundtrack|score|minimalism|lo[\s-]*fi|chillhop|easy\s+listening)\b|纯音乐|轻音乐|器乐|新世纪", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:ambient|new\s*age|post[\s-]*rock|instrumental|soundtrack|score|minimalism|lo[\s-]*fi|chillhop|easy\s+listening)\b|纯音乐|轻音乐|器乐|新世纪|原声配乐", RegexOptions.IgnoreCase)]
     private static partial Regex InstrumentalGenrePriorRegex();
 
-    [GeneratedRegex(@"\b(?:pop|mandopop|cantopop|c-pop|k-pop|j-pop|rock|metal|punk|hip[\s-]*hop|rap|r&b|soul|funk|folk|country|singer[\s-]*songwriter|ballad|blues|reggae|indie)\b|流行|摇滚|民谣|说唱|嘻哈|爵士人声", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:pop|mandopop|cantopop|c-pop|k-pop|j-pop|rock|metal|punk|hip[\s-]*hop|rap|r&b|soul|funk|folk|country|singer[\s-]*songwriter|ballad|blues|reggae|indie)\b|流行|摇滚|民谣|说唱|嘻哈|爵士人声|情歌", RegexOptions.IgnoreCase)]
     private static partial Regex VocalGenrePriorRegex();
 
     [GeneratedRegex(@"\b(?:[a-g](?:#|b|[\s-]*sharp|[\s-]*flat)?\s+minor|moll)\b|小调", RegexOptions.IgnoreCase)]

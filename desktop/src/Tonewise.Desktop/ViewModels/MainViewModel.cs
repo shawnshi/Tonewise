@@ -58,6 +58,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public BulkObservableCollection<EntityGroupItem> CurrentEntityGroups { get; } = [];
     public ObservableCollection<string> SearchSuggestions { get; } = [];
     public ObservableCollection<string> BreadcrumbItems { get; } = [];
+    public ObservableCollection<NowPlayingMovementItem> CurrentWorkMovements { get; } = [];
+    public ObservableCollection<NowPlayingMicroTagItem> NowPlayingMicroTags { get; } = [];
 
     [ObservableProperty]
     private string _breadcrumbTrail = "";
@@ -690,6 +692,56 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     private bool _nowPlayingLine3Visible;
 
+    [ObservableProperty]
+    private string _nowPlayingEyebrow = "NOW PLAYING";
+
+    [ObservableProperty]
+    private string _nowPlayingPlayCountBadge = "";
+
+    [ObservableProperty]
+    private bool _hasNowPlayingPlayCountBadge;
+
+    [ObservableProperty]
+    private string _nowPlayingBackdropMode = NowPlayingBackdropModeCodec.ModeAuto;
+
+    [ObservableProperty]
+    private string _nowPlayingSignalPeakText = "-- dBTP";
+
+    [ObservableProperty]
+    private string _nowPlayingSignalBufferText = "BUF IDLE";
+
+    [ObservableProperty]
+    private string _nowPlayingSignalRgText = "RG --";
+
+    [ObservableProperty]
+    private bool _nowPlayingSignalHasAlert;
+
+    [ObservableProperty]
+    private string _nowPlayingSignalAlertText = "";
+
+    [ObservableProperty]
+    private string _nowPlayingQueueRemainingText = "";
+
+    [ObservableProperty]
+    private bool _hasCurrentWorkMovements;
+
+    [ObservableProperty]
+    private string _currentWorkMovementsSummary = "";
+
+    [ObservableProperty]
+    private bool _hasNowPlayingMicroTags;
+
+    public string EffectiveNowPlayingBackdropMode =>
+        NowPlayingBackdropModeCodec.ResolveEffective(
+            NowPlayingBackdropMode,
+            IsNowPlayingVinylMode,
+            VinylUseAmbientBackdrop);
+
+    public string NowPlayingBackdropModeLabel =>
+        NowPlayingBackdropModeCodec.DisplayLabel(
+            EffectiveNowPlayingBackdropMode,
+            !string.Equals(AppTheme, "light", StringComparison.OrdinalIgnoreCase));
+
     public string SendPlaylistToPhoneButtonLabel =>
         SelectedPlaylistCount > 1 ? $"发送到手机 ({SelectedPlaylistCount})" : "发送到手机";
 
@@ -960,6 +1012,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _isNowPlayingAlternatesTab;
+
+    [ObservableProperty]
+    private bool _isNowPlayingNotesTab;
 
     [ObservableProperty]
     private bool _isNavLibrary = true;
@@ -1339,6 +1394,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NowPlayingStageMode = DesktopVinylStyleCodec.NormalizeStageMode(saved.NowPlayingStageMode);
             VinylFinishStyle = DesktopVinylStyleCodec.ToWireKey(DesktopVinylStyleCodec.ParseStyle(saved.VinylFinishStyle));
             VinylUseAmbientBackdrop = saved.VinylUseAmbientBackdrop;
+            NowPlayingBackdropMode = NowPlayingBackdropModeCodec.Normalize(saved.NowPlayingBackdropMode);
             IsShuffleEnabled = saved.IsShuffleEnabled;
             RepeatMode = saved.RepeatMode is "one" or "off" ? saved.RepeatMode : "all";
             EnableAutoWatchLibrary = saved.EnableAutoWatchLibrary;
@@ -1526,6 +1582,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NowPlayingStageMode: NowPlayingStageMode,
             VinylFinishStyle: VinylFinishStyle,
             VinylUseAmbientBackdrop: VinylUseAmbientBackdrop,
+            NowPlayingBackdropMode: NowPlayingBackdropMode,
             ReplayGainPreventClipping: ReplayGainPreventClipping,
             HeadroomDb: HeadroomDb,
             ResamplerPhaseMode: ResamplerPhaseMode,
@@ -2062,7 +2119,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    partial void OnAppThemeChanged(string value) => SaveUserSettings();
+    partial void OnAppThemeChanged(string value)
+    {
+        OnPropertyChanged(nameof(NowPlayingBackdropModeLabel));
+        SaveUserSettings();
+    }
     partial void OnEnableDynamicCoverAccentChanged(bool value) => SaveUserSettings();
 
     partial void OnNowPlayingStageModeChanged(string value)
@@ -2078,6 +2139,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(IsNowPlayingVinylFullTurntable));
         OnPropertyChanged(nameof(NowPlayingStageModeLabel));
         OnPropertyChanged(nameof(NowPlayingStageToggleLabel));
+        OnPropertyChanged(nameof(EffectiveNowPlayingBackdropMode));
+        OnPropertyChanged(nameof(NowPlayingBackdropModeLabel));
         SaveUserSettings();
     }
 
@@ -2097,7 +2160,40 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SaveUserSettings();
     }
 
-    partial void OnVinylUseAmbientBackdropChanged(bool value) => SaveUserSettings();
+    partial void OnVinylUseAmbientBackdropChanged(bool value)
+    {
+        OnPropertyChanged(nameof(EffectiveNowPlayingBackdropMode));
+        OnPropertyChanged(nameof(NowPlayingBackdropModeLabel));
+        SaveUserSettings();
+    }
+
+    partial void OnNowPlayingBackdropModeChanged(string value)
+    {
+        string normalized = NowPlayingBackdropModeCodec.Normalize(value);
+        if (!string.Equals(value, normalized, StringComparison.Ordinal))
+        {
+            _nowPlayingBackdropMode = normalized;
+        }
+        OnPropertyChanged(nameof(EffectiveNowPlayingBackdropMode));
+        OnPropertyChanged(nameof(NowPlayingBackdropModeLabel));
+        SaveUserSettings();
+    }
+
+    partial void OnIsNowPlayingViewVisibleChanged(bool value)
+    {
+        if (value)
+        {
+            RefreshNowPlayingStageTelemetry(force: true);
+        }
+    }
+
+    [RelayCommand]
+    public void CycleNowPlayingBackdropMode()
+    {
+        string next = NowPlayingBackdropModeCodec.NextExplicit(EffectiveNowPlayingBackdropMode);
+        NowPlayingBackdropMode = next;
+        Notify(NowPlayingBackdropModeLabel, "info");
+    }
 
     partial void OnIsNowPlayingQueueOpenChanged(bool value)
     {

@@ -61,7 +61,7 @@
         android:layout_marginEnd="@dimen/spacing_medium"
         android:layout_marginBottom="@dimen/spacing_tiny"
         android:orientation="vertical"
-        app:layout_constraintBottom_toTopOf="@+id/playback_controls_wrapper"
+        app:layout_constraintBottom_toTopOf="@+id/playback_movement_scroll"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toEndOf="@+id/playback_pager"
         app:layout_constraintTop_toTopOf="@+id/playback_pager"
@@ -71,13 +71,16 @@
             android:id="@+id/playback_composer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginBottom="2dp"
             android:background="?attr/selectableItemBackground"
             android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.06"
             android:maxLines="1"
-            android:textColor="?attr/colorSecondary"
+            android:textColor="?attr/colorPrimary"
             android:textSize="11sp"
             android:visibility="gone"
-            tools:text="Johann Sebastian Bach" />
+            tools:text="GUSTAV MAHLER · 4/5" />
 
         <TextView
             android:id="@+id/playback_song"
@@ -126,72 +129,106 @@
 
     </LinearLayout>
 
-    <LinearLayout
-        android:id="@+id/playback_status_badges"
+    <HorizontalScrollView
+        android:id="@+id/playback_movement_scroll"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="@dimen/spacing_medium"
+        android:layout_marginEnd="@dimen/spacing_medium"
+        android:layout_marginTop="2dp"
+        android:overScrollMode="never"
+        android:scrollbars="none"
+        android:visibility="gone"
+        app:layout_constraintBottom_toTopOf="@+id/playback_status_badges_scroll"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toEndOf="@+id/playback_pager"
+        app:layout_constraintTop_toBottomOf="@+id/playback_info_container">
+
+        <LinearLayout
+            android:id="@+id/playback_movement_strip"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal" />
+
+    </HorizontalScrollView>
+
+    <HorizontalScrollView
+        android:id="@+id/playback_status_badges_scroll"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginStart="@dimen/spacing_medium"
         android:layout_marginEnd="@dimen/spacing_medium"
         android:layout_marginBottom="@dimen/spacing_tiny"
-        android:gravity="center_vertical"
-        android:orientation="horizontal"
+        android:overScrollMode="never"
+        android:scrollbars="none"
         android:visibility="gone"
         app:layout_constraintBottom_toTopOf="@+id/playback_seek_bar"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toEndOf="@+id/playback_pager"
-        app:layout_constraintTop_toBottomOf="@+id/playback_info_container">
+        app:layout_constraintTop_toBottomOf="@+id/playback_movement_scroll">
 
-        <TextView
-            android:id="@+id/playback_bit_perfect_badge"
+        <LinearLayout
+            android:id="@+id/playback_status_badges"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:minHeight="48dp"
             android:gravity="center_vertical"
-            android:layout_marginEnd="6dp"
-            android:background="@drawable/bg_status_badge_pill"
-            android:clickable="true"
-            android:focusable="true"
-            android:fontFamily="monospace"
-            android:paddingHorizontal="8dp"
-            android:paddingVertical="3dp"
-            android:text="@string/lbl_badge_bit_perfect"
-            android:textColor="?attr/colorPrimary"
-            android:textSize="10.5sp"
-            android:visibility="gone" />
+            android:orientation="horizontal"
+            android:visibility="gone">
 
-        <TextView
-            android:id="@+id/playback_shuffle_lock_badge"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:minHeight="48dp"
-            android:gravity="center_vertical"
-            android:layout_marginEnd="6dp"
-            android:background="@drawable/bg_status_badge_pill"
-            android:fontFamily="monospace"
-            android:paddingHorizontal="8dp"
-            android:paddingVertical="3dp"
-            android:text="@string/lbl_badge_shuffle_lock"
-            android:textColor="?attr/colorSecondary"
-            android:textSize="10.5sp"
-            android:visibility="gone" />
+            <TextView
+                android:id="@+id/playback_bit_perfect_badge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_status_badge_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:fontFamily="monospace"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="3dp"
+                android:text="@string/lbl_badge_bit_perfect"
+                android:textColor="?attr/colorPrimary"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
 
-        <TextView
-            android:id="@+id/playback_action_recordings"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:minHeight="48dp"
-            android:gravity="center_vertical"
-            android:background="@drawable/bg_status_badge_pill"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingHorizontal="8dp"
-            android:paddingVertical="3dp"
-            android:textColor="?attr/colorPrimary"
-            android:textSize="10.5sp"
-            android:visibility="gone"
-            tools:text="3 recordings ▸" />
+            <TextView
+                android:id="@+id/playback_shuffle_lock_badge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_status_badge_pill"
+                android:fontFamily="monospace"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="3dp"
+                android:text="@string/lbl_badge_shuffle_lock"
+                android:textColor="?attr/colorSecondary"
+                android:textSize="10.5sp"
+                android:visibility="gone" />
 
-    </LinearLayout>
+            <TextView
+                android:id="@+id/playback_action_recordings"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
+                android:background="@drawable/bg_status_badge_pill"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="3dp"
+                android:textColor="?attr/colorPrimary"
+                android:textSize="10.5sp"
+                android:visibility="gone"
+                tools:text="3 recordings ▸" />
+
+        </LinearLayout>
+
+    </HorizontalScrollView>
 
     <com.shawnshi.tonewise.playback.ui.StyledSeekBar
         android:id="@+id/playback_seek_bar"
@@ -200,7 +237,7 @@
         app:layout_constraintBottom_toTopOf="@+id/playback_controls_wrapper"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toEndOf="@+id/playback_pager"
-        app:layout_constraintTop_toBottomOf="@+id/playback_status_badges" />
+        app:layout_constraintTop_toBottomOf="@+id/playback_status_badges_scroll" />
 
     <com.shawnshi.tonewise.playback.ui.ForcedLTRFrameLayout
         android:id="@+id/playback_controls_wrapper"
