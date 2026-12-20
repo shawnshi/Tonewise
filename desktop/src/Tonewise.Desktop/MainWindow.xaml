@@ -1271,11 +1271,11 @@
                                             <StackPanel Spacing="6">
                                                 <TextBlock Text="③ 曲库深度维护" Style="{StaticResource ZuneSectionLabelStyle}" />
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button x:Name="StudioOrganizeFoldersButton" Style="{StaticResource StudioChipButtonStyle}" Content="文件夹整理…" Click="OnOrganizeLibraryFoldersClick" ToolTipService.ToolTip="极速四阶段流水线按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 归档整理并收敛超长路径" />
+                                                    <Button x:Name="StudioOrganizeFoldersButton" Style="{StaticResource StudioChipButtonStyle}" Content="文件夹整理" Click="OnOrganizeLibraryFoldersClick" ToolTipService.ToolTip="极速四阶段流水线按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 归档整理并收敛超长路径" />
                                                     <Button x:Name="StudioDuplicateAuditButton" Style="{StaticResource StudioChipButtonStyle}" Content="检查重复曲目" Click="OnCheckDuplicatesClick" ToolTipService.ToolTip="检测音频指纹完全一致及元数据高度疑似的重复曲目" />
                                                 </StackPanel>
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button x:Name="StudioOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC…" Click="OnConvertOggToFlacClick" ToolTipService.ToolTip="批量将曲库中 .ogg 无损重封装为 .flac 并安全替换原文件" />
+                                                    <Button x:Name="StudioOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC" Click="OnConvertOggToFlacClick" ToolTipService.ToolTip="批量将曲库中 .ogg 无损重封装为 .flac 并安全替换原文件" />
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>

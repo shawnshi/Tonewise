@@ -40,6 +40,15 @@ public static class LongPathHelper
         return path;
     }
 
+    public static bool IsInternalTempFileName(ReadOnlySpan<char> fileName) =>
+        fileName.Contains(".twtmp.", StringComparison.OrdinalIgnoreCase)
+        || fileName.Contains(".twbak.", StringComparison.OrdinalIgnoreCase)
+        || fileName.Contains(".tonewise_tmp_", StringComparison.OrdinalIgnoreCase)
+        || fileName.StartsWith("tw_tmp_", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsInternalTempFileName(string? fileName) =>
+        !string.IsNullOrEmpty(fileName) && IsInternalTempFileName(fileName.AsSpan());
+
     public static bool FileExists(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
@@ -1716,8 +1725,7 @@ public sealed class LibraryFileWatcherService : IDisposable
         if (string.IsNullOrWhiteSpace(fullPath)) return false;
 
         string fileName = Path.GetFileName(fullPath);
-        if (fileName.Contains(".twtmp.", StringComparison.OrdinalIgnoreCase)
-            || fileName.Contains(".twbak.", StringComparison.OrdinalIgnoreCase))
+        if (LongPathHelper.IsInternalTempFileName(fileName))
         {
             return false;
         }

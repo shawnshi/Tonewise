@@ -758,6 +758,11 @@ public sealed partial class MainViewModel
             Notify("请先打开曲库，再执行文件夹整理。", "warning");
             return;
         }
+        if (IsBusy)
+        {
+            Notify("已有后台任务在执行，请等待完成后再执行文件夹整理。", "warning");
+            return;
+        }
 
         string root = _store.MusicRoot;
         string dbPath = _store.ManifestDbPath;

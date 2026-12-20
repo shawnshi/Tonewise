@@ -363,34 +363,6 @@ public sealed partial class MainWindow : Window
     {
         await RunSafeUiActionAsync(async () =>
         {
-            var preview = await ViewModel.PreviewOrganizeLibraryFoldersAsync();
-            if (preview is null) return;
-            if (preview.MovedCount == 0 && preview.StaleRemovedCount == 0)
-            {
-                ViewModel.Notify($"检查 {preview.TotalChecked:N0} 首曲目，所有路径已符合规范，无需移动文件。", "info");
-                return;
-            }
-
-            var sb = new StringBuilder();
-            sb.AppendLine($"预计迁移规范文件：{preview.MovedCount:N0} 首（含修复超长路径 {preview.LongPathFixedCount:N0} 首）");
-            if (preview.StaleRemovedCount > 0)
-            {
-                sb.AppendLine($"预计清理失效索引：{preview.StaleRemovedCount:N0} 条");
-            }
-            if (preview.SampleMoves.Count > 0)
-            {
-                sb.AppendLine();
-                sb.AppendLine("变更预览（前 10 条）：");
-                foreach (string sample in preview.SampleMoves.Take(10))
-                {
-                    sb.AppendLine("• " + sample);
-                }
-            }
-
-            if (!await ConfirmDestructiveActionAsync("确认文件夹整理", sb.ToString().TrimEnd(), "执行整理"))
-            {
-                return;
-            }
             await ViewModel.OrganizeLibraryFoldersCommand.ExecuteAsync(null);
         }, "文件夹整理");
     }
@@ -2069,217 +2041,37 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            var accentBrush = ResolveBrush("ZuneAccentBrush", Color.FromArgb(0xFF, 0xE5, 0x00, 0x6B));
-            var hairlineBrush = ResolveBrush("ZuneHairlineBrush", Color.FromArgb(0xFF, 0x33, 0x33, 0x33));
-            var sectionBrush = ResolveBrush("ZuneSurfaceSectionBrush", Color.FromArgb(0x20, 0x80, 0x80, 0x80));
-            var inkPrimary = ResolveBrush("ZuneInkPrimaryBrush", Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-            var inkSecondary = ResolveBrush("ZuneInkSecondaryBrush", Color.FromArgb(0xFF, 0xAA, 0xAA, 0xAA));
-            var errorColor = RootWorkbench.ActualTheme == ElementTheme.Light
-                ? Color.FromArgb(0xFF, 0xB9, 0x1C, 0x1C)
-                : Color.FromArgb(0xFF, 0xF8, 0x71, 0x71);
-
-            var checkBindings = new List<(DuplicateGroup Group, DuplicateTrackEntry Entry, CheckBox Box)>();
-            var groupsPanel = new StackPanel { Spacing = 10 };
-
-            foreach (var group in report.Groups)
-            {
-                var cardBody = new StackPanel { Spacing = 6 };
-                var headerRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                headerRow.Children.Add(new Border
-                {
-                    Padding = new Thickness(6, 2, 6, 2),
-                    Background = group.MatchKind == DuplicateMatchKind.ExactAudioFingerprint ? accentBrush : sectionBrush,
-                    BorderBrush = hairlineBrush,
-                    BorderThickness = new Thickness(group.MatchKind == DuplicateMatchKind.ExactAudioFingerprint ? 0 : 1),
-                    Child = new TextBlock
-                    {
-                        Text = group.MatchBadge,
-                        FontSize = 11,
-                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        Foreground = group.MatchKind == DuplicateMatchKind.ExactAudioFingerprint
-                            ? new SolidColorBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF))
-                            : inkPrimary,
-                    },
-                });
-                headerRow.Children.Add(new TextBlock
-                {
-                    Text = group.DisplayTitle,
-                    FontSize = 13,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground = inkPrimary,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                cardBody.Children.Add(headerRow);
-                cardBody.Children.Add(new TextBlock
-                {
-                    Text = group.DetailSummary,
-                    FontSize = 11.5,
-                    Foreground = inkSecondary,
-                    TextWrapping = TextWrapping.Wrap,
-                });
-
-                foreach (var entry in group.Entries)
-                {
-                    string srText = entry.SampleRateHz > 0 ? $"{entry.SampleRateHz / 1000.0:0.#}kHz" : "";
-                    string bdText = entry.BitDepth is > 0 ? $"/{entry.BitDepth}bit" : "";
-                    string brText = entry.BitrateKbps is > 0 ? $" · {entry.BitrateKbps}kbps" : "";
-                    string statText = entry.IsUnindexedDiskCopy
-                        ? "未入库磁盘副本"
-                        : (entry.EffectivePlayCount > 0 || entry.Rating >= 5
-                            ? $"播放 {entry.EffectivePlayCount} 次{(entry.Rating >= 5 ? " · ♥" : "")}"
-                            : "已入库");
-                    string roleBadge = entry.IsRecommendedKeep ? "[建议保留]" : "[建议清理]";
-                    string specLine = $"{roleBadge} {entry.Codec.ToUpperInvariant()} {srText}{bdText}{brText} · {FormatBytesDisplay(entry.FileSize)} · {statText}";
-
-                    var rowContent = new StackPanel { Spacing = 2 };
-                    rowContent.Children.Add(new TextBlock
-                    {
-                        Text = specLine,
-                        FontSize = 12,
-                        FontWeight = entry.IsRecommendedKeep ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-                        Foreground = entry.IsRecommendedKeep ? inkPrimary : inkSecondary,
-                        TextWrapping = TextWrapping.Wrap,
-                    });
-                    rowContent.Children.Add(new TextBlock
-                    {
-                        Text = entry.RelPath,
-                        FontSize = 11.5,
-                        FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
-                        Foreground = inkSecondary,
-                        TextWrapping = TextWrapping.Wrap,
-                    });
-
-                    var cb = new CheckBox
-                    {
-                        IsChecked = entry.DefaultSelectedForRemoval,
-                        Content = rowContent,
-                        Margin = new Thickness(4, 2, 0, 2),
-                    };
-                    checkBindings.Add((group, entry, cb));
-                    cardBody.Children.Add(cb);
-                }
-
-                groupsPanel.Children.Add(new Border
-                {
-                    Padding = new Thickness(12, 10, 12, 10),
-                    BorderBrush = hairlineBrush,
-                    BorderThickness = new Thickness(1),
-                    Background = sectionBrush,
-                    Child = cardBody,
-                });
-            }
-
-            var selectExactBtn = new Button { Content = "仅选指纹完全一致", FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
-            var selectRecommendedBtn = new Button { Content = "选中全部建议清理项", FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
-            var clearAllBtn = new Button { Content = "清空勾选", FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
-            var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            toolbar.Children.Add(selectExactBtn);
-            toolbar.Children.Add(selectRecommendedBtn);
-            toolbar.Children.Add(clearAllBtn);
-
-            var permanentBox = new CheckBox
-            {
-                Content = "永久删除（跳过回收站，不可恢复）",
-                IsChecked = false,
-                FontSize = 12,
-            };
-            var footerStatusText = new TextBlock { FontSize = 12, Foreground = inkSecondary, TextWrapping = TextWrapping.Wrap };
-            var guardWarningText = new TextBlock
-            {
-                FontSize = 12,
-                Foreground = new SolidColorBrush(errorColor),
-                TextWrapping = TextWrapping.Wrap,
-                Visibility = Visibility.Collapsed,
-            };
-
-            var rootPanel = new StackPanel { Spacing = 10, Width = 720 };
-            rootPanel.Children.Add(new TextBlock
-            {
-                Text = $"共检查 {report.TotalIndexedTracks:N0} 首已索引曲目（含 {report.DiskSkippedDuplicatesChecked:N0} 条磁盘指纹跳过记录），发现 {report.GroupCount:N0} 组重复项（指纹完全一致 {report.ExactFingerprintGroupCount} 组 · 元数据疑似 {report.MetadataMatchGroupCount} 组），预计可释放 {FormatBytesDisplay(report.ReclaimableBytes)}。",
-                FontSize = 13,
-                TextWrapping = TextWrapping.Wrap,
-            });
-            rootPanel.Children.Add(toolbar);
-            rootPanel.Children.Add(new ScrollViewer
-            {
-                MaxHeight = 380,
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Content = groupsPanel,
-            });
-            rootPanel.Children.Add(footerStatusText);
-            rootPanel.Children.Add(guardWarningText);
-            rootPanel.Children.Add(permanentBox);
-
+            var view = new Controls.DuplicateAuditDialogView(report);
             var dialog = new ContentDialog
             {
-                Title = "曲库重复曲目分析",
-                Content = rootPanel,
-                PrimaryButtonText = "将所选移至回收站",
+                Title = "重复曲目审查与清理",
+                Content = view,
+                PrimaryButtonText = "移至回收站",
                 CloseButtonText = "关闭",
                 DefaultButton = ContentDialogButton.Close,
                 RequestedTheme = RootWorkbench.ActualTheme,
+                CornerRadius = new CornerRadius(0),
             };
+            dialog.Resources["ContentDialogMaxWidth"] = 980.0;
+            dialog.Resources["ContentDialogMinWidth"] = 840.0;
+            dialog.Resources["ContentDialogMaxHeight"] = 780.0;
+            dialog.Resources["ContentDialogPadding"] = new Thickness(20, 16, 20, 16);
 
-            void SyncState()
+            void SyncDialogButtons()
             {
-                var selected = checkBindings.Where(x => x.Box.IsChecked == true).ToList();
-                long reclaimBytes = selected.Sum(x => Math.Max(0L, x.Entry.FileSize));
-                bool anyGroupEmptied = checkBindings
-                    .GroupBy(x => x.Group.GroupId, StringComparer.Ordinal)
-                    .Any(g => g.All(item => item.Box.IsChecked == true));
-
-                bool perm = permanentBox.IsChecked == true;
-                dialog.PrimaryButtonText = perm
-                    ? $"永久删除所选 ({selected.Count})"
-                    : $"移至回收站 ({selected.Count})";
-                footerStatusText.Text = $"已勾选 {selected.Count} 个重复文件，预计释放 {FormatBytesDisplay(reclaimBytes)}。";
-                guardWarningText.Text = "检测到至少一组重复曲目的全部副本均被勾选删除。为防误删孤本，请至少在每组中取消勾选 1 个保留版本。";
-                guardWarningText.Visibility = anyGroupEmptied ? Visibility.Visible : Visibility.Collapsed;
-                dialog.IsPrimaryButtonEnabled = selected.Count > 0 && !anyGroupEmptied;
+                int count = view.SelectedCount;
+                dialog.PrimaryButtonText = view.PermanentDelete
+                    ? $"永久删除所选 ({count})"
+                    : $"移至回收站 ({count})";
+                dialog.IsPrimaryButtonEnabled = view.CanConfirmDelete;
             }
 
-            foreach (var (_, _, cb) in checkBindings)
-            {
-                cb.Checked += (_, _) => SyncState();
-                cb.Unchecked += (_, _) => SyncState();
-            }
-            permanentBox.Checked += (_, _) => SyncState();
-            permanentBox.Unchecked += (_, _) => SyncState();
+            view.SelectionStateChanged += (_, _) => SyncDialogButtons();
+            SyncDialogButtons();
 
-            selectExactBtn.Click += (_, _) =>
-            {
-                foreach (var (grp, entry, cb) in checkBindings)
-                {
-                    cb.IsChecked = grp.MatchKind == DuplicateMatchKind.ExactAudioFingerprint && !entry.IsRecommendedKeep;
-                }
-                SyncState();
-            };
-            selectRecommendedBtn.Click += (_, _) =>
-            {
-                foreach (var (_, entry, cb) in checkBindings)
-                {
-                    cb.IsChecked = entry.DefaultSelectedForRemoval;
-                }
-                SyncState();
-            };
-            clearAllBtn.Click += (_, _) =>
-            {
-                foreach (var (_, _, cb) in checkBindings)
-                {
-                    cb.IsChecked = false;
-                }
-                SyncState();
-            };
-
-            SyncState();
             if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary)
             {
-                var toDelete = checkBindings
-                    .Where(x => x.Box.IsChecked == true)
-                    .Select(x => x.Entry)
-                    .ToList();
-                await ViewModel.ExecuteDuplicateCleanupAsync(toDelete, permanentBox.IsChecked == true);
+                await ViewModel.ExecuteDuplicateCleanupAsync(view.GetSelectedEntries(), view.PermanentDelete);
             }
         }, "检查重复曲目");
     }
@@ -2299,172 +2091,23 @@ public sealed partial class MainWindow : Window
             }
             if (!preview.FfmpegAvailable)
             {
-                await ShowDialogSafeAsync(new ContentDialog
-                {
-                    Title = "未检测到 ffmpeg.exe",
-                    Content = new TextBlock
-                    {
-                        Text = "执行 OGG → FLAC 转换需要 ffmpeg.exe。请将 ffmpeg.exe 置于程序同级目录或添加到系统 PATH 环境变量后重试。",
-                        TextWrapping = TextWrapping.Wrap,
-                        MaxWidth = 460,
-                    },
-                    CloseButtonText = "知道了",
-                    RequestedTheme = RootWorkbench.ActualTheme,
-                });
+                ViewModel.Notify("未检测到 ffmpeg.exe：请将 ffmpeg.exe 置于程序同级目录或添加到系统 PATH 后重试。", "warning");
                 return;
             }
 
-            var accentBrush = ResolveBrush("ZuneAccentBrush", Color.FromArgb(0xFF, 0xE5, 0x00, 0x6B));
-            var hairlineBrush = ResolveBrush("ZuneHairlineBrush", Color.FromArgb(0xFF, 0x33, 0x33, 0x33));
-            var sectionBrush = ResolveBrush("ZuneSurfaceSectionBrush", Color.FromArgb(0x20, 0x80, 0x80, 0x80));
-            var inkPrimary = ResolveBrush("ZuneInkPrimaryBrush", Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
-            var inkSecondary = ResolveBrush("ZuneInkSecondaryBrush", Color.FromArgb(0xFF, 0xAA, 0xAA, 0xAA));
-
-            var disclosureBanner = new Border
+            var readyUids = preview.Candidates
+                .Where(c => c.Status == OggCandidateStatus.Ready)
+                .Select(c => c.TrackUid)
+                .ToList();
+            if (readyUids.Count == 0)
             {
-                Padding = new Thickness(12, 8, 12, 8),
-                BorderBrush = accentBrush,
-                BorderThickness = new Thickness(3, 0, 0, 0),
-                Background = sectionBrush,
-                Child = new TextBlock
-                {
-                    Text = "工程说明：OGG 属于有损编码，转为 FLAC 仅以无损容器封装当前解码音频并保留全部元数据、五维标签、古典字段与嵌入封面，无法恢复有损编码已丢失的高频细节；FLAC 文件体积通常约为原 OGG 的 3–6 倍。只有新 FLAC 通过探针与标签校验后，原 .ogg 才会被安全替换（默认移入回收站）。",
-                    FontSize = 12,
-                    Foreground = inkSecondary,
-                    TextWrapping = TextWrapping.Wrap,
-                },
-            };
-
-            var itemBindings = new List<(OggConversionCandidate Candidate, CheckBox Box)>();
-            var listPanel = new StackPanel { Spacing = 6 };
-            foreach (var c in preview.Candidates)
-            {
-                bool isReady = c.Status == OggCandidateStatus.Ready;
-                string artistPart = string.IsNullOrWhiteSpace(c.ArtistsDisplay) ? "" : $"{c.ArtistsDisplay} — ";
-                string metaLine = isReady
-                    ? $"{artistPart}{c.Title}  ({FormatBytesDisplay(c.SourceBytes)} → 约 {FormatBytesDisplay(c.EstimatedFlacBytes)})"
-                    : $"{artistPart}{c.Title}  [{c.StatusNote}]";
-
-                var itemBody = new StackPanel { Spacing = 2 };
-                itemBody.Children.Add(new TextBlock
-                {
-                    Text = metaLine,
-                    FontSize = 12.5,
-                    Foreground = isReady ? inkPrimary : inkSecondary,
-                    TextWrapping = TextWrapping.Wrap,
-                });
-                itemBody.Children.Add(new TextBlock
-                {
-                    Text = $"{c.RelPath}  →  {c.TargetRelPath}",
-                    FontSize = 11.5,
-                    FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
-                    Foreground = inkSecondary,
-                    TextWrapping = TextWrapping.Wrap,
-                });
-
-                var cb = new CheckBox
-                {
-                    IsChecked = isReady,
-                    IsEnabled = isReady,
-                    Content = itemBody,
-                    Margin = new Thickness(2),
-                };
-                itemBindings.Add((c, cb));
-                listPanel.Children.Add(cb);
+                ViewModel.Notify(
+                    $"检测到 {preview.TotalOggCount} 首 .ogg，但均无法直接转换（同名 FLAC 冲突 {preview.CollisionCount} 首 · 源文件缺失 {preview.MissingCount} 首）。",
+                    "warning");
+                return;
             }
 
-            var selectAllBtn = new Button { Content = "全选可转换项", FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
-            var clearAllBtn = new Button { Content = "清空勾选", FontSize = 12, Padding = new Thickness(10, 4, 10, 4) };
-            var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            toolbar.Children.Add(selectAllBtn);
-            toolbar.Children.Add(clearAllBtn);
-
-            var permanentBox = new CheckBox
-            {
-                Content = "替换成功后永久删除原 .ogg（跳过回收站，不可恢复）",
-                IsChecked = false,
-                FontSize = 12,
-            };
-            var footerText = new TextBlock { FontSize = 12, Foreground = inkSecondary, TextWrapping = TextWrapping.Wrap };
-
-            var rootPanel = new StackPanel { Spacing = 10, Width = 680 };
-            rootPanel.Children.Add(new TextBlock
-            {
-                Text = $"曲库中共发现 {preview.TotalOggCount} 首 .ogg 曲目（可转换 {preview.ReadyCount} 首"
-                    + (preview.CollisionCount > 0 ? $" · 同名 FLAC 冲突跳过 {preview.CollisionCount} 首" : "")
-                    + (preview.MissingCount > 0 ? $" · 源文件缺失 {preview.MissingCount} 首" : "")
-                    + "）。",
-                FontSize = 13,
-                TextWrapping = TextWrapping.Wrap,
-            });
-            rootPanel.Children.Add(disclosureBanner);
-            rootPanel.Children.Add(toolbar);
-            rootPanel.Children.Add(new Border
-            {
-                Padding = new Thickness(8),
-                BorderBrush = hairlineBrush,
-                BorderThickness = new Thickness(1),
-                Child = new ScrollViewer
-                {
-                    MaxHeight = 330,
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    Content = listPanel,
-                },
-            });
-            rootPanel.Children.Add(footerText);
-            rootPanel.Children.Add(permanentBox);
-
-            var dialog = new ContentDialog
-            {
-                Title = "OGG 转 FLAC 并替换原文件",
-                Content = rootPanel,
-                PrimaryButtonText = "开始转换并替换",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-                RequestedTheme = RootWorkbench.ActualTheme,
-            };
-
-            void SyncState()
-            {
-                var selected = itemBindings.Where(x => x.Box.IsEnabled && x.Box.IsChecked == true).ToList();
-                long srcBytes = selected.Sum(x => Math.Max(0L, x.Candidate.SourceBytes));
-                long estBytes = selected.Sum(x => Math.Max(0L, x.Candidate.EstimatedFlacBytes));
-                dialog.PrimaryButtonText = $"开始转换 ({selected.Count})";
-                dialog.IsPrimaryButtonEnabled = selected.Count > 0;
-                footerText.Text = $"已选 {selected.Count} 首：当前总计 {FormatBytesDisplay(srcBytes)} → 预计 FLAC 约 {FormatBytesDisplay(estBytes)}。转换期间将保留播放次数、喜爱评分与歌单关联。";
-            }
-
-            foreach (var (_, cb) in itemBindings)
-            {
-                cb.Checked += (_, _) => SyncState();
-                cb.Unchecked += (_, _) => SyncState();
-            }
-            selectAllBtn.Click += (_, _) =>
-            {
-                foreach (var (_, cb) in itemBindings)
-                {
-                    if (cb.IsEnabled) cb.IsChecked = true;
-                }
-                SyncState();
-            };
-            clearAllBtn.Click += (_, _) =>
-            {
-                foreach (var (_, cb) in itemBindings)
-                {
-                    if (cb.IsEnabled) cb.IsChecked = false;
-                }
-                SyncState();
-            };
-
-            SyncState();
-            if (await ShowDialogSafeAsync(dialog) == ContentDialogResult.Primary)
-            {
-                var targetUids = itemBindings
-                    .Where(x => x.Box.IsEnabled && x.Box.IsChecked == true)
-                    .Select(x => x.Candidate.TrackUid)
-                    .ToList();
-                await ViewModel.ExecuteOggToFlacConversionAsync(targetUids, permanentBox.IsChecked == true);
-            }
+            await ViewModel.ExecuteOggToFlacConversionAsync(readyUids, permanentDeleteOriginal: false);
         }, "OGG 转 FLAC");
     }
 

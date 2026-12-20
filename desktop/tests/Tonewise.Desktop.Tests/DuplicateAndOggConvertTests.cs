@@ -477,13 +477,29 @@ public sealed class DuplicateAndOggConvertTests
             Assert.False(File.Exists(Path.Combine(root, "Ambient", "01 Drift.flac")));
 
             // Case 2: Recycle failure rolls back newly placed .flac so no duplicate file stays on disk
+            string? capturedTempPath = null;
+            var captureTranscoder = new MockTranscoder
+            {
+                Handler = (_, targetTemp) =>
+                {
+                    capturedTempPath = targetTemp;
+                    Directory.CreateDirectory(Path.GetDirectoryName(targetTemp)!);
+                    File.WriteAllBytes(targetTemp, Encoding.ASCII.GetBytes("fLaC_FAKE_CONVERTED_AUDIO_PAYLOAD_123456"));
+                    return (true, null);
+                }
+            };
             trash.FailRecycle = true;
             var res2 = OggToFlacConversionService.ConvertOggTracks(
-                root, dbPath, [uid], false, new MockTranscoder(), new MockProbeProvider(), trash);
+                root, dbPath, [uid], false, captureTranscoder, new MockProbeProvider(), trash);
             Assert.Empty(res2.Converted);
             Assert.Single(res2.SkippedOrFailed);
+            Assert.NotNull(capturedTempPath);
+            Assert.Contains(".twtmp.", Path.GetFileName(capturedTempPath!), StringComparison.OrdinalIgnoreCase);
+            Assert.EndsWith(".flac", capturedTempPath!, StringComparison.OrdinalIgnoreCase);
+            Assert.False(LibraryFileWatcherService.ShouldProcessPath(capturedTempPath!, isChangeOnly: false, musicRoot: root));
             Assert.True(File.Exists(Path.Combine(root, oggRel.Replace('/', Path.DirectorySeparatorChar))));
             Assert.False(File.Exists(Path.Combine(root, "Ambient", "01 Drift.flac")));
+            Assert.Empty(Directory.GetFiles(Path.Combine(root, "Ambient"), "*.twtmp.*"));
             Assert.Empty(Directory.GetFiles(Path.Combine(root, "Ambient"), "*.tonewise_tmp_*"));
         }
         finally
@@ -562,6 +578,7 @@ public sealed class DuplicateAndOggConvertTests
 
             var finalProbe = TonewiseCoreClient.ProbeTrack(conv.NewFullPath);
             Assert.Equal("flac", finalProbe.Codec, ignoreCase: true);
+            Assert.Equal(16u, finalProbe.BitDepth);
             Assert.Equal("Real FFmpeg Test", finalProbe.Title);
             Assert.Equal("TestAlbum", finalProbe.Album);
             Assert.Contains("TestArtist", finalProbe.Artists);
@@ -609,5 +626,185 @@ public sealed class DuplicateAndOggConvertTests
 
         Assert.Contains("private async void OnCheckDuplicatesClick(", cs, StringComparison.Ordinal);
         Assert.Contains("private async void OnConvertOggToFlacClick(", cs, StringComparison.Ordinal);
+        Assert.Contains("new Controls.DuplicateAuditDialogView(report)", cs, StringComparison.Ordinal);
+        Assert.Contains("ContentDialogMaxWidth", cs, StringComparison.Ordinal);
+
+        // Organize folders & OGG->FLAC must execute directly without confirmation dialogs
+        int orgStart = cs.IndexOf("internal async void OnOrganizeLibraryFoldersClick(", StringComparison.Ordinal);
+        int orgEnd = cs.IndexOf("private async void OnNewPlaylistClick(", orgStart, StringComparison.Ordinal);
+        Assert.True(orgStart >= 0 && orgEnd > orgStart);
+        string orgBody = cs[orgStart..orgEnd];
+        Assert.DoesNotContain("ConfirmDestructiveActionAsync", orgBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("ContentDialog", orgBody, StringComparison.Ordinal);
+
+        int oggStart = cs.IndexOf("private async void OnConvertOggToFlacClick(", StringComparison.Ordinal);
+        string oggBody = cs[oggStart..];
+        Assert.DoesNotContain("ContentDialog", oggBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("ConfirmDestructiveActionAsync", oggBody, StringComparison.Ordinal);
+
+        string dupDialogXamlPath = Path.Combine(controlsDir, "DuplicateAuditDialogView.xaml");
+        Assert.True(File.Exists(dupDialogXamlPath));
+        string dupDialogXaml = File.ReadAllText(dupDialogXamlPath);
+        Assert.Contains("ZuneAccentBrush", dupDialogXaml, StringComparison.Ordinal);
+        Assert.Contains("ZuneSurfaceSubtleBrush", dupDialogXaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DuplicateAuditSelectionState_SupportsFilteringSearchPresetsPerGroupAndOrphanGuard()
+    {
+        static DuplicateTrackEntry MakeEntry(
+            string uid, string rel, string title, string artist, string codec, long size,
+            bool keep, bool defaultRemove, string keepReason) =>
+            new(
+                TrackUid: uid,
+                RelPath: rel,
+                FullPath: Path.Combine(@"D:\Music", rel.Replace('/', '\\')),
+                Title: title,
+                Album: "Album",
+                ArtistsDisplay: artist,
+                ComposersDisplay: "",
+                ConductorsDisplay: "",
+                WorkName: "",
+                MovementName: "",
+                Codec: codec,
+                SampleRateHz: 44100,
+                BitDepth: 16,
+                BitrateKbps: 900,
+                DurationMs: 200000,
+                FileSize: size,
+                EffectivePlayCount: 0,
+                Rating: 0,
+                IsUnindexedDiskCopy: false,
+                AudioFrameBlake3Hex: uid,
+                QualityScore: keep ? 100 : 80,
+                IsRecommendedKeep: keep,
+                DefaultSelectedForRemoval: defaultRemove,
+                KeepReason: keepReason);
+
+        var g1Keep = MakeEntry("e1", "A/01 Neon.flac", "Neon", "SynthArtist", "flac", 30_000_000, true, false, "最高无损规格");
+        var g1Drop = MakeEntry("e2", "Downloads/01 Neon.flac", "Neon", "SynthArtist", "flac", 28_000_000, false, true, "");
+        var g2Keep = MakeEntry("m1", "B/02 Echo.flac", "Echo", "DreamBand", "flac", 25_000_000, true, false, "已入库首选");
+        var g2Drop = MakeEntry("m2", "B/02 Echo.mp3", "Echo", "DreamBand", "mp3", 8_000_000, false, false, "");
+
+        var report = new DuplicateAuditReport(
+            TotalIndexedTracks: 4,
+            DiskSkippedDuplicatesChecked: 1,
+            GroupCount: 2,
+            ExactFingerprintGroupCount: 1,
+            MetadataMatchGroupCount: 1,
+            RedundantTrackCount: 2,
+            ReclaimableBytes: 36_000_000,
+            Groups:
+            [
+                new DuplicateGroup("g-exact", DuplicateMatchKind.ExactAudioFingerprint, "指纹完全一致", "Neon", "Exact match", [g1Keep, g1Drop], 28_000_000),
+                new DuplicateGroup("g-meta", DuplicateMatchKind.MetadataDurationMatch, "元数据疑似", "Echo", "Metadata match", [g2Keep, g2Drop], 8_000_000),
+            ]);
+
+        var state = new DuplicateAuditSelectionState(report);
+
+        // Initial defaults follow DefaultSelectedForRemoval
+        Assert.Equal(1, state.SelectedCount);
+        Assert.Equal(28_000_000, state.SelectedReclaimableBytes);
+        Assert.True(state.CanConfirmDelete);
+        Assert.False(state.HasEmptiedGroup);
+        Assert.Equal(2, state.CountGroupsMatching(DuplicateAuditFilterMode.All));
+        Assert.Equal(1, state.CountGroupsMatching(DuplicateAuditFilterMode.ExactFingerprintOnly));
+        Assert.Equal(1, state.CountGroupsMatching(DuplicateAuditFilterMode.MetadataMatchOnly));
+        Assert.Equal(1, state.CountGroupsMatching(DuplicateAuditFilterMode.SelectedOnly));
+
+        // Search filtering matches title, artist, and path
+        Assert.Single(state.GetVisibleGroups(DuplicateAuditFilterMode.All, "DreamBand"));
+        Assert.Single(state.GetVisibleGroups(DuplicateAuditFilterMode.All, "Downloads/"));
+        Assert.Empty(state.GetVisibleGroups(DuplicateAuditFilterMode.ExactFingerprintOnly, "Echo"));
+
+        // Per-group actions
+        state.ApplyGroupRecommended("g-meta");
+        Assert.Equal(2, state.SelectedCount);
+        Assert.Equal(36_000_000, state.SelectedReclaimableBytes);
+
+        state.KeepAllInGroup("g-exact");
+        Assert.Equal(1, state.SelectedCount);
+        Assert.Equal(8_000_000, state.SelectedReclaimableBytes);
+
+        // Global presets
+        state.ApplyExactFingerprintOnly();
+        Assert.Equal(1, state.SelectedCount);
+        Assert.True(state.IsSelected("g-exact", g1Drop));
+        Assert.False(state.IsSelected("g-meta", g2Drop));
+
+        state.ApplyRecommended();
+        Assert.Equal(1, state.SelectedCount);
+        Assert.True(state.IsSelected("g-exact", g1Drop));
+
+        state.ClearAll();
+        Assert.Equal(0, state.SelectedCount);
+        Assert.False(state.CanConfirmDelete);
+
+        // Orphan guard blocks deleting every copy in a group
+        state.SetSelected("g-exact", g1Keep, true);
+        state.SetSelected("g-exact", g1Drop, true);
+        Assert.True(state.HasEmptiedGroup);
+        Assert.False(state.CanConfirmDelete);
+        Assert.Contains("g-exact", state.GetEmptiedGroupIds());
+
+        state.ToggleSelected("g-exact", g1Keep);
+        Assert.False(state.HasEmptiedGroup);
+        Assert.True(state.CanConfirmDelete);
+        Assert.Empty(state.GetEmptiedGroupIds());
+    }
+
+    [Fact]
+    public void InternalTempAudioFiles_AreIgnoredByWatcherAndLibraryStore()
+    {
+        string root = CreateTempLibrary(out string dbPath);
+        try
+        {
+            const string canonicalRel = "ArtistA/Album1/01 Real.flac";
+            InsertTrackRow(dbPath, root, canonicalRel, "real-canon", "flac", 44100, 16, 900, 180000,
+                "Real", "Album1", ["ArtistA"], fileBytes: 2048);
+
+            // Sync mtime in manifest.db so HasPendingDiskChanges baseline is clean.
+            string realFull = Path.Combine(root, canonicalRel.Replace('/', Path.DirectorySeparatorChar));
+            long realMtime = new DateTimeOffset(File.GetLastWriteTimeUtc(realFull)).ToUnixTimeMilliseconds();
+            using (var conn = TonewiseSqlite.OpenReadWrite(dbPath))
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "UPDATE tracks SET file_size = $sz, mtime_ms = $mt, disc_number = 1, track_number = 1;";
+                cmd.Parameters.AddWithValue("$sz", new FileInfo(realFull).Length);
+                cmd.Parameters.AddWithValue("$mt", realMtime);
+                cmd.ExecuteNonQuery();
+            }
+
+            var store = new Tonewise.Desktop.Services.LibraryStore();
+            Assert.False(store.HasPendingDiskChanges(root));
+
+            string[] tempNames =
+            [
+                "track.twtmp.abcd1234.flac",
+                "track.twbak.1234.flac",
+                "track.tonewise_tmp_abcd1234.flac",
+                "tw_tmp_abcd1234.flac",
+            ];
+
+            string albumDir = Path.Combine(root, "ArtistA", "Album1");
+            foreach (string name in tempNames)
+            {
+                string full = Path.Combine(albumDir, name);
+                File.WriteAllBytes(full, new byte[64]);
+                Assert.True(LongPathHelper.IsInternalTempFileName(name));
+                Assert.False(LibraryFileWatcherService.ShouldProcessPath(full, isChangeOnly: false, musicRoot: root));
+            }
+
+            Assert.False(LongPathHelper.IsInternalTempFileName("track.flac"));
+            Assert.False(LongPathHelper.IsInternalTempFileName("track.ogg"));
+            Assert.True(LibraryFileWatcherService.ShouldProcessPath(realFull, isChangeOnly: false, musicRoot: root));
+            Assert.True(LibraryFileWatcherService.ShouldProcessPath(Path.Combine(albumDir, "02 Track.ogg"), isChangeOnly: false, musicRoot: root));
+
+            Assert.False(store.HasPendingDiskChanges(root));
+        }
+        finally
+        {
+            TryDeleteDir(root);
+        }
     }
 }

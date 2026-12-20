@@ -1294,6 +1294,7 @@ public sealed partial class LibraryStore
                 ShouldIncludePredicate = (ref FileSystemEntry entry) =>
                 {
                     if (entry.IsDirectory) return false;
+                    if (LongPathHelper.IsInternalTempFileName(entry.FileName)) return false;
                     string ext = Path.GetExtension(entry.FileName).ToString();
                     return AudioExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
                 },
@@ -1364,6 +1365,7 @@ public sealed partial class LibraryStore
         var newFiles = new List<(string CleanFile, string Rel, string Ext)>();
         foreach (string file in LongPathHelper.SafeEnumerateFiles(cleanRoot, "*.*", recursive: true, skipHiddenDirectories: true))
         {
+            if (LongPathHelper.IsInternalTempFileName(Path.GetFileName(file))) continue;
             string ext = Path.GetExtension(file);
             if (!AudioExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase)) continue;
 

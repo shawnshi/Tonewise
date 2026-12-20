@@ -425,7 +425,7 @@
                                                 <Button Style="{StaticResource StudioChipButtonStyle}" Content="重建曲库索引" Command="{x:Bind ViewModel.RebuildLibraryManifestCommand}" AutomationProperties.Name="重建曲库索引" />
                                                 <Button Style="{StaticResource StudioChipButtonStyle}" Content="文件夹整理" Click="OnOrganizeLibraryFoldersClick" AutomationProperties.Name="文件夹整理" ToolTipService.ToolTip="按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 整理散落与超长路径文件" />
                                                 <Button x:Name="StorageDuplicateAuditButton" Style="{StaticResource StudioChipButtonStyle}" Content="检查重复曲目" Click="OnCheckDuplicatesClick" AutomationProperties.Name="检查重复曲目" />
-                                                <Button x:Name="StorageOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC…" Click="OnConvertOggToFlacClick" AutomationProperties.Name="OGG 转 FLAC" />
+                                                <Button x:Name="StorageOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC" Click="OnConvertOggToFlacClick" AutomationProperties.Name="OGG 转 FLAC" />
                                             </StackPanel>
                                             <TextBlock Text="{x:Bind ViewModel.StorageOrganizeStatus, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
                                             <Border Height="1" Background="{ThemeResource ZuneHairlineBrush}" Margin="0,2" />

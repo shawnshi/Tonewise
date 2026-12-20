@@ -109,6 +109,8 @@ public sealed class FfmpegOggToFlacTranscoder : IOggToFlacTranscoder
         psi.ArgumentList.Add("0:v?");
         psi.ArgumentList.Add("-c:a");
         psi.ArgumentList.Add("flac");
+        psi.ArgumentList.Add("-sample_fmt");
+        psi.ArgumentList.Add("s16");
         psi.ArgumentList.Add("-compression_level");
         psi.ArgumentList.Add("5");
         psi.ArgumentList.Add("-c:v");
@@ -474,10 +476,10 @@ public static class OggToFlacConversionService
             string stem = Path.GetFileNameWithoutExtension(sourceFull);
             string shortGuid = Guid.NewGuid().ToString("N")[..8];
             string shortStem = stem.Length > 120 ? stem[..120] : stem;
-            string tempFlacPath = Path.Combine(parentDir, $"{shortStem}.tonewise_tmp_{shortGuid}.flac");
+            string tempFlacPath = Path.Combine(parentDir, $"{shortStem}.twtmp.{shortGuid}.flac");
             if (tempFlacPath.Length > 240)
             {
-                tempFlacPath = Path.Combine(parentDir, $"tw_tmp_{shortGuid}.flac");
+                tempFlacPath = Path.Combine(parentDir, $"ogg.twtmp.{shortGuid}.flac");
             }
 
             bool targetMovedToFinal = false;

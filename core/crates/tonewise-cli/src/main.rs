@@ -1467,7 +1467,22 @@ pub fn export_usb_playlists(
     Ok(exported)
 }
 
+fn is_internal_temp_file_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains(".twtmp.")
+        || lower.contains(".twbak.")
+        || lower.contains(".tonewise_tmp_")
+        || lower.starts_with("tw_tmp_")
+}
+
 fn is_audio_file(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_internal_temp_file_name)
+    {
+        return false;
+    }
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| {
@@ -1929,6 +1944,31 @@ mod tests {
         drop(stmt);
         drop(conn);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_audio_file_rejects_internal_temp_files() {
+        for ignored in [
+            "track.twtmp.abcd1234.flac",
+            "track.TWTMP.99.ogg",
+            "track.twbak.1234.flac",
+            "track.tonewise_tmp_abcd1234.flac",
+            "track.TONEWISE_TMP_abcd1234.flac",
+            "tw_tmp_abcd1234.flac",
+            "TW_TMP_abcd1234.flac",
+        ] {
+            assert!(
+                !is_audio_file(Path::new(ignored)),
+                "expected internal temp file to be ignored: {ignored}"
+            );
+        }
+
+        for accepted in ["track.flac", "track.ogg", "Symphony No. 4.FLAC"] {
+            assert!(
+                is_audio_file(Path::new(accepted)),
+                "expected normal audio file to be accepted: {accepted}"
+            );
+        }
     }
 }
 
