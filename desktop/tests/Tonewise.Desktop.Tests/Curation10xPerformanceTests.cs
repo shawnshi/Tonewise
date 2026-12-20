@@ -464,4 +464,138 @@ public sealed class Curation10xPerformanceTests(ITestOutputHelper output)
             TryDeleteDir(tempDir);
         }
     }
+
+    [Fact]
+    public async Task EncyclopediaService_HandlesConcurrentUpsertsAndMalformedRemoteJsonSafely()
+    {
+        string tempDir = CreateTempDir("enc_conc");
+        try
+        {
+            string dbPath = Path.Combine(tempDir, "encyclopedia.db");
+            var enc = new EncyclopediaService(dbPath);
+
+            var tasks = Enumerable.Range(0, 12).Select(i => Task.Run(() =>
+            {
+                enc.UpsertBiography(new EntityBiographyEntry(
+                    EntityType: EncyclopediaEntityType.Composer,
+                    NormalizedName: "",
+                    DisplayName: $"Composer {i}",
+                    Mbid: null,
+                    WikidataQid: null,
+                    BirthDeathYears: null,
+                    Era: "Romantic",
+                    SummaryZh: $"简介 {i}",
+                    SummaryEn: null,
+                    SourceUrl: "https://example.org",
+                    UpdatedAtMs: 1_700_000_000_000L + i));
+            })).ToArray();
+            await Task.WhenAll(tasks);
+
+            for (int i = 0; i < 12; i++)
+            {
+                var fetched = enc.GetBiography(EncyclopediaEntityType.Composer, $"Composer {i}");
+                Assert.NotNull(fetched);
+                Assert.Equal($"简介 {i}", fetched!.SummaryZh);
+            }
+
+            var malformedHandler = new DelayedMockHttpHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<html><body>bad gateway</body></html>", Encoding.UTF8, "text/html")
+                }));
+            using var http = new HttpClient(malformedHandler);
+            var remote = await enc.FetchAndCacheBiographyAsync(
+                EncyclopediaEntityType.Artist,
+                "NonJson Artist",
+                mbid: null,
+                lastFmApiKey: "dummy_key",
+                httpClient: http,
+                ct: CancellationToken.None);
+            Assert.Null(remote);
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public async Task CoverArtWaterfallService_BatchIsolatesSingleDirectoryFailure()
+    {
+        string tempDir = CreateTempDir("cov_isolate");
+        try
+        {
+            byte[] validJpeg = BuildValidJpeg(1000, 1000);
+            var handler = new DelayedMockHttpHandler((req, _) =>
+            {
+                string url = req.RequestUri!.AbsoluteUri;
+                if (url.Contains("itunes.apple.com/search", StringComparison.Ordinal))
+                {
+                    string json = """{ "results": [ { "artworkUrl100": "https://img.example/cover100x100bb.jpg" } ] }""";
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+                }
+                if (url.Contains("1200x1200bb.jpg", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(validJpeg) });
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            });
+
+            using var http = new HttpClient(handler);
+            var svc = new CoverArtWaterfallService(http);
+
+            string blockingFile = Path.Combine(tempDir, "blocking_file");
+            File.WriteAllBytes(blockingFile, [1, 2, 3]);
+            string brokenDir = Path.Combine(blockingFile, "SubAlbum");
+            string okDir = Path.Combine(tempDir, "OkAlbum");
+            Directory.CreateDirectory(okDir);
+
+            var summary = await svc.FetchMissingCoversBatchAsync(
+                [
+                    new AlbumCoverRequest(brokenDir, "Artist Bad", "Album Bad", []),
+                    new AlbumCoverRequest(okDir, "Artist Ok", "Album Ok", []),
+                ],
+                maxConcurrency: 2);
+
+            Assert.Equal(2, summary.TotalAlbums);
+            Assert.Equal(1, summary.DownloadedOnlineCount);
+            Assert.Equal(1, summary.FailedCount);
+            Assert.True(File.Exists(Path.Combine(okDir, "cover.jpg")));
+        }
+        finally
+        {
+            TryDeleteDir(tempDir);
+        }
+    }
+
+    [Fact]
+    public void EnrichLibraryCoversAndBiosAsync_PreservesUiAffinityGuardAndSafeEntityParsing()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? repoRoot = null;
+        while (dir is not null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml")))
+            {
+                repoRoot = dir.FullName;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(repoRoot);
+
+        string curationSrc = File.ReadAllText(Path.Combine(repoRoot!, "desktop", "src", "Tonewise.Desktop", "ViewModels", "MainViewModel.Curation.cs"));
+        int start = curationSrc.IndexOf("private async Task EnrichLibraryCoversAndBiosAsync()", StringComparison.Ordinal);
+        int end = curationSrc.IndexOf("private static List<AlbumCoverRequest> BuildMissingAlbumCoverRequests", start, StringComparison.Ordinal);
+        Assert.True(start > 0 && end > start);
+
+        string methodBody = curationSrc[start..end];
+        Assert.Contains("if (IsBusy)", methodBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("Task.WhenAll(bioTasks).ConfigureAwait(false)", methodBody, StringComparison.Ordinal);
+        Assert.Contains("ct: enrichToken", methodBody, StringComparison.Ordinal);
+        Assert.Contains("FirstOrDefault()", methodBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("[0].Trim()", methodBody, StringComparison.Ordinal);
+        Assert.Contains("finally", methodBody, StringComparison.Ordinal);
+        Assert.Contains("EndBusy()", methodBody, StringComparison.Ordinal);
+    }
 }

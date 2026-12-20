@@ -21,9 +21,12 @@ class DynamicAccentController @Inject constructor() {
     val activeAccentArgb: StateFlow<Int?> = _activeAccentArgb.asStateFlow()
 
     fun updateFromPixels(argbSamples: IntArray, isDarkSurface: Boolean) {
-        val seed = ZuneColorMath.selectVibrantSeed(argbSamples)
+        updateFromSeed(ZuneColorMath.selectVibrantSeed(argbSamples), isDarkSurface)
+    }
+
+    fun updateFromSeed(seedArgb: Int?, isDarkSurface: Boolean) {
         _activeAccentArgb.value =
-            seed?.let { ZuneColorMath.clampAccentForContrast(it, isDarkSurface) }
+            seedArgb?.let { ZuneColorMath.clampAccentForContrast(it, isDarkSurface) }
     }
 
     fun clear() {

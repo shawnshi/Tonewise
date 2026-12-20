@@ -1086,6 +1086,9 @@ private fun ZuneBoundCoverTile(
         factory = {
             (LayoutInflater.from(context).inflate(R.layout.view_zune_cover_tile, null) as CoverView)
         },
+        onReset = { coverView ->
+            coverView.tag = null
+        },
         update = { coverView ->
             val bindKey =
                 when (target) {

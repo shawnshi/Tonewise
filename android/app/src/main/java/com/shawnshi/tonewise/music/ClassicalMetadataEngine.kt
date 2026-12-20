@@ -516,6 +516,8 @@ object ClassicalMetadataEngine {
             code in 0xAC00..0xD7AF
     }
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     fun shortSurname(name: String?): String {
         val trimmed = name?.trim().orEmpty()
         if (trimmed.isEmpty()) return ""
@@ -524,7 +526,7 @@ object ClassicalMetadataEngine {
             val beforeComma = trimmed.substring(0, commaIdx).trim()
             if (beforeComma.isNotEmpty()) return beforeComma
         }
-        val parts = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val parts = trimmed.split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
         if (parts.isEmpty()) return trimmed
         if (parts.all { p -> p.all(::isCjkChar) }) {
             return parts.joinToString("")

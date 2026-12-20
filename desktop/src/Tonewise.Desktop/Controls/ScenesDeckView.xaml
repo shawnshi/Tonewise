@@ -1,0 +1,324 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Tonewise.Desktop.Controls.ScenesDeckView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:skia="using:SkiaSharp.Views.Windows"
+    xmlns:local="using:Tonewise.Desktop"
+    xmlns:models="using:Tonewise.Desktop.Models"
+    xmlns:services="using:Tonewise.Desktop.Services"
+    xmlns:playlists="using:Tonewise.SyncHost.Playlists"
+    xmlns:audio="using:Tonewise.Audio"
+    xmlns:interop="using:Tonewise.Interop"
+    xmlns:workbench="using:Tonewise.SyncHost.Workbench"
+    mc:Ignorable="d">
+
+                            <Border
+                                x:Name="ScenesDeckBorder"
+                                Style="{StaticResource StudioCardStyle}"
+                               >
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+                                            <Button Background="Transparent" BorderThickness="0" Padding="0,2" Tag="presets" Click="OnScenesModeSwitchClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="预设场景" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" Opacity="{x:Bind PivotInkOpacity(ViewModel.IsScenesPresetSubTab), Mode=OneWay}" />
+                                                    <Rectangle Height="2" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsScenesPresetSubTab, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Background="Transparent" BorderThickness="0" Padding="0,2" Tag="autodj" Click="OnScenesModeSwitchClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="AutoDJ" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" Opacity="{x:Bind PivotInkOpacity(ViewModel.IsScenesAutoDjSubTab), Mode=OneWay}" />
+                                                    <Rectangle Height="2" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsScenesAutoDjSubTab, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Background="Transparent" BorderThickness="0" Padding="0,2" Tag="studio" Click="OnScenesModeSwitchClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="规则编排" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" Opacity="{x:Bind PivotInkOpacity(ViewModel.IsScenesStudioSubTab), Mode=OneWay}" />
+                                                    <Rectangle Height="2" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsScenesStudioSubTab, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Background="Transparent" BorderThickness="0" Padding="0,2" Tag="arc" Click="OnScenesModeSwitchClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="能量曲线" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" Opacity="{x:Bind PivotInkOpacity(ViewModel.IsScenesArcSubTab), Mode=OneWay}" />
+                                                    <Rectangle Height="2" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsScenesArcSubTab, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                        </StackPanel>
+                                        <Button
+                                            Grid.Column="1"
+                                            Style="{StaticResource GoldActionButtonStyle}"
+                                            Content="将当前结果保存为歌单"
+                                            Command="{x:Bind ViewModel.SnapshotSceneToPlaylistCommand}" />
+                                    </Grid>
+
+                                    <Grid ColumnSpacing="8" Visibility="{x:Bind ViewModel.IsScenesPresetSubTab, Mode=OneWay}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button Grid.Column="0" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Command="{x:Bind ViewModel.ActivateDtdDeepFocusSceneCommand}">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="深度专注" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusSuccessBrush}" />
+                                                <TextBlock Text="专注 · 排除人声 · 低能量" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Grid.Column="1" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Command="{x:Bind ViewModel.ActivateCodingQuickSceneCommand}">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="心流编程" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusInfoBrush}" />
+                                                <TextBlock Text="编程 · 排除人声" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Grid.Column="2" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Command="{x:Bind ViewModel.ActivateDtdAfternoonRelaxSceneCommand}">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="午后休憩" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                <TextBlock Text="放松 · 含人声 · 平静温暖" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Grid.Column="3" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Command="{x:Bind ViewModel.ActivateDtdNightSleepSceneCommand}">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="深夜助眠" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusPurpleBrush}" />
+                                                <TextBlock Text="能量逐首递减" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                    </Grid>
+
+                                    <!-- AutoDJ SubTab -->
+                                    <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.IsScenesAutoDjSubTab, Mode=OneWay}">
+                                        <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="12,10">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="编排策略：70% 经常播放 (35首) + 30% 未播放或较少播放 (15首) · 按当前时段匹配能量、情绪与邻曲平滑过渡" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
+                                                <TextBlock Text="{x:Bind ViewModel.AutoDjSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneStatusSuccessBrush}" TextWrapping="Wrap" />
+                                            </StackPanel>
+                                        </Border>
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button Style="{StaticResource GoldActionButtonStyle}" Content="基于当前时间生成并载入 50 首 AutoDJ 列表" Command="{x:Bind ViewModel.GenerateAutoDjPlaylistCommand}" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="从首曲起播当前序列" Command="{x:Bind ViewModel.PlayFilteredFromStartCommand}" />
+                                        </StackPanel>
+                                    </StackPanel>
+
+                                    <!-- Rule Studio SubTab -->
+                                    <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.IsScenesStudioSubTab, Mode=OneWay}">
+                                        <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsGenreFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.GenreFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsGenreFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <Flyout Placement="BottomEdgeAlignedLeft" Opening="OnGenreFilterFlyoutOpening">
+                                                            <Flyout.FlyoutPresenterStyle>
+                                                                <Style TargetType="FlyoutPresenter">
+                                                                    <Setter Property="Background" Value="{ThemeResource ZuneSurfaceElevatedBrush}" />
+                                                                    <Setter Property="BorderBrush" Value="{ThemeResource ZuneAccentBrush}" />
+                                                                    <Setter Property="BorderThickness" Value="1" />
+                                                                    <Setter Property="Padding" Value="12" />
+                                                                </Style>
+                                                            </Flyout.FlyoutPresenterStyle>
+                                                        </Flyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsSceneFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.SceneFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsSceneFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="OnSceneMenuFlyoutOpening">
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="全部场景" Tag="all" Click="OnSceneFilterItemClick" />
+                                                            <MenuFlyoutSeparator />
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="专注" Tag="focus" Click="OnSceneFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="编程" Tag="coding" Click="OnSceneFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="放松" Tag="relax" Click="OnSceneFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="活力" Tag="energy" Click="OnSceneFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioSceneFilter" Text="流行" Tag="pop" Click="OnSceneFilterItemClick" />
+                                                        </MenuFlyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsEnergyFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.EnergyFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsEnergyFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="OnEnergyMenuFlyoutOpening">
+                                                            <RadioMenuFlyoutItem GroupName="StudioEnergyFilter" Text="全部能量" Tag="all" Click="OnEnergyFilterItemClick" />
+                                                            <MenuFlyoutSeparator />
+                                                            <RadioMenuFlyoutItem GroupName="StudioEnergyFilter" Text="低" Tag="low" Click="OnEnergyFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioEnergyFilter" Text="中" Tag="medium" Click="OnEnergyFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioEnergyFilter" Text="高" Tag="high" Click="OnEnergyFilterItemClick" />
+                                                        </MenuFlyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsVocalsFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.VocalsFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsVocalsFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="OnVocalsMenuFlyoutOpening">
+                                                            <RadioMenuFlyoutItem GroupName="StudioVocalsFilter" Text="全部人声" Tag="all" Click="OnVocalsFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioVocalsFilter" Text="排除人声 (非Vocal)" Tag="exclude_vocal" Click="OnVocalsFilterItemClick" />
+                                                            <MenuFlyoutSeparator />
+                                                            <RadioMenuFlyoutItem GroupName="StudioVocalsFilter" Text="纯器乐" Tag="instrumental" Click="OnVocalsFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioVocalsFilter" Text="含人声" Tag="vocal" Click="OnVocalsFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioVocalsFilter" Text="未知" Tag="unknown" Click="OnVocalsFilterItemClick" />
+                                                        </MenuFlyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsTempoFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.TempoFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsTempoFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="OnTempoMenuFlyoutOpening">
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="全部节奏" Tag="all" Click="OnTempoFilterItemClick" />
+                                                            <MenuFlyoutSeparator />
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="Very Slow" Tag="Very Slow" Click="OnTempoFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="Slow" Tag="Slow" Click="OnTempoFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="Moderate" Tag="Moderate" Click="OnTempoFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="Fast" Tag="Fast" Click="OnTempoFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioTempoFilter" Text="Very Fast" Tag="Very Fast" Click="OnTempoFilterItemClick" />
+                                                        </MenuFlyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <DropDownButton Style="{StaticResource FilterPillDropDownStyle}">
+                                                    <DropDownButton.Content>
+                                                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                            <Rectangle Width="6" Height="6" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind ViewModel.IsMoodFilterActive, Mode=OneWay}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.MoodFilterChipLabel, Mode=OneWay}" FontWeight="{x:Bind FilterChipFontWeight(ViewModel.IsMoodFilterActive), Mode=OneWay}" />
+                                                        </StackPanel>
+                                                    </DropDownButton.Content>
+                                                    <DropDownButton.Flyout>
+                                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="OnMoodMenuFlyoutOpening">
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="全部情绪" Tag="all" Click="OnMoodFilterItemClick" />
+                                                            <MenuFlyoutSeparator />
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="静谧松弛" Tag="calm_relaxed" Click="OnMoodFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="温暖浪漫" Tag="warm_romantic" Click="OnMoodFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="深沉内省" Tag="deep_introspective" Click="OnMoodFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="明快愉悦" Tag="bright_joyful" Click="OnMoodFilterItemClick" />
+                                                            <RadioMenuFlyoutItem GroupName="StudioMoodFilter" Text="高张力振奋" Tag="high_tension" Click="OnMoodFilterItemClick" />
+                                                        </MenuFlyout>
+                                                    </DropDownButton.Flyout>
+                                                </DropDownButton>
+
+                                                <ToggleButton
+                                                    MinHeight="30"
+                                                    Padding="10,2"
+                                                    FontSize="12"
+                                                    VerticalAlignment="Center"
+                                                    IsChecked="{x:Bind ViewModel.ScenesTempoNullPassthrough, Mode=TwoWay}"
+                                                    Content="{x:Bind ViewModel.TempoPassthroughChipLabel, Mode=OneWay}"
+                                                    ToolTipService.ToolTip="开启时允许缺少 Tempo 标签的曲目通过节奏筛选；关闭时严格要求 Tempo 非空" />
+
+                                                <Button
+                                                    Style="{StaticResource StudioChipButtonStyle}"
+                                                    MinHeight="30"
+                                                    Padding="9,2"
+                                                    VerticalAlignment="Center"
+                                                    Visibility="{x:Bind ViewModel.HasAnyActiveStripFilter, Mode=OneWay}"
+                                                    Command="{x:Bind ViewModel.ResetAllFiltersCommand}"
+                                                    ToolTipService.ToolTip="清空全部筛选条件">
+                                                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                                        <FontIcon Glyph="&#xE711;" FontSize="11" />
+                                                        <TextBlock Text="清空" FontSize="12" />
+                                                    </StackPanel>
+                                                </Button>
+                                            </StackPanel>
+                                        </ScrollViewer>
+                                        <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="10,7">
+                                            <StackPanel Spacing="3">
+                                                <TextBlock Text="实时逻辑推演表达式 (Rule DSL)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                <TextBlock Text="{x:Bind ViewModel.ScenesRuleDslPreview, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneAccentInkBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                            </StackPanel>
+                                        </Border>
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button Style="{StaticResource GoldActionButtonStyle}" Content="从首曲播放推演结果" Command="{x:Bind ViewModel.PlayFilteredFromStartCommand}" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="重置规则条件" Command="{x:Bind ViewModel.ResetAllFiltersCommand}" />
+                                        </StackPanel>
+                                    </StackPanel>
+
+                                    <!-- Energy Arc SubTab -->
+                                    <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.IsScenesArcSubTab, Mode=OneWay}">
+                                        <Grid ColumnSpacing="8">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <Button Grid.Column="0" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Tag="flat" Click="OnSelectEnergyArcClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="均衡原序 (Flat)" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                    <TextBlock Text="保持曲库自然检索序" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Text="■ 当前已选" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" Visibility="{x:Bind ViewModel.IsArcFlat, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Grid.Column="1" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Tag="energy_asc" Click="OnSelectEnergyArcClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="渐强唤醒 (Ascending)" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusSuccessBrush}" />
+                                                    <TextBlock Text="低 → 中 → 高能递进" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Text="■ 当前已选" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" Visibility="{x:Bind ViewModel.IsArcAsc, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Grid.Column="2" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Tag="energy_desc_sleep" Click="OnSelectEnergyArcClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="深夜助眠 (Sleep Arc)" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusPurpleBrush}" />
+                                                    <TextBlock Text="能量与 BPM 逐级衰减" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Text="■ 当前已选" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" Visibility="{x:Bind ViewModel.IsArcSleep, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Grid.Column="3" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Tag="rediscovery_90d" Click="OnSelectEnergyArcClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="90天未听再发现" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusInfoBrush}" />
+                                                    <TextBlock Text="优先捞取低曝光沉睡曲目" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Text="■ 当前已选" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" Visibility="{x:Bind ViewModel.IsArcRediscovery, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                            <Button Grid.Column="4" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" Padding="10,8" Tag="work_shuffle" Click="OnSelectEnergyArcClick">
+                                                <StackPanel Spacing="3">
+                                                    <TextBlock Text="作品随机 (Work Shuffle)" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                    <TextBlock Text="整部作品成块随机连播" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    <TextBlock Text="■ 当前已选" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" Visibility="{x:Bind ViewModel.IsArcWorkShuffle, Mode=OneWay}" />
+                                                </StackPanel>
+                                            </Button>
+                                        </Grid>
+                                        <Grid ColumnSpacing="10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.ScenesEnergyDistributionText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                            <Button Grid.Column="1" Style="{StaticResource GoldActionButtonStyle}" Content="按当前能量曲线起播" Command="{x:Bind ViewModel.PlayFilteredFromStartCommand}" />
+                                        </Grid>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+</UserControl>

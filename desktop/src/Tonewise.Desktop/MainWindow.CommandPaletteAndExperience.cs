@@ -14,10 +14,90 @@ namespace Tonewise.Desktop;
 
 public sealed partial class MainWindow : Window
 {
-    private readonly ObservableCollection<CommandPaletteEntry> _commandPaletteItems = [];
+    private Controls.SettingsPanelView? _settingsPanelView;
+
+    private void InitializeLazyPanelHosts()
+    {
+        if (ScenesDeckHost is not null)
+        {
+            ScenesDeckHost.ContentFactory = () => new Controls.ScenesDeckView(this);
+            if (ScenesDeckHost.IsActive) ScenesDeckHost.EnsureRealized();
+        }
+        if (FilterDrawerHost is not null)
+        {
+            FilterDrawerHost.ContentFactory = () => new Controls.FilterDrawerView(this);
+            if (FilterDrawerHost.IsActive) FilterDrawerHost.EnsureRealized();
+        }
+        if (SyncScrobbleHost is not null)
+        {
+            SyncScrobbleHost.ContentFactory = () => new Controls.SyncScrobblePanelView(this);
+            if (SyncScrobbleHost.IsActive) SyncScrobbleHost.EnsureRealized();
+        }
+        if (SettingsPanelHost is not null)
+        {
+            SettingsPanelHost.ContentFactory = () =>
+            {
+                var view = new Controls.SettingsPanelView(this);
+                _settingsPanelView = view;
+                return view;
+            };
+            if (SettingsPanelHost.IsActive) SettingsPanelHost.EnsureRealized();
+        }
+    }
+
+    private readonly BulkObservableCollection<CommandPaletteEntry> _commandPaletteItems = [];
     private readonly Dictionary<string, TrackItem> _commandPaletteTrackMap = new(StringComparer.Ordinal);
+    private List<CommandPaletteEntry>? _staticCommandPaletteEntries;
+    private DispatcherTimer? _commandPaletteDebounceTimer;
+    private string _pendingCommandPaletteQuery = "";
+    private bool _commandPaletteItemsBound;
+    private TranslateTransform? _seekHoverPillTransform;
+    private long _lastSeekWaveformInvalidateTickMs;
+    private int _lastSeekHoverSec = -1;
     private SolidColorBrush? _cachedRowPlayingTintBrush;
     private (byte R, byte G, byte B, bool IsLight) _cachedRowPlayingTintKey;
+
+    private void HandleSeekSliderPointerMovedFast(PointerRoutedEventArgs e)
+    {
+        if (SeekHoverTimePill is null || SeekHoverTimeText is null || SeekSlider is null) return;
+        double dur = ViewModel.PlaybackDurationSeconds;
+        double w = WaveformCanvas?.ActualWidth > 4 ? WaveformCanvas.ActualWidth : SeekSlider.ActualWidth;
+        if (dur <= 0 || w <= 4)
+        {
+            SeekHoverTimePill.Visibility = Visibility.Collapsed;
+            return;
+        }
+        double x = WaveformCanvas is not null
+            ? Math.Clamp(e.GetCurrentPoint(WaveformCanvas).Position.X, 0.0, w)
+            : Math.Clamp(e.GetCurrentPoint(SeekSlider).Position.X, 0.0, w);
+        _seekHoverFraction = x / w;
+        long nowMs = Environment.TickCount64;
+        if (nowMs - _lastSeekWaveformInvalidateTickMs >= 16)
+        {
+            _lastSeekWaveformInvalidateTickMs = nowMs;
+            WaveformCanvas?.Invalidate();
+        }
+        double sec = Math.Clamp(_seekHoverFraction * dur, 0.0, dur);
+        int wholeSec = (int)sec;
+        if (wholeSec != _lastSeekHoverSec)
+        {
+            _lastSeekHoverSec = wholeSec;
+            var span = TimeSpan.FromSeconds(wholeSec);
+            SeekHoverTimeText.Text = span.TotalHours >= 1.0 ? span.ToString(@"h\:mm\:ss") : span.ToString(@"mm\:ss");
+        }
+        double pillW = SeekHoverTimePill.ActualWidth > 12 ? SeekHoverTimePill.ActualWidth : 58.0;
+        double leftOffset = Math.Clamp(x - pillW * 0.5 + 4.0, 0.0, Math.Max(0.0, w - pillW + 4.0));
+        if (_seekHoverPillTransform is null)
+        {
+            _seekHoverPillTransform = new TranslateTransform();
+            SeekHoverTimePill.RenderTransform = _seekHoverPillTransform;
+        }
+        _seekHoverPillTransform.X = leftOffset;
+        if (SeekHoverTimePill.Visibility != Visibility.Visible)
+        {
+            SeekHoverTimePill.Visibility = Visibility.Visible;
+        }
+    }
 
     private string ThemeToggleGlyph(string appTheme) =>
         ResolveEffectiveIsDarkTheme() ? "\uE706" : "\uE708";
@@ -170,7 +250,24 @@ public sealed partial class MainWindow : Window
 
     private void OnCommandPaletteSearchTextChanged(object sender, TextChangedEventArgs e)
     {
-        RefreshCommandPaletteItems(CommandPaletteSearchBox?.Text ?? "");
+        _pendingCommandPaletteQuery = CommandPaletteSearchBox?.Text ?? "";
+        if (string.IsNullOrWhiteSpace(_pendingCommandPaletteQuery))
+        {
+            _commandPaletteDebounceTimer?.Stop();
+            RefreshCommandPaletteItems("");
+            return;
+        }
+        if (_commandPaletteDebounceTimer is null)
+        {
+            _commandPaletteDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+            _commandPaletteDebounceTimer.Tick += (_, _) =>
+            {
+                _commandPaletteDebounceTimer.Stop();
+                RefreshCommandPaletteItems(_pendingCommandPaletteQuery);
+            };
+        }
+        _commandPaletteDebounceTimer.Stop();
+        _commandPaletteDebounceTimer.Start();
     }
 
     private void OnCommandPaletteSearchKeyDown(object sender, KeyRoutedEventArgs e)
@@ -237,13 +334,12 @@ public sealed partial class MainWindow : Window
         var candidates = BuildCommandPaletteEntries(query);
         var ranked = CommandPaletteMatcher.FilterAndRank(candidates, query, maxResults: 16);
 
-        _commandPaletteItems.Clear();
-        foreach (var item in ranked)
+        _commandPaletteItems.ReplaceAll(ranked);
+        if (!_commandPaletteItemsBound)
         {
-            _commandPaletteItems.Add(item);
+            CommandPaletteListView.ItemsSource = _commandPaletteItems;
+            _commandPaletteItemsBound = true;
         }
-
-        CommandPaletteListView.ItemsSource = _commandPaletteItems;
         if (_commandPaletteItems.Count > 0)
         {
             CommandPaletteListView.SelectedIndex = 0;
@@ -252,8 +348,8 @@ public sealed partial class MainWindow : Window
 
     private List<CommandPaletteEntry> BuildCommandPaletteEntries(string query)
     {
-        var list = new List<CommandPaletteEntry>(32)
-        {
+        _staticCommandPaletteEntries ??=
+        [
             new("nav.quickplay", "导航视图", "前往 quickplay 速播全景", "固定馆藏 / 时段 AutoDJ / 历史与唤醒", "Alt+1", "\uE80F", "quickplay home pins autodj"),
             new("nav.collection.albums", "导航视图", "前往 collection · albums 封面墙", "零圆角高清专辑封面画廊", "Alt+2", "\uE93C", "collection albums gallery 封面墙 专辑"),
             new("nav.collection.songs", "导航视图", "前往 collection · songs 曲目表", "8列无边框排序与五维筛选表", "Alt+2", "\uE8FD", "collection songs tracks 曲目表 歌曲"),
@@ -264,7 +360,7 @@ public sealed partial class MainWindow : Window
             new("nav.settings", "导航视图", "前往设置 · 音频输出与库维护", "WASAPI / DSP / 存储 / 外观主题", "Ctrl+,", "\uE713", "settings audio dsp storage theme 设置"),
 
             new("play.locate", "播控定位", "定位当前播放曲目", "自动跳转曲目表并高亮脉冲滚动", "Ctrl+L", "\uE81D", "locate current playing scroll 定位 正在播放"),
-            new("play.toggle", "播控与舞台", ViewModel.IsPlaying ? "暂停当前播放" : "继续播放当前曲目", ViewModel.CurrentTrack?.Title ?? "空格或 Ctrl+P 切换播控", "Space", ViewModel.IsPlaying ? "\uE769" : "\uE768", "play pause toggle 播放 暂停"),
+            new("play.toggle", "播控与舞台", "播放 / 暂停", "空格或 Ctrl+P 切换播控", "Space", "\uE768", "play pause toggle 播放 暂停"),
             new("play.next", "播控与舞台", "下一首", "切至播放队列中的下一曲", "Ctrl+→", "\uE893", "next track skip 下一首"),
             new("play.prev", "播控与舞台", "上一首", "回到上一首曲目", "Ctrl+←", "\uE892", "previous track back 上一首"),
             new("play.love", "播控与舞台", "切换当前曲目喜爱状态", "红心收藏并实时推送 Last.fm", "", "\uEB52", "love heart favorite lastfm 喜爱 收藏"),
@@ -286,9 +382,26 @@ public sealed partial class MainWindow : Window
             new("ui.inspector", "界面偏好", "展开 / 收起右侧属性检查器", "实时检视技术规格与批量元数据编辑", "Ctrl+I", "\uE8A0", "inspector panel drawer 属性 检查器"),
             new("ui.oled", "界面偏好", "打开 OLED 副屏挂钟", "极简低烧屏常亮桌面声学挂件", "Ctrl+Alt+M", "\uE7F4", "oled clock widget 副屏 挂钟"),
             new("ui.shortcuts", "界面偏好", "查看全局快捷键一览", "显示全部键盘加速键清单", "F1", "\uE897", "shortcuts keyboard help 快捷键 帮助"),
-        };
+        ];
 
         string trimmed = (query ?? "").Trim();
+        var list = new List<CommandPaletteEntry>(_staticCommandPaletteEntries.Count + (trimmed.Length >= 2 ? 8 : 0));
+        foreach (var entry in _staticCommandPaletteEntries)
+        {
+            if (entry.Id == "play.toggle")
+            {
+                list.Add(entry with
+                {
+                    Title = ViewModel.IsPlaying ? "暂停当前播放" : "继续播放当前曲目",
+                    Subtitle = ViewModel.CurrentTrack?.Title ?? "空格或 Ctrl+P 切换播控",
+                    IconGlyph = ViewModel.IsPlaying ? "\uE769" : "\uE768",
+                });
+            }
+            else
+            {
+                list.Add(entry);
+            }
+        }
         if (trimmed.Length >= 2)
         {
             _commandPaletteTrackMap.Clear();
@@ -427,13 +540,14 @@ public sealed partial class MainWindow : Window
     private void SetTrackRowHoverVisible(object sender, bool visible)
     {
         if (sender is not FrameworkElement root) return;
+        var refs = GetOrCreateTrackRowRefs(root);
         float targetOpacity = visible ? 1.0f : 0.0f;
-        if (root.FindName("RowCoverPlayOverlay") is UIElement coverOverlay)
+        if (refs.CoverPlayOverlay is { } coverOverlay)
         {
             ZuneMotionHelper.AnimateOpacity(coverOverlay, targetOpacity, durationMs: 110);
             coverOverlay.IsHitTestVisible = visible;
         }
-        if (root.FindName("RowHoverActionsPanel") is UIElement actionsPanel)
+        if (refs.HoverActionsPanel is { } actionsPanel)
         {
             ZuneMotionHelper.AnimateOpacity(actionsPanel, targetOpacity, durationMs: 110);
             actionsPanel.IsHitTestVisible = visible;

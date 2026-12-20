@@ -23,9 +23,11 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.detail.list.BioItem
 import com.shawnshi.tonewise.detail.list.DiscDivider
@@ -188,6 +190,9 @@ constructor(
                 ?: PlaySong.FromPlaylist(unlikelyToBeNull(currentPlaylist.value))
 
     private val detailGenerator = detailGeneratorFactory.create(this)
+    private var albumInvalidateJob: Job? = null
+    private var artistInvalidateJob: Job? = null
+    private var genreInvalidateJob: Job? = null
 
     init {
         detailGenerator.attach()
@@ -225,22 +230,52 @@ constructor(
     override fun invalidate(type: MusicType, replace: Int?) {
         when (type) {
             MusicType.ALBUMS -> {
-                val album = detailGenerator.album(currentAlbum.value?.uid ?: return)
-                refreshDetail(album, currentAlbum, albumSongList, albumSongInstructions, replace)
+                val uid = currentAlbum.value?.uid ?: return
+                albumInvalidateJob?.cancel()
+                albumInvalidateJob =
+                    viewModelScope.launch {
+                        val album = withContext(Dispatchers.Default) { detailGenerator.album(uid) }
+                        if (currentAlbum.value?.uid != uid) return@launch
+                        refreshDetail(
+                            album,
+                            currentAlbum,
+                            albumSongList,
+                            albumSongInstructions,
+                            replace,
+                        )
+                    }
             }
             MusicType.ARTISTS -> {
-                val artist = detailGenerator.artist(currentArtist.value?.uid ?: return)
-                refreshDetail(
-                    artist,
-                    currentArtist,
-                    _artistSongList,
-                    artistSongInstructions,
-                    replace,
-                )
+                val uid = currentArtist.value?.uid ?: return
+                artistInvalidateJob?.cancel()
+                artistInvalidateJob =
+                    viewModelScope.launch {
+                        val artist = withContext(Dispatchers.Default) { detailGenerator.artist(uid) }
+                        if (currentArtist.value?.uid != uid) return@launch
+                        refreshDetail(
+                            artist,
+                            currentArtist,
+                            _artistSongList,
+                            artistSongInstructions,
+                            replace,
+                        )
+                    }
             }
             MusicType.GENRES -> {
-                val genre = detailGenerator.genre(currentGenre.value?.uid ?: return)
-                refreshDetail(genre, currentGenre, _genreSongList, genreSongInstructions, replace)
+                val uid = currentGenre.value?.uid ?: return
+                genreInvalidateJob?.cancel()
+                genreInvalidateJob =
+                    viewModelScope.launch {
+                        val genre = withContext(Dispatchers.Default) { detailGenerator.genre(uid) }
+                        if (currentGenre.value?.uid != uid) return@launch
+                        refreshDetail(
+                            genre,
+                            currentGenre,
+                            _genreSongList,
+                            genreSongInstructions,
+                            replace,
+                        )
+                    }
             }
             MusicType.PLAYLISTS -> {
                 refreshPlaylist(currentPlaylist.value?.uid ?: return)
@@ -388,6 +423,7 @@ constructor(
         if (uid === currentAlbum.value?.uid) {
             return
         }
+        albumInvalidateJob?.cancel()
         val album = detailGenerator.album(uid)
         refreshDetail(album, currentAlbum, albumSongList, albumSongInstructions, null)
         if (currentAlbum.value == null) {
@@ -415,6 +451,7 @@ constructor(
         if (uid === currentArtist.value?.uid) {
             return
         }
+        artistInvalidateJob?.cancel()
         val artist = detailGenerator.artist(uid)
         refreshDetail(artist, currentArtist, _artistSongList, artistSongInstructions, null)
     }
@@ -439,6 +476,7 @@ constructor(
         if (uid === currentGenre.value?.uid) {
             return
         }
+        genreInvalidateJob?.cancel()
         val genre = detailGenerator.genre(uid)
         refreshDetail(genre, currentGenre, _genreSongList, genreSongInstructions, null)
     }

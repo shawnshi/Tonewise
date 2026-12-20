@@ -290,8 +290,36 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
 
     // --- RECYCLERVIEW EVENT MANAGEMENT ---
 
+    private var lastThumbWidth = -1
+    private var lastThumbHeight = -1
+
     private fun onPreDraw() {
         updateThumbState()
+
+        thumbView.layoutDirection = layoutDirection
+        if (lastThumbWidth != thumbWidth || lastThumbHeight != thumbHeight) {
+            lastThumbWidth = thumbWidth
+            lastThumbHeight = thumbHeight
+            thumbView.measure(
+                MeasureSpec.makeMeasureSpec(thumbWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(thumbHeight, MeasureSpec.EXACTLY),
+            )
+        }
+        val thumbTop = thumbPadding.top + thumbOffset
+        val thumbLeft =
+            if (isRtl) {
+                thumbPadding.left
+            } else {
+                width - thumbPadding.right - thumbWidth
+            }
+        thumbView.layout(thumbLeft, thumbTop, thumbLeft + thumbWidth, thumbTop + thumbHeight)
+
+        if (!showingPopup) {
+            if (!popupView.isInvisible) {
+                popupView.isInvisible = true
+            }
+            return
+        }
 
         val thumbRange = thumbOffsetRange
         val scrollFraction =
@@ -301,20 +329,6 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
                 0f
             }
         popupBackgroundDrawable.scrollRotationDegrees = scrollFraction * 360f
-
-        thumbView.layoutDirection = layoutDirection
-        thumbView.measure(
-            MeasureSpec.makeMeasureSpec(thumbWidth, MeasureSpec.EXACTLY),
-            MeasureSpec.makeMeasureSpec(thumbHeight, MeasureSpec.EXACTLY),
-        )
-        val thumbTop = thumbPadding.top + thumbOffset
-        val thumbLeft =
-            if (isRtl) {
-                thumbPadding.left
-            } else {
-                width - thumbPadding.right - thumbWidth
-            }
-        thumbView.layout(thumbLeft, thumbTop, thumbLeft + thumbWidth, thumbTop + thumbHeight)
 
         popupView.layoutDirection = layoutDirection
         val child = getChildAt(0)

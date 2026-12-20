@@ -757,7 +757,8 @@ constructor(
     }
 
     private fun shouldTickPhase(): Boolean =
-        waveformEnvelope == null &&
+        !waveformStyleEnabled &&
+            waveformEnvelope == null &&
             shouldDrawWave() &&
             waveSpeed != 0 &&
             isVisible &&
@@ -919,6 +920,9 @@ constructor(
         }
     }
 
+    private var cachedTooltipTextColor: Int? = null
+    private var cachedTooltipBgColor: Int? = null
+
     private fun drawDragTooltipPill(
         canvas: Canvas,
         trackLength: Float,
@@ -930,10 +934,12 @@ constructor(
         val density = resources.displayMetrics.density
         val textSizePx = 11f * density
         dragTooltipTextPaint.textSize = textSizePx
-        dragTooltipTextPaint.color =
-            MaterialColors.getColor(this, MR.attr.colorOnSurfaceInverse, Color.WHITE)
-        dragTooltipBgPaint.color =
-            MaterialColors.getColor(this, MR.attr.colorSurfaceInverse, Color.argb(235, 24, 24, 24))
+        dragTooltipTextPaint.color = cachedTooltipTextColor ?: MaterialColors.getColor(
+            this, MR.attr.colorOnSurfaceInverse, Color.WHITE
+        ).also { cachedTooltipTextColor = it }
+        dragTooltipBgPaint.color = cachedTooltipBgColor ?: MaterialColors.getColor(
+            this, MR.attr.colorSurfaceInverse, Color.argb(235, 24, 24, 24)
+        ).also { cachedTooltipBgColor = it }
         val textW = dragTooltipTextPaint.measureText(label)
         val pillW = textW + 12f * density
         val pillH = 18f * density

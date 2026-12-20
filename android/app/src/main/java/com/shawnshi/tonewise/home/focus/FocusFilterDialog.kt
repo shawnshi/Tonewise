@@ -39,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +61,7 @@ import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.home.HomeViewModel
@@ -146,6 +148,7 @@ class FocusFilterDialog : BackportBottomSheetDialogFragment() {
                             }
                     }
 
+                val actionScope = rememberCoroutineScope()
                 TonewiseComposeTheme(
                     roundMode = uiSettings.roundMode,
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
@@ -159,32 +162,46 @@ class FocusFilterDialog : BackportBottomSheetDialogFragment() {
                             if (matchedSongs.isEmpty()) {
                                 requireContext().showToast(R.string.lbl_scene_no_matches)
                             } else {
-                                val playSongs =
-                                    if (spec.sortArc == "work_shuffle") {
-                                        lanSyncRepository.orderSongsWorkShuffle(matchedSongs)
-                                    } else {
-                                        matchedSongs
-                                    }
+                                val snapshot = matchedSongs
+                                val sortArc = spec.sortArc
                                 val label = scopeTitle ?: getString(R.string.lbl_focus_filter)
-                                sessionSlotStore.setActiveScene(label)
-                                lanSyncRepository.scheduleM3u8WriteBack(label, playSongs)
-                                playbackModel.play(playSongs)
-                                dismiss()
+                                actionScope.launch {
+                                    val playSongs =
+                                        if (sortArc == "work_shuffle") {
+                                            withContext(Dispatchers.Default) {
+                                                lanSyncRepository.orderSongsWorkShuffle(snapshot)
+                                            }
+                                        } else {
+                                            snapshot
+                                        }
+                                    if (!isAdded) return@launch
+                                    sessionSlotStore.setActiveScene(label)
+                                    lanSyncRepository.scheduleM3u8WriteBack(label, playSongs)
+                                    playbackModel.play(playSongs)
+                                    dismissAllowingStateLoss()
+                                }
                             }
                         },
                         onAddToQueue = {
                             if (matchedSongs.isEmpty()) {
                                 requireContext().showToast(R.string.lbl_scene_no_matches)
                             } else {
-                                val queuedSongs =
-                                    if (spec.sortArc == "work_shuffle") {
-                                        lanSyncRepository.orderSongsWorkShuffle(matchedSongs)
-                                    } else {
-                                        matchedSongs
-                                    }
-                                playbackModel.addToQueue(queuedSongs)
-                                requireContext().showToast(R.string.lng_queue_added)
-                                dismiss()
+                                val snapshot = matchedSongs
+                                val sortArc = spec.sortArc
+                                actionScope.launch {
+                                    val queuedSongs =
+                                        if (sortArc == "work_shuffle") {
+                                            withContext(Dispatchers.Default) {
+                                                lanSyncRepository.orderSongsWorkShuffle(snapshot)
+                                            }
+                                        } else {
+                                            snapshot
+                                        }
+                                    if (!isAdded) return@launch
+                                    playbackModel.addToQueue(queuedSongs)
+                                    requireContext().showToast(R.string.lng_queue_added)
+                                    dismissAllowingStateLoss()
+                                }
                             }
                         },
                     )

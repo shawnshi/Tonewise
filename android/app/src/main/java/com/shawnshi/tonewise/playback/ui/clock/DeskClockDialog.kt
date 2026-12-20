@@ -100,6 +100,7 @@ import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.image.CoverView
 import com.shawnshi.tonewise.music.resolve
@@ -201,7 +202,14 @@ class DeskClockDialog : DialogFragment() {
             setContent {
                 val song by playbackModel.song.collectAsStateWithLifecycle()
                 val isPlaying by playbackModel.isPlaying.collectAsStateWithLifecycle()
-                val signalPath by playbackModel.signalPath.collectAsStateWithLifecycle()
+                val signalPathFlow = remember(playbackModel) {
+                    playbackModel.signalPath.distinctUntilChanged { old, new ->
+                        old.qualityTier == new.qualityTier &&
+                            old.sourceCodec == new.sourceCodec &&
+                            old.sourceSampleRateHz == new.sourceSampleRateHz
+                    }
+                }
+                val signalPath by signalPathFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
                 val sleepTimerState by playbackModel.sleepTimerState.collectAsStateWithLifecycle()
                 val repeatMode by playbackModel.repeatMode.collectAsStateWithLifecycle()
                 val isShuffled by playbackModel.isShuffled.collectAsStateWithLifecycle()
@@ -369,7 +377,7 @@ private fun DeskClockScreen(
 
     val secTick = nowMs / 1_000L
     val minuteTick = (nowMs / 60_000L).toInt()
-    val is24Hour = DateFormat.is24HourFormat(context)
+    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
     val locale = Locale.getDefault()
 
     val hourFormat = remember(is24Hour, locale) { SimpleDateFormat(if (is24Hour) "HH" else "h", locale) }

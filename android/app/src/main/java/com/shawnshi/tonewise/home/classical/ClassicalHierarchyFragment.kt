@@ -873,7 +873,11 @@ private fun formDisplayLabel(form: String): String =
         else -> form
     }
 
+private val classicalPortraitCache = object : android.util.LruCache<String, ImageBitmap>(120) {}
+
 private fun decodeSampledPortrait(path: String, targetPx: Int): ImageBitmap? {
+    val cacheKey = "$targetPx|$path"
+    classicalPortraitCache.get(cacheKey)?.let { return it }
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
     val w = bounds.outWidth
@@ -884,5 +888,7 @@ private fun decodeSampledPortrait(path: String, targetPx: Int): ImageBitmap? {
         sample = sample shl 1
     }
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-    return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()
+    return BitmapFactory.decodeFile(path, opts)?.asImageBitmap()?.also {
+        classicalPortraitCache.put(cacheKey, it)
+    }
 }

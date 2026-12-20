@@ -6,11 +6,11 @@
 package com.shawnshi.tonewise.home
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.PorterDuff
-import android.graphics.PorterDuffXfermode
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.util.AttributeSet
@@ -21,7 +21,9 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.annotation.ColorInt
+import androidx.core.graphics.ColorUtils
 import com.google.android.material.R as MR
+import com.google.android.material.color.MaterialColors
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.util.getAttrColorCompat
 import kotlin.math.abs
@@ -52,10 +54,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
     private val indicatorHeightPx = 2f * resources.displayMetrics.density
     private val fadeWidthPx = 24f * resources.displayMetrics.density
-    private val fadePaint =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_OUT)
-        }
+    private val fadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var fadeShaderColor = Color.TRANSPARENT
+    private var fadeSurfaceColor =
+        MaterialColors.getColor(this, MR.attr.colorSurface, Color.BLACK)
     private var fadeShaderWidth = -1
     private var fadeShaderRtl = false
     private var currentPosition = 0
@@ -172,24 +174,42 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         invalidate()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        refreshFadeSurfaceColor()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        refreshFadeSurfaceColor()
+    }
+
+    private fun refreshFadeSurfaceColor() {
+        val resolved = MaterialColors.getColor(this, MR.attr.colorSurface, Color.BLACK)
+        if (fadeSurfaceColor != resolved) {
+            fadeSurfaceColor = resolved
+            invalidate()
+        }
+    }
+
     override fun dispatchDraw(canvas: Canvas) {
         val save = canvas.save()
         canvas.clipRect(0, 0, width, height)
         try {
+            super.dispatchDraw(canvas)
             val needsRightFade = strip.measuredWidth > width && width > fadeWidthPx * 2
             val isRtl = layoutDirection == LAYOUT_DIRECTION_RTL
-            val layerSave =
-                if (needsRightFade) {
-                    canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
-                } else {
-                    -1
-                }
-            super.dispatchDraw(canvas)
             if (needsRightFade) {
-                if (fadeShaderWidth != width || fadeShaderRtl != isRtl) {
+                if (
+                    fadeShaderWidth != width ||
+                        fadeShaderRtl != isRtl ||
+                        fadeShaderColor != fadeSurfaceColor
+                ) {
                     fadeShaderWidth = width
                     fadeShaderRtl = isRtl
+                    fadeShaderColor = fadeSurfaceColor
                     val fw = fadeWidthPx.coerceAtMost(width * 0.25f)
+                    val transparentSurface = ColorUtils.setAlphaComponent(fadeSurfaceColor, 0)
                     fadePaint.shader =
                         if (isRtl) {
                             LinearGradient(
@@ -197,7 +217,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                                 0f,
                                 fw,
                                 0f,
-                                intArrayOf(0xFF000000.toInt(), 0x00000000),
+                                intArrayOf(fadeSurfaceColor, transparentSurface),
                                 null,
                                 Shader.TileMode.CLAMP,
                             )
@@ -207,7 +227,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                                 0f,
                                 width.toFloat(),
                                 0f,
-                                intArrayOf(0x00000000, 0xFF000000.toInt()),
+                                intArrayOf(transparentSurface, fadeSurfaceColor),
                                 null,
                                 Shader.TileMode.CLAMP,
                             )
@@ -218,9 +238,6 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     canvas.drawRect(0f, 0f, fw, height.toFloat(), fadePaint)
                 } else {
                     canvas.drawRect(width - fw, 0f, width.toFloat(), height.toFloat(), fadePaint)
-                }
-                if (layerSave >= 0) {
-                    canvas.restoreToCount(layerSave)
                 }
             }
             if (itemViews.isEmpty()) return

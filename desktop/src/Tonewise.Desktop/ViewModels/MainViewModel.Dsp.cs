@@ -1042,10 +1042,22 @@ public sealed partial class MainViewModel
         }
     }
 
+    private System.Threading.Timer? _autoEqSliderDebounceTimer;
+
     private void OnAutoEqRuleSliderEdited()
     {
         if (_suppressAutoEqRuleSync) return;
-        SaveSelectedAutoEqRule();
+        if (_uiContext is null)
+        {
+            SaveSelectedAutoEqRule();
+            return;
+        }
+        _autoEqSliderDebounceTimer ??= new System.Threading.Timer(
+            _ => PostToUi(SaveSelectedAutoEqRule),
+            null,
+            Timeout.Infinite,
+            Timeout.Infinite);
+        _autoEqSliderDebounceTimer.Change(180, Timeout.Infinite);
     }
 
     [RelayCommand]

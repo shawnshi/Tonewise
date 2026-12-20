@@ -543,12 +543,27 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
 
         val bounds = RectF(0f, 0f, size.width.toFloat(), size.height.toFloat())
         val cornerRadius = shapeAppearanceModel.topLeftCornerSize.getCornerSize(bounds)
-        val cornersTransformation = RoundedRectTransformation(cornerRadius)
         val circular = shapeAppearanceModel.topLeftCornerSize is RelativeCornerSize
-        if (circular || imageSettings.forceSquareCovers) {
-            request.transformations(SquareCropTransformation.INSTANCE, cornersTransformation)
+        val useGpuOutline = !circular && cornerRadius > 0f && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP
+        if (useGpuOutline) {
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
+                }
+            }
+            image.clipToOutline = true
+        } else if (!circular && cornerRadius <= 0f) {
+            image.scaleType = ImageView.ScaleType.CENTER_CROP
+            image.clipToOutline = false
         } else {
-            request.transformations(cornersTransformation)
+            image.clipToOutline = false
+            val cornersTransformation = RoundedRectTransformation(cornerRadius)
+            if (circular || imageSettings.forceSquareCovers) {
+                request.transformations(SquareCropTransformation.INSTANCE, cornersTransformation)
+            } else {
+                request.transformations(cornersTransformation)
+            }
         }
 
         // Dispose of any previous image request and load a new image.

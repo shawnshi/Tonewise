@@ -84,6 +84,23 @@ public sealed class StagingDiffStore
             ["movement_number"] = "movement_number",
         };
 
+    public static bool IsPhysicalTagField(string field)
+    {
+        if (string.IsNullOrWhiteSpace(field)) return false;
+        string trimmed = field.Trim();
+        string column = FieldToColumnMap.TryGetValue(trimmed, out string? mapped) ? mapped : trimmed.ToLowerInvariant();
+        return IsPhysicalTagColumn(column);
+    }
+
+    public static bool RequiresPhysicalFileSuspension(IEnumerable<string> fields)
+    {
+        foreach (string field in fields)
+        {
+            if (IsPhysicalTagField(field)) return true;
+        }
+        return false;
+    }
+
     private static bool IsPhysicalTagColumn(string column) => column switch
     {
         "title" or "album_artist" or "artists_json" or "composers_json" or "conductors_json"

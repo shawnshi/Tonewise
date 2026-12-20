@@ -615,31 +615,31 @@ constructor(
     }
 
     private suspend fun emitLibrary(newLibrary: MutableLibrary) {
-        val deviceLibraryChanged: Boolean
-        val userLibraryChanged: Boolean
-        // We want to make sure that all reads and writes are synchronized due to the sheer
-        // amount of consumers of MusicRepository.
+        val prevLibrary = this.library
+        val deviceLibraryChanged =
+            prevLibrary?.songs != newLibrary.songs ||
+                prevLibrary?.albums != newLibrary.albums ||
+                prevLibrary?.artists != newLibrary.artists ||
+                prevLibrary?.genres != newLibrary.genres
+        val userLibraryChanged = prevLibrary?.playlists != newLibrary.playlists
+        if (!deviceLibraryChanged && !userLibraryChanged) {
+            L.d("Library has not changed, skipping update")
+            return
+        }
+
+        // Build all person & classical work indices off-lock so UI lookups never block during indexing.
+        val builtSnapshot = if (deviceLibraryChanged) buildPersonIndicesSnapshot(newLibrary) else null
+
         synchronized(this) {
-            // It's possible that this reload might have changed nothing, so make sure that
-            // hasn't happened before dispatching a change to all consumers.
-
-            // This is an old compat shim back when device library and user library were different
-            // thinks. For the sake of avoiding drastic changes, it sticks around.
-            // TODO: Remove this once you start work on kindred.
-            deviceLibraryChanged =
-                this.library?.songs != newLibrary.songs ||
-                    this.library?.albums != newLibrary.albums ||
-                    this.library?.artists != newLibrary.artists ||
-                    this.library?.genres != newLibrary.genres
-            userLibraryChanged = this.library?.playlists != newLibrary.playlists
-            if (!deviceLibraryChanged && !userLibraryChanged) {
-                L.d("Library has not changed, skipping update")
-                return
-            }
-
             this.library = newLibrary
-            if (deviceLibraryChanged) {
-                rebuildPersonIndices(newLibrary)
+            if (builtSnapshot != null) {
+                composerMap = builtSnapshot.composers
+                conductorMap = builtSnapshot.conductors
+                cachedComposers = builtSnapshot.cachedComposers
+                cachedConductors = builtSnapshot.cachedConductors
+                personUidMap = builtSnapshot.byUid
+                workBySongUid = builtSnapshot.workBySongUid
+                allClassicalWorks = builtSnapshot.allClassicalWorks
             }
             _libraryRevision.value += 1L
         }
@@ -672,7 +672,17 @@ constructor(
         }
     }
 
-    private fun rebuildPersonIndices(lib: Library) {
+    private class PersonIndicesSnapshot(
+        val composers: Map<String, PersonArtist>,
+        val conductors: Map<String, PersonArtist>,
+        val cachedComposers: List<PersonArtist>,
+        val cachedConductors: List<PersonArtist>,
+        val byUid: Map<Music.UID, PersonArtist>,
+        val workBySongUid: Map<Music.UID, ClassicalWork>,
+        val allClassicalWorks: List<ClassicalWork>,
+    )
+
+    private fun buildPersonIndicesSnapshot(lib: Library): PersonIndicesSnapshot {
         val composerSongs = linkedMapOf<String, MutableSet<Song>>()
         val composerDisplayNames = mutableMapOf<String, String>()
         val conductorSongs = linkedMapOf<String, MutableSet<Song>>()
@@ -712,14 +722,16 @@ constructor(
             byUid[person.uid] = person
         }
 
-        composerMap = composers
-        conductorMap = conductors
-        cachedComposers = composers.values.distinctBy { it.uid }
-        cachedConductors = conductors.values.distinctBy { it.uid }
-        personUidMap = byUid
         val builtWorks = buildClassicalWorkIndex(lib)
-        workBySongUid = builtWorks.first
-        allClassicalWorks = builtWorks.second
+        return PersonIndicesSnapshot(
+            composers = composers,
+            conductors = conductors,
+            cachedComposers = composers.values.distinctBy { it.uid },
+            cachedConductors = conductors.values.distinctBy { it.uid },
+            byUid = byUid,
+            workBySongUid = builtWorks.first,
+            allClassicalWorks = builtWorks.second,
+        )
     }
 
     private fun buildClassicalWorkIndex(

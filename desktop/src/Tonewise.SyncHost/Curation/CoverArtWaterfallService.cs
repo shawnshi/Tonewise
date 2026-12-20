@@ -155,10 +155,18 @@ public sealed partial class CoverArtWaterfallService
                 $"Rejected low-resolution or skewed image ({w}x{h}; required >= {MinimumDimensionPx}x{MinimumDimensionPx} square)");
         }
 
-        string tempPath = coverPath + ".tmp";
-        File.WriteAllBytes(LongPathHelper.ToExtendedIfLong(tempPath), imageBytes);
-        File.Move(LongPathHelper.ToExtendedIfLong(tempPath), LongPathHelper.ToExtendedIfLong(coverPath), overwrite: true);
-        return new CoverSaveOutcome(true, false, coverPath, w, h);
+        string tempPath = coverPath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            File.WriteAllBytes(LongPathHelper.ToExtendedIfLong(tempPath), imageBytes);
+            File.Move(LongPathHelper.ToExtendedIfLong(tempPath), LongPathHelper.ToExtendedIfLong(coverPath), overwrite: true);
+            return new CoverSaveOutcome(true, false, coverPath, w, h);
+        }
+        catch
+        {
+            try { File.Delete(LongPathHelper.ToExtendedIfLong(tempPath)); } catch { }
+            throw;
+        }
     }
 
     public CoverSaveOutcome TryExtractAndSaveEmbeddedCover(
@@ -334,6 +342,14 @@ public sealed partial class CoverArtWaterfallService
                     {
                         Interlocked.Increment(ref failed);
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    Interlocked.Increment(ref failed);
                 }
                 finally
                 {

@@ -48,6 +48,12 @@ interface PlaybackStateHolder {
      */
     fun resolveQueue(): RawQueue
 
+    /**
+     * O(1) current heap index lookup used by [StateAck.IndexMoved] so track transitions
+     * never rebuild the full queue or unscramble shuffled timelines on the main thread.
+     */
+    fun resolveCurrentHeapIndex(): Int = resolveQueue().heapIndex
+
     /** The current audio session ID of the audio player. */
     val audioSessionId: Int
 

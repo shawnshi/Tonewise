@@ -129,7 +129,8 @@ public sealed partial class MainViewModel
 
     private void RebuildClassicalHierarchyIndex(bool force = false)
     {
-        if (!force && _classicalHierarchyBuiltVersion == _libraryDataVersion && _allClassicalComposerNodes.Count > 0)
+        var activeList = ShowClassicalEnsembles ? _allClassicalEnsembleNodes : _allClassicalComposerNodes;
+        if (!force && _classicalHierarchyBuiltVersion == _libraryDataVersion && activeList.Count > 0)
         {
             ApplyClassicalComposerFilter();
             return;
@@ -158,41 +159,46 @@ public sealed partial class MainViewModel
             Genre: t.Genre,
             DurationMs: t.DurationMs)).ToList();
 
-        _allClassicalComposerNodes = ClassicalHierarchyBuilder.Build(
-            seedList,
-            SplitComposers,
-            SplitPerformers,
-            (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
-            portraitDirs);
-
-        _allClassicalEnsembleNodes = ClassicalHierarchyBuilder.BuildByEnsemble(
-            seedList,
-            SplitComposers,
-            SplitPerformers,
-            (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
-            portraitDirs);
-
-        var allItems = new List<ClassicalComposerViewItem>(_allClassicalComposerNodes.Count);
-        var eraBuckets = new Dictionary<string, List<ClassicalComposerViewItem>>(StringComparer.OrdinalIgnoreCase);
-        foreach (string eraKey in ClassicalHierarchyBuilder.EraKeys)
+        // Build only the active classical hierarchy mode on demand using PortraitDirectorySnapshot.
+        if (ShowClassicalEnsembles)
         {
-            eraBuckets[eraKey] = [];
+            _allClassicalEnsembleNodes = ClassicalHierarchyBuilder.BuildByEnsemble(
+                seedList,
+                SplitComposers,
+                SplitPerformers,
+                (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
+                portraitDirs);
+            _allClassicalEnsembleItems = _allClassicalEnsembleNodes.Select(n => new ClassicalComposerViewItem(n)).ToList();
         }
-        foreach (var node in _allClassicalComposerNodes)
+        else
         {
-            var viewItem = new ClassicalComposerViewItem(node);
-            allItems.Add(viewItem);
-            if (!string.IsNullOrWhiteSpace(node.Era) && eraBuckets.TryGetValue(node.Era, out var bucket))
+            _allClassicalComposerNodes = ClassicalHierarchyBuilder.Build(
+                seedList,
+                SplitComposers,
+                SplitPerformers,
+                (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
+                portraitDirs);
+            var allItems = new List<ClassicalComposerViewItem>(_allClassicalComposerNodes.Count);
+            var eraBuckets = new Dictionary<string, List<ClassicalComposerViewItem>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string eraKey in ClassicalHierarchyBuilder.EraKeys)
             {
-                bucket.Add(viewItem);
+                eraBuckets[eraKey] = [];
             }
+            foreach (var node in _allClassicalComposerNodes)
+            {
+                var viewItem = new ClassicalComposerViewItem(node);
+                allItems.Add(viewItem);
+                if (!string.IsNullOrWhiteSpace(node.Era) && eraBuckets.TryGetValue(node.Era, out var bucket))
+                {
+                    bucket.Add(viewItem);
+                }
+            }
+            _allClassicalComposerItems = allItems;
+            _classicalComposerItemsByEra = eraBuckets.ToDictionary(
+                kv => kv.Key,
+                kv => (IReadOnlyList<ClassicalComposerViewItem>)kv.Value,
+                StringComparer.OrdinalIgnoreCase);
         }
-        _allClassicalComposerItems = allItems;
-        _classicalComposerItemsByEra = eraBuckets.ToDictionary(
-            kv => kv.Key,
-            kv => (IReadOnlyList<ClassicalComposerViewItem>)kv.Value,
-            StringComparer.OrdinalIgnoreCase);
-        _allClassicalEnsembleItems = _allClassicalEnsembleNodes.Select(n => new ClassicalComposerViewItem(n)).ToList();
         _classicalHierarchyBuiltVersion = _libraryDataVersion;
 
         ApplyClassicalComposerFilter();

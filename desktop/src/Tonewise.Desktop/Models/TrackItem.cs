@@ -256,8 +256,38 @@ public sealed record TrackItem(
         string? title = null)
         => ClassicalMetadataEngine.IsClassicalTrack(genre, workName, composersDisplay, conductorsDisplay, title);
 
-    public bool IsClassical =>
-        ClassifyIsClassical(Genre, WorkName, ComposersDisplay, ConductorsDisplay, Title);
+    private bool _hasIsClassical;
+    private bool _cachedIsClassical;
+    private string? _cachedIsClassicalGenre;
+    private string? _cachedIsClassicalWork;
+    private string? _cachedIsClassicalComposers;
+    private string? _cachedIsClassicalConductors;
+    private string? _cachedIsClassicalTitle;
+
+    public bool IsClassical
+    {
+        get
+        {
+            if (_hasIsClassical
+                && ReferenceEquals(_cachedIsClassicalGenre, Genre)
+                && ReferenceEquals(_cachedIsClassicalWork, WorkName)
+                && ReferenceEquals(_cachedIsClassicalComposers, ComposersDisplay)
+                && ReferenceEquals(_cachedIsClassicalConductors, ConductorsDisplay)
+                && ReferenceEquals(_cachedIsClassicalTitle, Title))
+            {
+                return _cachedIsClassical;
+            }
+            bool value = ClassifyIsClassical(Genre, WorkName, ComposersDisplay, ConductorsDisplay, Title);
+            _cachedIsClassicalGenre = Genre;
+            _cachedIsClassicalWork = WorkName;
+            _cachedIsClassicalComposers = ComposersDisplay;
+            _cachedIsClassicalConductors = ConductorsDisplay;
+            _cachedIsClassicalTitle = Title;
+            _cachedIsClassical = value;
+            _hasIsClassical = true;
+            return value;
+        }
+    }
 
     public string ClassicalFourLevelSummary =>
         IsClassical
@@ -285,32 +315,103 @@ public sealed record TrackItem(
               + (DjScene.Count > 0 ? $" · {string.Join(", ", DjScene)}" : "")
               + (EffectivePlayCount > 0 ? $" · {EffectivePlayCount}x" : "");
 
+    private string? _cachedDurationDisplay;
+    private int _cachedDurationMs = int.MinValue;
+    private bool _cachedDurationEmptyPath;
+
     public string DurationDisplay
     {
         get
         {
-            if (DurationMs <= 0 && string.IsNullOrWhiteSpace(FullPath))
-                return "--:--";
-            var ts = TimeSpan.FromMilliseconds(DurationMs);
-            return $"{(int)ts.TotalMinutes}:{ts.Seconds:D2}";
+            bool emptyPath = string.IsNullOrWhiteSpace(FullPath);
+            if (_cachedDurationDisplay is not null
+                && _cachedDurationMs == DurationMs
+                && _cachedDurationEmptyPath == emptyPath)
+            {
+                return _cachedDurationDisplay;
+            }
+            string display;
+            if (DurationMs <= 0 && emptyPath)
+            {
+                display = "--:--";
+            }
+            else
+            {
+                var ts = TimeSpan.FromMilliseconds(DurationMs);
+                display = $"{(int)ts.TotalMinutes}:{ts.Seconds:D2}";
+            }
+            _cachedDurationMs = DurationMs;
+            _cachedDurationEmptyPath = emptyPath;
+            _cachedDurationDisplay = display;
+            return display;
         }
     }
 
     public string TitleAlbumLine => string.IsNullOrWhiteSpace(Album) ? Title : $"{Title} · {Album}";
 
-    public string YearDisplay => Year.HasValue && Year.Value > 0 ? Year.Value.ToString() : "";
+    private string? _cachedYearDisplay;
+    private int? _cachedYearValue;
+    private bool _hasCachedYear;
 
-    public string EnergyBadge => (DjEnergy ?? "").ToLowerInvariant() switch
+    public string YearDisplay
     {
-        "low" => "低能",
-        "medium" => "中能",
-        "high" => "高能",
-        _ => "",
-    };
+        get
+        {
+            if (_hasCachedYear && _cachedYearValue == Year)
+            {
+                return _cachedYearDisplay!;
+            }
+            string val = Year.HasValue && Year.Value > 0 ? Year.Value.ToString() : "";
+            _cachedYearValue = Year;
+            _cachedYearDisplay = val;
+            _hasCachedYear = true;
+            return val;
+        }
+    }
 
-    public string SceneBadge => DjScene.Count > 0
-        ? string.Join(" · ", DjScene.Select(LocalizeSceneToken))
-        : "";
+    private string? _cachedEnergyBadge;
+    private string? _cachedEnergySource;
+
+    public string EnergyBadge
+    {
+        get
+        {
+            if (_cachedEnergyBadge is not null && ReferenceEquals(_cachedEnergySource, DjEnergy))
+            {
+                return _cachedEnergyBadge;
+            }
+            string val = (DjEnergy ?? "").ToLowerInvariant() switch
+            {
+                "low" => "低能",
+                "medium" => "中能",
+                "high" => "高能",
+                _ => "",
+            };
+            _cachedEnergySource = DjEnergy;
+            _cachedEnergyBadge = val;
+            return val;
+        }
+    }
+
+    private string? _cachedSceneBadge;
+    private IReadOnlyList<string>? _cachedSceneSource;
+
+    public string SceneBadge
+    {
+        get
+        {
+            if (_cachedSceneBadge is not null && ReferenceEquals(_cachedSceneSource, DjScene))
+            {
+                return _cachedSceneBadge;
+            }
+            string val = DjScene.Count > 0
+                ? string.Join(" · ", DjScene.Select(LocalizeSceneToken))
+                : "";
+            _cachedSceneSource = DjScene;
+            _cachedSceneBadge = val;
+            return val;
+        }
+    }
 
     private static string LocalizeSceneToken(string s) => s.Trim().ToLowerInvariant() switch
     {
@@ -322,27 +423,78 @@ public sealed record TrackItem(
         _ => s.Trim(),
     };
 
-    public string VocalsBadge => (DjVocals ?? "").ToLowerInvariant() switch
+    private string? _cachedVocalsBadge;
+    private string? _cachedVocalsSource;
+
+    public string VocalsBadge
     {
-        "instrumental" => "纯器乐",
-        "vocal" => "含人声",
-        _ => "",
-    };
-
-    public string TempoDisplay =>
-        !string.IsNullOrWhiteSpace(TempoBucket)
-            ? (TempoBucket.Trim() switch
+        get
+        {
+            if (_cachedVocalsBadge is not null && ReferenceEquals(_cachedVocalsSource, DjVocals))
             {
-                "Very Slow" => "极慢",
-                "Slow" => "慢速",
-                "Moderate" => "中速",
-                "Fast" => "快速",
-                "Very Fast" => "极快",
-                _ => TempoBucket.Trim(),
-            })
-            : (TempoBpm is > 0 ? $"{TempoBpm.Value:0} BPM" : "");
+                return _cachedVocalsBadge;
+            }
+            string val = (DjVocals ?? "").ToLowerInvariant() switch
+            {
+                "instrumental" => "纯器乐",
+                "vocal" => "含人声",
+                _ => "",
+            };
+            _cachedVocalsSource = DjVocals;
+            _cachedVocalsBadge = val;
+            return val;
+        }
+    }
 
-    public string MoodBadge => Moods.Count > 0 ? string.Join(" · ", Moods.Take(2)) : "";
+    private string? _cachedTempoDisplay;
+    private string? _cachedTempoBucketSource;
+    private double? _cachedTempoBpmSource;
+
+    public string TempoDisplay
+    {
+        get
+        {
+            if (_cachedTempoDisplay is not null
+                && ReferenceEquals(_cachedTempoBucketSource, TempoBucket)
+                && _cachedTempoBpmSource == TempoBpm)
+            {
+                return _cachedTempoDisplay;
+            }
+            string val = !string.IsNullOrWhiteSpace(TempoBucket)
+                ? (TempoBucket.Trim() switch
+                {
+                    "Very Slow" => "极慢",
+                    "Slow" => "慢速",
+                    "Moderate" => "中速",
+                    "Fast" => "快速",
+                    "Very Fast" => "极快",
+                    _ => TempoBucket.Trim(),
+                })
+                : (TempoBpm is > 0 ? $"{TempoBpm.Value:0} BPM" : "");
+            _cachedTempoBucketSource = TempoBucket;
+            _cachedTempoBpmSource = TempoBpm;
+            _cachedTempoDisplay = val;
+            return val;
+        }
+    }
+
+    private string? _cachedMoodBadge;
+    private IReadOnlyList<string>? _cachedMoodSource;
+
+    public string MoodBadge
+    {
+        get
+        {
+            if (_cachedMoodBadge is not null && ReferenceEquals(_cachedMoodSource, Moods))
+            {
+                return _cachedMoodBadge;
+            }
+            string val = Moods.Count > 0 ? string.Join(" · ", Moods.Take(2)) : "";
+            _cachedMoodSource = Moods;
+            _cachedMoodBadge = val;
+            return val;
+        }
+    }
 
     public string ReplayGainBadge =>
         ReplayGainTrackDb.HasValue

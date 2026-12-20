@@ -1,0 +1,223 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Tonewise.Desktop.Controls.SyncScrobblePanelView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    xmlns:skia="using:SkiaSharp.Views.Windows"
+    xmlns:local="using:Tonewise.Desktop"
+    xmlns:models="using:Tonewise.Desktop.Models"
+    xmlns:services="using:Tonewise.Desktop.Services"
+    xmlns:playlists="using:Tonewise.SyncHost.Playlists"
+    xmlns:audio="using:Tonewise.Audio"
+    xmlns:interop="using:Tonewise.Interop"
+    xmlns:workbench="using:Tonewise.SyncHost.Workbench"
+    mc:Ignorable="d">
+
+                            <ScrollViewer x:Name="SyncScrobbleScrollViewer">
+                                <StackPanel Spacing="16" Padding="0,8,0,24">
+
+                                    <!-- Sub-Tab: LAN & USB Devices & Persistent Session Slots -->
+                                    <Border Style="{StaticResource StudioCardStyle}" Padding="16" Visibility="{x:Bind ViewModel.IsSyncLanSubTab, Mode=OneWay}">
+                                        <StackPanel Spacing="14">
+                                            <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
+                                                <TextBlock Text="局域网与 USB 手机双向同步" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
+                                            </Border>
+                                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                                <Button Style="{StaticResource GoldActionButtonStyle}" Content="开启 / 关闭局域网同步服务" Command="{x:Bind ViewModel.ToggleLanSyncHostCommand}" />
+                                                <Button Style="{StaticResource StudioChipButtonStyle}" Content="刷新配对码" Command="{x:Bind ViewModel.RegenerateLanPairingCodeCommand}" />
+                                                <TextBlock Text="{x:Bind ViewModel.LanSyncStatus, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" />
+                                            </StackPanel>
+
+                                            <Border Style="{StaticResource ZuneBorderlessPanelStyle}">
+                                                <StackPanel Spacing="10">
+                                                    <Grid ColumnSpacing="12">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                                                            <TextBlock Text="USB 自动双向同步（目标目录：手机 Music/）" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.UsbAdbStatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                        </StackPanel>
+                                                        <Button Grid.Column="1" Style="{StaticResource GoldActionButtonStyle}" Content="立即 USB 同步" Command="{x:Bind ViewModel.TriggerUsbSyncNowCommand}" IsEnabled="{x:Bind ViewModel.HasConnectedUsbDevice, Mode=OneWay}" VerticalAlignment="Center" />
+                                                        <Button Grid.Column="2" Style="{StaticResource StudioChipButtonStyle}" Content="取消" Command="{x:Bind ViewModel.CancelUsbSyncCommand}" Visibility="{x:Bind ViewModel.IsUsbSyncRunning, Mode=OneWay}" VerticalAlignment="Center" />
+                                                    </Grid>
+                                                    <ToggleSwitch Header="连接手机自动 USB 同步" IsOn="{x:Bind ViewModel.IsUsbAutoSyncEnabled, Mode=TwoWay}" />
+                                                    <Border Background="{ThemeResource ZuneDangerSurfaceBrush}" BorderBrush="{ThemeResource ZuneDangerInkBrush}" BorderThickness="1" Padding="12,8">
+                                                        <StackPanel Spacing="6">
+                                                            <TextBlock Text="高危镜像清理区（同步删除手机端多余文件）" FontSize="11.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneDangerInkBrush}" />
+                                                            <ToggleSwitch x:Name="MirrorPruneToggleSwitch" Header="自动删除手机 Music 中不在列表的歌曲" IsOn="{x:Bind ViewModel.IsMirrorPruneEnabled, Mode=TwoWay}" Toggled="OnMirrorPruneSwitchToggled" />
+                                                            <StackPanel Spacing="4" Visibility="{x:Bind ViewModel.IsMirrorPruneEnabled, Mode=OneWay}">
+                                                                <StackPanel Orientation="Horizontal" Spacing="20">
+                                                                    <CheckBox Content="清理整个手机 Music 目录（关闭则仅清理托管目录）" IsChecked="{x:Bind ViewModel.IsMirrorPruneScopeAllMusic, Mode=TwoWay}" FontSize="12" />
+                                                                    <CheckBox Content="USB 补删非本应用创建的旧曲 (ADB)" IsChecked="{x:Bind ViewModel.AllowAdbForeignDeleteFallback, Mode=TwoWay}" FontSize="12" />
+                                                                </StackPanel>
+                                                                <TextBlock Text="{x:Bind ViewModel.MirrorPruneScopeDescription, Mode=OneWay}" FontSize="11" Foreground="{ThemeResource ZuneDangerInkBrush}" TextWrapping="Wrap" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                    </Border>
+                                                    <ProgressBar IsIndeterminate="False" Value="{x:Bind ViewModel.UsbSyncProgressPercent, Mode=OneWay}" Maximum="100" Visibility="{x:Bind ViewModel.IsUsbSyncRunning, Mode=OneWay}" AutomationProperties.Name="USB 同步进度" />
+                                                    <TextBlock Text="{x:Bind ViewModel.UsbSyncProgressText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
+                                                    <Border Background="{ThemeResource ZuneSurfaceSubtleBrush}" BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="1" Padding="10,8" Visibility="{x:Bind ViewModel.HasPendingLargePruneConfirmation, Mode=OneWay}">
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.PendingLargePruneMessage, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                            <Button Grid.Column="1" Style="{StaticResource GoldActionButtonStyle}" Content="确认执行删除" Command="{x:Bind ViewModel.ConfirmLargeUsbPruneCommand}" VerticalAlignment="Center" />
+                                                            <Button Grid.Column="2" Style="{StaticResource StudioChipButtonStyle}" Content="本次跳过" Command="{x:Bind ViewModel.DismissLargeUsbPruneCommand}" VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </Border>
+                                                </StackPanel>
+                                            </Border>
+
+                                            <Border Style="{StaticResource ZuneBorderlessPanelStyle}">
+                                                <Grid ColumnSpacing="16">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" Spacing="4">
+                                                        <TextBlock Text="本机局域网服务地址（同一 Wi-Fi 下的手机可自动发现或手动填写）" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                        <TextBlock Text="{x:Bind ViewModel.LanHostUrlsText, Mode=OneWay}" FontSize="13" FontWeight="SemiBold" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                                                        <TextBlock Text="{x:Bind ViewModel.LanSyncTransferText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" TextWrapping="Wrap" />
+                                                        <TextBlock Text="提示：首次开启时请在 Windows 防火墙弹窗允许专用网络通信（端口 45820）" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="1" Spacing="2" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                                        <TextBlock Text="6 位配对码" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" HorizontalAlignment="Right" />
+                                                        <TextBlock Text="{x:Bind ViewModel.LanPairingCode, Mode=OneWay}" FontSize="24" FontWeight="Bold" FontFamily="Cascadia Mono, Consolas, Segoe UI" Typography.NumeralAlignment="Tabular" CharacterSpacing="120" Foreground="{ThemeResource ZuneAccentInkBrush}" IsTextSelectionEnabled="True" />
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+
+                                            <StackPanel Spacing="6">
+                                                <Grid ColumnSpacing="8">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" Spacing="2">
+                                                        <TextBlock Text="发送队列（发送到手机）" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <TextBlock Text="{x:Bind ViewModel.LanOutboxSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                                        <Button Style="{StaticResource GoldActionButtonStyle}" Content="清理失效订阅" Command="{x:Bind ViewModel.PruneStaleOutboxPlaylistsCommand}" Visibility="{x:Bind ViewModel.HasOutboxMissingSources, Mode=OneWay}" />
+                                                        <Button Style="{StaticResource StudioChipButtonStyle}" Content="清空队列" Click="OnClearLanOutboxClick" Visibility="{x:Bind ViewModel.HasLanOutboxItems, Mode=OneWay}" />
+                                                    </StackPanel>
+                                                </Grid>
+                                                <ItemsRepeater ItemsSource="{x:Bind ViewModel.SyncOutboxItems, Mode=OneWay}">
+                                                    <ItemsRepeater.Layout>
+                                                        <StackLayout Spacing="4" />
+                                                    </ItemsRepeater.Layout>
+                                                    <ItemsRepeater.ItemTemplate>
+                                                        <DataTemplate x:DataType="models:SyncOutboxViewItem">
+                                                            <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="10,7">
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="{x:Bind KindLabel}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{x:Bind DisplayName}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                        <TextBlock Text="{x:Bind DetailText}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                    </StackPanel>
+                                                                    <TextBlock Grid.Column="2" Text="{x:Bind ModeBadge}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
+                                                                    <Button Grid.Column="3" Style="{StaticResource ZuneFlatButtonStyle}" Content="移除" MinWidth="28" MinHeight="28" Padding="8,4" FontSize="12" Tag="{x:Bind Id}" Click="OnRemoveLanOutboxItemClick" AutomationProperties.Name="移除发送队列项" />
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsRepeater.ItemTemplate>
+                                                </ItemsRepeater>
+                                            </StackPanel>
+
+                                            <StackPanel Spacing="6" Visibility="{x:Bind ViewModel.HasPairedDevices, Mode=OneWay}">
+                                                <TextBlock Text="已配对手机设备" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                <ItemsControl ItemsSource="{x:Bind ViewModel.PairedDevices, Mode=OneWay}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate x:DataType="models:PairedDeviceViewItem">
+                                                            <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="10,7" Margin="0,2">
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="Auto" />
+                                                                    </Grid.ColumnDefinitions>
+                                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{x:Bind DeviceName}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                        <TextBlock Text="{x:Bind LastSyncDisplay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                    </StackPanel>
+                                                                    <Button Grid.Column="1" Style="{StaticResource ZuneFlatButtonStyle}" Content="解除配对" MinWidth="28" MinHeight="28" Padding="8,4" FontSize="12" Tag="{x:Bind DeviceId}" Click="OnUnpairLanDeviceClick" AutomationProperties.Name="解除设备配对" />
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+
+                                            <TextBlock Text="5 个持久化场景队列槽位 (跨设备零延迟接续)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" Margin="0,4,0,0" />
+                                            <ItemsControl ItemsSource="{x:Bind ViewModel.SessionSlots, Mode=OneWay}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate x:DataType="interop:SessionSlotDto">
+                                                        <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="10,7" Margin="0,2">
+                                                            <Grid ColumnSpacing="8">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="48" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{x:Bind SlotIndex}" FontSize="12" FontWeight="Bold" FontFamily="Cascadia Mono, Consolas, Segoe UI" Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                                                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{x:Bind Name}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                    <TextBlock Text="{x:Bind SceneId}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                </StackPanel>
+                                                                <Button Grid.Column="2" Style="{StaticResource ZuneFlatButtonStyle}" Content="保存当前队列" Padding="10,4" FontSize="12" Tag="{x:Bind SlotIndex}" Click="OnSaveSessionSlotClick" />
+                                                                <Button Grid.Column="3" Style="{StaticResource ZuneFlatButtonStyle}" Content="恢复并播放" Padding="10,4" FontSize="12" Tag="{x:Bind SlotIndex}" Click="OnRestoreSessionSlotClick" />
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Sub-Tab: Last.fm Ledger -->
+                                    <Border Style="{StaticResource StudioCardStyle}" Padding="16" Visibility="{x:Bind ViewModel.IsSyncLastFmSubTab, Mode=OneWay}">
+                                        <StackPanel Spacing="10">
+                                            <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
+                                                <TextBlock Text="Last.fm 播放记录与 Loved tracks 双向同步" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
+                                            </Border>
+                                            <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="10,7">
+                                                <TextBlock Text="{x:Bind ViewModel.LastFmAuthModeBadge, Mode=OneWay}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
+                                            </Border>
+                                            <TextBlock Text="{x:Bind ViewModel.LastFmLedgerStatus, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
+                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <Button Style="{StaticResource GoldActionButtonStyle}" Content="配置 / 浏览器授权 Last.fm…" Click="OnLastFmSetupClick" />
+                                                <Button Style="{StaticResource StudioChipButtonStyle}" Content="立即同步" Command="{x:Bind ViewModel.SyncLastFmLedgerCommand}" />
+                                                <Button Style="{StaticResource StudioChipButtonStyle}" Content="将本地 5 星回推至 Loved tracks" Command="{x:Bind ViewModel.BackfillLocalLovedToLastFmCommand}" IsEnabled="{x:Bind ViewModel.HasLastFmWriteSession, Mode=OneWay}" />
+                                            </StackPanel>
+                                            <TextBlock Text="播放开始时自动上报 Now Playing，播满 50% 或 4 分钟（曲长 ≥ 30 秒）自动记录并推送 track.scrobble；点击红心或调整 5 星评分自动推送 track.love / track.unlove；离线记录最长保留 14 天待补传。" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Sub-Tab: USB Export -->
+                                    <Border Style="{StaticResource StudioCardStyle}" Padding="16" Visibility="{x:Bind ViewModel.IsSyncUsbSubTab, Mode=OneWay}">
+                                        <StackPanel Spacing="10">
+                                            <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
+                                                <TextBlock Text="USB 车载导出" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
+                                            </Border>
+                                            <TextBlock Text="把当前筛选的曲目连同 .m3u8 歌单和车机兼容尺寸的封面，导出到 U 盘目录。" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                            <Button Style="{StaticResource GoldActionButtonStyle}" Content="选择目标 U 盘 / 目录并立即导出..." Click="OnExportUsbCarClick" HorizontalAlignment="Left" />
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </ScrollViewer>
+
+</UserControl>

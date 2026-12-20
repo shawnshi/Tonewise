@@ -154,11 +154,7 @@ public sealed partial class MainViewModel
     public void RefreshPlaylists()
     {
         string? prevPath = SelectedPlaylist?.FilePath;
-        Playlists.Clear();
-        foreach (var p in ListPlaylistsCached(_store.MusicRoot, BuildPlaylistLibraryIndex(), _libraryDataVersion))
-        {
-            Playlists.Add(p);
-        }
+        Playlists.ReplaceAll(ListPlaylistsCached(_store.MusicRoot, BuildPlaylistLibraryIndex(), _libraryDataVersion));
         PlaylistsCountBadge = $"共 {Playlists.Count} 个歌单";
         if (!string.IsNullOrWhiteSpace(prevPath))
         {

@@ -152,16 +152,19 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
     }
 
-    public bool IsHardwareVolumeSupported
-    {
-        get
-        {
-            lock (_engineLock)
-            {
-                return !_isAsioActive && _hwVolumeController is { IsSupported: true };
-            }
-        }
-    }
+    private sealed record HealthTargetsSnapshot(
+        DecodeReadAheadSampleProvider? ReadAhead,
+        GaplessSampleProvider? Gapless,
+        DspSampleProvider? Dsp,
+        ZeroAllocPcmSampleToWaveProvider? WaveProvider,
+        HighPrecisionResamplerProvider? Resampler,
+        int InputRate,
+        int OutputRate);
+
+    private volatile HealthTargetsSnapshot _healthTargets = new(null, null, null, null, null, 0, 0);
+    private volatile bool _isHardwareVolumeSupportedSnapshot;
+
+    public bool IsHardwareVolumeSupported => _isHardwareVolumeSupportedSnapshot;
 
     public static bool ProbeHardwareVolumeSupport(string? deviceId)
     {
@@ -265,9 +268,11 @@ public sealed class TonewiseAudioEngine : IDisposable
     public void SetSleepFadeLinear(double linear)
     {
         double clamped = double.IsFinite(linear) ? Math.Clamp(linear, 0.0, 1.0) : 1.0;
+        if (Math.Abs(Volatile.Read(ref _sleepFadeLinear) - clamped) < 1e-6) return;
         DesktopSignalPathState? changed = null;
         lock (_engineLock)
         {
+            if (Math.Abs(_sleepFadeLinear - clamped) < 1e-6) return;
             _sleepFadeLinear = clamped;
             if (_dsp is not null)
             {
@@ -1354,6 +1359,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                     dsp?.BeginTransportFadeIn(durationMs: 15.0, startFromZero: true);
                     shouldReleasePower = true;
                 }
+                PublishLockFreeSnapshotsLocked();
             }
             catch (Exception ex)
             {
@@ -1382,6 +1388,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                 shouldAcquirePower = false;
                 shouldReleasePower = true;
                 signalSnapshotToNotify = ResetSignalPathToStandbyLocked();
+                PublishLockFreeSnapshotsLocked();
                 capturedException = ExceptionDispatchInfo.Capture(ex);
             }
         }
@@ -1943,31 +1950,42 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
     }
 
+    private void PublishLockFreeSnapshotsLocked()
+    {
+        var resampler = _sharedResampler ?? _exclusiveUpsampler;
+        int inputRate = _sourceSamples?.WaveFormat.SampleRate ?? 0;
+        int outputRate = resampler?.WaveFormat.SampleRate
+            ?? _output?.OutputWaveFormat?.SampleRate
+            ?? inputRate;
+        _healthTargets = new HealthTargetsSnapshot(
+            _activeReadAhead,
+            _gapless,
+            _dsp,
+            _activeWaveProvider,
+            resampler,
+            inputRate,
+            outputRate);
+        _isHardwareVolumeSupportedSnapshot = !_isAsioActive && _hwVolumeController is { IsSupported: true };
+    }
+
     public AudioHealthTelemetry GetHealthTelemetry()
     {
-        lock (_engineLock)
-        {
-            var readAhead = _gapless?.CurrentReadAhead ?? _activeReadAhead;
-            var dsp = _dsp;
-            var waveProvider = _activeWaveProvider;
-            var resampler = _sharedResampler ?? _exclusiveUpsampler;
-            int inputRate = _sourceSamples?.WaveFormat.SampleRate ?? 0;
-            int outputRate = resampler?.WaveFormat.SampleRate
-                ?? _output?.OutputWaveFormat?.SampleRate
-                ?? inputRate;
-            return new AudioHealthTelemetry(
-                UnderrunCount: readAhead?.UnderrunCount ?? 0,
-                BufferedMs: readAhead?.BufferedMs ?? 0,
-                BufferFillRatio: readAhead?.BufferFillRatio ?? 0.0,
-                PeakTruePeakDb: dsp?.ReadAndResetPeakTruePeakDb() ?? -120.0,
-                IsHighPrecisionResampling: resampler is not null,
-                InputSampleRateHz: inputRate,
-                OutputSampleRateHz: outputRate,
-                IsProAudioMmcssActive: readAhead?.IsProAudioMmcssActive ?? false,
-                IsTruePeakLimiterActive: dsp is not null && !dsp.IsBypassed && dsp.IsLimiterActive,
-                IsNoiseShapingActive: waveProvider?.IsNoiseShapingActive ?? false,
-                TruePeakClipCount: dsp?.TruePeakClipCount ?? 0);
-        }
+        var snap = _healthTargets;
+        var readAhead = snap.Gapless?.CurrentReadAhead ?? snap.ReadAhead;
+        var dsp = snap.Dsp;
+        var waveProvider = snap.WaveProvider;
+        return new AudioHealthTelemetry(
+            UnderrunCount: readAhead?.UnderrunCount ?? 0,
+            BufferedMs: readAhead?.BufferedMs ?? 0,
+            BufferFillRatio: readAhead?.BufferFillRatio ?? 0.0,
+            PeakTruePeakDb: dsp?.ReadAndResetPeakTruePeakDb() ?? -120.0,
+            IsHighPrecisionResampling: snap.Resampler is not null,
+            InputSampleRateHz: snap.InputRate,
+            OutputSampleRateHz: snap.OutputRate,
+            IsProAudioMmcssActive: readAhead?.IsProAudioMmcssActive ?? false,
+            IsTruePeakLimiterActive: dsp is not null && !dsp.IsBypassed && dsp.IsLimiterActive,
+            IsNoiseShapingActive: waveProvider?.IsNoiseShapingActive ?? false,
+            TruePeakClipCount: dsp?.TruePeakClipCount ?? 0);
     }
 
     public void Stop()
@@ -1985,6 +2003,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             pendingTeardown = _pendingErrorTeardown;
             _pendingErrorTeardown = null;
             standby = ResetSignalPathToStandbyLocked();
+            PublishLockFreeSnapshotsLocked();
         }
         DisposeDetachedHandles(detached);
         if (pendingTeardown is not null)

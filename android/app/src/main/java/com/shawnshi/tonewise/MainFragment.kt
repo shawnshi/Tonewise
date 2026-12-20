@@ -181,6 +181,7 @@ class MainFragment :
             val playbackCb =
                 object : BackportBottomSheetBehavior.BottomSheetCallback() {
                     override fun onStateChanged(bottomSheet: View, newState: Int) {
+                        scheduleSheetTransitionSync(binding)
                         if (newState == BackportBottomSheetBehavior.STATE_EXPANDED &&
                             pendingOpenQueueAfterPlaybackExpand
                         ) {
@@ -199,7 +200,9 @@ class MainFragment :
                         }
                     }
 
-                    override fun onSlide(bottomSheet: View, slideOffset: Float) {}
+                    override fun onSlide(bottomSheet: View, slideOffset: Float) {
+                        scheduleSheetTransitionSync(binding)
+                    }
                 }
             playbackSheetBehavior.addBottomSheetCallback(playbackCb)
             playbackSheetCallback = playbackCb
@@ -209,10 +212,12 @@ class MainFragment :
                 val cb =
                     object : BackportBottomSheetBehavior.BottomSheetCallback() {
                         override fun onStateChanged(bottomSheet: android.view.View, newState: Int) {
+                            scheduleSheetTransitionSync(binding)
                             binding.playbackSheet.postInvalidateOnAnimation()
                         }
 
                         override fun onSlide(bottomSheet: android.view.View, slideOffset: Float) {
+                            scheduleSheetTransitionSync(binding)
                             binding.playbackSheet.postInvalidateOnAnimation()
                         }
                     }
@@ -297,9 +302,31 @@ class MainFragment :
         // so handle that by resetting the flag.
         requireNotNull(navigationListener) { "NavigationListener was not available" }
             .attach(binding.exploreNavHost.findNavController())
-        // Listener could still reasonably fire even if we clear the binding, attach/detach
-        // our pre-draw listener our listener in onStart/onStop respectively.
-        binding.playbackSheet.viewTreeObserver.addOnPreDrawListener(this@MainFragment)
+        // Run an initial layout-pass sync; subsequent syncs are driven on sheet slide/state events.
+        scheduleSheetTransitionSync(binding)
+    }
+
+    private var preDrawSyncAttached = false
+
+    private fun scheduleSheetTransitionSync(binding: FragmentMainBinding) {
+        if (!preDrawSyncAttached && binding.playbackSheet.viewTreeObserver.isAlive) {
+            preDrawSyncAttached = true
+            binding.playbackSheet.viewTreeObserver.addOnPreDrawListener(this@MainFragment)
+        }
+    }
+
+    private fun detachPreDrawSyncIfIdle(binding: FragmentMainBinding) {
+        if (!preDrawSyncAttached) return
+        val pbState = (binding.playbackSheet.coordinatorLayoutBehavior as? PlaybackBottomSheetBehavior)?.state
+        val qState = (binding.queueSheet.coordinatorLayoutBehavior as? QueueBottomSheetBehavior)?.state
+        val pbMoving = pbState == BackportBottomSheetBehavior.STATE_DRAGGING || pbState == BackportBottomSheetBehavior.STATE_SETTLING
+        val qMoving = qState == BackportBottomSheetBehavior.STATE_DRAGGING || qState == BackportBottomSheetBehavior.STATE_SETTLING
+        if (!pbMoving && !qMoving) {
+            preDrawSyncAttached = false
+            if (binding.playbackSheet.viewTreeObserver.isAlive) {
+                binding.playbackSheet.viewTreeObserver.removeOnPreDrawListener(this@MainFragment)
+            }
+        }
     }
 
     override fun onResume() {
@@ -332,6 +359,7 @@ class MainFragment :
         val binding = requireBinding()
         requireNotNull(navigationListener) { "NavigationListener was not available" }
             .release(binding.exploreNavHost.findNavController())
+        preDrawSyncAttached = false
         binding.playbackSheet.viewTreeObserver.removeOnPreDrawListener(this)
     }
 
@@ -514,6 +542,7 @@ class MainFragment :
         binding.mainFabContainer.isVisible =
             binding.homeNewPlaylistFab.mainFab.isVisible || binding.homeShuffleFab.isVisible
 
+        detachPreDrawSyncIfIdle(binding)
         return true
     }
 
@@ -716,6 +745,7 @@ class MainFragment :
     }
 
     private fun updateSong(song: Song?) {
+        binding?.let { scheduleSheetTransitionSync(it) }
         if (song != null) {
             tryShowSheets()
         } else {
@@ -725,6 +755,7 @@ class MainFragment :
 
     private fun handlePanel(panel: OpenPanel?) {
         if (panel == null) return
+        binding?.let { scheduleSheetTransitionSync(it) }
         L.d("Trying to update panel to $panel")
         when (panel) {
             OpenPanel.MAIN -> tryClosePlaybackPanel()
@@ -824,6 +855,7 @@ class MainFragment :
 
     private fun tryHideAllSheets() {
         val binding = requireBinding()
+        scheduleSheetTransitionSync(binding)
         val playbackSheetBehavior =
             binding.playbackSheet.coordinatorLayoutBehavior as PlaybackBottomSheetBehavior
         if (playbackSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_HIDDEN) {

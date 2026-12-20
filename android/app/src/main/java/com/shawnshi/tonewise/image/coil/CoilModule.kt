@@ -20,8 +20,10 @@ package com.shawnshi.tonewise.image.coil
 
 import android.content.Context
 import coil3.ImageLoader
+import coil3.disk.DiskCache
 import coil3.request.CachePolicy
 import coil3.request.transitionFactory
+import okio.Path.Companion.toOkioPath
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -58,7 +60,13 @@ class CoilModule {
             }
             // Use our own crossfade with error drawable support
             .transitionFactory(ErrorCrossfadeTransitionFactory())
-            // Not downloading anything, so no disk-caching
-            .diskCachePolicy(CachePolicy.DISABLED)
+            // Cache decoded/composited covers and 4-up collages on disk with a strict 48 MiB cap.
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(java.io.File(context.cacheDir, "coil_covers").toOkioPath())
+                    .maxSizeBytes(48L * 1024L * 1024L)
+                    .build()
+            }
+            .diskCachePolicy(CachePolicy.ENABLED)
             .build()
 }

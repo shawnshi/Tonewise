@@ -23,7 +23,10 @@ public partial class App : Application
     private static extern bool SetForegroundWindow(IntPtr hWnd);
 
     internal static void RegisterProcessAppUserModelId() =>
-        ShellAppIdentityRegistrar.Register(AppUserModelId, "Tonewise");
+        ShellAppIdentityRegistrar.SetProcessAppUserModelId(AppUserModelId);
+
+    internal static void ScheduleBackgroundShellIdentityRegistration() =>
+        _ = Task.Run(() => ShellAppIdentityRegistrar.RegisterShellMetadataAndShortcut(AppUserModelId, "Tonewise"));
 
     internal static string InitialAppTheme { get; private set; } = "dark";
 
@@ -67,6 +70,7 @@ public partial class App : Application
     {
         _window = new MainWindow();
         _window.Activate();
+        ScheduleBackgroundShellIdentityRegistration();
         _singleInstanceGuard.StartListeningForActivation(() =>
             _window?.DispatcherQueue.TryEnqueue(BringMainWindowToForeground));
         _window.Closed += (_, _) => _singleInstanceGuard.Dispose();

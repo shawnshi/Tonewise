@@ -22,6 +22,24 @@ public static class CoverArtImageCache
     public static BitmapImage? GetRowCover(string? coverArtPath) =>
         GetBitmap(coverArtPath, decodeWidth: 80);
 
+    public static void Evict(string? coverArtPath)
+    {
+        if (string.IsNullOrWhiteSpace(coverArtPath)) return;
+        lock (CacheLock)
+        {
+            MissingPaths.Remove(coverArtPath);
+            int[] widths = [80, 164, 220, 256, 420, 480, 960];
+            foreach (int w in widths)
+            {
+                string key = $"{w}|{coverArtPath}";
+                if (Cache.Remove(key, out var entry))
+                {
+                    LruOrder.Remove(entry.Node);
+                }
+            }
+        }
+    }
+
     public static void Clear()
     {
         lock (CacheLock)

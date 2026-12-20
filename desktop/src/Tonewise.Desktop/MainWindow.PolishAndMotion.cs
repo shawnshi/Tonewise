@@ -329,26 +329,60 @@ public sealed partial class MainWindow : Window
         _lastHighlightedTrackListUid = ViewModel.CurrentTrack?.TrackUid;
     }
 
+    private sealed class TrackRowVisualRefs(
+        Border? rowBorder,
+        FrameworkElement? playingBar,
+        FrameworkElement? playingGlyph,
+        TextBlock? titleText,
+        Image? coverImage,
+        UIElement? coverPlayOverlay,
+        UIElement? hoverActionsPanel)
+    {
+        public readonly Border? RowBorder = rowBorder;
+        public readonly FrameworkElement? PlayingBar = playingBar;
+        public readonly FrameworkElement? PlayingGlyph = playingGlyph;
+        public readonly TextBlock? TitleText = titleText;
+        public readonly Image? CoverImage = coverImage;
+        public readonly UIElement? CoverPlayOverlay = coverPlayOverlay;
+        public readonly UIElement? HoverActionsPanel = hoverActionsPanel;
+    }
+
+    private TrackRowVisualRefs GetOrCreateTrackRowRefs(FrameworkElement root)
+    {
+        if (root.Tag is TrackRowVisualRefs existing) return existing;
+        var refs = new TrackRowVisualRefs(
+            root.FindName("RowRootBorder") as Border,
+            root.FindName("RowPlayingBar") as FrameworkElement,
+            root.FindName("RowPlayingGlyph") as FrameworkElement,
+            root.FindName("RowTitleText") as TextBlock,
+            (root.FindName("RowCoverImage") as Image) ?? FindDescendantImage(root),
+            root.FindName("RowCoverPlayOverlay") as UIElement,
+            root.FindName("RowHoverActionsPanel") as UIElement);
+        root.Tag = refs;
+        return refs;
+    }
+
     private void ApplyTrackRowPlayingHighlight(ListViewItem? container, TrackItem? track)
     {
         if (container?.ContentTemplateRoot is not FrameworkElement root) return;
+        var refs = GetOrCreateTrackRowRefs(root);
         bool isPlayingRow = track is not null
             && ViewModel.CurrentTrack is not null
             && string.Equals(track.TrackUid, ViewModel.CurrentTrack.TrackUid, StringComparison.Ordinal);
 
-        if (root.FindName("RowRootBorder") is Border rowBorder && !_accessibilitySettings.HighContrast)
+        if (refs.RowBorder is { } rowBorder && !_accessibilitySettings.HighContrast)
         {
             rowBorder.Background = isPlayingRow ? GetRowPlayingTintBrush() : _transparentHeaderBrush;
         }
-        if (root.FindName("RowPlayingBar") is FrameworkElement bar)
+        if (refs.PlayingBar is { } bar)
         {
             bar.Visibility = isPlayingRow ? Visibility.Visible : Visibility.Collapsed;
         }
-        if (root.FindName("RowPlayingGlyph") is FrameworkElement glyph)
+        if (refs.PlayingGlyph is { } glyph)
         {
             glyph.Visibility = isPlayingRow ? Visibility.Visible : Visibility.Collapsed;
         }
-        if (root.FindName("RowTitleText") is TextBlock titleText)
+        if (refs.TitleText is { } titleText)
         {
             if (_accessibilitySettings.HighContrast)
             {
@@ -587,6 +621,7 @@ public sealed partial class MainWindow : Window
     private void OnEntityQuickPlayClick(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is not EntityGroupItem group) return;
+        ViewModel.EnsureEntityGroupSorted(group);
         if (group.Tracks.Count == 0) return;
         ViewModel.PlaySelectedTracksImmediate(group.Tracks);
     }

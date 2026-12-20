@@ -28,13 +28,9 @@ internal static class ShellAppIdentityRegistrar
     [DllImport("ole32.dll")]
     private static extern int PropVariantClear(ref PropVariant pvar);
 
-    public static void Register(string appUserModelId, string displayName)
+    public static void SetProcessAppUserModelId(string appUserModelId)
     {
-        if (string.IsNullOrWhiteSpace(appUserModelId) || string.IsNullOrWhiteSpace(displayName))
-        {
-            return;
-        }
-
+        if (string.IsNullOrWhiteSpace(appUserModelId)) return;
         try
         {
             _ = SetCurrentProcessExplicitAppUserModelID(appUserModelId);
@@ -43,6 +39,25 @@ internal static class ShellAppIdentityRegistrar
         {
             // Ignore on hosts without Shell32 AUMID support
         }
+    }
+
+    public static void Register(string appUserModelId, string displayName)
+    {
+        if (string.IsNullOrWhiteSpace(appUserModelId) || string.IsNullOrWhiteSpace(displayName))
+        {
+            return;
+        }
+
+        SetProcessAppUserModelId(appUserModelId);
+        RegisterShellMetadataAndShortcut(appUserModelId, displayName);
+    }
+
+    public static void RegisterShellMetadataAndShortcut(string appUserModelId, string displayName)
+    {
+        if (string.IsNullOrWhiteSpace(appUserModelId) || string.IsNullOrWhiteSpace(displayName))
+        {
+            return;
+        }
 
         string exePath = Environment.ProcessPath ?? string.Empty;
         string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "tonewise.ico");
@@ -50,14 +65,23 @@ internal static class ShellAppIdentityRegistrar
 
         try
         {
-            using var key = Registry.CurrentUser.CreateSubKey(
-                $@"Software\Classes\AppUserModelId\{appUserModelId}");
-            key?.SetValue("DisplayName", displayName, RegistryValueKind.String);
-            if (!string.IsNullOrWhiteSpace(iconUri))
+            using var existingKey = Registry.CurrentUser.OpenSubKey(
+                $@"Software\Classes\AppUserModelId\{appUserModelId}", writable: false);
+            bool registryMatches = existingKey is not null
+                && string.Equals(existingKey.GetValue("DisplayName") as string, displayName, StringComparison.Ordinal)
+                && (string.IsNullOrWhiteSpace(iconUri) || string.Equals(existingKey.GetValue("IconUri") as string, iconUri, StringComparison.Ordinal))
+                && string.Equals(existingKey.GetValue("IconBackgroundColor") as string, "00000000", StringComparison.Ordinal);
+            if (!registryMatches)
             {
-                key?.SetValue("IconUri", iconUri, RegistryValueKind.String);
+                using var key = Registry.CurrentUser.CreateSubKey(
+                    $@"Software\Classes\AppUserModelId\{appUserModelId}");
+                key?.SetValue("DisplayName", displayName, RegistryValueKind.String);
+                if (!string.IsNullOrWhiteSpace(iconUri))
+                {
+                    key?.SetValue("IconUri", iconUri, RegistryValueKind.String);
+                }
+                key?.SetValue("IconBackgroundColor", "00000000", RegistryValueKind.String);
             }
-            key?.SetValue("IconBackgroundColor", "00000000", RegistryValueKind.String);
         }
         catch
         {
@@ -100,6 +124,29 @@ internal static class ShellAppIdentityRegistrar
 
         string lnkPath = Path.Combine(programsDir, $"{displayName}.lnk");
         string legacyLnkPath = Path.Combine(programsDir, "Tonewise.Desktop.lnk");
+        bool legacyExists = !string.Equals(legacyLnkPath, lnkPath, StringComparison.OrdinalIgnoreCase)
+            && File.Exists(legacyLnkPath);
+
+        string stampPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Tonewise",
+            "shell_shortcut_stamp.txt");
+        string expectedStamp = $"{appUserModelId}|{displayName}|{exePath}|{iconPath}";
+        try
+        {
+            if (!legacyExists && File.Exists(lnkPath) && File.Exists(stampPath))
+            {
+                string existingStamp = File.ReadAllText(stampPath).Trim();
+                if (string.Equals(existingStamp, expectedStamp, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // Fall through to refresh shortcut
+        }
 
         Type? shellLinkType = Type.GetTypeFromCLSID(ClsidShellLink, throwOnError: false);
         if (shellLinkType is null)
@@ -167,6 +214,20 @@ internal static class ShellAppIdentityRegistrar
             {
                 // Ignore if locked
             }
+        }
+
+        try
+        {
+            string? stampDir = Path.GetDirectoryName(stampPath);
+            if (!string.IsNullOrWhiteSpace(stampDir))
+            {
+                Directory.CreateDirectory(stampDir);
+            }
+            File.WriteAllText(stampPath, expectedStamp);
+        }
+        catch
+        {
+            // Non-fatal stamp write failure
         }
 
         try

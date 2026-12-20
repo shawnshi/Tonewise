@@ -616,55 +616,62 @@ public sealed partial class MainWindow : Window
     }
 
 
-    private void OnSceneMenuFlyoutOpening(object sender, object e) =>
+    internal void OnSceneMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.FilterScene);
 
-    private void OnEnergyMenuFlyoutOpening(object sender, object e) =>
+    internal void OnEnergyMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.FilterEnergy);
 
-    private void OnVocalsMenuFlyoutOpening(object sender, object e) =>
+    internal void OnVocalsMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.CurrentVocalsOptionTag);
 
-    private void OnTempoMenuFlyoutOpening(object sender, object e) =>
+    internal void OnTempoMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.FilterTempoBucket);
 
-    private void OnMoodMenuFlyoutOpening(object sender, object e) =>
+    internal void OnMoodMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.FilterMoodCluster);
 
-    private void OnArcMenuFlyoutOpening(object sender, object e) =>
+    internal void OnArcMenuFlyoutOpening(object sender, object e) =>
         SyncRadioMenuFlyoutSelection(sender, ViewModel.SelectedEnergyArc);
 
-    private void OnSceneFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnSceneFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.FilterScene = tag;
     }
 
-    private void OnEnergyFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnEnergyFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.FilterEnergy = tag;
     }
 
-    private void OnVocalsFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnVocalsFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.SetVocalsFilterOption(tag);
     }
 
-    private void OnTempoFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnTempoFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.FilterTempoBucket = tag;
     }
 
-    private void OnMoodFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnMoodFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.FilterMoodCluster = tag;
     }
 
-    private void OnArcFilterItemClick(object sender, RoutedEventArgs e)
+    internal void OnArcFilterItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is MenuFlyoutItem { Tag: string tag }) ViewModel.SetEnergyArc(tag);
     }
 
-    private void OnGenreFilterFlyoutOpening(object sender, object e)
+    private sealed class GenreFlyoutRowItem(string canonicalName, int trackCount, bool isSelected)
+    {
+        public string CanonicalName { get; } = canonicalName;
+        public string CountLabel { get; } = trackCount.ToString("N0");
+        public bool IsSelected { get; set; } = isSelected;
+    }
+
+    internal void OnGenreFilterFlyoutOpening(object sender, object e)
     {
         if (sender is not Flyout flyout) return;
 
@@ -673,8 +680,15 @@ public sealed partial class MainWindow : Window
         var mutedBrush = new SolidColorBrush(isLight
             ? Color.FromArgb(0xFF, 0x52, 0x52, 0x52)
             : Color.FromArgb(0xFF, 0xA3, 0xA3, 0xA3));
+        var transparentBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
 
         var allFacets = ViewModel.GetAvailableGenreFacets();
+        var allItems = new List<GenreFlyoutRowItem>(allFacets.Count);
+        foreach (var f in allFacets)
+        {
+            allItems.Add(new GenreFlyoutRowItem(f.CanonicalName, f.TrackCount, ViewModel.IsGenreSelected(f.CanonicalName)));
+        }
+        var visibleItems = new BulkObservableCollection<GenreFlyoutRowItem>();
 
         var root = new StackPanel
         {
@@ -727,24 +741,6 @@ public sealed partial class MainWindow : Window
         };
         root.Children.Add(searchBox);
 
-        var listPanel = new StackPanel { Spacing = 2 };
-        var scroll = new ScrollViewer
-        {
-            MaxHeight = 290,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = listPanel,
-        };
-        root.Children.Add(scroll);
-
-        void SyncHeader()
-        {
-            int count = ViewModel.SelectedGenres.Count;
-            countText.Text = count > 0 ? $"已选 {count} 项" : $"共 {allFacets.Count} 类";
-            clearBtn.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        var transparentBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         var emptyText = new TextBlock
         {
             Text = allFacets.Count == 0 ? "当前曲库暂无流派标签" : "未找到匹配的流派",
@@ -753,89 +749,106 @@ public sealed partial class MainWindow : Window
             Margin = new Thickness(4, 8, 4, 8),
             Visibility = allFacets.Count == 0 ? Visibility.Visible : Visibility.Collapsed,
         };
-        listPanel.Children.Add(emptyText);
+        root.Children.Add(emptyText);
 
-        var rowEntries = new List<(string CanonicalName, CheckBox Check, Grid Row)>(allFacets.Count);
-        foreach (var facet in allFacets)
+        var listView = new ListView
         {
-            var row = new Grid
-            {
-                ColumnSpacing = 4,
-                Padding = new Thickness(2, 1, 2, 1),
-            };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            MaxHeight = 290,
+            SelectionMode = ListViewSelectionMode.None,
+            IsItemClickEnabled = false,
+            ItemsSource = visibleItems,
+            ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(
+                "<DataTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">" +
+                "<Grid ColumnSpacing=\"4\" Padding=\"2,1,2,1\">" +
+                "<Grid.ColumnDefinitions>" +
+                "<ColumnDefinition Width=\"*\"/>" +
+                "<ColumnDefinition Width=\"Auto\"/>" +
+                "<ColumnDefinition Width=\"Auto\"/>" +
+                "</Grid.ColumnDefinitions>" +
+                "<CheckBox Grid.Column=\"0\" FontSize=\"12\" MinWidth=\"0\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Center\"/>" +
+                "<Button Grid.Column=\"1\" Content=\"仅选\" FontSize=\"11\" Padding=\"6,2,6,2\" Height=\"24\" BorderThickness=\"0\" VerticalAlignment=\"Center\"/>" +
+                "<TextBlock Grid.Column=\"2\" FontSize=\"11\" VerticalAlignment=\"Center\" Margin=\"4,0,2,0\"/>" +
+                "</Grid></DataTemplate>"),
+        };
+        ScrollViewer.SetHorizontalScrollBarVisibility(listView, ScrollBarVisibility.Disabled);
 
-            var check = new CheckBox
-            {
-                Content = new TextBlock
-                {
-                    Text = facet.CanonicalName,
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                },
-                IsChecked = ViewModel.IsGenreSelected(facet.CanonicalName),
-                FontSize = 12,
-                MinWidth = 0,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            string genreName = facet.CanonicalName;
-            check.Click += (_, _) =>
-            {
-                ViewModel.ToggleGenreFilter(genreName);
-                SyncHeader();
-            };
-            Grid.SetColumn(check, 0);
-
-            var onlyBtn = new Button
-            {
-                Content = "仅选",
-                FontSize = 11,
-                Padding = new Thickness(6, 2, 6, 2),
-                Height = 24,
-                Background = transparentBrush,
-                BorderThickness = new Thickness(0),
-                Foreground = accentBrush,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            ToolTipService.SetToolTip(onlyBtn, $"仅按 {genreName} 筛选");
-            onlyBtn.Click += (_, _) =>
-            {
-                ViewModel.SelectSingleGenreFilter(genreName);
-                flyout.Hide();
-            };
-            Grid.SetColumn(onlyBtn, 1);
-
-            var totalText = new TextBlock
-            {
-                Text = facet.TrackCount.ToString("N0"),
-                FontSize = 11,
-                Foreground = mutedBrush,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(4, 0, 2, 0),
-            };
-            Grid.SetColumn(totalText, 2);
-
-            row.Children.Add(check);
-            row.Children.Add(onlyBtn);
-            row.Children.Add(totalText);
-            listPanel.Children.Add(row);
-            rowEntries.Add((genreName, check, row));
+        void SyncHeader()
+        {
+            int count = ViewModel.SelectedGenres.Count;
+            countText.Text = count > 0 ? $"已选 {count} 项" : $"共 {allFacets.Count} 类";
+            clearBtn.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
+
+        void BindGenreRow(FrameworkElement rowEl, GenreFlyoutRowItem item)
+        {
+            if (rowEl is not Grid g || g.Children.Count < 3) return;
+            if (g.Children[0] is CheckBox check)
+            {
+                check.Tag = item;
+                if (check.Content is not TextBlock labelTb)
+                {
+                    labelTb = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis };
+                    check.Content = labelTb;
+                }
+                labelTb.Text = item.CanonicalName;
+                check.IsChecked = item.IsSelected;
+                if (g.Tag is null)
+                {
+                    check.Click += (cbSender, _) =>
+                    {
+                        if (cbSender is CheckBox { Tag: GenreFlyoutRowItem bound })
+                        {
+                            ViewModel.ToggleGenreFilter(bound.CanonicalName);
+                            bound.IsSelected = ViewModel.IsGenreSelected(bound.CanonicalName);
+                            SyncHeader();
+                        }
+                    };
+                }
+            }
+            if (g.Children[1] is Button onlyBtn)
+            {
+                onlyBtn.Tag = item;
+                onlyBtn.Background = transparentBrush;
+                onlyBtn.Foreground = accentBrush;
+                ToolTipService.SetToolTip(onlyBtn, $"仅按 {item.CanonicalName} 筛选");
+                if (g.Tag is null)
+                {
+                    onlyBtn.Click += (btnSender, _) =>
+                    {
+                        if (btnSender is Button { Tag: GenreFlyoutRowItem bound })
+                        {
+                            ViewModel.SelectSingleGenreFilter(bound.CanonicalName);
+                            flyout.Hide();
+                        }
+                    };
+                }
+            }
+            if (g.Children[2] is TextBlock totalText)
+            {
+                totalText.Text = item.CountLabel;
+                totalText.Foreground = mutedBrush;
+            }
+            g.Tag = item;
+        }
+
+        listView.ContainerContentChanging += (_, args) =>
+        {
+            if (args.InRecycleQueue) return;
+            if (args.ItemContainer?.ContentTemplateRoot is FrameworkElement rowEl && args.Item is GenreFlyoutRowItem item)
+            {
+                BindGenreRow(rowEl, item);
+            }
+        };
+        root.Children.Add(listView);
 
         void FilterRows(string query)
         {
             string q = query.Trim();
-            int visibleCount = 0;
-            for (int i = 0; i < rowEntries.Count; i++)
-            {
-                var entry = rowEntries[i];
-                bool match = string.IsNullOrEmpty(q) || entry.CanonicalName.Contains(q, StringComparison.OrdinalIgnoreCase);
-                entry.Row.Visibility = match ? Visibility.Visible : Visibility.Collapsed;
-                if (match) visibleCount++;
-            }
-            if (visibleCount == 0)
+            var filtered = string.IsNullOrEmpty(q)
+                ? allItems
+                : allItems.Where(i => i.CanonicalName.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+            visibleItems.ReplaceAll(filtered);
+            if (filtered.Count == 0)
             {
                 emptyText.Text = allFacets.Count == 0 ? "当前曲库暂无流派标签" : $"未找到匹配 \"{q}\" 的流派";
                 emptyText.Visibility = Visibility.Visible;
@@ -850,10 +863,7 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.ClearGenreFilters();
             SyncHeader();
-            for (int i = 0; i < rowEntries.Count; i++)
-            {
-                rowEntries[i].Check.IsChecked = false;
-            }
+            for (int i = 0; i < allItems.Count; i++) allItems[i].IsSelected = false;
             FilterRows(searchBox.Text ?? "");
         };
 
@@ -874,7 +884,13 @@ public sealed partial class MainWindow : Window
                 ? _inlineTargets
                 : (ViewModel.InspectedTrack is not null ? [ViewModel.InspectedTrack] : Array.Empty<TrackItem>());
             await ViewModel.FetchMissingBasicInfoForTracksAsync(targets);
-            CoverArtImageCache.Clear();
+            foreach (var t in targets)
+            {
+                if (!string.IsNullOrWhiteSpace(t.CoverArtPath))
+                {
+                    CoverArtImageCache.Evict(t.CoverArtPath);
+                }
+            }
             SyncInlineInspectorAfterEnrichment(targets);
         }, "补全基础信息");
     }
@@ -927,7 +943,8 @@ public sealed partial class MainWindow : Window
     private void OnTrackListContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not FrameworkElement root) return;
-        var rowImage = (root.FindName("RowCoverImage") as Image) ?? FindDescendantImage(root);
+        var refs = GetOrCreateTrackRowRefs(root);
+        var rowImage = refs.CoverImage;
         if (rowImage is null) return;
 
         if (args.InRecycleQueue)
@@ -944,7 +961,6 @@ public sealed partial class MainWindow : Window
             }
             rowImage.Source = null;
             args.RegisterUpdateCallback(OnTrackListContainerContentChanging);
-            args.Handled = true;
             return;
         }
 
@@ -1050,9 +1066,23 @@ public sealed partial class MainWindow : Window
     private void OnTrackListPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (TrackListView is null) return;
-        var clickedTrack = (e.OriginalSource as FrameworkElement)?.DataContext as TrackItem;
+        var sourceEl = e.OriginalSource as FrameworkElement;
+        var clickedTrack = sourceEl?.DataContext as TrackItem;
         if (clickedTrack is null) return;
-        int clickedIdx = ViewModel.FilteredTracks.IndexOf(clickedTrack);
+        int clickedIdx = -1;
+        DependencyObject? walker = sourceEl;
+        while (walker is not null && walker is not ListViewItem)
+        {
+            walker = VisualTreeHelper.GetParent(walker);
+        }
+        if (walker is ListViewItem lvi)
+        {
+            clickedIdx = TrackListView.IndexFromContainer(lvi);
+        }
+        if (clickedIdx < 0)
+        {
+            clickedIdx = ViewModel.FilteredTracks.IndexOf(clickedTrack);
+        }
         if (clickedIdx < 0) return;
 
         bool shift = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;

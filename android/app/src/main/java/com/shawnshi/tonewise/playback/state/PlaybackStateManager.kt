@@ -634,8 +634,15 @@ class PlaybackStateManagerImpl @Inject constructor() : PlaybackStateManager {
 
         when (ack) {
             is StateAck.IndexMoved -> {
-                val rawQueue = stateHolder.resolveQueue()
-                stateMirror = stateMirror.copy(index = rawQueue.resolveIndex(), rawQueue = rawQueue)
+                val existing = stateMirror.rawQueue
+                val heapIdx = stateHolder.resolveCurrentHeapIndex()
+                val updatedRaw =
+                    if (existing.heap.isNotEmpty() && heapIdx in existing.heap.indices) {
+                        existing.copy(heapIndex = heapIdx)
+                    } else {
+                        stateHolder.resolveQueue()
+                    }
+                stateMirror = stateMirror.copy(index = updatedRaw.resolveIndex(), rawQueue = updatedRaw)
                 listeners.forEach { it.onIndexMoved(stateMirror.index) }
             }
             is StateAck.PlayNext -> {

@@ -241,11 +241,10 @@ private constructor(private val binding: ItemEditableSongBinding) :
             alpha = 0
         }
 
-    override val roundableBackground: Drawable
-        get() =
-            MaterialShapeDrawable.createWithElevationOverlay(binding.context).apply {
-                fillColor = binding.context.getAttrColorCompat(MR.attr.colorSurface)
-            }
+    override val roundableBackground: Drawable =
+        MaterialShapeDrawable.createWithElevationOverlay(binding.context).apply {
+            fillColor = binding.context.getAttrColorCompat(MR.attr.colorSurface)
+        }
 
     init {
         binding.body.background = LayerDrawable(arrayOf(roundableBackground, liftableBackground))

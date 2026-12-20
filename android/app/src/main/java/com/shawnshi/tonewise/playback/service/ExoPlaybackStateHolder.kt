@@ -354,6 +354,8 @@ class ExoPlaybackStateHolder(
     override val audioSessionId: Int
         get() = player.audioSessionId
 
+    override fun resolveCurrentHeapIndex(): Int = player.currentMediaItemIndex
+
     override fun resolveQueue(): RawQueue {
         if (musicRepository.library == null) {
             // No library, cannot do anything.

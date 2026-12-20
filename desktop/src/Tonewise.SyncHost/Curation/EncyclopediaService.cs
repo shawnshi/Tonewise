@@ -39,6 +39,7 @@ public sealed partial class EncyclopediaService
 {
     private static readonly ConcurrentDictionary<string, byte> InitializedSchemaPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<(string Type, string NormName), EntityBiographyEntry?> _bioCache = new();
+    private readonly object _writeLock = new();
     private const int BioCacheMaxEntries = 512;
 
     public string DbPath { get; }
@@ -118,27 +119,30 @@ public sealed partial class EncyclopediaService
 
     public void EnsureSchema()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS entity_biographies (
-                entity_type       TEXT NOT NULL,
-                normalized_name   TEXT NOT NULL,
-                display_name      TEXT NOT NULL,
-                mbid              TEXT,
-                wikidata_qid      TEXT,
-                birth_death_years TEXT,
-                era               TEXT,
-                summary_zh        TEXT,
-                summary_en        TEXT,
-                source_url        TEXT,
-                updated_at_ms     INTEGER NOT NULL,
-                PRIMARY KEY (entity_type, normalized_name)
-            );
-            CREATE INDEX IF NOT EXISTS idx_bio_mbid ON entity_biographies (mbid);
-            """;
-        cmd.ExecuteNonQuery();
+        lock (_writeLock)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(DbPath)!);
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE IF NOT EXISTS entity_biographies (
+                    entity_type       TEXT NOT NULL,
+                    normalized_name   TEXT NOT NULL,
+                    display_name      TEXT NOT NULL,
+                    mbid              TEXT,
+                    wikidata_qid      TEXT,
+                    birth_death_years TEXT,
+                    era               TEXT,
+                    summary_zh        TEXT,
+                    summary_en        TEXT,
+                    source_url        TEXT,
+                    updated_at_ms     INTEGER NOT NULL,
+                    PRIMARY KEY (entity_type, normalized_name)
+                );
+                CREATE INDEX IF NOT EXISTS idx_bio_mbid ON entity_biographies (mbid);
+                """;
+            cmd.ExecuteNonQuery();
+        }
     }
 
     public void UpsertBiography(EntityBiographyEntry entry)
@@ -147,37 +151,40 @@ public sealed partial class EncyclopediaService
         string normName = NormalizeEntityName(string.IsNullOrWhiteSpace(entry.NormalizedName) ? entry.DisplayName : entry.NormalizedName, normType);
         long ts = entry.UpdatedAtMs > 0 ? entry.UpdatedAtMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-        using var conn = OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO entity_biographies (
-                entity_type, normalized_name, display_name, mbid, wikidata_qid,
-                birth_death_years, era, summary_zh, summary_en, source_url, updated_at_ms
-            ) VALUES ($type, $norm, $disp, $mbid, $qid, $bd, $era, $zh, $en, $url, $ts)
-            ON CONFLICT(entity_type, normalized_name) DO UPDATE SET
-                display_name = excluded.display_name,
-                mbid = COALESCE(excluded.mbid, entity_biographies.mbid),
-                wikidata_qid = COALESCE(excluded.wikidata_qid, entity_biographies.wikidata_qid),
-                birth_death_years = COALESCE(excluded.birth_death_years, entity_biographies.birth_death_years),
-                era = COALESCE(excluded.era, entity_biographies.era),
-                summary_zh = COALESCE(excluded.summary_zh, entity_biographies.summary_zh),
-                summary_en = COALESCE(excluded.summary_en, entity_biographies.summary_en),
-                source_url = COALESCE(excluded.source_url, entity_biographies.source_url),
-                updated_at_ms = excluded.updated_at_ms;
-            """;
-        cmd.Parameters.AddWithValue("$type", normType);
-        cmd.Parameters.AddWithValue("$norm", normName);
-        cmd.Parameters.AddWithValue("$disp", entry.DisplayName);
-        cmd.Parameters.AddWithValue("$mbid", (object?)entry.Mbid ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$qid", (object?)entry.WikidataQid ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$bd", (object?)entry.BirthDeathYears ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$era", (object?)entry.Era ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$zh", (object?)entry.SummaryZh ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$en", (object?)entry.SummaryEn ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$url", (object?)entry.SourceUrl ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$ts", ts);
-        cmd.ExecuteNonQuery();
-        _bioCache[(normType, normName)] = entry with { NormalizedName = normName, UpdatedAtMs = ts };
+        lock (_writeLock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO entity_biographies (
+                    entity_type, normalized_name, display_name, mbid, wikidata_qid,
+                    birth_death_years, era, summary_zh, summary_en, source_url, updated_at_ms
+                ) VALUES ($type, $norm, $disp, $mbid, $qid, $bd, $era, $zh, $en, $url, $ts)
+                ON CONFLICT(entity_type, normalized_name) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    mbid = COALESCE(excluded.mbid, entity_biographies.mbid),
+                    wikidata_qid = COALESCE(excluded.wikidata_qid, entity_biographies.wikidata_qid),
+                    birth_death_years = COALESCE(excluded.birth_death_years, entity_biographies.birth_death_years),
+                    era = COALESCE(excluded.era, entity_biographies.era),
+                    summary_zh = COALESCE(excluded.summary_zh, entity_biographies.summary_zh),
+                    summary_en = COALESCE(excluded.summary_en, entity_biographies.summary_en),
+                    source_url = COALESCE(excluded.source_url, entity_biographies.source_url),
+                    updated_at_ms = excluded.updated_at_ms;
+                """;
+            cmd.Parameters.AddWithValue("$type", normType);
+            cmd.Parameters.AddWithValue("$norm", normName);
+            cmd.Parameters.AddWithValue("$disp", entry.DisplayName);
+            cmd.Parameters.AddWithValue("$mbid", (object?)entry.Mbid ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$qid", (object?)entry.WikidataQid ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$bd", (object?)entry.BirthDeathYears ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$era", (object?)entry.Era ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$zh", (object?)entry.SummaryZh ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$en", (object?)entry.SummaryEn ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$url", (object?)entry.SourceUrl ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$ts", ts);
+            cmd.ExecuteNonQuery();
+            _bioCache[(normType, normName)] = entry with { NormalizedName = normName, UpdatedAtMs = ts };
+        }
     }
 
     public EntityBiographyEntry? GetBiography(string entityType, string name)
@@ -282,7 +289,7 @@ public sealed partial class EncyclopediaService
         if (preferClassicalGraph && !string.IsNullOrWhiteSpace(mbid))
         {
             string mbUrl = $"https://musicbrainz.org/ws/2/{Uri.EscapeDataString(entityType)}/{Uri.EscapeDataString(mbid)}?inc=url-rels&fmt=json";
-            string? mbJson = await TryGetStringAsync(client, mbUrl, acceptLanguage: null, ct);
+            string? mbJson = await TryGetStringAsync(client, mbUrl, acceptLanguage: null, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(mbJson))
             {
                 qid = ExtractWikidataQidFromMusicBrainzJson(mbJson);
@@ -298,31 +305,38 @@ public sealed partial class EncyclopediaService
                 ? $"album={Uri.EscapeDataString(canonicalDisplay)}"
                 : $"artist={Uri.EscapeDataString(canonicalDisplay)}";
             string lfmUrl = $"https://ws.audioscrobbler.com/2.0/?method={method}&{param}&lang=zh&api_key={Uri.EscapeDataString(lastFmApiKey)}&format=json";
-            string? lfmJson = await TryGetStringAsync(client, lfmUrl, acceptLanguage: null, ct);
+            string? lfmJson = await TryGetStringAsync(client, lfmUrl, acceptLanguage: null, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(lfmJson))
             {
-                using var doc = JsonDocument.Parse(lfmJson);
-                if (doc.RootElement.TryGetProperty("artist", out var artObj)
-                    && artObj.TryGetProperty("bio", out var bioObj)
-                    && bioObj.TryGetProperty("summary", out var sumEl))
+                try
                 {
-                    string cleaned = CleanLastFmBioText(sumEl.GetString() ?? "");
-                    if (!string.IsNullOrWhiteSpace(cleaned))
+                    using var doc = JsonDocument.Parse(lfmJson);
+                    if (doc.RootElement.TryGetProperty("artist", out var artObj)
+                        && artObj.TryGetProperty("bio", out var bioObj)
+                        && bioObj.TryGetProperty("summary", out var sumEl))
                     {
-                        summaryZh = cleaned;
-                        sourceUrl = artObj.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : null;
+                        string cleaned = CleanLastFmBioText(sumEl.GetString() ?? "");
+                        if (!string.IsNullOrWhiteSpace(cleaned))
+                        {
+                            summaryZh = cleaned;
+                            sourceUrl = artObj.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : null;
+                        }
+                    }
+                    else if (doc.RootElement.TryGetProperty("album", out var albObj)
+                             && albObj.TryGetProperty("wiki", out var wikiObj)
+                             && wikiObj.TryGetProperty("summary", out var albSumEl))
+                    {
+                        string cleaned = CleanLastFmBioText(albSumEl.GetString() ?? "");
+                        if (!string.IsNullOrWhiteSpace(cleaned))
+                        {
+                            summaryZh = cleaned;
+                            sourceUrl = albObj.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : null;
+                        }
                     }
                 }
-                else if (doc.RootElement.TryGetProperty("album", out var albObj)
-                         && albObj.TryGetProperty("wiki", out var wikiObj)
-                         && wikiObj.TryGetProperty("summary", out var albSumEl))
+                catch (JsonException)
                 {
-                    string cleaned = CleanLastFmBioText(albSumEl.GetString() ?? "");
-                    if (!string.IsNullOrWhiteSpace(cleaned))
-                    {
-                        summaryZh = cleaned;
-                        sourceUrl = albObj.TryGetProperty("url", out var urlEl) ? urlEl.GetString() : null;
-                    }
+                    // Ignore malformed or HTML error bodies from remote endpoints
                 }
             }
         }
@@ -331,7 +345,7 @@ public sealed partial class EncyclopediaService
         {
             string wikiTitle = Uri.EscapeDataString(canonicalDisplay.Replace(' ', '_'));
             string zhWikiUrl = $"https://zh.wikipedia.org/api/rest_v1/page/summary/{wikiTitle}";
-            string? zhJson = await TryGetStringAsync(client, zhWikiUrl, "zh-cn,zh;q=0.9", ct);
+            string? zhJson = await TryGetStringAsync(client, zhWikiUrl, "zh-cn,zh;q=0.9", ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(zhJson))
             {
                 (summaryZh, era, sourceUrl) = ParseWikipediaSummaryJson(zhJson);
@@ -339,7 +353,7 @@ public sealed partial class EncyclopediaService
 
             if (string.IsNullOrWhiteSpace(summaryZh))
             {
-                var douban = await DoubanMusicClient.TryFetchBioAsync(client, canonicalDisplay, ct);
+                var douban = await DoubanMusicClient.TryFetchBioAsync(client, canonicalDisplay, ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(douban.SummaryZh))
                 {
                     summaryZh = douban.SummaryZh;
@@ -351,7 +365,7 @@ public sealed partial class EncyclopediaService
             if (string.IsNullOrWhiteSpace(summaryZh))
             {
                 string enWikiUrl = $"https://en.wikipedia.org/api/rest_v1/page/summary/{wikiTitle}";
-                string? enJson = await TryGetStringAsync(client, enWikiUrl, "en-US,en;q=0.9", ct);
+                string? enJson = await TryGetStringAsync(client, enWikiUrl, "en-US,en;q=0.9", ct).ConfigureAwait(false);
                 if (!string.IsNullOrWhiteSpace(enJson))
                 {
                     (summaryEn, era, sourceUrl) = ParseWikipediaSummaryJson(enJson);
@@ -421,15 +435,15 @@ public sealed partial class EncyclopediaService
             {
                 req.Headers.TryAddWithoutValidation("Accept-Language", acceptLanguage);
             }
-            using var resp = await client.SendAsync(req, ct);
+            using var resp = await client.SendAsync(req, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
-            return await resp.Content.ReadAsStringAsync(ct);
+            return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch { return null; }
     }
 
-    private static readonly HttpClient SharedHttpClient = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private static readonly HttpClient SharedHttpClient = new() { Timeout = TimeSpan.FromSeconds(5) };
 
     private static EntityBiographyEntry ReadRow(SqliteDataReader reader) =>
         new(

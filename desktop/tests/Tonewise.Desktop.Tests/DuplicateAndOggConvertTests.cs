@@ -591,8 +591,14 @@ public sealed class DuplicateAndOggConvertTests
         }
         Assert.NotNull(repoRoot);
 
-        string xaml = File.ReadAllText(Path.Combine(repoRoot!, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml"));
-        string cs = File.ReadAllText(Path.Combine(repoRoot!, "desktop", "src", "Tonewise.Desktop", "MainWindow.CurationAndInspector.cs"));
+        string desktopRoot = Path.Combine(repoRoot!, "desktop", "src", "Tonewise.Desktop");
+        string controlsDir = Path.Combine(desktopRoot, "Controls");
+        string xaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml")) + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            Directory.Exists(controlsDir)
+                ? Directory.EnumerateFiles(controlsDir, "*.xaml", SearchOption.TopDirectoryOnly).Select(File.ReadAllText)
+                : []);
+        string cs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.CurationAndInspector.cs"));
 
         Assert.Contains("x:Name=\"StudioDuplicateAuditButton\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"StudioOggToFlacButton\"", xaml, StringComparison.Ordinal);

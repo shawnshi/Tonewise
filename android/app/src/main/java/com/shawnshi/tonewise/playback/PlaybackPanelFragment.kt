@@ -728,22 +728,22 @@ class PlaybackPanelFragment :
         return ZuneColorMath.clampAccentInkForTheme(rawAccent, isDark)
     }
 
+    private var lastMovementChipStructureSig: String? = null
+    private var lastSignalPathBadgeSig: String? = null
+
     private fun renderMovementChips(chips: List<NowPlayingMovementChip>) {
         val b = binding ?: return
         val scroll = b.playbackMovementScroll ?: return
         val strip = b.playbackMovementStrip ?: return
-        strip.removeAllViews()
         if (chips.size < 2) {
+            strip.removeAllViews()
+            lastMovementChipStructureSig = null
             scroll.isVisible = false
             return
         }
         scroll.isVisible = true
 
         val ctx = requireContext()
-        val density = resources.displayMetrics.density
-        val badgeBgRes =
-            if (uiSettings.roundMode) R.drawable.bg_status_badge_pill
-            else R.drawable.bg_status_badge_rect
         val accentInk = resolveAccentInkColor()
         val secondaryInk =
             MaterialColors.getColor(
@@ -751,6 +751,41 @@ class PlaybackPanelFragment :
                 MaterialR.attr.colorOnSurfaceVariant,
                 if (ctx.isNight) Color.LTGRAY else Color.DKGRAY,
             )
+
+        val structSig = buildString {
+            append(uiSettings.roundMode).append('|')
+            for (c in chips) {
+                append(c.romanLabel).append(':').append(c.title).append(':').append(c.durationLabel).append(';')
+            }
+        }
+        if (structSig == lastMovementChipStructureSig && strip.childCount == chips.size) {
+            var activeView: View? = null
+            for (i in chips.indices) {
+                val chip = chips[i]
+                val tv = strip.getChildAt(i) as? TextView ?: continue
+                tv.typeface = if (chip.isActive) interSemiboldTypeface else interRegularTypeface
+                tv.setTextColor(if (chip.isActive) accentInk else secondaryInk)
+                tv.alpha = if (chip.isActive) 1.0f else 0.78f
+                if (chip.isActive) activeView = tv
+            }
+            activeView?.let { target ->
+                scroll.post {
+                    if (binding === b && scroll.isAttachedToWindow) {
+                        val centerOffset = (target.left + target.width / 2) - (scroll.width / 2)
+                        scroll.smoothScrollTo(centerOffset.coerceAtLeast(0), 0)
+                    }
+                }
+            }
+            return
+        }
+
+        lastMovementChipStructureSig = structSig
+        strip.removeAllViews()
+
+        val density = resources.displayMetrics.density
+        val badgeBgRes =
+            if (uiSettings.roundMode) R.drawable.bg_status_badge_pill
+            else R.drawable.bg_status_badge_rect
         val horizPad = (10f * density).toInt()
         val gapPx = (6f * density).toInt()
         val minWidthPx = (44f * density).toInt()
@@ -1023,7 +1058,7 @@ class PlaybackPanelFragment :
                     binding?.playbackVinylView?.setCoverSeedColor(seedArgb)
                     applyBackdropStyle()
                     if (uiSettings.enableDynamicCoverAccent) {
-                        dynamicAccentController.updateFromPixels(pixels, dark)
+                        dynamicAccentController.updateFromSeed(seedArgb, dark)
                     }
                 } else {
                     latestCoverSeedArgb = null
@@ -1109,7 +1144,8 @@ class PlaybackPanelFragment :
     }
 
     private fun updatePosition(positionDs: Long) {
-        val b = requireBinding()
+        val b = binding ?: return
+        if (!b.root.isShown || b.root.alpha <= 0.01f) return
         b.playbackSeekBar?.positionDs = positionDs
         val durDs = b.playbackSeekBar?.durationDs ?: 0L
         if (durDs > 0L) {
@@ -1182,6 +1218,7 @@ class PlaybackPanelFragment :
         playPause.contentDescription =
             getString(if (isPlaying) R.string.desc_pause else R.string.desc_play)
         b.playbackVinylView.setPlaying(isPlaying)
+        b.playbackMosaicBackdrop.setPlaybackActive(isPlaying)
         b.playbackSeekBar?.setWaveEnabled(
             isPlaying && playbackModel.isPlaybackSheetExpanded.value
         )
@@ -1217,8 +1254,12 @@ class PlaybackPanelFragment :
 
     private fun updateSignalPathBadges(state: SignalPathState) {
         val b = binding ?: return
+        val dspText = getString(R.string.lbl_now_playing_dsp)
+        val sig = "${state.dspBypassed}|${uiSettings.roundMode}|${b.playbackShuffleLockBadge?.isVisible == true}|${b.playbackActionRecordings?.isVisible == true}|$dspText"
+        if (sig == lastSignalPathBadgeSig) return
+        lastSignalPathBadgeSig = sig
         b.playbackBitPerfectBadge?.isVisible = state.dspBypassed
-        b.playbackActionDsp?.text = getString(R.string.lbl_now_playing_dsp)
+        b.playbackActionDsp?.text = dspText
         updateStatusBadgesVisibility()
     }
 
@@ -1267,16 +1308,7 @@ class PlaybackPanelFragment :
                 return
             }
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isHardwareAccelerated) {
-                // New version using post-Q frame hooks
-                viewTreeObserver.registerFrameCommitCallback {
-                    post { postOnAnimation { updatePagerImpl(queue) } }
-                }
-                postInvalidateOnAnimation()
-            } else {
-                // Let current layout happen, then wait for the next to conclude
-                postOnAnimation { postOnAnimation { updatePagerImpl(queue) } }
-            }
+            postOnAnimation { updatePagerImpl(queue) }
         }
     }
 

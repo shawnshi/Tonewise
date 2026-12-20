@@ -32,6 +32,8 @@ import kotlin.math.max
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.oxycblt.musikr.covers.Cover
@@ -77,6 +79,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private var lastMosaicH = -1
     private var lastMosaicDark = false
     private var lastMosaicSig: String? = null
+    private var mosaicBuildScope: CoroutineScope? = null
+    private var mosaicBuildJob: Job? = null
+    private var mosaicBuildGen = 0L
+    private var inFlightMosaicKey: String? = null
     private val bitmapBlitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dstRect = RectF()
     private val srcRect = Rect()
@@ -161,14 +167,27 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         ambientCrossfadeAnimator = null
         loadJob?.cancel()
         loadJob = null
+        mosaicBuildJob?.cancel()
+        mosaicBuildJob = null
+        mosaicBuildScope?.cancel()
+        mosaicBuildScope = null
+        inFlightMosaicKey = null
         mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
         mosaicCacheBitmap = null
         super.onDetachedFromWindow()
     }
 
+    private var isPlaybackActive = false
+
     fun setPlaybackSheetExpanded(expanded: Boolean) {
         if (isSheetExpanded == expanded) return
         isSheetExpanded = expanded
+        maybeStartPanAnimator()
+    }
+
+    fun setPlaybackActive(active: Boolean) {
+        if (isPlaybackActive == active) return
+        isPlaybackActive = active
         maybeStartPanAnimator()
     }
 
@@ -212,6 +231,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 !isAttachedToWindow ||
                 !isShown ||
                 !isSheetExpanded ||
+                !isPlaybackActive ||
                 windowVisibility != View.VISIBLE ||
                 tiles.isEmpty() ||
                 !ValueAnimator.areAnimatorsEnabled()
@@ -327,31 +347,54 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     lastMosaicDark != isDarkSurface ||
                     lastMosaicSig != curSig
             if (needsRebuild) {
-                mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
-                val cols = if (w > h) 8 else 5
-                val cell = (w.toFloat() / cols).coerceAtLeast(1f)
-                val rows = (h / cell).toInt() + 2
-                val cacheW = (w + maxDriftPx + cell.toInt() * 2).coerceAtLeast(w)
-                val offscreen = Bitmap.createBitmap(cacheW, h, Bitmap.Config.ARGB_8888)
-                val cCanvas = Canvas(offscreen)
-                var idx = 0
-                for (r in 0 until rows) {
-                    for (c in -1 until cols + 1) {
-                        val bmp = tiles[idx % tiles.size]
-                        idx++
-                        if (bmp.isRecycled) continue
-                        val left = (c + 1) * cell
-                        val top = r * cell
-                        dstRect.set(left, top, left + cell, top + cell)
-                        srcRect.set(0, 0, bmp.width, bmp.height)
-                        cCanvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
-                    }
+                val buildKey = "$w:$h:$isDarkSurface:$curSig"
+                if (inFlightMosaicKey != buildKey) {
+                    inFlightMosaicKey = buildKey
+                    val gen = ++mosaicBuildGen
+                    val tilesSnapshot = tiles
+                    val alphaSnapshot = tilePaint.alpha
+                    val cols = if (w > h) 8 else 5
+                    val cell = (w.toFloat() / cols).coerceAtLeast(1f)
+                    val rows = (h / cell).toInt() + 2
+                    val cacheW = (w + maxDriftPx + cell.toInt() * 2).coerceAtLeast(w)
+                    mosaicBuildJob?.cancel()
+                    val scope = mosaicBuildScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default).also { mosaicBuildScope = it }
+                    mosaicBuildJob =
+                        scope.launch {
+                            val offscreen = Bitmap.createBitmap(cacheW, h, Bitmap.Config.ARGB_8888)
+                            val cCanvas = Canvas(offscreen)
+                            val localPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = alphaSnapshot }
+                            val localSrc = Rect()
+                            val localDst = RectF()
+                            var idx = 0
+                            for (r in 0 until rows) {
+                                for (c in -1 until cols + 1) {
+                                    val bmp = tilesSnapshot[idx % tilesSnapshot.size]
+                                    idx++
+                                    if (bmp.isRecycled) continue
+                                    val left = (c + 1) * cell
+                                    val top = r * cell
+                                    localDst.set(left, top, left + cell, top + cell)
+                                    localSrc.set(0, 0, bmp.width, bmp.height)
+                                    cCanvas.drawBitmap(bmp, localSrc, localDst, localPaint)
+                                }
+                            }
+                            post {
+                                if (gen != mosaicBuildGen || !isAttachedToWindow) {
+                                    if (!offscreen.isRecycled) offscreen.recycle()
+                                    return@post
+                                }
+                                mosaicCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+                                mosaicCacheBitmap = offscreen
+                                lastMosaicW = w
+                                lastMosaicH = h
+                                lastMosaicDark = isDarkSurface
+                                lastMosaicSig = curSig
+                                inFlightMosaicKey = null
+                                invalidate()
+                            }
+                        }
                 }
-                mosaicCacheBitmap = offscreen
-                lastMosaicW = w
-                lastMosaicH = h
-                lastMosaicDark = isDarkSurface
-                lastMosaicSig = curSig
             }
             val baked = mosaicCacheBitmap
             if (baked != null && !baked.isRecycled) {

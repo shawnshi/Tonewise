@@ -53,10 +53,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     public ObservableCollection<TrackItem> AlternateRecordings { get; } = [];
     public ObservableCollection<SessionSlotDto> SessionSlots { get; } = [];
     public ObservableCollection<QueueSlotChipItem> QueueSlotChips { get; } = [];
-    public ObservableCollection<PlaylistSummary> Playlists { get; } = [];
+    public BulkObservableCollection<PlaylistSummary> Playlists { get; } = [];
     public ObservableCollection<SubTabOption> CurrentSubTabs { get; } = [];
     public BulkObservableCollection<EntityGroupItem> CurrentEntityGroups { get; } = [];
-    public ObservableCollection<string> SearchSuggestions { get; } = [];
+    public BulkObservableCollection<string> SearchSuggestions { get; } = [];
     public ObservableCollection<string> BreadcrumbItems { get; } = [];
     public ObservableCollection<NowPlayingMovementItem> CurrentWorkMovements { get; } = [];
     public ObservableCollection<NowPlayingMicroTagItem> NowPlayingMicroTags { get; } = [];
@@ -1337,7 +1337,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 HandlePlaybackInterrupted(interruption);
         };
         _deviceChangeWatcher.EndpointsChanged += ScheduleEndpointRefresh;
-        PlaybackQueue.CollectionChanged += (_, _) => UpdatePlaybackQueueSummary();
+        PlaybackQueue.CollectionChanged += (_, _) =>
+        {
+            _queueRevision++;
+            UpdatePlaybackQueueSummary();
+        };
         UpdatePlaybackModeLabels();
         UpdatePlaybackQueueSummary();
 
@@ -1529,9 +1533,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void SaveUserSettings()
+    private string? _cachedDeviceDspProfilesJson;
+    private string? _cachedAutoEqPolicyJson;
+    private string? _cachedEndpointVolumesJson;
+
+    private void SaveUserSettings(bool placementOnly = false)
     {
         if (_suppressSettingsSave || !_settingsPersistenceEnabled) return;
+
+        string deviceDspJson = placementOnly && _cachedDeviceDspProfilesJson is not null
+            ? _cachedDeviceDspProfilesJson
+            : (_cachedDeviceDspProfilesJson = DesktopDspChainConfig.SerializeDeviceProfileMap(_deviceDspProfiles));
+        string autoEqJson = placementOnly && _cachedAutoEqPolicyJson is not null
+            ? _cachedAutoEqPolicyJson
+            : (_cachedAutoEqPolicyJson = SyncHostServer.SerializeAutoEqPolicy(_autoEqPolicy));
+        string endpointVolJson = placementOnly && _cachedEndpointVolumesJson is not null
+            ? _cachedEndpointVolumesJson
+            : (_cachedEndpointVolumesJson = DesktopSettingsStore.SerializeEndpointVolumes(_endpointVolumesDb));
 
         var snapshot = new DesktopUserSettings(
             LastMusicRoot: string.IsNullOrWhiteSpace(_store.MusicRoot) ? null : _store.MusicRoot,
@@ -1558,7 +1576,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             RememberPauseOnSkip: RememberPauseOnSkip,
             PauseOnSingleRepeat: PauseOnSingleRepeat,
             ExclusiveIdleReleaseMinutes: ExclusiveIdleReleaseMinutes,
-            DeviceDspProfilesJson: DesktopDspChainConfig.SerializeDeviceProfileMap(_deviceDspProfiles),
+            DeviceDspProfilesJson: deviceDspJson,
             DeskClockX: _deskClockX,
             DeskClockY: _deskClockY,
             DeskClockWidth: _deskClockWidth,
@@ -1570,10 +1588,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             AllowAdbForeignDeleteFallback: AllowAdbForeignDeleteFallback,
             CustomAdbPath: _customAdbPath,
             EnableDynamicCoverAccent: EnableDynamicCoverAccent,
-            AutoEqPolicyJson: SyncHostServer.SerializeAutoEqPolicy(_autoEqPolicy),
+            AutoEqPolicyJson: autoEqJson,
             LockVolumeOnBitPerfect: LockVolumeOnBitPerfect,
             RememberVolumePerEndpoint: RememberVolumePerEndpoint,
-            EndpointVolumesJson: DesktopSettingsStore.SerializeEndpointVolumes(_endpointVolumesDb),
+            EndpointVolumesJson: endpointVolJson,
             MainWindowX: _mainWindowX,
             MainWindowY: _mainWindowY,
             MainWindowWidth: _mainWindowWidth,
@@ -1650,12 +1668,17 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     public void SaveMainWindowPlacement(int x, int y, int width, int height, bool maximized)
     {
+        if (_mainWindowX == x && _mainWindowY == y && _mainWindowWidth == width
+            && _mainWindowHeight == height && _mainWindowMaximized == maximized)
+        {
+            return;
+        }
         _mainWindowX = x;
         _mainWindowY = y;
         _mainWindowWidth = width;
         _mainWindowHeight = height;
         _mainWindowMaximized = maximized;
-        SaveUserSettings();
+        SaveUserSettings(placementOnly: true);
     }
 
     public void SaveDeskClockWindowPlacement(int x, int y, int width, int height, bool alwaysOnTop)
@@ -2027,6 +2050,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnCurrentTrackChanged(TrackItem? value)
     {
+        if (_suppressCurrentTrackSideEffects)
+        {
+            return;
+        }
         HasCurrentTrack = value is not null;
         CurrentTrackLoved = value?.IsLoved ?? false;
         RefreshCurrentFreezeCapsule();
@@ -2273,10 +2300,13 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         return "info";
     }
 
+    private long _lastBusyProgressTickMs;
+
     private CancellationToken BeginBusy(string text, bool indeterminate = true, bool cancellable = false)
     {
         _busyCts?.Dispose();
         _busyCts = new CancellationTokenSource();
+        Volatile.Write(ref _lastBusyProgressTickMs, 0);
         BusyText = text;
         IsBusyIndeterminate = indeterminate;
         BusyProgressValue = 0;
@@ -2287,10 +2317,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void ReportBusyProgress(double percent, string? text = null)
     {
+        double clamped = Math.Clamp(percent, 0.0, 100.0);
+        if (clamped > 0.0 && clamped < 100.0)
+        {
+            long now = Environment.TickCount64;
+            long prev = Volatile.Read(ref _lastBusyProgressTickMs);
+            if (now - prev < 60 || Interlocked.CompareExchange(ref _lastBusyProgressTickMs, now, prev) != prev)
+                return;
+        }
         void Apply()
         {
             IsBusyIndeterminate = false;
-            BusyProgressValue = Math.Clamp(percent, 0.0, 100.0);
+            BusyProgressValue = clamped;
             if (text is not null) BusyText = text;
         }
         if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
@@ -2299,12 +2337,27 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             Apply();
     }
 
+    private void PostToUi(Action action)
+    {
+        if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+            _uiContext.Post(_ => action(), null);
+        else
+            action();
+    }
+
     private void EndBusy()
     {
-        IsBusy = false;
-        CanCancelBusy = false;
-        BusyText = "";
-        BusyProgressValue = 0;
+        void ResetUi()
+        {
+            IsBusy = false;
+            CanCancelBusy = false;
+            BusyText = "";
+            BusyProgressValue = 0;
+        }
+        if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+            _uiContext.Post(_ => ResetUi(), null);
+        else
+            ResetUi();
         _busyCts?.Dispose();
         _busyCts = null;
     }

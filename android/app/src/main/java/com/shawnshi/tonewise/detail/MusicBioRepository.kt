@@ -652,7 +652,7 @@ constructor(
             vararg aliases: String,
         ): List<Pair<String, AlbumBioEntry>> = aliases.map { normalizeKey(it) to entry }
 
-        private val PERSON_BIOS: Map<String, PersonBioEntry> =
+        private val PERSON_BIOS: Map<String, PersonBioEntry> by lazy {
             buildMap {
                 fun putAll(vararg pairs: List<Pair<String, PersonBioEntry>>) {
                     for (group in pairs) {
@@ -1083,8 +1083,9 @@ constructor(
                     ),
                 )
             }
+        }
 
-        private val ALBUM_BIOS: Map<String, AlbumBioEntry> =
+        private val ALBUM_BIOS: Map<String, AlbumBioEntry> by lazy {
             buildMap {
                 fun putAll(vararg pairs: List<Pair<String, AlbumBioEntry>>) {
                     for (group in pairs) {
@@ -1123,6 +1124,7 @@ constructor(
                     ),
                 )
             }
+        }
 
         data class SyncedEncyclopediaEntry(
             val entityType: String,

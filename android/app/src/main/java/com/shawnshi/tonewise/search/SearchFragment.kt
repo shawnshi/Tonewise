@@ -577,9 +577,8 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
         L.d("Launching keyboard")
         view.apply {
             requestFocus()
-            postDelayed(200) {
-                requireNotNull(imm) { "InputMethodManager was not available" }
-                    .showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            post {
+                imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
             }
         }
     }

@@ -99,7 +99,7 @@ public sealed class ClassicalComposerViewItem
     public ClassicalComposerViewItem(ClassicalComposerNode<TrackItem> node)
     {
         Node = node;
-        HasLocalPortrait = !string.IsNullOrWhiteSpace(node.LocalPortraitPath) && File.Exists(node.LocalPortraitPath);
+        HasLocalPortrait = !string.IsNullOrWhiteSpace(node.LocalPortraitPath);
     }
 
     public ClassicalComposerNode<TrackItem> Node { get; }
@@ -195,6 +195,12 @@ public sealed partial class ClassicalRecordingViewItem : ObservableObject
 
 public sealed partial class ClassicalWorkViewItem : ObservableObject
 {
+    private string? _lastActiveTrackUid;
+    private IReadOnlySet<string>? _lastSelectedTrackUids;
+    private bool _childrenRealized;
+    private IReadOnlyList<TrackItem>? _cachedSelectedRecordingTracks;
+    private int _cachedSelectedRecordingIndex = -1;
+
     public ClassicalWorkViewItem(
         ClassicalWorkNode<TrackItem> node,
         bool isExpanded,
@@ -205,11 +211,16 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
         Node = node;
         _isExpanded = isExpanded;
         _isMultiSelectVisible = isMultiSelectVisible;
-        for (int i = 0; i < node.Recordings.Count; i++)
+        _lastActiveTrackUid = activeTrackUid;
+        _lastSelectedTrackUids = selectedTrackUids;
+        if (isExpanded)
         {
-            Recordings.Add(new ClassicalRecordingViewItem(node.Key, i, node.Recordings[i], i == 0));
+            RealizeChildrenIfNeeded();
         }
-        RebuildActiveMovements(activeTrackUid, selectedTrackUids);
+        else
+        {
+            RecomputeIsSelectedFromNode();
+        }
     }
 
     public ClassicalWorkNode<TrackItem> Node { get; }
@@ -217,14 +228,28 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
     public string WorkTitle => Node.WorkTitle;
     public string ComposerName => Node.ComposerName;
     public string VersionCountLabel => Node.VersionCountLabel;
-    public ObservableCollection<ClassicalRecordingViewItem> Recordings { get; } = [];
-    public ObservableCollection<ClassicalMovementViewItem> ActiveMovements { get; } = [];
+    public BulkObservableCollection<ClassicalRecordingViewItem> Recordings { get; } = [];
+    public BulkObservableCollection<ClassicalMovementViewItem> ActiveMovements { get; } = [];
 
     [ObservableProperty]
     private bool _isExpanded;
 
+    partial void OnIsExpandedChanged(bool value)
+    {
+        if (value)
+        {
+            RealizeChildrenIfNeeded();
+        }
+    }
+
     [ObservableProperty]
     private int _selectedRecordingIndex;
+
+    partial void OnSelectedRecordingIndexChanged(int value)
+    {
+        _cachedSelectedRecordingTracks = null;
+        _cachedSelectedRecordingIndex = -1;
+    }
 
     [ObservableProperty]
     private bool _isSelected;
@@ -236,18 +261,73 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
     {
         get
         {
-            int idx = Math.Clamp(SelectedRecordingIndex, 0, Math.Max(0, Node.Recordings.Count - 1));
-            return Node.Recordings.Count > 0
-                ? Node.Recordings[idx].Movements.Select(m => m.Track).ToList()
-                : [];
+            if (Node.Recordings.Count == 0) return [];
+            int idx = Math.Clamp(SelectedRecordingIndex, 0, Node.Recordings.Count - 1);
+            if (_cachedSelectedRecordingTracks is not null && _cachedSelectedRecordingIndex == idx)
+            {
+                return _cachedSelectedRecordingTracks;
+            }
+            var movs = Node.Recordings[idx].Movements;
+            var list = new List<TrackItem>(movs.Count);
+            for (int i = 0; i < movs.Count; i++) list.Add(movs[i].Track);
+            _cachedSelectedRecordingIndex = idx;
+            _cachedSelectedRecordingTracks = list;
+            return list;
         }
+    }
+
+    private void RealizeChildrenIfNeeded()
+    {
+        if (_childrenRealized) return;
+        _childrenRealized = true;
+        int clamped = Node.Recordings.Count > 0 ? Math.Clamp(SelectedRecordingIndex, 0, Node.Recordings.Count - 1) : 0;
+        var recItems = new List<ClassicalRecordingViewItem>(Node.Recordings.Count);
+        for (int i = 0; i < Node.Recordings.Count; i++)
+        {
+            recItems.Add(new ClassicalRecordingViewItem(Node.Key, i, Node.Recordings[i], i == clamped));
+        }
+        Recordings.ReplaceAll(recItems);
+        RebuildActiveMovements(_lastActiveTrackUid, _lastSelectedTrackUids);
+    }
+
+    private void RecomputeIsSelectedFromNode()
+    {
+        if (Node.Recordings.Count == 0 || _lastSelectedTrackUids is null || _lastSelectedTrackUids.Count == 0)
+        {
+            IsSelected = false;
+            return;
+        }
+        int idx = Math.Clamp(SelectedRecordingIndex, 0, Node.Recordings.Count - 1);
+        var movs = Node.Recordings[idx].Movements;
+        if (movs.Count == 0)
+        {
+            IsSelected = false;
+            return;
+        }
+        bool all = true;
+        for (int i = 0; i < movs.Count; i++)
+        {
+            if (!_lastSelectedTrackUids.Contains(movs[i].TrackUid))
+            {
+                all = false;
+                break;
+            }
+        }
+        IsSelected = all;
     }
 
     public void SelectRecording(int recIndex, string? activeTrackUid, IReadOnlySet<string>? selectedTrackUids = null)
     {
         if (Node.Recordings.Count == 0) return;
+        _lastActiveTrackUid = activeTrackUid;
+        _lastSelectedTrackUids = selectedTrackUids;
         int clamped = Math.Clamp(recIndex, 0, Node.Recordings.Count - 1);
         SelectedRecordingIndex = clamped;
+        if (!_childrenRealized)
+        {
+            RecomputeIsSelectedFromNode();
+            return;
+        }
         for (int i = 0; i < Recordings.Count; i++)
         {
             Recordings[i].IsSelected = i == clamped;
@@ -257,6 +337,8 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
 
     public void UpdatePlayingTrackUid(string? activeTrackUid)
     {
+        _lastActiveTrackUid = activeTrackUid;
+        if (!_childrenRealized) return;
         foreach (var mov in ActiveMovements)
         {
             mov.IsPlaying = activeTrackUid is not null
@@ -266,6 +348,12 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
 
     public void UpdateSelectionState(IReadOnlySet<string> selectedTrackUids)
     {
+        _lastSelectedTrackUids = selectedTrackUids;
+        if (!_childrenRealized)
+        {
+            RecomputeIsSelectedFromNode();
+            return;
+        }
         foreach (var mov in ActiveMovements)
         {
             mov.IsSelected = selectedTrackUids.Contains(mov.TrackUid);
@@ -276,6 +364,7 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
     public void SetMultiSelectVisible(bool visible)
     {
         IsMultiSelectVisible = visible;
+        if (!_childrenRealized) return;
         foreach (var mov in ActiveMovements)
         {
             mov.IsMultiSelectVisible = visible;
@@ -284,21 +373,26 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
 
     private void RebuildActiveMovements(string? activeTrackUid, IReadOnlySet<string>? selectedTrackUids)
     {
-        ActiveMovements.Clear();
         if (Node.Recordings.Count == 0)
         {
+            ActiveMovements.ReplaceAll([]);
             IsSelected = false;
             return;
         }
         int idx = Math.Clamp(SelectedRecordingIndex, 0, Node.Recordings.Count - 1);
-        foreach (var movNode in Node.Recordings[idx].Movements)
+        var movNodes = Node.Recordings[idx].Movements;
+        var items = new List<ClassicalMovementViewItem>(movNodes.Count);
+        bool allSelected = movNodes.Count > 0;
+        foreach (var movNode in movNodes)
         {
             bool playing = activeTrackUid is not null
                 && string.Equals(movNode.TrackUid, activeTrackUid, StringComparison.Ordinal);
             bool selected = selectedTrackUids?.Contains(movNode.TrackUid) == true;
-            ActiveMovements.Add(new ClassicalMovementViewItem(Key, movNode, playing, selected, IsMultiSelectVisible));
+            if (!selected) allSelected = false;
+            items.Add(new ClassicalMovementViewItem(Key, movNode, playing, selected, IsMultiSelectVisible));
         }
-        IsSelected = ActiveMovements.Count > 0 && ActiveMovements.All(m => m.IsSelected);
+        ActiveMovements.ReplaceAll(items);
+        IsSelected = allSelected;
     }
 }
 

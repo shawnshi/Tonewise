@@ -87,8 +87,7 @@ class AlbumDetailListAdapter(private val listener: Listener<Song>) :
             object : SimpleDiffCallback<Item>() {
                 override fun areContentsTheSame(oldItem: Item, newItem: Item) =
                     when (oldItem) {
-                        is Disc if newItem is Disc ->
-                            DiscHeaderViewHolder.DIFF_CALLBACK.areContentsTheSame(oldItem, newItem)
+                        is DiscHeader if newItem is DiscHeader -> oldItem == newItem
 
                         is DiscDivider if newItem is DiscDivider ->
                             DiscDividerViewHolder.DIFF_CALLBACK.areContentsTheSame(oldItem, newItem)

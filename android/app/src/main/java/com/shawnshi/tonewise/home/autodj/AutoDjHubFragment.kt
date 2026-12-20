@@ -362,13 +362,20 @@ class AutoDjHubFragment : Fragment() {
                             // Option B: Inline 5D Focus Funnel + Live Matched Preview Queue
                             item(key = "inline_focus_funnel") {
                                 val accentInk = LocalTonewiseAccentInk.current
-                                val orderedMatches =
-                                    remember(focusMatchedSongs, focusSpec.sortArc) {
-                                        if (focusSpec.sortArc == "work_shuffle") {
-                                            lanSyncRepository.orderSongsWorkShuffle(focusMatchedSongs)
-                                        } else {
-                                            focusMatchedSongs
-                                        }
+                                val orderedMatches by
+                                    produceState(
+                                        initialValue = focusMatchedSongs,
+                                        focusMatchedSongs,
+                                        focusSpec.sortArc,
+                                    ) {
+                                        value =
+                                            if (focusSpec.sortArc == "work_shuffle" && focusMatchedSongs.isNotEmpty()) {
+                                                withContext(Dispatchers.Default) {
+                                                    lanSyncRepository.orderSongsWorkShuffle(focusMatchedSongs)
+                                                }
+                                            } else {
+                                                focusMatchedSongs
+                                            }
                                     }
                                 Column(
                                     modifier =

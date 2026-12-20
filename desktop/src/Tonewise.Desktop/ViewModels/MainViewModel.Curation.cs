@@ -551,19 +551,28 @@ public sealed partial class MainViewModel
                 PlaybackQueue[i] = updatedQ;
             }
         }
+        bool isDbOnlyMetadataEdit = editedFields is { Count: > 0 }
+            && !StagingDiffStore.RequiresPhysicalFileSuspension(editedFields);
         if (CurrentTrack is not null && refreshedMap.TryGetValue(CurrentTrack.TrackUid, out var refreshedCurrent))
         {
             CurrentTrack = refreshedCurrent;
         }
-        UpdateClassicalAdaptiveState();
-        if (PrimaryNavId == "studio" && SecondarySubTab == "inbox")
+        if (!isDbOnlyMetadataEdit)
         {
-            RefreshInboxAuditCounts();
+            UpdateClassicalAdaptiveState();
+            if (PrimaryNavId == "studio" && SecondarySubTab == "inbox")
+            {
+                RefreshInboxAuditCounts();
+            }
+            RefreshNowPlayingClassicalActions();
         }
-        RefreshNowPlayingClassicalActions();
-        BumpLibraryDataVersion();
+        BumpLibraryDataVersion(structuralChange: !isDbOnlyMetadataEdit);
 
-        if (IsNavClassicalWorks)
+        if (isDbOnlyMetadataEdit)
+        {
+            ReplaceFilteredTracksInPlace(refreshedMap);
+        }
+        else if (IsNavClassicalWorks)
         {
             RebuildClassicalHierarchyIndex();
         }
@@ -918,17 +927,19 @@ public sealed partial class MainViewModel
         string tonewiseDir = Path.Combine(root, ".tonewise");
         string? lfmApiKey = LastFmAccountConfig.Load(tonewiseDir)?.ApiKey;
         var coverService = new CoverArtWaterfallService();
-        var albumRequests = BuildMissingAlbumCoverRequests(_allTracks);
-        if (albumRequests.Count == 0)
-        {
-            Notify("当前曲库所有专辑目录均已有封面，无需抓取。", "info");
-            return;
-        }
-
-        var token = BeginBusy($"正在并发补全 {albumRequests.Count} 张专辑缺失封面（内嵌提取 + 多源检索）...", indeterminate: false, cancellable: true);
+        var trackSnapshot = _allTracks.ToList();
+        var token = BeginBusy("正在扫描曲库缺失封面专辑...", indeterminate: true, cancellable: true);
         BatchCoverFetchSummary summary;
         try
         {
+            var albumRequests = await Task.Run(() => BuildMissingAlbumCoverRequests(trackSnapshot), token);
+            if (albumRequests.Count == 0)
+            {
+                Notify("当前曲库所有专辑目录均已有封面，无需抓取。", "info");
+                return;
+            }
+
+            ReportBusyProgress(0.0, $"正在并发补全 {albumRequests.Count} 张专辑缺失封面（内嵌提取 + 多源检索）...");
             var progress = new Progress<(int Done, int Total, int Saved)>(p =>
                 ReportBusyProgress(100.0 * p.Done / Math.Max(1, p.Total),
                     $"正在补全专辑封面 ({p.Done}/{p.Total}) · 已保存 {p.Saved} 张"));
@@ -939,28 +950,27 @@ public sealed partial class MainViewModel
                 maxConcurrency: 8,
                 progress: progress,
                 ct: token);
+
+            if (summary.SavedAlbumDirectories.Count > 0)
+            {
+                await ApplySavedAlbumCoversIncrementallyAsync(root, summary.SavedAlbumDirectories);
+            }
+            string summaryMsg = $"封面补全完成：新增 {summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount} 张（内嵌零延迟提取 {summary.ExtractedEmbeddedCount} · 在线高清下载 {summary.DownloadedOnlineCount} · 已有跳过 {summary.SkippedAlreadyHadCover}）。";
+            StatusMessage = summaryMsg;
+            Notify(summaryMsg, summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount > 0 ? "success" : "info");
         }
         catch (OperationCanceledException)
         {
-            EndBusy();
             Notify("已取消专辑封面抓取。", "info");
-            return;
         }
         catch (Exception ex)
         {
-            EndBusy();
             Notify($"封面抓取失败: {ex.Message}", "error");
-            return;
         }
-
-        if (summary.SavedAlbumDirectories.Count > 0)
+        finally
         {
-            await ApplySavedAlbumCoversIncrementallyAsync(root, summary.SavedAlbumDirectories);
+            EndBusy();
         }
-        EndBusy();
-        string summaryMsg = $"封面补全完成：新增 {summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount} 张（内嵌零延迟提取 {summary.ExtractedEmbeddedCount} · 在线高清下载 {summary.DownloadedOnlineCount} · 已有跳过 {summary.SkippedAlreadyHadCover}）。";
-        StatusMessage = summaryMsg;
-        Notify(summaryMsg, summary.ExtractedEmbeddedCount + summary.DownloadedOnlineCount > 0 ? "success" : "info");
     }
 
     [RelayCommand]
@@ -969,6 +979,11 @@ public sealed partial class MainViewModel
         if (string.IsNullOrWhiteSpace(_store.MusicRoot) || _allTracks.Count == 0)
         {
             StatusMessage = "请先打开曲库，再抓取封面与传记。";
+            return;
+        }
+        if (IsBusy)
+        {
+            Notify("已有后台任务在执行，请等待完成后再抓取封面与传记。", "warning");
             return;
         }
 
@@ -985,6 +1000,7 @@ public sealed partial class MainViewModel
         var enrichToken = BeginBusy("正在并发抓取缺失封面与人物传记...", indeterminate: false, cancellable: true);
         var enrichSnapshot = _allTracks.ToList();
         IReadOnlyList<string> savedDirs = [];
+        string? enrichError = null;
 
         try
         {
@@ -995,15 +1011,20 @@ public sealed partial class MainViewModel
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var t in enrichSnapshot)
                 {
+                    enrichToken.ThrowIfCancellationRequested();
                     string entityType = t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
                         ? EncyclopediaEntityType.Composer
                         : EncyclopediaEntityType.Artist;
-                    string entityName = (t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
+                    string rawEntity = t.IsClassical && !string.IsNullOrWhiteSpace(t.ComposersDisplay)
                         ? t.ComposersDisplay
-                        : t.ArtistsDisplay).Split([',', ';', '/'], StringSplitOptions.RemoveEmptyEntries)[0].Trim();
-                    if (string.IsNullOrWhiteSpace(entityName) || !seen.Add($"{entityType}:{entityName}"))
+                        : (t.ArtistsDisplay ?? "");
+                    string? firstPart = rawEntity
+                        .Split([',', ';', '/'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                        .FirstOrDefault();
+                    if (string.IsNullOrWhiteSpace(firstPart) || !seen.Add($"{entityType}:{firstPart}"))
                         continue;
 
+                    string entityName = firstPart;
                     if (encService.GetBiography(entityType, entityName) is null)
                     {
                         list.Add((entityType, entityName));
@@ -1015,10 +1036,18 @@ public sealed partial class MainViewModel
             int totalUnits = Math.Max(1, albumRequests.Count + missingEntities.Count);
             int doneCovers = 0;
             int doneBios = 0;
+            long lastProgressTickMs = 0;
 
-            void UpdateCombinedProgress()
+            void UpdateCombinedProgress(bool force = false)
             {
                 int totalDone = Volatile.Read(ref doneCovers) + Volatile.Read(ref doneBios);
+                if (!force && totalDone < totalUnits)
+                {
+                    long now = Environment.TickCount64;
+                    long prev = Volatile.Read(ref lastProgressTickMs);
+                    if (now - prev < 80 || Interlocked.CompareExchange(ref lastProgressTickMs, now, prev) != prev)
+                        return;
+                }
                 ReportBusyProgress(100.0 * totalDone / totalUnits,
                     $"并发补全封面与传记 ({totalDone}/{totalUnits}) · 封面 +{Volatile.Read(ref coversSaved)} · 传记 +{Volatile.Read(ref biosCached)}");
             }
@@ -1029,7 +1058,7 @@ public sealed partial class MainViewModel
                 {
                     Volatile.Write(ref doneCovers, p.Done);
                     Volatile.Write(ref coversSaved, p.Saved);
-                    UpdateCombinedProgress();
+                    UpdateCombinedProgress(force: p.Done >= p.Total);
                 });
                 var covSummary = await coverService.FetchMissingCoversBatchAsync(
                     albumRequests,
@@ -1054,45 +1083,71 @@ public sealed partial class MainViewModel
                         try
                         {
                             enrichToken.ThrowIfCancellationRequested();
-                            var bio = await encService.FetchAndCacheBiographyAsync(eType, eName, null, lfmApiKey).ConfigureAwait(false);
+                            var bio = await encService.FetchAndCacheBiographyAsync(eType, eName, null, lfmApiKey, ct: enrichToken).ConfigureAwait(false);
                             if (bio is not null) Interlocked.Increment(ref biosCached);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            // Isolate single entity lookup failures so batch completion continues safely
                         }
                         finally
                         {
                             bioGate.Release();
-                            Interlocked.Increment(ref doneBios);
-                            UpdateCombinedProgress();
+                            int bDone = Interlocked.Increment(ref doneBios);
+                            UpdateCombinedProgress(force: bDone >= missingEntities.Count);
                         }
                     }, enrichToken);
                 }
-                await Task.WhenAll(bioTasks).ConfigureAwait(false);
+                await Task.WhenAll(bioTasks);
+            }
+
+            if (savedDirs.Count > 0)
+            {
+                await ApplySavedAlbumCoversIncrementallyAsync(root, savedDirs);
+            }
+            else
+            {
+                RefreshInboxAuditCounts();
+                ApplyFiveDimFilter();
+            }
+            if (CurrentTrack is not null)
+            {
+                var refreshed = _allTracks.FirstOrDefault(x => x.TrackUid == CurrentTrack.TrackUid);
+                if (refreshed is not null) UpdateClassicalAndBiographyPanel(refreshed);
             }
         }
         catch (OperationCanceledException)
         {
-            // Keep partial saved results
+            if (savedDirs.Count > 0)
+            {
+                await ApplySavedAlbumCoversIncrementallyAsync(root, savedDirs);
+            }
         }
-
-        if (savedDirs.Count > 0)
+        catch (Exception ex)
         {
-            await ApplySavedAlbumCoversIncrementallyAsync(root, savedDirs);
+            enrichError = ex.Message;
         }
-        else
+        finally
         {
-            RefreshInboxAuditCounts();
-            ApplyFiveDimFilter();
+            bool enrichCancelled = enrichToken.IsCancellationRequested;
+            EndBusy();
+            if (!string.IsNullOrWhiteSpace(enrichError))
+            {
+                StatusMessage = $"封面与传记抓取失败: {enrichError}";
+                Notify(StatusMessage, "error");
+            }
+            else
+            {
+                StatusMessage = enrichCancelled
+                    ? $"已取消抓取: {coversSaved} 张封面已保存, {biosCached} 条传记已缓存。"
+                    : $"并发抓取完成：新增 {coversSaved} 张封面，缓存 {biosCached} 条传记。";
+                Notify(StatusMessage, enrichCancelled ? "warning" : "success");
+            }
         }
-        if (CurrentTrack is not null)
-        {
-            var refreshed = _allTracks.FirstOrDefault(x => x.TrackUid == CurrentTrack.TrackUid);
-            if (refreshed is not null) UpdateClassicalAndBiographyPanel(refreshed);
-        }
-        bool enrichCancelled = enrichToken.IsCancellationRequested;
-        EndBusy();
-        StatusMessage = enrichCancelled
-            ? $"已取消抓取: {coversSaved} 张封面已保存, {biosCached} 条传记已缓存。"
-            : $"并发抓取完成：新增 {coversSaved} 张封面，缓存 {biosCached} 条传记。";
-        Notify(StatusMessage, enrichCancelled ? "warning" : "success");
     }
 
     private static List<AlbumCoverRequest> BuildMissingAlbumCoverRequests(IReadOnlyList<TrackItem> tracks)
@@ -1133,6 +1188,7 @@ public sealed partial class MainViewModel
     private async Task ApplySavedAlbumCoversIncrementallyAsync(string musicRoot, IReadOnlyList<string> savedAlbumDirs)
     {
         if (savedAlbumDirs.Count == 0) return;
+        var trackSnapshot = _allTracks.ToList();
         var resolvedCoverByDir = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var assetCacheEntries = new List<(string AlbumDir, long DirMtimeMs, string? CoverPath, string? BookletPath)>(savedAlbumDirs.Count);
 
@@ -1147,7 +1203,7 @@ public sealed partial class MainViewModel
                     resolvedCoverByDir[normDir] = coverPath;
                     long dirMt = 0;
                     try { dirMt = new DateTimeOffset(new DirectoryInfo(LongPathHelper.ToExtendedIfLong(dir)).LastWriteTimeUtc).ToUnixTimeMilliseconds(); } catch { }
-                    string? booklet = _allTracks.FirstOrDefault(t =>
+                    string? booklet = trackSnapshot.FirstOrDefault(t =>
                         string.Equals((t.AlbumDirectory ?? "").TrimEnd('\\', '/'), normDir, StringComparison.OrdinalIgnoreCase))?.BookletPdfPath;
                     assetCacheEntries.Add((normDir, dirMt, coverPath, booklet));
                 }
@@ -1898,7 +1954,7 @@ public sealed partial class MainViewModel
             }
             if (ct.IsCancellationRequested) return;
 
-            var trackMap = _allTracks.ToDictionary(t => t.TrackUid, StringComparer.Ordinal);
+            var trackMap = GetTrackByUidMap();
             var (approvedCount, pendingCount, proposals, viewItems) = await Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
@@ -1979,26 +2035,34 @@ public sealed partial class MainViewModel
         var trackSnapshot = tracks.ToList();
         string? root = _store.MusicRoot;
 
+        bool requiresPhysicalSuspend = StagingDiffStore.RequiresPhysicalFileSuspension(updatesSnapshot.Keys);
         await _curationWriteGate.WaitAsync();
         Interlocked.Increment(ref _curationWriteInProgress);
         CurationCommitResult result;
         IReadOnlyDictionary<string, TrackItem> refreshedMap = new Dictionary<string, TrackItem>();
         try
         {
-            var suspendPaths = GetPlayingPathsToSuspend(uids);
-            var uidSet = uids.ToHashSet(StringComparer.Ordinal);
-            var watchPaths = _allTracks
-                .Where(t => uidSet.Contains(t.TrackUid) && !string.IsNullOrWhiteSpace(t.FullPath))
-                .Select(t => t.FullPath)
-                .ToList();
-            _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
-            using (SuppressWatcherForUids(uids))
+            var byUid = GetTrackByUidMap();
+            var suspendPaths = requiresPhysicalSuspend ? GetPlayingPathsToSuspend(uids) : [];
+            var watchPaths = new List<string>(uids.Count);
+            if (requiresPhysicalSuspend)
+            {
+                foreach (string uid in uids)
+                {
+                    if (byUid.TryGetValue(uid, out var tr) && !string.IsNullOrWhiteSpace(tr.FullPath))
+                    {
+                        watchPaths.Add(tr.FullPath);
+                    }
+                }
+                _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
+            }
+            using (requiresPhysicalSuspend ? SuppressWatcherForUids(uids) : null)
             {
                 try
                 {
                     (result, refreshedMap) = await Task.Run(() =>
                     {
-                        using (_engine.SuspendIfPlayingFile(suspendPaths))
+                        using (requiresPhysicalSuspend ? _engine.SuspendIfPlayingFile(suspendPaths) : null)
                         {
                             var commitRes = diffStore.ApplyDirectCuratedEdits(uids, updatesSnapshot);
                             IReadOnlyDictionary<string, TrackItem> reloaded = new Dictionary<string, TrackItem>();
@@ -2012,7 +2076,10 @@ public sealed partial class MainViewModel
                 }
                 finally
                 {
-                    _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
+                    if (requiresPhysicalSuspend)
+                    {
+                        _libraryWatcher?.SuppressPathsTemporarily(watchPaths, 8000);
+                    }
                 }
             }
         }

@@ -282,6 +282,7 @@ public sealed partial class MainWindow : Window
     {
         ViewModel.PreloadInitialAppTheme(App.InitialAppTheme);
         InitializeComponent();
+        InitializeLazyPanelHosts();
 
         TrySetObsidianBackdrop();
         ExtendsContentIntoTitleBar = true;
@@ -332,7 +333,7 @@ public sealed partial class MainWindow : Window
 
         ViewModel.SubTabsChanged += SyncSubSelectorBarItems;
         ViewModel.NavigationSettled += OnViewModelNavigationSettled;
-        ViewModel.DspCurveChanged += () => DispatcherQueue?.TryEnqueue(() => DspResponseCanvas?.Invalidate());
+        ViewModel.DspCurveChanged += () => DispatcherQueue?.TryEnqueue(() => _settingsPanelView?.InvalidateDspCanvas());
         ViewModel.PropertyChanged += (_, args) =>
         {
             if (args.PropertyName == nameof(MainViewModel.SignalPurityColorHex))
@@ -392,7 +393,7 @@ public sealed partial class MainWindow : Window
             }
             else if (args.PropertyName == nameof(MainViewModel.IsFilterStripExpanded) && ViewModel.IsFilterStripExpanded)
             {
-                ZuneMotionHelper.PlayToastEntrance(FilterDrawerPanel, durationMs: 140);
+                ZuneMotionHelper.PlayToastEntrance(FilterDrawerHost, durationMs: 140);
             }
             else if (args.PropertyName == nameof(MainViewModel.InspectedTrack))
             {
@@ -513,9 +514,9 @@ public sealed partial class MainWindow : Window
                     _mosaicRenderer.StepAmbientBackdrop(dt);
                     changed = true;
                 }
-                if (changed)
+                if (changed && NowPlayingMosaicCanvas is { ActualWidth: > 0, ActualHeight: > 0 })
                 {
-                    NowPlayingMosaicCanvas?.Invalidate();
+                    NowPlayingMosaicCanvas.Invalidate();
                 }
                 if (!isMosaicMode && !_mosaicRenderer.IsAmbientTransitioning)
                 {
@@ -930,33 +931,15 @@ public sealed partial class MainWindow : Window
         }
 
         bool activeNowPlaying = activePlaying && ViewModel.IsNowPlayingViewVisible;
-        bool isMosaicMode = string.Equals(ViewModel.EffectiveNowPlayingBackdropMode, NowPlayingBackdropModeCodec.ModeMosaic, StringComparison.Ordinal);
-        bool animateMosaic = ViewModel.IsNowPlayingViewVisible
-            && ZuneMotionHelper.IsMotionEnabled()
-            && !_accessibilitySettings.HighContrast
-            && ((activeNowPlaying && isMosaicMode) || _mosaicRenderer.IsAmbientTransitioning);
-        if (animateMosaic)
-        {
-            if (!_mosaicAnimTimer.IsEnabled)
-            {
-                _lastMosaicTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
-                _mosaicAnimTimer.Start();
-            }
-        }
-        else if (_mosaicAnimTimer.IsEnabled)
-        {
-            _mosaicAnimTimer.Stop();
-        }
-
         if (activeNowPlaying)
         {
             if (!_nowPlayingIdleTimer.IsEnabled) _nowPlayingIdleTimer.Start();
         }
-        else
+        else if (_nowPlayingIdleTimer.IsEnabled)
         {
-            if (_nowPlayingIdleTimer.IsEnabled) _nowPlayingIdleTimer.Stop();
+            _nowPlayingIdleTimer.Stop();
         }
-
+        SyncMosaicRenderLoop();
         SyncVinylRenderLoop();
     }
 
@@ -1009,47 +992,50 @@ public sealed partial class MainWindow : Window
 
     private void ApplyAppTheme()
     {
-        bool isDark = ResolveEffectiveIsDarkTheme();
-        RootWorkbench.RequestedTheme = ViewModel.AppTheme switch
-        {
-            "light" => ElementTheme.Light,
-            "system" => ElementTheme.Default,
-            _ => ElementTheme.Dark,
-        };
+        bool prevGuard = _isApplyingThemeFromSystemEvent;
+        _isApplyingThemeFromSystemEvent = true;
         try
         {
-            IntPtr hwnd = WindowNative.GetWindowHandle(this);
-            if (hwnd != IntPtr.Zero)
+            bool isDark = ResolveEffectiveIsDarkTheme();
+            ElementTheme desiredTheme = ViewModel.AppTheme switch
             {
-                int useDark = isDark ? 1 : 0;
-                _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+                "light" => ElementTheme.Light,
+                "system" => ElementTheme.Default,
+                _ => ElementTheme.Dark,
+            };
+            if (RootWorkbench.RequestedTheme != desiredTheme) RootWorkbench.RequestedTheme = desiredTheme;
+            try
+            {
+                IntPtr hwnd = WindowNative.GetWindowHandle(this);
+                if (hwnd != IntPtr.Zero)
+                {
+                    int useDark = isDark ? 1 : 0;
+                    _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref useDark, sizeof(int));
+                }
+                var accentRgb = isDark ? ZuneColorMath.DefaultDarkAccentRgb : ZuneColorMath.DefaultLightAccentRgb;
+                AppWindow.TitleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+                AppWindow.TitleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+                AppWindow.TitleBar.ButtonForegroundColor = isDark ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
+                AppWindow.TitleBar.ButtonHoverBackgroundColor = isDark ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x18, 0x00, 0x00, 0x00);
+                AppWindow.TitleBar.ButtonHoverForegroundColor = Color.FromArgb(0xFF, accentRgb.R, accentRgb.G, accentRgb.B);
             }
-            var accentRgb = isDark ? ZuneColorMath.DefaultDarkAccentRgb : ZuneColorMath.DefaultLightAccentRgb;
-            AppWindow.TitleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
-            AppWindow.TitleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-            AppWindow.TitleBar.ButtonForegroundColor = isDark
-                ? Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF)
-                : Color.FromArgb(0xFF, 0x00, 0x00, 0x00);
-            AppWindow.TitleBar.ButtonHoverBackgroundColor = isDark
-                ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF)
-                : Color.FromArgb(0x18, 0x00, 0x00, 0x00);
-            AppWindow.TitleBar.ButtonHoverForegroundColor = Color.FromArgb(0xFF, accentRgb.R, accentRgb.G, accentRgb.B);
+            catch { }
+            AttachFlyoutThemeSync(LexiconTagMatrixFlyout);
+            AttachFlyoutThemeSync(AcousticRackFlyout);
+            AttachFlyoutThemeSync(PlaybackQueueFlyout);
+            var defaultRgb = isDark ? ZuneColorMath.DefaultDarkAccentRgb : ZuneColorMath.DefaultLightAccentRgb;
+            var defaultInkRgb = isDark ? ZuneColorMath.DefaultDarkAccentInkRgb : ZuneColorMath.DefaultLightAccentRgb;
+            var defaultOnRgb = ZuneColorMath.ContrastingOnColor(defaultRgb.R, defaultRgb.G, defaultRgb.B);
+            ClassicalUiPalette.ApplyTheme(!isDark, _accessibilitySettings.HighContrast, defaultRgb, defaultInkRgb, defaultOnRgb);
+            _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
+            SyncSubSelectorBarItems();
+            RefreshDynamicAccentControls();
+            NowPlayingMosaicCanvas?.Invalidate();
         }
-        catch
+        finally
         {
-            // Older hosts without DWM/TitleBar customization
+            if (!prevGuard) DispatcherQueue?.TryEnqueue(() => _isApplyingThemeFromSystemEvent = false);
         }
-        AttachFlyoutThemeSync(LexiconTagMatrixFlyout);
-        AttachFlyoutThemeSync(AcousticRackFlyout);
-        AttachFlyoutThemeSync(PlaybackQueueFlyout);
-        var defaultRgb = isDark ? ZuneColorMath.DefaultDarkAccentRgb : ZuneColorMath.DefaultLightAccentRgb;
-        var defaultInkRgb = isDark ? ZuneColorMath.DefaultDarkAccentInkRgb : ZuneColorMath.DefaultLightAccentRgb;
-        var defaultOnRgb = ZuneColorMath.ContrastingOnColor(defaultRgb.R, defaultRgb.G, defaultRgb.B);
-        ClassicalUiPalette.ApplyTheme(!isDark, _accessibilitySettings.HighContrast, defaultRgb, defaultInkRgb, defaultOnRgb);
-        _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
-        SyncSubSelectorBarItems();
-        RefreshDynamicAccentControls();
-        NowPlayingMosaicCanvas?.Invalidate();
     }
 
     private void ApplyResolvedAccentRgb((byte R, byte G, byte B) rgb, bool isDark)
@@ -1289,29 +1275,8 @@ public sealed partial class MainWindow : Window
         SyncSmtcTimeline(force: true);
     }
 
-    private void OnSeekSliderPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (SeekHoverTimePill is null || SeekHoverTimeText is null || SeekSlider is null) return;
-        double dur = ViewModel.PlaybackDurationSeconds;
-        double w = WaveformCanvas?.ActualWidth > 4 ? WaveformCanvas.ActualWidth : SeekSlider.ActualWidth;
-        if (dur <= 0 || w <= 4)
-        {
-            SeekHoverTimePill.Visibility = Visibility.Collapsed;
-            return;
-        }
-        double x = WaveformCanvas is not null
-            ? Math.Clamp(e.GetCurrentPoint(WaveformCanvas).Position.X, 0.0, w)
-            : Math.Clamp(e.GetCurrentPoint(SeekSlider).Position.X, 0.0, w);
-        _seekHoverFraction = x / w;
-        WaveformCanvas?.Invalidate();
-        double sec = Math.Clamp(_seekHoverFraction * dur, 0.0, dur);
-        var span = TimeSpan.FromSeconds(sec);
-        SeekHoverTimeText.Text = span.TotalHours >= 1.0 ? span.ToString(@"h\:mm\:ss") : span.ToString(@"mm\:ss");
-        double pillW = SeekHoverTimePill.ActualWidth > 12 ? SeekHoverTimePill.ActualWidth : 58.0;
-        double leftMargin = Math.Clamp(x - pillW * 0.5 + 4.0, 0.0, Math.Max(0.0, w - pillW + 4.0));
-        SeekHoverTimePill.Margin = new Thickness(leftMargin, -10, 0, 0);
-        SeekHoverTimePill.Visibility = Visibility.Visible;
-    }
+    private void OnSeekSliderPointerMoved(object sender, PointerRoutedEventArgs e) =>
+        HandleSeekSliderPointerMovedFast(e);
 
     private void OnSeekSliderPointerExited(object sender, PointerRoutedEventArgs e)
     {
@@ -1323,7 +1288,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnDspSliderDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    internal void OnDspSliderDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string key })
         {

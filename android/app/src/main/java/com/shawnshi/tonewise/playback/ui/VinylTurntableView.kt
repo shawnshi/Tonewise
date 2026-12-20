@@ -47,6 +47,8 @@ import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.oxycblt.musikr.covers.Cover
@@ -364,6 +366,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         labelFadeAnimator = null
         loadJob?.cancel()
         loadJob = null
+        platterBuildJob?.cancel()
+        platterBuildJob = null
+        platterBuildScope?.cancel()
+        platterBuildScope = null
         prevCoverBitmap = null
         prevCenterShader = null
         platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -544,6 +550,8 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         val bakedPlatter = platterCacheBitmap
         if (bakedPlatter != null && !bakedPlatter.isRecycled) {
             canvas.drawBitmap(bakedPlatter, 0f, 0f, platterBlitPaint)
+        } else {
+            canvas.drawCircle(cx, cy, discRadius, discPaint)
         }
 
         when (vinylStyle) {
@@ -656,6 +664,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
     }
 
+    private var platterBuildScope: CoroutineScope? = null
+    private var platterBuildJob: Job? = null
+    private var platterBuildGen = 0L
+
     private fun rebuildPlatterBitmap(
         widthPx: Int,
         heightPx: Int,
@@ -665,55 +677,105 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         labelRadius: Float,
         density: Float,
     ) {
-        platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
         if (widthPx <= 0 || heightPx <= 0) {
+            platterBuildJob?.cancel()
+            platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
             platterCacheBitmap = null
             return
         }
-        val offscreen = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
-        val c = Canvas(offscreen)
-        when (vinylStyle) {
-            VinylStyle.CLASSIC_BLACK -> {
-                c.drawCircle(cx, cy, discRadius, discPaint)
-                groovePaint.strokeWidth = 1f * density
-                for (frac in CLASSIC_GROOVE_FRACS) {
-                    c.drawCircle(cx, cy, discRadius * frac, groovePaint)
+        val gen = ++platterBuildGen
+        val styleSnap = vinylStyle
+        val discColor = discPaint.color
+        val discShader = discPaint.shader
+        val grooveColor = groovePaint.color
+        val grooveLightColor = grooveLightPaint.color
+        val sheenShader = sheenPaint.shader
+        val rimColor = rimPaint.color
+        val shadowShader = shadowPaint.shader
+
+        platterBuildJob?.cancel()
+        val scope = platterBuildScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default).also { platterBuildScope = it }
+        platterBuildJob =
+            scope.launch {
+                val offscreen = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+                val c = Canvas(offscreen)
+                val localDisc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = discColor
+                    shader = discShader
                 }
-                c.withRotation(32f, cx, cy) {
-                    drawCircle(cx, cy, discRadius, sheenPaint)
+                val localGroove = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    color = grooveColor
                 }
-                rimPaint.strokeWidth = 1.2f * density
-                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
+                val localGrooveLight = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    color = grooveLightColor
+                }
+                val localSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    shader = sheenShader
+                }
+                val localRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    color = rimColor
+                }
+                val localShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    shader = shadowShader
+                }
+
+                when (styleSnap) {
+                    VinylStyle.CLASSIC_BLACK -> {
+                        c.drawCircle(cx, cy, discRadius, localDisc)
+                        localGroove.strokeWidth = 1f * density
+                        for (frac in CLASSIC_GROOVE_FRACS) {
+                            c.drawCircle(cx, cy, discRadius * frac, localGroove)
+                        }
+                        c.withRotation(32f, cx, cy) {
+                            drawCircle(cx, cy, discRadius, localSheen)
+                        }
+                        localRim.strokeWidth = 1.2f * density
+                        c.drawCircle(cx, cy, discRadius - localRim.strokeWidth * 0.5f, localRim)
+                    }
+                    VinylStyle.COVER_PEARL -> {
+                        c.drawCircle(cx, cy, discRadius * 1.045f, localShadow)
+                        c.drawCircle(cx, cy, discRadius, localDisc)
+                        localGroove.strokeWidth = 1.0f * density
+                        localGrooveLight.strokeWidth = 0.85f * density
+                        for (frac in PEARL_GROOVE_FRACS) {
+                            val r = discRadius * frac
+                            c.drawCircle(cx, cy, r, localGroove)
+                            c.drawCircle(
+                                cx,
+                                cy,
+                                (r - 0.9f * density).coerceAtLeast(labelRadius + 2f),
+                                localGrooveLight,
+                            )
+                        }
+                        localRim.strokeWidth = 1.3f * density
+                        c.drawCircle(cx, cy, discRadius - localRim.strokeWidth * 0.5f, localRim)
+                    }
+                    VinylStyle.GROOVE_DIFFRACTION -> {
+                        c.drawCircle(cx, cy, discRadius, localDisc)
+                        localGroove.strokeWidth = 0.9f * density
+                        for (frac in DIFFRACTION_GROOVE_FRACS) {
+                            c.drawCircle(cx, cy, discRadius * frac, localGroove)
+                        }
+                        localRim.strokeWidth = 1.2f * density
+                        c.drawCircle(cx, cy, discRadius - localRim.strokeWidth * 0.5f, localRim)
+                    }
+                }
+                post {
+                    if (gen != platterBuildGen || !isAttachedToWindow) {
+                        if (!offscreen.isRecycled) offscreen.recycle()
+                        return@post
+                    }
+                    platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
+                    platterCacheBitmap = offscreen
+                    invalidate()
+                }
             }
-            VinylStyle.COVER_PEARL -> {
-                c.drawCircle(cx, cy, discRadius * 1.045f, shadowPaint)
-                c.drawCircle(cx, cy, discRadius, discPaint)
-                groovePaint.strokeWidth = 1.0f * density
-                grooveLightPaint.strokeWidth = 0.85f * density
-                for (frac in PEARL_GROOVE_FRACS) {
-                    val r = discRadius * frac
-                    c.drawCircle(cx, cy, r, groovePaint)
-                    c.drawCircle(
-                        cx,
-                        cy,
-                        (r - 0.9f * density).coerceAtLeast(labelRadius + 2f),
-                        grooveLightPaint,
-                    )
-                }
-                rimPaint.strokeWidth = 1.3f * density
-                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
-            }
-            VinylStyle.GROOVE_DIFFRACTION -> {
-                c.drawCircle(cx, cy, discRadius, discPaint)
-                groovePaint.strokeWidth = 0.9f * density
-                for (frac in DIFFRACTION_GROOVE_FRACS) {
-                    c.drawCircle(cx, cy, discRadius * frac, groovePaint)
-                }
-                rimPaint.strokeWidth = 1.2f * density
-                c.drawCircle(cx, cy, discRadius - rimPaint.strokeWidth * 0.5f, rimPaint)
-            }
-        }
-        platterCacheBitmap = offscreen
     }
 
     private fun rebuildMaterialShaders(

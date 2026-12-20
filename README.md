@@ -41,8 +41,8 @@
 
 ### 3. 双端 Zune / Metro 界面体系（`v1.0.13`）
 
-* **Windows 11 桌面端（WinUI 3 / `.NET 11`）**：纯黑 `#000000` / 纸感浅色 `#FAFAFA` 双场高对比工作台，集成启动首帧主题预载、`Ctrl+Shift+T` 一键明暗切换、`Ctrl+E` 全局命令面板（`CommandPaletteMatcher` 实时过滤指令与曲目）、`Ctrl+L` 一键定位当前在播曲目、DWM / 任务栏双图标绑定与动态播放曲目窗口标题联动；顶部 **`quickplay · collection · now playing · studio`** 四大枢纽及 9 维馆藏子视图（支持 `164×164` 专辑墙悬停微抬升与底部渐隐遮罩、曲目行悬停直达播放 / 红心 / 插队按钮与在播行着色、`Studio` 三分组工坊卡片收拢目录整理 / 封面补齐 / 去重 / OGG 转 FLAC、中文 IME 组字防打断与 CJK 子串全局检索），内置三行自适应古典舞台、黑胶唱盘 / 半抽出封套双态切换（`纯黑 / 封面同色 / 透明彩胶`）、精简去重后的底部 72px 一体化波形播控栏（支持封面悬停交互与音量滚轮调节）、SMTC 古典时间线、支持封面主色联动与波形指针拖拽的 `F11` OLED 黑胶壁挂钟，以及带实时 Skia 频响画布的发烧机架面板（重采样 / DoP / 卷积 / 等响度 / Headroom / Crossfeed / Night DRC / PEQ）。
-* **Android 移动端（Kotlin / Jetpack Compose + Material 3）**：全系列 `.Black` 纯黑主题背景与动态派生容器色（`TonewiseComposeTheme`），顶部 **`quickplay · collection · autodj`** 三大枢纽（`quickplay` 启用 `sync_kv` 快照首帧直出、时段问候与继续聆听主卡、带进度的 5 槽位场景接力条 `Relay Slots` 与封面播放角标；`collection` 涵盖 `albums · tracks · artists · genres · classical · conductors · playlists` 七维视图，支持横向渐隐、再次点击当前枢纽平滑回顶与可水平滚动古典面包屑）；搜索页新增一键清空与零输入发现面板（最近搜索记忆 + 高频流派/作曲家/场景快捷直达），队列页新增实时在播定位与剩余时长遥测；播放页采用双瓣 `+28°` 光影背景、离屏缓存黑胶唱盘（零闪烁切态、三质感切换与可摆动唱臂）、聚焦纯享布局（移除进度条上方冗余规格行；古典四行清晰展示`作曲家 · 作品名（自动剥离重复作曲家前缀）· 乐章 · 演绎/年份`，非古典严格三行展示`歌曲名 · 艺人 · 专辑/时间`，底部迷你播控条同步古典作品标题与切歌淡入）与精细拖拽 `WavySlider`；`···` 全局指令抽屉集成在播迷你控制卡及 `System / Light / Dark` 与封面取色快切；`SignalPathDialog` 与三分页 `DspControlDialog` 全面适配三键系统导航栏 Edge-to-Edge 避让与 48 dp TalkBack 无障碍交互。
+* **Windows 11 桌面端（WinUI 3 / `.NET 11`）**：纯黑 `#000000` / 纸感浅色 `#FAFAFA` 双场高对比工作台，集成启动首帧主题预载、`Ctrl+Shift+T` 一键明暗切换、`Ctrl+E` 全局命令面板（`CommandPaletteMatcher` 实时过滤指令与曲目）、`Ctrl+L` 一键定位当前在播曲目、DWM / 任务栏双图标绑定与动态播放曲目窗口标题联动；顶部 **`quickplay · collection · now playing · studio`** 四大枢纽及 9 维馆藏子视图（支持 `164×164` 专辑墙悬停微抬升与底部渐隐遮罩、曲目行悬停直达播放 / 红心 / 插队按钮与在播行着色、`Studio` 三分组工坊卡片收拢目录整理 / 封面补齐 / 去重 / OGG 转 FLAC、中文 IME 组字防打断与 CJK 子串全局检索），内置三行自适应古典舞台、黑胶唱盘 / 半抽出封套双态切换（`纯黑 / 封面同色 / 透明彩胶`）、精简去重后的底部 72px 一体化波形播控栏（支持封面悬停交互与音量滚轮调节）、SMTC 古典时间线、支持封面主色联动与波形指针拖拽的 `F11` OLED 黑胶壁挂钟，以及带实时 Skia 频响画布的发烧机架面板（重采样 / DoP / 卷积 / 等响度 / Headroom / Crossfeed / Night DRC / PEQ）。双窗体全部 6 处画布运行于 **SkiaSharp `4.159.0` GPU `SKSwapChainPanel`**（ANGLE `d39da9a2abc4` + DWM VSync 驱动，零空闲渲染），`ScenesDeck` / `FilterDrawer` / `SyncScrobble` / `Settings` 四大重型面板采用 **`LazyPanelHost` 可控懒创建 `UserControl`**，并辅以零 FFI/JSON 位掩码五维筛选（`FiveDimBitmaskEvaluator`）、惰性分组/古典子集合及零重连乐观红心标定。
+* **Android 移动端（Kotlin / Jetpack Compose + Material 3）**：全系列 `.Black` 纯黑主题背景与动态派生容器色（`TonewiseComposeTheme`），顶部 **`quickplay · collection · autodj`** 三大枢纽（`quickplay` 启用 `sync_kv` 快照首帧直出、时段问候与继续聆听主卡、带进度的 5 槽位场景接力条 `Relay Slots` 与封面播放角标；`collection` 涵盖 `albums · tracks · artists · genres · classical · conductors · playlists` 七维视图，支持横向渐隐、再次点击当前枢纽平滑回顶与可水平滚动古典面包屑）；搜索页新增一键清空与零输入发现面板（最近搜索记忆 + 高频流派/作曲家/场景快捷直达），队列页新增实时在播定位与剩余时长遥测；播放页采用双瓣 `+28°` 光影背景、离屏缓存黑胶唱盘（零闪烁切态、三质感切换与可摆动唱臂）、聚焦纯享布局（移除进度条上方冗余规格行；古典四行清晰展示`作曲家 · 作品名（自动剥离重复作曲家前缀）· 乐章 · 演绎/年份`，非古典严格三行展示`歌曲名 · 艺人 · 专辑/时间`，底部迷你播控条同步古典作品标题与切歌淡入）与精细拖拽 `WavySlider`；`···` 全局指令抽屉集成在播迷你控制卡及 `System / Light / Dark` 与封面取色快切；`SignalPathDialog` 与三分页 `DspControlDialog` 全面适配三键系统导航栏 Edge-to-Edge 避让与 48 dp TalkBack 无障碍交互。UI 渲染链路启用 `ViewOutlineProvider` 硬件位图封面与 `48 MiB` Coil 磁盘缓存、离屏马赛克/黑胶异步合成、`ZunePanoramaHeaderView` 零 `saveLayer` 渐变融底、详情/队列后台排序与词典懒加载、按需 `OnPreDrawListener` 及 `O(1)` 队列索引回执。
 
 ---
 
@@ -73,11 +73,11 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `18,445,679` bytes（~`17.59` MiB） | `943782e849f8b883e2b24f6a1df39e1eeae30d3df5f82a205a656c0c12f0d0fc` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `51,578,588` bytes（~`49.19` MiB） | `3acbe9c1231670325cc594bd6fdbfd45372ae0e989e6af27741140e2264513b9` |
+| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `18,462,031` bytes（~`17.61` MiB） | `9f7c186afd649cf923f305af234a0ede7095e1a45ac18e87e6d8fb0b57d5ffd1` |
+| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `53,803,679` bytes（~`51.31` MiB） | `8cfd8148983273eb9c35c7c3b203f70f7b099cbad30bba7e3ced14a5ed0e5725` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
-* **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
+* **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、SkiaSharp `4.159.0`（ANGLE GPU）、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
 
 ---
 

@@ -88,6 +88,11 @@ public sealed partial class MainViewModel
         PlayTrack(slice[0]);
     }
 
+    private bool _suppressQueueSummaryScan;
+    private long _lastSavedQueueRevision = -1;
+    private long _queueRevision;
+    private List<string>? _cachedQueueUids;
+
     public void PlayFromBrowseView(TrackItem track)
     {
         _playbackHistory.Clear();
@@ -97,11 +102,20 @@ public sealed partial class MainViewModel
         RestoreGlobalShuffleIfLocked();
 
         var playable = FilteredTracks.Where(item => !string.IsNullOrWhiteSpace(item.FullPath)).ToList();
-        PlaybackQueue.ReplaceAll(playable);
-        _unshuffledQueueSnapshot = playable;
-        if (IsShuffleEnabled && PlaybackQueue.Count > 1)
+        _suppressQueueSummaryScan = true;
+        try
         {
-            ApplyWorkAwareShuffleToQueue(track);
+            PlaybackQueue.ReplaceAll(playable);
+            _unshuffledQueueSnapshot = playable;
+            if (IsShuffleEnabled && PlaybackQueue.Count > 1)
+            {
+                ApplyWorkAwareShuffleToQueue(track);
+            }
+            _queueRevision++;
+        }
+        finally
+        {
+            _suppressQueueSummaryScan = false;
         }
         PlaybackQueueTitle = CurrentViewHeader;
         UpdatePlaybackQueueSummary();
@@ -337,7 +351,11 @@ public sealed partial class MainViewModel
     private void ReplaceQueueItems(IReadOnlyList<TrackItem> items)
     {
         PlaybackQueue.ReplaceAll(items);
-        UpdatePlaybackQueueSummary();
+        _queueRevision++;
+        if (!_suppressQueueSummaryScan)
+        {
+            UpdatePlaybackQueueSummary();
+        }
     }
 
     private void UpdatePlaybackModeLabels()
@@ -353,6 +371,7 @@ public sealed partial class MainViewModel
 
     private void UpdatePlaybackQueueSummary()
     {
+        if (_suppressQueueSummaryScan) return;
         PlaybackQueueSummary = $"播放列表 ({PlaybackQueue.Count})";
         if (PlaybackQueue.Count == 0)
         {
@@ -1330,6 +1349,59 @@ public sealed partial class MainViewModel
         }
     }
 
+    private readonly object _asyncSeekLock = new();
+    private double? _pendingAsyncSeekFraction;
+    private bool _asyncSeekWorkerRunning;
+    private int _lastFormattedPosSec = -1;
+    private int _lastFormattedTotalSec = -1;
+    private int _lastFormattedQueueCount = -1;
+    private string? _lastFormattedRgBadge;
+    private string? _lastFormattedTimeDisplay;
+    private string? _lastFormattedSpecsSubline;
+
+    private void EnqueueAsyncEngineSeek(double fraction)
+    {
+        double clamped = Math.Clamp(fraction, 0.0, 0.999);
+        lock (_asyncSeekLock)
+        {
+            _pendingAsyncSeekFraction = clamped;
+            if (_asyncSeekWorkerRunning) return;
+            _asyncSeekWorkerRunning = true;
+        }
+
+        _ = Task.Run(() =>
+        {
+            while (true)
+            {
+                double next;
+                lock (_asyncSeekLock)
+                {
+                    if (_pendingAsyncSeekFraction is not { } pending)
+                    {
+                        _asyncSeekWorkerRunning = false;
+                        return;
+                    }
+                    next = pending;
+                    _pendingAsyncSeekFraction = null;
+                }
+                try
+                {
+                    _engine.Seek(next);
+                }
+                catch
+                {
+                    // Non-fatal seek error on closing/switching stream
+                }
+                PostToUi(() =>
+                {
+                    RefreshProgress();
+                    PlaybackTimelineSynced?.Invoke();
+                    WaveformUpdated?.Invoke();
+                });
+            }
+        });
+    }
+
     public void SeekFraction(double fraction)
     {
         CancelPendingPlaybackRecovery();
@@ -1350,9 +1422,16 @@ public sealed partial class MainViewModel
             PersistPlaybackSessionSnapshot(force: true);
             return;
         }
-        _engine.Seek(fraction);
-        RefreshProgress();
+        double clamped = Math.Clamp(fraction, 0.0, 0.995);
+        double dur = PlaybackDurationSeconds > 0 ? PlaybackDurationSeconds : _engine.Duration.TotalSeconds;
+        if (dur > 0)
+        {
+            PlaybackPositionSeconds = clamped * dur;
+            PlaybackProgress = clamped;
+            UpdateFormattedTimeDisplayIfChanged(PlaybackPositionSeconds, dur);
+        }
         PlaybackTimelineSynced?.Invoke();
+        EnqueueAsyncEngineSeek(clamped);
     }
 
     public void PreviewSeekSeconds(double seconds)
@@ -1387,12 +1466,56 @@ public sealed partial class MainViewModel
             }
             return;
         }
-        double dur = _engine.Duration.TotalSeconds;
+        double dur = PlaybackDurationSeconds > 0 ? PlaybackDurationSeconds : _engine.Duration.TotalSeconds;
         if (dur <= 0) return;
-        _engine.Seek(Math.Clamp(seconds / dur, 0.0, 0.995));
-        RefreshProgress();
+        double frac = Math.Clamp(seconds / dur, 0.0, 0.995);
+        PlaybackPositionSeconds = frac * dur;
+        PlaybackProgress = frac;
+        UpdateFormattedTimeDisplayIfChanged(PlaybackPositionSeconds, dur);
         PlaybackTimelineSynced?.Invoke();
         WaveformUpdated?.Invoke();
+        EnqueueAsyncEngineSeek(frac);
+    }
+
+    private void UpdateFormattedTimeDisplayIfChanged(double posSec, double durSec)
+    {
+        int pSec = durSec > 0 ? (int)Math.Max(0, posSec) : -1;
+        int tSec = durSec > 0 ? (int)Math.Max(0, durSec) : -1;
+        int qCount = PlaybackQueue.Count;
+        string rg = CurrentTrack?.ReplayGainBadge ?? "";
+
+        if (pSec != _lastFormattedPosSec || tSec != _lastFormattedTotalSec)
+        {
+            _lastFormattedPosSec = pSec;
+            _lastFormattedTotalSec = tSec;
+            if (durSec > 0)
+            {
+                var pTs = TimeSpan.FromSeconds(pSec);
+                var dTs = TimeSpan.FromSeconds(tSec);
+                _lastFormattedTimeDisplay = $"{(int)pTs.TotalMinutes}:{pTs.Seconds:D2} / {(int)dTs.TotalMinutes}:{dTs.Seconds:D2}";
+            }
+            else
+            {
+                _lastFormattedTimeDisplay = "";
+            }
+            TimeDisplay = _lastFormattedTimeDisplay;
+        }
+
+        if (qCount != _lastFormattedQueueCount || !string.Equals(rg, _lastFormattedRgBadge, StringComparison.Ordinal) || _lastFormattedSpecsSubline is null || CurrentTrackSpecsSubline.Length == 0 || !CurrentTrackSpecsSubline.StartsWith(_lastFormattedTimeDisplay ?? "", StringComparison.Ordinal))
+        {
+            _lastFormattedQueueCount = qCount;
+            _lastFormattedRgBadge = rg;
+            if (CurrentTrack is null && durSec <= 0)
+            {
+                _lastFormattedSpecsSubline = qCount > 0 ? $"队列 {qCount} 首" : "";
+            }
+            else
+            {
+                string queueInfo = qCount > 0 ? $" · 队列 {qCount} 首" : "";
+                _lastFormattedSpecsSubline = $"{_lastFormattedTimeDisplay ?? ""}{(string.IsNullOrEmpty(rg) || rg == "RG2 --" ? "" : $" · {rg}")}{queueInfo}";
+            }
+            CurrentTrackSpecsSubline = _lastFormattedSpecsSubline;
+        }
     }
 
     internal static int ComputeWorkSafeInsertNextIndex(IReadOnlyList<TrackItem> queue, int currentIndex) =>
@@ -1521,19 +1644,7 @@ public sealed partial class MainViewModel
         PlaybackDurationSeconds = Math.Max(0.0, dur.TotalSeconds);
         PlaybackPositionSeconds = Math.Clamp(pos.TotalSeconds, 0.0, PlaybackDurationSeconds);
         PlaybackProgress = dur.TotalSeconds > 0 ? Math.Clamp(pos.TotalSeconds / dur.TotalSeconds, 0.0, 1.0) : 0.0;
-        TimeDisplay = dur.TotalSeconds > 0
-            ? $"{(int)pos.TotalMinutes}:{pos.Seconds:D2} / {(int)dur.TotalMinutes}:{dur.Seconds:D2}"
-            : "";
-        if (CurrentTrack is null && dur.TotalSeconds <= 0)
-        {
-            CurrentTrackSpecsSubline = PlaybackQueue.Count > 0 ? $"队列 {PlaybackQueue.Count} 首" : "";
-        }
-        else
-        {
-            string rg = CurrentTrack?.ReplayGainBadge ?? "";
-            string queueInfo = PlaybackQueue.Count > 0 ? $" · 队列 {PlaybackQueue.Count} 首" : "";
-            CurrentTrackSpecsSubline = $"{TimeDisplay}{(string.IsNullOrEmpty(rg) || rg == "RG2 --" ? "" : $" · {rg}")}{queueInfo}";
-        }
+        UpdateFormattedTimeDisplayIfChanged(PlaybackPositionSeconds, PlaybackDurationSeconds);
 
         if (!_isAutoRecoveringPlayback)
         {
@@ -1718,6 +1829,8 @@ public sealed partial class MainViewModel
         });
     }
 
+    private bool _suppressCurrentTrackSideEffects;
+
     private void IncrementTrackPlayCountInMemory(string trackUid, long playedTsMs)
     {
         TrackItem? updated = null;
@@ -1747,7 +1860,17 @@ public sealed partial class MainViewModel
                 FilteredTracks[i] = updated;
         }
         if (CurrentTrack is not null && string.Equals(CurrentTrack.TrackUid, trackUid, StringComparison.Ordinal))
-            CurrentTrack = updated;
+        {
+            _suppressCurrentTrackSideEffects = true;
+            try
+            {
+                CurrentTrack = updated;
+            }
+            finally
+            {
+                _suppressCurrentTrackSideEffects = false;
+            }
+        }
         if (InspectedTrack is not null && string.Equals(InspectedTrack.TrackUid, trackUid, StringComparison.Ordinal))
             InspectedTrack = updated;
     }
@@ -1757,11 +1880,25 @@ public sealed partial class MainViewModel
     {
         if (CurrentTrack is null) return;
         var target = CurrentTrack;
-        bool nextLoved = !target.IsLoved;
-        await ApplyLexiconTagsToTracksAsync([target], new Dictionary<string, string?>
+        bool prevLoved = target.IsLoved;
+        bool nextLoved = !prevLoved;
+        int nextRating = nextLoved ? 5 : 0;
+
+        // Optimistic immediate UI feedback before async SQLite write
+        CurrentTrackLoved = nextLoved;
+        var optimistic = target with { Rating = nextRating };
+        ApplyRefreshedTracksInPlace(new Dictionary<string, TrackItem>(StringComparer.Ordinal) { [target.TrackUid] = optimistic }, ["rating"]);
+
+        bool ok = await ApplyLexiconTagsToTracksAsync([target], new Dictionary<string, string?>
         {
             ["rating"] = nextLoved ? "5" : "0",
         });
+        if (!ok)
+        {
+            CurrentTrackLoved = prevLoved;
+            ApplyRefreshedTracksInPlace(new Dictionary<string, TrackItem>(StringComparer.Ordinal) { [target.TrackUid] = target }, ["rating"]);
+            return;
+        }
         Notify(nextLoved ? $"已喜爱「{target.Title}」（将同步至 Last.fm）" : $"已取消喜爱「{target.Title}」", "success");
     }
 
@@ -2329,7 +2466,24 @@ public sealed partial class MainViewModel
         if (!force && (now - _lastSessionSavedUtc).TotalSeconds < 4.5) return;
         _lastSessionSavedUtc = now;
 
-        var uids = PlaybackQueue.Select(t => t.TrackUid).Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
+        List<string> uids;
+        if (_cachedQueueUids is not null
+            && _lastSavedQueueRevision == _queueRevision
+            && _cachedQueueUids.Count == PlaybackQueue.Count)
+        {
+            uids = _cachedQueueUids;
+        }
+        else
+        {
+            uids = new List<string>(PlaybackQueue.Count);
+            for (int i = 0; i < PlaybackQueue.Count; i++)
+            {
+                string u = PlaybackQueue[i].TrackUid;
+                if (!string.IsNullOrWhiteSpace(u)) uids.Add(u);
+            }
+            _cachedQueueUids = uids;
+            _lastSavedQueueRevision = _queueRevision;
+        }
         if (uids.Count == 0 && CurrentTrack is not null)
         {
             uids = [CurrentTrack.TrackUid];

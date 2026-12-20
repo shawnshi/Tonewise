@@ -24,8 +24,8 @@
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250401001" />
-    <PackageReference Include="SkiaSharp.Views.WinUI" Version="3.119.0" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.7.250909003" />
+    <PackageReference Include="SkiaSharp.Views.WinUI" Version="4.159.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Tonewise.Interop\Tonewise.Interop.csproj" />

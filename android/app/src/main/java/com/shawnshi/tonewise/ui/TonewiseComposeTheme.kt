@@ -348,9 +348,12 @@ fun TonewiseComposeTheme(
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val systemDark = isSystemInDarkTheme()
+    val baseScheme =
+        remember(context, configuration, systemDark, forceDark) {
+            resolveColorSchemeFromTheme(context, systemDark, forceDark = forceDark)
+        }
     val scheme =
-        remember(context, configuration, systemDark, dynamicAccentArgb, forceDark) {
-            val baseScheme = resolveColorSchemeFromTheme(context, systemDark, forceDark = forceDark)
+        remember(baseScheme, dynamicAccentArgb, forceDark) {
             if (dynamicAccentArgb != null) {
                 val isDark = forceDark || ColorUtils.calculateLuminance(baseScheme.surface.toArgb()) < 0.5
                 val clamped = ZuneColorMath.clampAccentForContrast(dynamicAccentArgb, isDark)

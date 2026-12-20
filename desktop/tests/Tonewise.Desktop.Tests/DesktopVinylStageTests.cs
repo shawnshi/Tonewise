@@ -160,6 +160,12 @@ public sealed class DesktopVinylStageTests
         string repoRoot = FindRepoRoot();
         string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
         string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string controlsDir = Path.Combine(desktopRoot, "Controls");
+        string allUiXaml = mainXaml + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            Directory.Exists(controlsDir)
+                ? Directory.EnumerateFiles(controlsDir, "*.xaml", SearchOption.TopDirectoryOnly).Select(File.ReadAllText)
+                : []);
         string mainCs = string.Join(
             Environment.NewLine,
             Directory.EnumerateFiles(desktopRoot, "MainWindow*.cs", SearchOption.TopDirectoryOnly)
@@ -175,8 +181,8 @@ public sealed class DesktopVinylStageTests
         Assert.Contains("x:Name=\"NowPlayingStageModeButton\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"NowPlayingVinylFinishButton\"", mainXaml, StringComparison.Ordinal);
         Assert.Contains("SizeChanged=\"OnNowPlayingStageSizeChanged\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("NowPlayingStageModeCombo", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("VinylFinishStyleCombo", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("NowPlayingStageModeCombo", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("VinylFinishStyleCombo", allUiXaml, StringComparison.Ordinal);
 
         string mainVmCs = File.ReadAllText(Path.Combine(desktopRoot, "ViewModels", "MainViewModel.cs"));
         Assert.Contains("private bool _isNowPlayingQueueOpen;", mainVmCs, StringComparison.Ordinal);

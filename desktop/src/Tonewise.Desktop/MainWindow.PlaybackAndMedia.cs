@@ -360,7 +360,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnOpenFolderClick(object sender, RoutedEventArgs e)
+    internal async void OnOpenFolderClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -387,7 +387,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnLoadEqClick(object sender, RoutedEventArgs e)
+    internal async void OnLoadEqClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -424,7 +424,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnImportAutoEqRuleApoClick(object sender, RoutedEventArgs e)
+    internal async void OnImportAutoEqRuleApoClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -444,7 +444,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnLoadFirClick(object sender, RoutedEventArgs e)
+    internal async void OnLoadFirClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -465,7 +465,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnLastFmSetupClick(object sender, RoutedEventArgs e)
+    internal async void OnLastFmSetupClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -612,7 +612,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnExportUsbCarClick(object sender, RoutedEventArgs e)
+    internal async void OnExportUsbCarClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -671,7 +671,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnRestoreSessionSlotClick(object sender, RoutedEventArgs e)
+    internal void OnRestoreSessionSlotClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: int slotIdx } btn)
         {
@@ -680,7 +680,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnSaveSessionSlotClick(object sender, RoutedEventArgs e)
+    internal void OnSaveSessionSlotClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: int slotIdx })
         {
@@ -831,7 +831,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnPrimaryNavClick(object sender, RoutedEventArgs e)
+    internal void OnPrimaryNavClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string spec } && !string.IsNullOrWhiteSpace(spec))
         {
@@ -845,7 +845,7 @@ public sealed partial class MainWindow : Window
 
     private void OnQuickplayNavLinkClick(object sender, RoutedEventArgs e) => OnPrimaryNavClick(sender, e);
 
-    private void OnScenesModeSwitchClick(object sender, RoutedEventArgs e)
+    internal void OnScenesModeSwitchClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string mode } && !string.IsNullOrWhiteSpace(mode))
         {
@@ -944,14 +944,24 @@ public sealed partial class MainWindow : Window
     private void OnEntityCoverListContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not FrameworkElement root) return;
-        var img = (root.FindName("EntityCoverImage") as Image) ?? FindDescendantImage(root);
-        if (img is null) return;
+        if (root.Tag is not Image img)
+        {
+            img = (root.FindName("EntityCoverImage") as Image) ?? FindDescendantImage(root);
+            if (img is null) return;
+            root.Tag = img;
+        }
         if (args.InRecycleQueue)
         {
             img.Source = null;
             return;
         }
         if (args.Phase == 0)
+        {
+            img.Source = null;
+            args.RegisterUpdateCallback(OnEntityCoverListContainerContentChanging);
+            return;
+        }
+        if (args.Phase == 1)
         {
             img.Source = args.Item is EntityGroupItem group
                 ? GetOrCreateRowCoverBitmap(group.CoverArtPath, decodeWidth: ComputeHiDpiDecodeWidth(148, 180, 360))
@@ -995,22 +1005,25 @@ public sealed partial class MainWindow : Window
 
     private bool _isNowPlayingDrawerHovered;
 
-    private void OnPaintNowPlayingMosaic(object? sender, SKPaintSurfaceEventArgs e)
+    private void OnPaintNowPlayingMosaic(object? sender, SKPaintGLSurfaceEventArgs e)
     {
+        var canvas = e.Surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
         if (_accessibilitySettings.HighContrast)
         {
-            e.Surface.Canvas.Clear(SKColors.Transparent);
+            SyncMosaicRenderLoop();
             return;
         }
         bool isDark = RootWorkbench?.ActualTheme != ElementTheme.Light;
         string mode = ViewModel.EffectiveNowPlayingBackdropMode;
+
         if (string.Equals(mode, NowPlayingBackdropModeCodec.ModePure, StringComparison.Ordinal))
         {
-            _mosaicRenderer.RenderAmbientBackdrop(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: true);
+            _mosaicRenderer.RenderAmbientBackdrop(canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: true);
         }
         else if (string.Equals(mode, NowPlayingBackdropModeCodec.ModeAmbient, StringComparison.Ordinal))
         {
-            _mosaicRenderer.RenderAmbientBackdrop(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: false);
+            _mosaicRenderer.RenderAmbientBackdrop(canvas, e.Info.Width, e.Info.Height, isDark, _latestRawCoverSeedRgb, pureCanvas: false);
             if (_mosaicRenderer.IsAmbientTransitioning && !_mosaicAnimTimer.IsEnabled && ZuneMotionHelper.IsMotionEnabled())
             {
                 _lastMosaicTickTimestamp = Stopwatch.GetTimestamp();
@@ -1019,7 +1032,29 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            _mosaicRenderer.Render(e.Surface.Canvas, e.Info.Width, e.Info.Height, isDark, _currentAccentRgb);
+            _mosaicRenderer.Render(canvas, e.Info.Width, e.Info.Height, isDark, _currentAccentRgb);
+        }
+    }
+
+    private void SyncMosaicRenderLoop()
+    {
+        bool isMosaicMode = string.Equals(ViewModel.EffectiveNowPlayingBackdropMode, NowPlayingBackdropModeCodec.ModeMosaic, StringComparison.Ordinal);
+        bool animateMosaic = _isWindowVisibleAndNotMinimized
+            && ViewModel.IsNowPlayingViewVisible
+            && ZuneMotionHelper.IsMotionEnabled()
+            && !_accessibilitySettings.HighContrast
+            && ((ViewModel.IsPlaying && isMosaicMode && _mosaicRenderer.HasCovers) || _mosaicRenderer.IsAmbientTransitioning);
+        if (animateMosaic)
+        {
+            if (!_mosaicAnimTimer.IsEnabled)
+            {
+                _lastMosaicTickTimestamp = Stopwatch.GetTimestamp();
+                _mosaicAnimTimer.Start();
+            }
+        }
+        else if (_mosaicAnimTimer.IsEnabled)
+        {
+            _mosaicAnimTimer.Stop();
         }
     }
 
@@ -1089,16 +1124,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnPaintNowPlayingVinyl(object? sender, SKPaintSurfaceEventArgs e)
+    private void OnPaintNowPlayingVinyl(object? sender, SKPaintGLSurfaceEventArgs e)
     {
+        var canvas = e.Surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
+        _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
+
         bool isDark = RootWorkbench?.ActualTheme != ElementTheme.Light;
         float scale = (float)GetCurrentRasterScale();
         var layoutMode = ViewModel.IsNowPlayingQueueOpen
             ? VinylTurntableRenderer.VinylLayoutMode.HalfEjectedSleeve
             : VinylTurntableRenderer.VinylLayoutMode.FullTurntable;
-        _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
         _vinylRenderer.Render(
-            e.Surface.Canvas,
+            canvas,
             e.Info.Width,
             e.Info.Height,
             scale,
@@ -1149,11 +1187,14 @@ public sealed partial class MainWindow : Window
         long now = Stopwatch.GetTimestamp();
         long prev = _lastVinylTickTimestamp;
         _lastVinylTickTimestamp = now;
-        double dt = prev > 0 ? (double)(now - prev) / Stopwatch.Frequency : 0.016;
+        double dt = prev > 0 ? Math.Clamp((double)(now - prev) / Stopwatch.Frequency, 0.0, 0.05) : 0.016;
 
         _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
         bool keepGoing = _vinylRenderer.AdvanceFrame(dt, ViewModel.IsPlaying, motionEnabled);
-        NowPlayingVinylCanvas?.Invalidate();
+        if (NowPlayingVinylCanvas is { ActualWidth: > 0, ActualHeight: > 0 })
+        {
+            NowPlayingVinylCanvas.Invalidate();
+        }
         if (!keepGoing)
         {
             SyncVinylRenderLoop();
@@ -1264,8 +1305,13 @@ public sealed partial class MainWindow : Window
         const int sampleDim = 24;
         using var small = new SKBitmap(sampleDim, sampleDim, SKColorType.Bgra8888, SKAlphaType.Premul);
         using (var canvas = new SKCanvas(small))
+        using (var rawImg = SKImage.FromBitmap(raw))
         {
-            canvas.DrawBitmap(raw, new SKRect(0, 0, raw.Width, raw.Height), new SKRect(0, 0, sampleDim, sampleDim));
+            canvas.DrawImage(
+                rawImg,
+                new SKRect(0, 0, raw.Width, raw.Height),
+                new SKRect(0, 0, sampleDim, sampleDim),
+                new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
         }
 
         var pixels = new (byte R, byte G, byte B)[sampleDim * sampleDim];
@@ -1611,11 +1657,6 @@ public sealed partial class MainWindow : Window
                 await UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
                 await LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
             }
-            else
-            {
-                _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
-                    DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
-            }
             if (inspectedChanged)
             {
                 _lastUiInspectedTrackUid = inspUid;
@@ -1623,7 +1664,7 @@ public sealed partial class MainWindow : Window
                 await LoadBookletForTrackAsync(ViewModel.InspectedTrack);
             }
             UpdateMainWindowTimers();
-            if (ViewModel.IsNowPlayingViewVisible)
+            if (currentChanged && ViewModel.IsNowPlayingViewVisible)
             {
                 NowPlayingMosaicCanvas?.Invalidate();
                 NowPlayingVinylCanvas?.Invalidate();
@@ -1708,7 +1749,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnSelectEnergyArcClick(object sender, RoutedEventArgs e)
+    internal void OnSelectEnergyArcClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string arcId } && !string.IsNullOrWhiteSpace(arcId))
         {
@@ -1958,7 +1999,7 @@ public sealed partial class MainWindow : Window
         WaveformCanvas.Invalidate();
     }
 
-    private void OnPaintWaveform(object? sender, SKPaintSurfaceEventArgs e)
+    private void OnPaintWaveform(object? sender, SKPaintGLSurfaceEventArgs e)
     {
         var canvas = e.Surface.Canvas;
         int w = e.Info.Width;
@@ -2037,7 +2078,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnPaintDspResponse(object? sender, SKPaintSurfaceEventArgs e)
+    private SKTypeface? _cachedDspLabelTypeface;
+    private SKFont? _cachedDspLabelFont;
+    private SKPaint? _cachedDspLabelPaint;
+
+    internal void OnPaintDspResponse(object? sender, SKPaintGLSurfaceEventArgs e)
     {
         var canvas = e.Surface.Canvas;
         canvas.Clear(SKColors.Transparent);
@@ -2088,13 +2133,12 @@ public sealed partial class MainWindow : Window
             (16000.0, "16k"),
         };
 
-        using var labelTypeface = SKTypeface.FromFamilyName("Cascadia Mono");
-        using var labelFont = new SKFont(labelTypeface, 9.5f);
-        using var labelPaint = new SKPaint
-        {
-            Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x88) : new SKColor(0xFF, 0xFF, 0xFF, 0x88),
-            IsAntialias = true,
-        };
+        _cachedDspLabelTypeface ??= SKTypeface.FromFamilyName("Cascadia Mono");
+        _cachedDspLabelFont ??= new SKFont(_cachedDspLabelTypeface, 9.5f);
+        _cachedDspLabelPaint ??= new SKPaint { IsAntialias = true };
+        var labelFont = _cachedDspLabelFont;
+        var labelPaint = _cachedDspLabelPaint;
+        labelPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x88) : new SKColor(0xFF, 0xFF, 0xFF, 0x88);
 
         foreach (var (hz, label) in freqMarkers)
         {
@@ -2115,15 +2159,16 @@ public sealed partial class MainWindow : Window
         };
         if (layerADb.Length >= 2)
         {
-            using var areaPath = new SKPath();
-            areaPath.MoveTo(0f, zeroY);
+            using var areaBuilder = new SKPathBuilder();
+            areaBuilder.MoveTo(0f, zeroY);
             for (int i = 0; i < layerADb.Length; i++)
             {
                 float x = (float)i / (layerADb.Length - 1) * (w - 1);
-                areaPath.LineTo(x, dbToY(layerADb[i]));
+                areaBuilder.LineTo(x, dbToY(layerADb[i]));
             }
-            areaPath.LineTo(w - 1f, zeroY);
-            areaPath.Close();
+            areaBuilder.LineTo(w - 1f, zeroY);
+            areaBuilder.Close();
+            using var areaPath = areaBuilder.Detach();
             canvas.DrawPath(areaPath, areaFillPaint);
         }
 
@@ -2147,14 +2192,15 @@ public sealed partial class MainWindow : Window
         void DrawCurve(double[] dbArr, SKPaint paint)
         {
             if (dbArr.Length < 2) return;
-            using var path = new SKPath();
+            using var pathBuilder = new SKPathBuilder();
             for (int i = 0; i < dbArr.Length; i++)
             {
                 float x = (float)i / (dbArr.Length - 1) * (w - 1);
                 float y = dbToY(dbArr[i]);
-                if (i == 0) path.MoveTo(x, y);
-                else path.LineTo(x, y);
+                if (i == 0) pathBuilder.MoveTo(x, y);
+                else pathBuilder.LineTo(x, y);
             }
+            using var path = pathBuilder.Detach();
             canvas.DrawPath(path, paint);
         }
 

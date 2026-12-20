@@ -16,28 +16,40 @@ public static class ZuneMotionHelper
 
     private static readonly ConditionalWeakTable<UIElement, GenerationCounter> ElementGenerations = new();
 
-    private static readonly Lazy<UISettings?> LazyUiSettings = new(() =>
+    private static volatile bool _cachedAnimationsEnabled = true;
+    private static int _uiSettingsInitialized;
+    private static UISettings? _uiSettingsInstance;
+
+    private static void EnsureUiSettingsSubscription()
     {
+        if (Interlocked.CompareExchange(ref _uiSettingsInitialized, 1, 0) != 0) return;
         try
         {
-            return new UISettings();
+            var settings = new UISettings();
+            _uiSettingsInstance = settings;
+            _cachedAnimationsEnabled = settings.AnimationsEnabled;
+            settings.AnimationsEnabledChanged += (s, _) =>
+            {
+                try
+                {
+                    _cachedAnimationsEnabled = s.AnimationsEnabled;
+                }
+                catch
+                {
+                    _cachedAnimationsEnabled = true;
+                }
+            };
         }
         catch
         {
-            return null;
+            _cachedAnimationsEnabled = true;
         }
-    });
+    }
 
     public static bool IsMotionEnabled()
     {
-        try
-        {
-            return LazyUiSettings.Value?.AnimationsEnabled ?? true;
-        }
-        catch
-        {
-            return true;
-        }
+        EnsureUiSettingsSubscription();
+        return _cachedAnimationsEnabled;
     }
 
     public static void PlayStaggeredEntrance(UIElement? headerElement, UIElement? contentElement, float horizontalOffset = 14f, int durationMs = 120)
@@ -396,7 +408,6 @@ public static class ZuneMotionHelper
                         visual.StopAnimation("Translation");
                         visual.Scale = Vector3.One;
                         visual.Properties.InsertVector3("Translation", Vector3.Zero);
-                        ElementCompositionPreview.SetIsTranslationEnabled(target, false);
                     }
                 }
                 catch

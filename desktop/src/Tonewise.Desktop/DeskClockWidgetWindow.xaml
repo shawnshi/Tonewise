@@ -185,11 +185,13 @@
                         <Image x:Name="CoverArtImage" Stretch="UniformToFill" />
                     </Border>
 
-                    <skia:SKXamlCanvas
+                    <skia:SKSwapChainPanel
                         x:Name="OledVinylCanvas"
                         Grid.Column="1"
                         Width="260"
                         Height="260"
+                        DrawInBackground="False"
+                        EnableRenderLoop="False"
                         Visibility="Collapsed"
                         VerticalAlignment="Center"
                         Tapped="OnOledVinylTapped"
@@ -224,14 +226,16 @@
                 </Grid>
 
                 <!-- Row 2: 150-Point Click & Drag-to-Seek Waveform -->
-                <skia:SKXamlCanvas x:Name="WidgetWaveformCanvas"
-                                   Grid.Row="2"
-                                   PointerPressed="OnWaveformPointerPressed"
-                                   PointerMoved="OnWaveformPointerMoved"
-                                   PointerReleased="OnWaveformPointerReleased"
-                                   PointerCaptureLost="OnWaveformPointerCaptureLost"
-                                   PointerExited="OnWaveformPointerExited"
-                                   PaintSurface="OnPaintWaveform" />
+                <skia:SKSwapChainPanel x:Name="WidgetWaveformCanvas"
+                                       Grid.Row="2"
+                                       DrawInBackground="False"
+                                       EnableRenderLoop="False"
+                                       PointerPressed="OnWaveformPointerPressed"
+                                       PointerMoved="OnWaveformPointerMoved"
+                                       PointerReleased="OnWaveformPointerReleased"
+                                       PointerCaptureLost="OnWaveformPointerCaptureLost"
+                                       PointerExited="OnWaveformPointerExited"
+                                       PaintSurface="OnPaintWaveform" />
 
                 <!-- Row 3: Console Transport + Love + Quick Scene Capsules -->
                 <Grid x:Name="BottomTransportBar" Grid.Row="3" ColumnSpacing="4">

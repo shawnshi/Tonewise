@@ -556,4 +556,9 @@
             </Setter.Value>
         </Setter>
     </Style>
+
+    <Style x:Key="StudioChipButtonStyle" BasedOn="{StaticResource ZuneFlatButtonStyle}" TargetType="Button" />
+    <Style x:Key="GoldActionButtonStyle" BasedOn="{StaticResource ZuneAccentActionButtonStyle}" TargetType="Button" />
+    <Style x:Key="FilterPillDropDownStyle" BasedOn="{StaticResource ZuneFilterDropDownStyle}" TargetType="DropDownButton" />
+    <Style x:Key="StudioCardStyle" BasedOn="{StaticResource ZuneEditorialPanelStyle}" TargetType="Border" />
 </ResourceDictionary>

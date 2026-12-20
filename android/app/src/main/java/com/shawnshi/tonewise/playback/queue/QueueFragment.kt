@@ -128,10 +128,11 @@ class QueueFragment : ViewBindingFragment<FragmentQueueBinding>(), EditClickList
                 val currentQueue by queueModel.queue.collectAsStateWithLifecycle()
                 val currentQueueIdx by queueModel.index.collectAsStateWithLifecycle()
                 val hasUpcoming = currentQueueIdx in 0 until currentQueue.lastIndex
+                val queueDurationsMs = remember(currentQueue) { currentQueue.map { it.durationMs } }
                 val queueTelemetry =
-                    remember(currentQueue, currentQueueIdx) {
+                    remember(queueDurationsMs, currentQueueIdx) {
                         MobileUiExperienceLogic.computeQueueTelemetry(
-                            durationsMs = currentQueue.map { it.durationMs },
+                            durationsMs = queueDurationsMs,
                             currentIndex = currentQueueIdx,
                         )
                     }

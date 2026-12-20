@@ -1289,8 +1289,12 @@ public static partial class PlaylistTrackMatcher
         var byArtistWord = new Dictionary<string, List<IndexedTrack>>(StringComparer.Ordinal);
         var byClassicalKey = new Dictionary<string, List<IndexedTrack>>(StringComparer.Ordinal);
 
-        static void AddToTieredTitleIndex(
+        var titleBucketSlots = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+        var compactTitleBucketSlots = new Dictionary<string, Dictionary<string, int>>(StringComparer.Ordinal);
+
+        static void AddToTieredTitleIndexFast(
             Dictionary<string, List<(IndexedTrack Track, int TitleTier)>> indexMap,
+            Dictionary<string, Dictionary<string, int>> slotMaps,
             string key,
             IndexedTrack indexed,
             int tier)
@@ -1300,19 +1304,19 @@ public static partial class PlaylistTrackMatcher
             {
                 list = [];
                 indexMap[key] = list;
+                slotMaps[key] = new Dictionary<string, int>(StringComparer.Ordinal);
             }
-            for (int i = 0; i < list.Count; i++)
+            var slots = slotMaps[key];
+            string uid = indexed.Track.TrackUid;
+            if (slots.TryGetValue(uid, out int existingIdx))
             {
-                if (ReferenceEquals(list[i].Track, indexed)
-                    || string.Equals(list[i].Track.Track.TrackUid, indexed.Track.TrackUid, StringComparison.Ordinal))
+                if (tier > list[existingIdx].TitleTier)
                 {
-                    if (tier > list[i].TitleTier)
-                    {
-                        list[i] = (indexed, tier);
-                    }
-                    return;
+                    list[existingIdx] = (indexed, tier);
                 }
+                return;
             }
+            slots[uid] = list.Count;
             list.Add((indexed, tier));
         }
 
@@ -1372,8 +1376,8 @@ public static partial class PlaylistTrackMatcher
 
             foreach (var v in indexed.TitleVariantInfos)
             {
-                AddToTieredTitleIndex(byTitle, v.Normalized, indexed, v.Tier);
-                AddToTieredTitleIndex(byCompactTitle, v.Compact, indexed, v.Tier);
+                AddToTieredTitleIndexFast(byTitle, titleBucketSlots, v.Normalized, indexed, v.Tier);
+                AddToTieredTitleIndexFast(byCompactTitle, compactTitleBucketSlots, v.Compact, indexed, v.Tier);
             }
 
             foreach (string artistToken in indexed.AllCreditTokens)

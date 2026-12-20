@@ -26,8 +26,14 @@ import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 @Singleton
 class DspRepository
@@ -80,9 +86,18 @@ internal constructor(
         )
     override val config: StateFlow<DspChainConfig> = _config
 
-    private val _romConflictHint =
-        MutableStateFlow(if (checkRomConflict) detectRomAudioEffectConflict() else null)
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pendingSaveJob: Job? = null
+    private val _romConflictHint = MutableStateFlow<String?>(null)
     val romConflictHint: StateFlow<String?> = _romConflictHint
+
+    init {
+        if (checkRomConflict) {
+            ioScope.launch {
+                _romConflictHint.value = detectRomAudioEffectConflict()
+            }
+        }
+    }
 
     private val _usbBitPerfectConfirmed =
         MutableStateFlow(prefs.getBoolean(KEY_USB_VOLUME_CONFIRMED, false))
@@ -99,10 +114,15 @@ internal constructor(
     }
 
     fun updateConfig(transform: (DspChainConfig) -> DspChainConfig) {
+        val fp = _activeDeviceFingerprint.value
         val updated = transform(_deviceConfig.value)
         _deviceConfig.value = updated
-        saveConfigForFingerprint(_activeDeviceFingerprint.value, updated)
         recomputeEffectiveConfig()
+        pendingSaveJob?.cancel()
+        pendingSaveJob = ioScope.launch {
+            delay(250L)
+            saveConfigForFingerprint(fp, updated)
+        }
     }
 
     fun applyPreset(presetId: DspPresetId) {

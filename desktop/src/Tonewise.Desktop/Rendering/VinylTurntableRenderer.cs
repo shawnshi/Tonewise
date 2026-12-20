@@ -98,6 +98,10 @@ public sealed class VinylTurntableRenderer : IDisposable
     private readonly SKPaint _spindleRimPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, Color = new SKColor(255, 255, 255, 90) };
     private readonly SKPaint _sleeveBorderPaint = new() { IsAntialias = false, Style = SKPaintStyle.Stroke, StrokeWidth = 1f };
     private readonly SKPaint _sleeveShadowPaint = new() { IsAntialias = false };
+    private SKShader? _cachedSleeveShadowShader;
+    private float _cachedSleeveShadowRight = float.NaN;
+    private float _cachedSleeveShadowW = float.NaN;
+    private bool _cachedSleeveShadowDark;
     private readonly SKPaint _sleevePlaceholderPaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
     private readonly SKPaint _armShadowPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round, Color = new SKColor(0, 0, 0, 115) };
     private readonly SKPaint _armTubePaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeCap = SKStrokeCap.Round };
@@ -106,8 +110,8 @@ public sealed class VinylTurntableRenderer : IDisposable
     private readonly SKPaint _armAccentPaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0xD9, 0xB3, 0x72) };
     private readonly SKPaint _cartridgePaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill, Color = new SKColor(0x26, 0x2A, 0x34) };
     private readonly SKPaint _hcRingPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke };
-    private readonly SKPath _armPath = new();
-    private readonly SKPath _clipCirclePath = new();
+    private readonly SKPathBuilder _armPathBuilder = new();
+    private readonly SKPathBuilder _clipCircleBuilder = new();
 
     public void UpdateCoverAsync(string? coverPath, Action onReady)
     {
@@ -448,13 +452,23 @@ public sealed class VinylTurntableRenderer : IDisposable
         if (drawSleeveShadow)
         {
             float shadowW = 14f * scale;
-            using var shadowShader = SKShader.CreateLinearGradient(
-                new SKPoint(sleeveRect.Right - 1f, 0),
-                new SKPoint(sleeveRect.Right + shadowW, 0),
-                [new SKColor(0, 0, 0, isDarkTheme ? (byte)135 : (byte)64), SKColors.Transparent],
-                [0f, 1f],
-                SKShaderTileMode.Clamp);
-            _sleeveShadowPaint.Shader = shadowShader;
+            if (_cachedSleeveShadowShader is null
+                || MathF.Abs(_cachedSleeveShadowRight - sleeveRect.Right) > 0.5f
+                || MathF.Abs(_cachedSleeveShadowW - shadowW) > 0.5f
+                || _cachedSleeveShadowDark != isDarkTheme)
+            {
+                _cachedSleeveShadowShader?.Dispose();
+                _cachedSleeveShadowRight = sleeveRect.Right;
+                _cachedSleeveShadowW = shadowW;
+                _cachedSleeveShadowDark = isDarkTheme;
+                _cachedSleeveShadowShader = SKShader.CreateLinearGradient(
+                    new SKPoint(sleeveRect.Right - 1f, 0),
+                    new SKPoint(sleeveRect.Right + shadowW, 0),
+                    [new SKColor(0, 0, 0, isDarkTheme ? (byte)135 : (byte)64), SKColors.Transparent],
+                    [0f, 1f],
+                    SKShaderTileMode.Clamp);
+            }
+            _sleeveShadowPaint.Shader = _cachedSleeveShadowShader;
             canvas.DrawRect(sleeveRect.Right, sleeveRect.Top + 2f * scale, shadowW, sleeveRect.Height - 4f * scale, _sleeveShadowPaint);
             _sleeveShadowPaint.Shader = null;
         }
@@ -580,10 +594,11 @@ public sealed class VinylTurntableRenderer : IDisposable
         canvas.RotateDegrees(_discAngleDeg, cx, cy);
         if (coverImg is not null || prevCoverImg is not null)
         {
-            _clipCirclePath.Reset();
-            _clipCirclePath.AddCircle(cx, cy, labelRadius);
+            _clipCircleBuilder.Reset();
+            _clipCircleBuilder.AddCircle(cx, cy, labelRadius);
+            using var clipPath = _clipCircleBuilder.Detach();
             canvas.Save();
-            canvas.ClipPath(_clipCirclePath, antialias: true);
+            canvas.ClipPath(clipPath, antialias: true);
             var labelRect = new SKRect(cx - labelRadius, cy - labelRadius, cx + labelRadius, cy + labelRadius);
             if (prevCoverImg is not null && _labelCrossfadeAlpha < 1f)
             {
@@ -655,19 +670,20 @@ public sealed class VinylTurntableRenderer : IDisposable
         canvas.Save();
         canvas.RotateDegrees(_tonearmAngleDeg, pivotX, pivotY);
 
-        _armPath.Reset();
-        _armPath.MoveTo(pivotX, pivotY);
-        _armPath.LineTo(elbowX, elbowY);
-        _armPath.LineTo(tipX, tipY);
+        _armPathBuilder.Reset();
+        _armPathBuilder.MoveTo(pivotX, pivotY);
+        _armPathBuilder.LineTo(elbowX, elbowY);
+        _armPathBuilder.LineTo(tipX, tipY);
+        using var armPath = _armPathBuilder.Detach();
 
         _armShadowPaint.StrokeWidth = 4.8f * scale;
         canvas.Save();
         canvas.Translate(2f * scale, 3.8f * scale);
-        canvas.DrawPath(_armPath, _armShadowPaint);
+        canvas.DrawPath(armPath, _armShadowPaint);
         canvas.Restore();
 
         _armTubePaint.StrokeWidth = 3.4f * scale;
-        canvas.DrawPath(_armPath, _armTubePaint);
+        canvas.DrawPath(armPath, _armTubePaint);
 
         canvas.Save();
         canvas.RotateDegrees(-28f, tipX, tipY);
@@ -714,10 +730,11 @@ public sealed class VinylTurntableRenderer : IDisposable
 
         if (coverImg is not null)
         {
-            _clipCirclePath.Reset();
-            _clipCirclePath.AddCircle(cx, cy, labelRadius);
+            _clipCircleBuilder.Reset();
+            _clipCircleBuilder.AddCircle(cx, cy, labelRadius);
+            using var clipPath = _clipCircleBuilder.Detach();
             canvas.Save();
-            canvas.ClipPath(_clipCirclePath, antialias: true);
+            canvas.ClipPath(clipPath, antialias: true);
             canvas.DrawImage(
                 coverImg,
                 new SKRect(0, 0, coverImg.Width, coverImg.Height),
@@ -1009,6 +1026,8 @@ public sealed class VinylTurntableRenderer : IDisposable
         _spindleRimPaint.Dispose();
         _sleeveBorderPaint.Dispose();
         _sleeveShadowPaint.Dispose();
+        _cachedSleeveShadowShader?.Dispose();
+        _cachedSleeveShadowShader = null;
         _sleevePlaceholderPaint.Dispose();
         _armShadowPaint.Dispose();
         _armTubePaint.Dispose();
@@ -1017,7 +1036,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         _armAccentPaint.Dispose();
         _cartridgePaint.Dispose();
         _hcRingPaint.Dispose();
-        _armPath.Dispose();
-        _clipCirclePath.Dispose();
+        _armPathBuilder.Dispose();
+        _clipCircleBuilder.Dispose();
     }
 }

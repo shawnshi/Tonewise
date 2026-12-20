@@ -98,11 +98,27 @@ class SongListFragment :
         )
     }
 
-    @SuppressLint("NotifyDataSetChanged")
+    private var lastObservedPlayCountVersion = 0L
+
     private fun updatePlayCounts(version: Long) {
-        if (version > 0L) {
-            songAdapter.notifyDataSetChanged()
+        if (version <= 0L || version == lastObservedPlayCountVersion) return
+        lastObservedPlayCountVersion = version
+        val adapter = songAdapter
+        val binding = binding ?: return
+        val lm = binding.homeRecycler.layoutManager as? androidx.recyclerview.widget.LinearLayoutManager
+        if (lm == null) {
+            adapter.notifyItemRangeChanged(0, adapter.itemCount, PAYLOAD_PLAY_COUNT)
+            return
         }
+        val first = lm.findFirstVisibleItemPosition()
+        val last = lm.findLastVisibleItemPosition()
+        if (first != androidx.recyclerview.widget.RecyclerView.NO_POSITION && last >= first) {
+            adapter.notifyItemRangeChanged(first, last - first + 1, PAYLOAD_PLAY_COUNT)
+        }
+    }
+
+    private companion object {
+        const val PAYLOAD_PLAY_COUNT = "play_count"
     }
 
     override fun onDestroyBinding(binding: FragmentHomeListBinding) {

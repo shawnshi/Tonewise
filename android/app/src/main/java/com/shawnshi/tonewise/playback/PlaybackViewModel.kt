@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.shawnshi.tonewise.list.ListSettings
 import com.shawnshi.tonewise.list.adapter.UpdateInstructions
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
@@ -609,7 +610,10 @@ constructor(
      */
     fun playNext(album: Album) {
         L.d("Playing $album next")
-        playbackManager.playNext(listSettings.albumSongSort.songs(album.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.albumSongSort.songs(album.songs) }
+            playbackManager.playNext(sorted)
+        }
     }
 
     /**
@@ -619,7 +623,10 @@ constructor(
      */
     fun playNext(artist: Artist) {
         L.d("Playing $artist next")
-        playbackManager.playNext(listSettings.artistSongSort.songs(artist.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.artistSongSort.songs(artist.songs) }
+            playbackManager.playNext(sorted)
+        }
     }
 
     /**
@@ -629,7 +636,10 @@ constructor(
      */
     fun playNext(genre: Genre) {
         L.d("Playing $genre next")
-        playbackManager.playNext(listSettings.genreSongSort.songs(genre.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.genreSongSort.songs(genre.songs) }
+            playbackManager.playNext(sorted)
+        }
     }
 
     /**
@@ -669,7 +679,10 @@ constructor(
      */
     fun addToQueue(album: Album) {
         L.d("Adding $album to queue")
-        playbackManager.addToQueue(listSettings.albumSongSort.songs(album.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.albumSongSort.songs(album.songs) }
+            playbackManager.addToQueue(sorted)
+        }
     }
 
     /**
@@ -679,7 +692,10 @@ constructor(
      */
     fun addToQueue(artist: Artist) {
         L.d("Adding $artist to queue")
-        playbackManager.addToQueue(listSettings.artistSongSort.songs(artist.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.artistSongSort.songs(artist.songs) }
+            playbackManager.addToQueue(sorted)
+        }
     }
 
     /**
@@ -689,7 +705,10 @@ constructor(
      */
     fun addToQueue(genre: Genre) {
         L.d("Adding $genre to queue")
-        playbackManager.addToQueue(listSettings.genreSongSort.songs(genre.songs))
+        viewModelScope.launch {
+            val sorted = withContext(Dispatchers.Default) { listSettings.genreSongSort.songs(genre.songs) }
+            playbackManager.addToQueue(sorted)
+        }
     }
 
     /**

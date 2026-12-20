@@ -315,7 +315,7 @@ public sealed partial class DeskClockWidgetWindow : Window
             DispatcherQueue?.TryEnqueue(() => OledVinylCanvas?.Invalidate()));
         _ = UpdateOledCoverSeedAsync(coverPath);
 
-        if (string.IsNullOrWhiteSpace(coverPath) || !File.Exists(coverPath))
+        if (string.IsNullOrWhiteSpace(coverPath))
         {
             CoverArtImage.Source = null;
             CoverArtBorder.Visibility = Visibility.Collapsed;
@@ -323,12 +323,13 @@ public sealed partial class DeskClockWidgetWindow : Window
             return;
         }
 
-        try
+        var cachedBmp = Tonewise.Desktop.Services.CoverArtImageCache.GetBitmap(coverPath, decodeWidth: 256);
+        if (cachedBmp is not null)
         {
-            CoverArtImage.Source = new BitmapImage(new Uri(coverPath));
+            CoverArtImage.Source = cachedBmp;
             CoverArtBorder.Visibility = Visibility.Visible;
         }
-        catch
+        else
         {
             CoverArtImage.Source = null;
             CoverArtBorder.Visibility = Visibility.Collapsed;
@@ -519,9 +520,12 @@ public sealed partial class DeskClockWidgetWindow : Window
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         long prev = _lastOledVinylTickTimestamp;
         _lastOledVinylTickTimestamp = now;
-        double dt = prev > 0 ? (double)(now - prev) / System.Diagnostics.Stopwatch.Frequency : 0.016;
+        double dt = prev > 0 ? Math.Clamp((double)(now - prev) / System.Diagnostics.Stopwatch.Frequency, 0.0, 0.05) : 0.016;
         bool keepGoing = _oledVinylRenderer.AdvanceFrame(dt, ViewModel.IsPlaying, motionEnabled);
-        OledVinylCanvas?.Invalidate();
+        if (OledVinylCanvas is { ActualWidth: > 0, ActualHeight: > 0 })
+        {
+            OledVinylCanvas.Invalidate();
+        }
         if (!keepGoing)
         {
             SyncOledVinylRenderLoop();
@@ -740,8 +744,10 @@ public sealed partial class DeskClockWidgetWindow : Window
         e.Handled = true;
     }
 
-    private void OnPaintOledVinyl(object? sender, SKPaintSurfaceEventArgs e)
+    private void OnPaintOledVinyl(object? sender, SKPaintGLSurfaceEventArgs e)
     {
+        var canvas = e.Surface.Canvas;
+        canvas.Clear(SKColors.Transparent);
         float scale = 1f;
         try
         {
@@ -752,7 +758,7 @@ public sealed partial class DeskClockWidgetWindow : Window
         }
         catch { }
         _oledVinylRenderer.Render(
-            e.Surface.Canvas,
+            canvas,
             e.Info.Width,
             e.Info.Height,
             scale,
@@ -873,7 +879,7 @@ public sealed partial class DeskClockWidgetWindow : Window
 
     private void OnCloseWidgetClick(object sender, RoutedEventArgs e) => Close();
 
-    private void OnPaintWaveform(object? sender, SKPaintSurfaceEventArgs e)
+    private void OnPaintWaveform(object? sender, SKPaintGLSurfaceEventArgs e)
     {
         var canvas = e.Surface.Canvas;
         canvas.Clear(SKColors.Transparent);

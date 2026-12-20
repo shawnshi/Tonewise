@@ -659,76 +659,122 @@ public sealed partial class MainViewModel
 
     public static bool ContainsCjk(string? text) => SearchQueryDslParser.ContainsCjk(text);
 
+    private (long DataVersion, FiveDimTrackEntry<TrackItem>[] Entries)? _cachedFiveDimIndex;
+    private long _searchSuggestionGen;
+
+    private FiveDimTrackEntry<TrackItem>[] GetOrBuildFiveDimIndex()
+    {
+        if (_cachedFiveDimIndex is { } cached && cached.DataVersion == _libraryDataVersion)
+        {
+            return cached.Entries;
+        }
+        var built = FiveDimBitmaskEvaluator.BuildIndex(
+            _allTracks,
+            t => t.TrackUid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.ConductorsDisplay,
+            t => t.DjScene,
+            t => t.DjVocals,
+            t => t.DjEnergy,
+            t => t.TempoBucket,
+            t => t.Moods,
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            t => t.LastPlayedTsMs);
+        _cachedFiveDimIndex = (_libraryDataVersion, built);
+        return built;
+    }
+
     public void UpdateSearchSuggestions(string? rawInput)
     {
         string input = (rawInput ?? "").Trim();
-        SearchSuggestions.Clear();
+        long gen = Interlocked.Increment(ref _searchSuggestionGen);
 
         if (string.IsNullOrEmpty(input))
         {
-            foreach (var (token, desc) in SearchQueryDslParser.Presets.Take(6))
-            {
-                SearchSuggestions.Add($"{token} · {desc}");
-            }
+            SearchSuggestions.ReplaceAll(
+                SearchQueryDslParser.Presets.Take(6).Select(p => $"{p.Token} · {p.Description}"));
             return;
         }
 
+        var presetHits = new List<string>(10);
         foreach (var (token, desc) in SearchQueryDslParser.Presets)
         {
             if (token.Contains(input, StringComparison.OrdinalIgnoreCase) ||
                 desc.Contains(input, StringComparison.OrdinalIgnoreCase))
             {
-                SearchSuggestions.Add($"{token} · {desc}");
-                if (SearchSuggestions.Count >= 10) return;
-            }
-        }
-
-        var seen = new HashSet<string>(SearchSuggestions, StringComparer.OrdinalIgnoreCase);
-        void TryAddSuggestion(string label)
-        {
-            if (SearchSuggestions.Count < 10 && seen.Add(label))
-            {
-                SearchSuggestions.Add(label);
-            }
-        }
-
-        void CollectFromTrack(TrackItem t)
-        {
-            if (!string.IsNullOrWhiteSpace(t.WorkName) && t.WorkName.Contains(input, StringComparison.OrdinalIgnoreCase))
-                TryAddSuggestion($"Work: {t.WorkName}");
-            if (!string.IsNullOrWhiteSpace(t.ComposersDisplay) && t.ComposersDisplay.Contains(input, StringComparison.OrdinalIgnoreCase))
-                TryAddSuggestion($"Composer: {t.ComposersDisplay.Split(',')[0].Trim()}");
-            if (!string.IsNullOrWhiteSpace(t.ArtistsDisplay) && t.ArtistsDisplay.Contains(input, StringComparison.OrdinalIgnoreCase))
-                TryAddSuggestion($"Artist: {t.ArtistsDisplay}");
-            if (!string.IsNullOrWhiteSpace(t.Album) && t.Album.Contains(input, StringComparison.OrdinalIgnoreCase))
-                TryAddSuggestion($"Album: {t.Album}");
-            if (t.Title.Contains(input, StringComparison.OrdinalIgnoreCase))
-                TryAddSuggestion($"Track: {t.Title}");
-        }
-
-        if (!ContainsCjk(input) && input.Length >= 2 && !string.IsNullOrWhiteSpace(_store.ManifestDbPath))
-        {
-            var ftsUids = LibraryStore.SearchTrackUidsFts5(_store.ManifestDbPath, input, limit: 200);
-            if (ftsUids is { Count: > 0 })
-            {
-                var byUid = GetTrackByUidMap();
-                foreach (string uid in ftsUids)
+                presetHits.Add($"{token} · {desc}");
+                if (presetHits.Count >= 10)
                 {
-                    if (SearchSuggestions.Count >= 10) return;
-                    if (byUid.TryGetValue(uid, out var matched))
+                    SearchSuggestions.ReplaceAll(presetHits);
+                    return;
+                }
+            }
+        }
+
+        var allSnapshot = _allTracks.ToArray();
+        var byUidSnapshot = GetTrackByUidMap();
+        string? manifestPath = _store.ManifestDbPath;
+        bool tryFts = !ContainsCjk(input) && input.Length >= 2 && !string.IsNullOrWhiteSpace(manifestPath);
+
+        _ = Task.Run(() =>
+        {
+            if (Volatile.Read(ref _searchSuggestionGen) != gen) return;
+            var results = new List<string>(presetHits);
+            var seen = new HashSet<string>(results, StringComparer.OrdinalIgnoreCase);
+
+            void TryAdd(string label)
+            {
+                if (results.Count < 10 && seen.Add(label)) results.Add(label);
+            }
+
+            void CollectFromTrack(TrackItem t)
+            {
+                if (!string.IsNullOrWhiteSpace(t.WorkName) && t.WorkName.Contains(input, StringComparison.OrdinalIgnoreCase))
+                    TryAdd($"Work: {t.WorkName}");
+                if (!string.IsNullOrWhiteSpace(t.ComposersDisplay) && t.ComposersDisplay.Contains(input, StringComparison.OrdinalIgnoreCase))
+                    TryAdd($"Composer: {t.ComposersDisplay.Split(',')[0].Trim()}");
+                if (!string.IsNullOrWhiteSpace(t.ArtistsDisplay) && t.ArtistsDisplay.Contains(input, StringComparison.OrdinalIgnoreCase))
+                    TryAdd($"Artist: {t.ArtistsDisplay}");
+                if (!string.IsNullOrWhiteSpace(t.Album) && t.Album.Contains(input, StringComparison.OrdinalIgnoreCase))
+                    TryAdd($"Album: {t.Album}");
+                if (t.Title.Contains(input, StringComparison.OrdinalIgnoreCase))
+                    TryAdd($"Track: {t.Title}");
+            }
+
+            if (tryFts)
+            {
+                var ftsUids = LibraryStore.SearchTrackUidsFts5(manifestPath!, input, limit: 200);
+                if (Volatile.Read(ref _searchSuggestionGen) != gen) return;
+                if (ftsUids is { Count: > 0 })
+                {
+                    foreach (string uid in ftsUids)
                     {
-                        CollectFromTrack(matched);
+                        if (results.Count >= 10) break;
+                        if (byUidSnapshot.TryGetValue(uid, out var matched)) CollectFromTrack(matched);
                     }
                 }
-                if (SearchSuggestions.Count >= 10) return;
             }
-        }
 
-        foreach (var t in _allTracks)
-        {
-            if (SearchSuggestions.Count >= 10) break;
-            CollectFromTrack(t);
-        }
+            if (results.Count < 10)
+            {
+                for (int i = 0; i < allSnapshot.Length && results.Count < 10; i++)
+                {
+                    if ((i & 511) == 0 && Volatile.Read(ref _searchSuggestionGen) != gen) return;
+                    CollectFromTrack(allSnapshot[i]);
+                }
+            }
+
+            if (Volatile.Read(ref _searchSuggestionGen) != gen) return;
+            PostToUi(() =>
+            {
+                if (Volatile.Read(ref _searchSuggestionGen) != gen) return;
+                SearchSuggestions.ReplaceAll(results);
+            });
+        });
     }
 
     public void ApplySearchSuggestionOrQuery(string? rawQuery, bool syncSearchBoxText = true)
@@ -851,7 +897,6 @@ public sealed partial class MainViewModel
     private long _cachedWorkNameIndexVersion = -1;
     private readonly Dictionary<string, List<EntityGroupItem>> _entityGroupsCache = new(StringComparer.Ordinal);
     private long _entityGroupsCacheVersion = -1;
-    private (string Key, long DataVersion, IReadOnlyList<string> OrderedUids)? _cachedFiveDimEval;
     private readonly object _inspectDebounceLock = new();
     private System.Threading.Timer? _inspectDebounceTimer;
     private CancellationTokenSource? _waveformLoadCts;
@@ -905,9 +950,12 @@ public sealed partial class MainViewModel
         ScheduleQuickplayBackgroundMaterialize(immediate: false);
     }
 
-    private void BumpLibraryDataVersion()
+    private void BumpLibraryDataVersion(bool structuralChange = true)
     {
-        _libraryDataVersion++;
+        if (structuralChange)
+        {
+            _libraryDataVersion++;
+        }
         _quickplayDirty = true;
         ScheduleQuickplayBackgroundMaterialize(immediate: false);
     }
@@ -1131,8 +1179,34 @@ public sealed partial class MainViewModel
             || (IsNavClassicalWorks && IsClassicalComposerDetailOpen);
     }
 
+    private sealed class PendingGroupSort(
+        string subTab,
+        bool showClassicalEnsembles,
+        List<TrackItem> tracks,
+        bool sortAlphabetical)
+    {
+        public bool IsSorted;
+        public readonly string SubTab = subTab;
+        public readonly bool ShowClassicalEnsembles = showClassicalEnsembles;
+        public readonly List<TrackItem> Tracks = tracks;
+        public readonly bool SortAlphabetical = sortAlphabetical;
+    }
+
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<EntityGroupItem, PendingGroupSort> _pendingGroupSorts = new();
+
+    public void EnsureEntityGroupSorted(EntityGroupItem? group)
+    {
+        if (group is null) return;
+        if (_pendingGroupSorts.TryGetValue(group, out var pending) && !pending.IsSorted)
+        {
+            pending.IsSorted = true;
+            SortEntityGroupTracks(pending.SubTab, pending.ShowClassicalEnsembles, pending.Tracks, pending.SortAlphabetical);
+        }
+    }
+
     public void SelectEntityGroup(EntityGroupItem? group)
     {
+        EnsureEntityGroupSorted(group);
         SelectedEntityGroup = group;
         HasSelectedEntityGroup = group is not null;
         IsAlbumsWallExpanded = IsAlbumsGridMode && group is null;
@@ -1714,15 +1788,19 @@ public sealed partial class MainViewModel
         }
 
         bool isClassicalWorks = (PrimaryNavId, SecondarySubTab) == ("collection", "classical") && !ShowClassicalEnsembles;
+        string subTabSnapshot = SecondarySubTab;
+        bool showEnsemblesSnapshot = ShowClassicalEnsembles;
         var groups = new List<EntityGroupItem>(map.Count);
         foreach (var entry in ordered)
         {
-            SortEntityGroupTracks(SecondarySubTab, ShowClassicalEnsembles, entry.Tracks, sortAlphabetical);
+            // Defer per-group track sorting until the group is actually selected or played (lazy O(k log k)).
             string badge = isClassicalWorks
                 ? $"{entry.Tracks.Count} 轨 · {Math.Max(1, entry.Tracks.Select(t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)).Distinct(StringComparer.OrdinalIgnoreCase).Count())} 版"
                 : $"{entry.Tracks.Count} 首";
             string? cover = entry.Tracks.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.CoverArtPath))?.CoverArtPath;
-            groups.Add(new EntityGroupItem(entry.Key, entry.Title, entry.Subtitle, badge, entry.Tracks, cover));
+            var groupItem = new EntityGroupItem(entry.Key, entry.Title, entry.Subtitle, badge, entry.Tracks, cover);
+            _pendingGroupSorts.Add(groupItem, new PendingGroupSort(subTabSnapshot, showEnsemblesSnapshot, entry.Tracks, sortAlphabetical));
+            groups.Add(groupItem);
         }
         _entityGroupsCache[entityCacheKey] = groups;
         CurrentEntityGroups.ReplaceAll(groups);
@@ -1989,55 +2067,9 @@ public sealed partial class MainViewModel
         }
         else
         {
-            string sceneJson = FiveDimQueryBuilder.BuildSceneCardJson(query);
-            IReadOnlyList<string> orderedUids;
-            if (_cachedFiveDimEval is { } cached && cached.DataVersion == _libraryDataVersion && string.Equals(cached.Key, sceneJson, StringComparison.Ordinal))
-            {
-                orderedUids = cached.OrderedUids;
-            }
-            else
-            {
-                long nowDaysBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                var tracksPayload = _allTracks.Select(t => new
-                {
-                    track_uid = t.TrackUid,
-                    title = t.Title,
-                    dj_scene = t.DjScene,
-                    dj_vocals = t.DjVocals,
-                    dj_energy = t.DjEnergy,
-                    tempo_bucket = t.TempoBucket,
-                    moods = t.Moods,
-                    genre = t.Genre,
-                    rating = t.Rating,
-                    unplayed_days = t.LastPlayedTsMs > 0
-                        ? (uint)Math.Max(0, (nowDaysBase - t.LastPlayedTsMs) / 86_400_000L)
-                        : 120u,
-                    work_key = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                        t.WorkName,
-                        t.Album,
-                        WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
-                    movement_order = t.MovementNumber is > 0 ? t.MovementNumber : (int?)null,
-                    disc_number = t.DiscNumber > 0 ? t.DiscNumber : (int?)null,
-                    track_number = t.TrackNumber > 0 ? t.TrackNumber : (int?)null,
-                    composers = SplitComposers(t.ComposersDisplay),
-                    conductors = SplitPerformers(t.ConductorsDisplay),
-                    work_name = string.IsNullOrWhiteSpace(t.WorkName) ? null : t.WorkName.Trim(),
-                });
-
-                string tracksJson = JsonSerializer.Serialize(tracksPayload);
-                orderedUids = TonewiseCoreClient.EvaluateScene(sceneJson, tracksJson);
-                _cachedFiveDimEval = (sceneJson, _libraryDataVersion, orderedUids);
-            }
-
-            var byUid = GetTrackByUidMap();
-            var ordered = new List<TrackItem>(orderedUids.Count);
-            foreach (string uid in orderedUids)
-            {
-                if (byUid.TryGetValue(uid, out var track))
-                {
-                    ordered.Add(track);
-                }
-            }
+            long nowDaysBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var index = GetOrBuildFiveDimIndex();
+            var ordered = FiveDimBitmaskEvaluator.Evaluate(index, query, nowDaysBase, expandWholeWorks: true);
             if (string.Equals(query.SortArc, "work_shuffle", StringComparison.OrdinalIgnoreCase) && ordered.Count > 1)
             {
                 var descriptors = ordered.Select(t => new ShuffleTrackDescriptor(
@@ -2139,9 +2171,12 @@ public sealed partial class MainViewModel
         UpdateFilterDrawerState();
     }
 
-    private void UpdateFilterDrawerState() =>
-        IsFilterDrawerOpen = (PrimaryNavId == "collection" && SecondarySubTab == "scenes" && ScenesMode == "presets")
-                             || (IsFiveDimFilterStripVisible && IsFilterStripExpanded);
+    private void UpdateFilterDrawerState()
+    {
+        bool open = (PrimaryNavId == "collection" && SecondarySubTab == "scenes" && ScenesMode == "presets")
+                    || (IsFiveDimFilterStripVisible && IsFilterStripExpanded);
+        IsFilterDrawerOpen = open;
+    }
 
     public IReadOnlyList<string> GetUniqueCoverArtPaths(int maxCount = 64) =>
         _allTracks

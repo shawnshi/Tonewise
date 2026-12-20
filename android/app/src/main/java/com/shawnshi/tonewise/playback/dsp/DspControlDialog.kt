@@ -114,6 +114,8 @@ import dagger.hilt.android.AndroidEntryPoint
 import java.util.Locale
 import javax.inject.Inject
 import com.shawnshi.tonewise.R
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
@@ -183,7 +185,17 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                 val autoEqPolicy by dspRepository.autoEqPolicy.collectAsStateWithLifecycle()
                 val activeAutoEq by dspRepository.activeContentResolution.collectAsStateWithLifecycle()
                 val profileLabel by dspRepository.activeProfileLabel.collectAsStateWithLifecycle()
-                val signalPath by playbackModel.signalPath.collectAsStateWithLifecycle()
+                val signalPathFlow = remember(playbackModel) {
+                    playbackModel.signalPath.distinctUntilChanged { old, new ->
+                        old.dspBypassed == new.dspBypassed &&
+                            old.truePeakLimiterActive == new.truePeakLimiterActive &&
+                            old.ditherModeLabel == new.ditherModeLabel &&
+                            old.truePeakClipCount == new.truePeakClipCount &&
+                            (old.peakTruePeakDb * 2.0).roundToInt() == (new.peakTruePeakDb * 2.0).roundToInt() &&
+                            (old.limiterGrDb * 2.0).roundToInt() == (new.limiterGrDb * 2.0).roundToInt()
+                    }
+                }
+                val signalPath by signalPathFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
                 val romHint by dspRepository.romConflictHint.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
 
@@ -1656,6 +1668,20 @@ private fun FrequencyResponseCanvas(
             }
         }
 
+        val dbGridLines = remember { floatArrayOf(12f, 6f, 0f, -6f, -12f) }
+        val octaveHz = remember { doubleArrayOf(31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0) }
+        val layerAPath = remember { Path() }
+        val combinedPath = remember { Path() }
+        val fillPath = remember { Path() }
+        val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
+        val fillBrush = remember(curveColor) {
+            Brush.verticalGradient(
+                colors = listOf(curveColor.copy(alpha = 0.24f), curveColor.copy(alpha = 0.03f)),
+            )
+        }
+        val logMin = remember { ln(20.0) }
+        val logSpan = remember { ln(20000.0) - ln(20.0) }
+
         Canvas(modifier = Modifier.fillMaxWidth().weight(1f)) {
             val w = size.width
             val h = size.height
@@ -1665,69 +1691,55 @@ private fun FrequencyResponseCanvas(
             fun dbToY(db: Float): Float =
                 ((maxDb - db.coerceIn(-maxDb, maxDb)) / (2f * maxDb)) * h
 
-            // Horizontal dB lines: +12, +6, 0, -6, -12
-            for (dbGrid in listOf(12f, 6f, 0f, -6f, -12f)) {
+            val gridStrokeZero = 1.2.dp.toPx()
+            val gridStrokeMinor = 0.7.dp.toPx()
+            val gridStrokeOctave = 0.6.dp.toPx()
+            for (dbGrid in dbGridLines) {
                 val y = dbToY(dbGrid)
                 drawLine(
                     color = if (dbGrid == 0f) gridColor else gridColor.copy(alpha = 0.45f),
                     start = Offset(0f, y),
                     end = Offset(w, y),
-                    strokeWidth = if (dbGrid == 0f) 1.2.dp.toPx() else 0.7.dp.toPx(),
+                    strokeWidth = if (dbGrid == 0f) gridStrokeZero else gridStrokeMinor,
                 )
             }
 
-            // Vertical octave markers
-            val logMin = ln(20.0)
-            val logSpan = ln(20000.0) - logMin
-            for (hz in listOf(31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)) {
+            for (hz in octaveHz) {
                 val x = (((ln(hz) - logMin) / logSpan) * w).toFloat()
                 drawLine(
                     color = gridColor.copy(alpha = 0.35f),
                     start = Offset(x, 0f),
                     end = Offset(x, h),
-                    strokeWidth = 0.6.dp.toPx(),
+                    strokeWidth = gridStrokeOctave,
                 )
             }
 
-            fun buildPath(points: FloatArray): Path {
-                val p = Path()
+            fun fillCurvePath(target: Path, points: FloatArray) {
+                target.reset()
                 val last = (points.size - 1).coerceAtLeast(1)
                 for (i in points.indices) {
                     val x = (i.toFloat() / last) * w
                     val y = dbToY(points[i])
-                    if (i == 0) p.moveTo(x, y) else p.lineTo(x, y)
+                    if (i == 0) target.moveTo(x, y) else target.lineTo(x, y)
                 }
-                return p
             }
 
             // Layer A dashed baseline
-            val layerAPath = buildPath(layerAPoints)
+            fillCurvePath(layerAPath, layerAPoints)
             drawPath(
                 path = layerAPath,
                 color = layerAColor,
-                style =
-                    Stroke(
-                        width = 1.3.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f),
-                    ),
+                style = Stroke(width = 1.3.dp.toPx(), pathEffect = dashEffect),
             )
 
             // Combined Layer A + B solid response + fill toward 0 dB
-            val combinedPath = buildPath(combinedPoints)
-            val fillPath =
-                Path().apply {
-                    addPath(combinedPath)
-                    lineTo(w, dbToY(0f))
-                    lineTo(0f, dbToY(0f))
-                    close()
-                }
-            drawPath(
-                path = fillPath,
-                brush =
-                    Brush.verticalGradient(
-                        colors = listOf(curveColor.copy(alpha = 0.24f), curveColor.copy(alpha = 0.03f)),
-                    ),
-            )
+            fillCurvePath(combinedPath, combinedPoints)
+            fillPath.reset()
+            fillPath.addPath(combinedPath)
+            fillPath.lineTo(w, dbToY(0f))
+            fillPath.lineTo(0f, dbToY(0f))
+            fillPath.close()
+            drawPath(path = fillPath, brush = fillBrush)
             drawPath(
                 path = combinedPath,
                 color = curveColor,

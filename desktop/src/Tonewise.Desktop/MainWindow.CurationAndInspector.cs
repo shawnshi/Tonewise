@@ -275,7 +275,7 @@ public sealed partial class MainWindow : Window
         }, "重匹歌单");
     }
 
-    private void OnRemoveLanOutboxItemClick(object sender, RoutedEventArgs e)
+    internal void OnRemoveLanOutboxItemClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string id })
         {
@@ -283,7 +283,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnUnpairLanDeviceClick(object sender, RoutedEventArgs e)
+    internal async void OnUnpairLanDeviceClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string deviceId })
         {
@@ -301,7 +301,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnClearLanOutboxClick(object sender, RoutedEventArgs e)
+    internal async void OnClearLanOutboxClick(object sender, RoutedEventArgs e)
     {
         await RunSafeUiActionAsync(async () =>
         {
@@ -330,10 +330,10 @@ public sealed partial class MainWindow : Window
             "info");
     }
 
-    private async void OnMirrorPruneSwitchToggled(object sender, RoutedEventArgs e)
+    internal async void OnMirrorPruneSwitchToggled(object sender, RoutedEventArgs e)
     {
         if (!_mirrorPruneConfirmArmed || _suppressMirrorPruneConfirm) return;
-        if (MirrorPruneToggleSwitch is null || !MirrorPruneToggleSwitch.IsOn) return;
+        if (sender is not ToggleSwitch sw || !sw.IsOn) return;
 
         await RunSafeUiActionAsync(async () =>
         {
@@ -359,7 +359,7 @@ public sealed partial class MainWindow : Window
         }, "确认镜像删除开关");
     }
 
-    private async void OnOrganizeLibraryFoldersClick(object sender, RoutedEventArgs e)
+    internal async void OnOrganizeLibraryFoldersClick(object sender, RoutedEventArgs e)
     {
         await RunSafeUiActionAsync(async () =>
         {
@@ -849,10 +849,21 @@ public sealed partial class MainWindow : Window
 
     private bool IsInspectorInline => InspectorSplitView.DisplayMode == SplitViewDisplayMode.Inline;
 
+    private bool _inlineInspectorSyncDeferred;
+    private IReadOnlyList<TrackItem>? _deferredInlineTargets;
+
     private void ApplyInspectorState()
     {
         if (InspectorSplitView is null) return;
-        InspectorSplitView.IsPaneOpen = IsInspectorInline && ViewModel.IsInspectorOpen;
+        bool open = IsInspectorInline && ViewModel.IsInspectorOpen;
+        InspectorSplitView.IsPaneOpen = open;
+        if (open && _inlineInspectorSyncDeferred && _deferredInlineTargets is not null)
+        {
+            var pending = _deferredInlineTargets;
+            _inlineInspectorSyncDeferred = false;
+            _deferredInlineTargets = null;
+            SyncInlineInspectorTargets(pending, forceWhenClosed: true);
+        }
         SyncInspectorToggle();
     }
 
@@ -1120,9 +1131,17 @@ public sealed partial class MainWindow : Window
         ViewModel.Notify($"当前有 {_inlineDirtyCount} 项未保存编辑，4 秒内再按一次 Esc 将放弃修改（或按 Ctrl+S 保存）。", "warning");
     }
 
-    private void SyncInlineInspectorTargets(IReadOnlyList<TrackItem> targets)
+    private void SyncInlineInspectorTargets(IReadOnlyList<TrackItem> targets, bool forceWhenClosed = false)
     {
         if (InlineTitleBox is null) return;
+        if (!forceWhenClosed && _inlineDirtyCount == 0 && InspectorSplitView is not null && !InspectorSplitView.IsPaneOpen)
+        {
+            _inlineInspectorSyncDeferred = true;
+            _deferredInlineTargets = targets;
+            return;
+        }
+        _inlineInspectorSyncDeferred = false;
+        _deferredInlineTargets = null;
 
         bool sameTargets = targets.Count == _inlineTargets.Count
             && targets.Select(t => t.TrackUid).SequenceEqual(_inlineTargets.Select(t => t.TrackUid), StringComparer.Ordinal);
@@ -2036,6 +2055,8 @@ public sealed partial class MainWindow : Window
         LexiconTagMatrixFlyout.ShowAt(anchor);
     }
 
+    internal void InvokeCheckDuplicatesClick(object sender, RoutedEventArgs e) => OnCheckDuplicatesClick(sender, e);
+
     private async void OnCheckDuplicatesClick(object sender, RoutedEventArgs e)
     {
         await RunSafeUiActionAsync(async () =>
@@ -2262,6 +2283,8 @@ public sealed partial class MainWindow : Window
             }
         }, "检查重复曲目");
     }
+
+    internal void InvokeConvertOggToFlacClick(object sender, RoutedEventArgs e) => OnConvertOggToFlacClick(sender, e);
 
     private async void OnConvertOggToFlacClick(object sender, RoutedEventArgs e)
     {

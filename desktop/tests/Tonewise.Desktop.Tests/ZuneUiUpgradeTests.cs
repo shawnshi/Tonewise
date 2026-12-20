@@ -288,16 +288,22 @@ public sealed class ZuneUiUpgradeTests
     {
         string repoRoot = FindRepoRoot();
         string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string controlsDir = Path.Combine(desktopRoot, "Controls");
         string xaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string allUiXaml = xaml + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            Directory.Exists(controlsDir)
+                ? Directory.EnumerateFiles(controlsDir, "*.xaml", SearchOption.TopDirectoryOnly).Select(File.ReadAllText)
+                : []);
         string cs = ReadAllMainWindowSources(desktopRoot);
 
-        Assert.DoesNotContain("PivotInkBrush", xaml, StringComparison.Ordinal);
-        Assert.Contains("PivotInkOpacity", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("AlwaysExpandClassicalSubItems", xaml, StringComparison.Ordinal);
-        Assert.Contains("ViewModel.IsScenesPresetSubTab", xaml, StringComparison.Ordinal);
-        Assert.Contains("ViewModel.IsScenesAutoDjSubTab", xaml, StringComparison.Ordinal);
-        Assert.Contains("ViewModel.IsScenesStudioSubTab", xaml, StringComparison.Ordinal);
-        Assert.Contains("ViewModel.IsScenesArcSubTab", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("PivotInkBrush", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("PivotInkOpacity", allUiXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("AlwaysExpandClassicalSubItems", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("ViewModel.IsScenesPresetSubTab", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("ViewModel.IsScenesAutoDjSubTab", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("ViewModel.IsScenesStudioSubTab", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("ViewModel.IsScenesArcSubTab", allUiXaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"InspectorLexiconTagButton\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"TransportHeartIcon\"", xaml, StringComparison.Ordinal);
         Assert.Contains("x:Name=\"DjFreezeButton\"", xaml, StringComparison.Ordinal);
@@ -350,12 +356,12 @@ public sealed class ZuneUiUpgradeTests
         Assert.Contains("OnTransportConductorClick", cs, StringComparison.Ordinal);
 
         // SSOT 5D mood cluster alignment (zero legacy focus_deep/bright_energetic/melancholic_dark)
-        Assert.DoesNotContain("focus_deep", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("bright_energetic", xaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("melancholic_dark", xaml, StringComparison.Ordinal);
-        Assert.Contains("deep_introspective", xaml, StringComparison.Ordinal);
-        Assert.Contains("bright_joyful", xaml, StringComparison.Ordinal);
-        Assert.Contains("high_tension", xaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("focus_deep", allUiXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("bright_energetic", allUiXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("melancholic_dark", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("deep_introspective", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("bright_joyful", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("high_tension", allUiXaml, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -811,8 +817,14 @@ public sealed class ZuneUiUpgradeTests
         string cacheCs = File.ReadAllText(Path.Combine(desktopRoot, "Services", "CoverArtImageCache.cs"));
         Assert.DoesNotContain("File.Exists", cacheCs, StringComparison.Ordinal);
 
+        string controlsDir = Path.Combine(desktopRoot, "Controls");
         string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
-        Assert.Contains("<ItemsRepeater ItemsSource=\"{x:Bind ViewModel.SyncOutboxItems", mainXaml, StringComparison.Ordinal);
+        string allUiXaml = mainXaml + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            Directory.Exists(controlsDir)
+                ? Directory.EnumerateFiles(controlsDir, "*.xaml", SearchOption.TopDirectoryOnly).Select(File.ReadAllText)
+                : []);
+        Assert.Contains("<ItemsRepeater ItemsSource=\"{x:Bind ViewModel.SyncOutboxItems", allUiXaml, StringComparison.Ordinal);
         Assert.Contains("<ItemsRepeater ItemsSource=\"{x:Bind ViewModel.AlternateRecordings", mainXaml, StringComparison.Ordinal);
     }
 
@@ -1022,13 +1034,20 @@ public sealed class ZuneUiUpgradeTests
         Assert.Equal("Beethoven", ClassicalMetadataEngine.ShortSurname("Ludwig van Beethoven"));
 
         string repoRoot = FindRepoRoot();
-        string mainXaml = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml"));
-        string mainCs = ReadAllMainWindowSources(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop"));
+        string desktopRoot = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string controlsDir = Path.Combine(desktopRoot, "Controls");
+        string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string allUiXaml = mainXaml + Environment.NewLine + string.Join(
+            Environment.NewLine,
+            Directory.Exists(controlsDir)
+                ? Directory.EnumerateFiles(controlsDir, "*.xaml", SearchOption.TopDirectoryOnly).Select(File.ReadAllText)
+                : []);
+        string mainCs = ReadAllMainWindowSources(desktopRoot);
         Assert.Contains("EndpointVolumeSafetyBar", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("DspResponseCanvas", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("DspResponseCanvas", allUiXaml, StringComparison.Ordinal);
         Assert.Contains("SeekHoverTimePill", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("LanSyncTransferText", mainXaml, StringComparison.Ordinal);
-        Assert.DoesNotContain("切换乐团 / 独奏", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("LanSyncTransferText", allUiXaml, StringComparison.Ordinal);
+        Assert.DoesNotContain("切换乐团 / 独奏", allUiXaml, StringComparison.Ordinal);
         Assert.Contains("PlaybackPositionChangeRequested", mainCs, StringComparison.Ordinal);
         Assert.Contains("UpdateTimelineProperties", mainCs, StringComparison.Ordinal);
         Assert.DoesNotContain("HighContrastChanged +=", mainCs, StringComparison.Ordinal);

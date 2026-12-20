@@ -85,7 +85,9 @@ class QuickTagDialog : BackportBottomSheetDialogFragment() {
                 val song =
                     remember(targetUid, playingSong) {
                         targetUid?.let { uid ->
-                            musicRepository.library?.songs?.firstOrNull {
+                            org.oxycblt.musikr.Music.UID.fromString(uid)?.let {
+                                musicRepository.find(it) as? Song
+                            } ?: musicRepository.library?.songs?.firstOrNull {
                                 it.uid.toString() == uid
                             }
                         } ?: playingSong
