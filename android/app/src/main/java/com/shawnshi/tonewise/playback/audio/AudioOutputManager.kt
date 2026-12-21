@@ -83,12 +83,16 @@ data class SignalPathState(
     val truePeakClipCount: Long = 0L,
     val trackChannelCount: Int = 0,
     val hardwareMixerVerified: Boolean = false,
+    val bluetoothLimiterGuardActive: Boolean = false,
+    val internalResamplerActive: Boolean = false,
+    val uac2DirectActive: Boolean = false,
 )
 
 data class OutputPipelineTarget(
     val enableFloatOutput: Boolean,
     val enableIntegerHighResPassthrough: Boolean,
     val preferredIntegerEncoding: Int,
+    val sampleRateHz: Int = 0,
 )
 
 @Singleton
@@ -105,6 +109,11 @@ constructor(
         AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
+                    setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER)
+                }
+            }
             .build()
 
     @Volatile private var activeFloatPipeline: Boolean = shouldUseFloatPipeline()
@@ -125,8 +134,39 @@ constructor(
     @Volatile private var lastUnderrunCount: Long = 0L
     @Volatile private var lastTruePeakClipCount: Long = 0L
     private var routeListener: ((Boolean) -> Unit)? = null
+    private var routeDetailListener: ((OutputRouteType, Int?) -> Unit)? = null
     private var pipelineTargetListener: ((OutputPipelineTarget) -> Unit)? = null
     private var clipResetCallback: (() -> Unit)? = null
+    @Volatile private var uac2DirectActive: Boolean = false
+    @Volatile private var internalResamplerActive: Boolean = false
+
+    fun setUac2DirectActive(active: Boolean) {
+        if (uac2DirectActive != active) {
+            uac2DirectActive = active
+            refreshRoute()
+        }
+    }
+
+    fun setInternalResamplerActive(active: Boolean) {
+        if (internalResamplerActive != active) {
+            internalResamplerActive = active
+            refreshRoute()
+        }
+    }
+
+    fun registerRouteDetailListener(listener: (OutputRouteType, Int?) -> Unit) {
+        routeDetailListener = listener
+        val cur = _signalPath.value
+        val lockedRate = resolveLockedMixerRate(cur.outputRouteType, cur.hardwareMixerVerified)
+        listener(cur.outputRouteType, lockedRate)
+    }
+
+    private fun resolveLockedMixerRate(routeType: OutputRouteType, hardwareMixerVerified: Boolean): Int? =
+        if (!hardwareMixerVerified && !uac2DirectActive && routeType != OutputRouteType.UNKNOWN) {
+            48_000
+        } else {
+            null
+        }
 
     fun setActiveFloatPipeline(enabled: Boolean) {
         activeFloatPipeline = enabled
@@ -167,7 +207,17 @@ constructor(
     fun resolveCurrentPipelineTarget(): OutputPipelineTarget {
         val manager = audioManager
         val outputs = manager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
-        val primaryDevice = selectPrimaryDevice(outputs)
+        val routedDevice =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && manager != null) {
+                try {
+                    manager.getAudioDevicesForAttributes(mediaAttributes).firstOrNull()
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+        val primaryDevice = routedDevice ?: selectPrimaryDevice(outputs)
         val routeType = primaryDevice?.let(::classifyDevice) ?: OutputRouteType.UNKNOWN
         val usbActive =
             routeType == OutputRouteType.USB_DAC &&
@@ -181,6 +231,7 @@ constructor(
                     enableFloatOutput = false,
                     enableIntegerHighResPassthrough = true,
                     preferredIntegerEncoding = preferredInt,
+                    sampleRateHz = lastSong?.sampleRateHz ?: 0,
                 )
             }
         }
@@ -188,6 +239,7 @@ constructor(
             enableFloatOutput = playbackSettings.floatOutput,
             enableIntegerHighResPassthrough = false,
             preferredIntegerEncoding = C.ENCODING_INVALID,
+            sampleRateHz = 0,
         )
     }
 
@@ -343,12 +395,13 @@ constructor(
                         }.getOrNull()
                     hardwareMixerVerified =
                         actualOsMixer?.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT
-                    isBitPerfectActive = hardwareMixerVerified || actualOsMixer == null
+                    // Never treat null getPreferredMixerAttributes() as proof of bit-perfect passthrough.
+                    isBitPerfectActive = hardwareMixerVerified
                     mixerLabel =
                         if (hardwareMixerVerified) {
                             "MIXER_BEHAVIOR_BIT_PERFECT (Verified)"
                         } else {
-                            "MIXER_BEHAVIOR_BIT_PERFECT"
+                            "AudioFlinger (Bit-Perfect Unverified)"
                         }
                     outputSampleRateHz = actualOsMixer?.format?.sampleRate ?: applied.format.sampleRate
                     lastUsbSampleRateHz = outputSampleRateHz
@@ -409,7 +462,7 @@ constructor(
                         if (abs(dspCfg.headroomDb) > 1e-4) {
                             append(String.format(java.util.Locale.US, " + Headroom %.1fdB", dspCfg.headroomDb))
                         }
-                        if (dspCfg.enabled && dspCfg.crossfeedEnabled) {
+                        if (dspCfg.enabled && dspCfg.crossfeedEnabled && lastAudioTrackChannelCount == 2) {
                             val modelName =
                                 when (dspCfg.crossfeedModel) {
                                     CrossfeedModel.BAUER -> "Bauer"
@@ -473,7 +526,16 @@ constructor(
                 truePeakClipCount = lastTruePeakClipCount,
                 trackChannelCount = lastAudioTrackChannelCount,
                 hardwareMixerVerified = hardwareMixerVerified,
+                bluetoothLimiterGuardActive = routeType == OutputRouteType.BLUETOOTH && !isBitPerfectActive,
+                internalResamplerActive = internalResamplerActive && !isBitPerfectActive && !uac2DirectActive,
+                uac2DirectActive = uac2DirectActive,
             )
+
+        val detailListener = routeDetailListener
+        if (detailListener != null) {
+            val lockedRate = resolveLockedMixerRate(routeType, hardwareMixerVerified)
+            detailListener.invoke(routeType, lockedRate)
+        }
 
         val listener = routeListener
         if (listener != null) {

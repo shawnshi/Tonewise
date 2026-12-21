@@ -253,7 +253,9 @@ constructor(
             if (progression.isPlaying) {
                 viewModelScope.launch(Dispatchers.Default) {
                     while (true) {
-                        positionDs.value = progression.calculateElapsedPositionMs().msToDs()
+                        if (positionDs.subscriptionCount.value > 0) {
+                            positionDs.value = progression.calculateElapsedPositionMs().msToDs()
+                        }
                         delay(100.milliseconds)
                     }
                 }

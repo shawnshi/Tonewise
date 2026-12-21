@@ -18,6 +18,8 @@ public sealed class DoPStreamProvider : IWaveProvider
     private byte _marker = 0x05;
     private byte[] _pairScratch = [];
     private int _primingSilenceFramesRemaining;
+    private int _eofSilenceFramesRemaining;
+    private bool _eofSilenceArmed;
     private bool _holdingSilence;
     private long _silenceEmittedFrames;
     private bool _reachedEndOfStream;
@@ -97,7 +99,38 @@ public sealed class DoPStreamProvider : IWaveProvider
             ? Math.Clamp(position.TotalSeconds / total.TotalSeconds, 0.0, 1.0)
             : 0.0;
         Volatile.Write(ref _reachedEndOfStream, false);
+        lock (_stateLock)
+        {
+            _eofSilenceArmed = false;
+            _eofSilenceFramesRemaining = 0;
+        }
         _reader.SeekFraction(frac);
+    }
+
+    internal void FillDoPSilence(byte[] buffer, int offset, int frameCount)
+    {
+        int outIdx = offset;
+        for (int f = 0; f < frameCount; f++)
+        {
+            byte m = _marker;
+            for (int ch = 0; ch < _channels; ch++)
+            {
+                if (_bytesPerSample == 4)
+                {
+                    buffer[outIdx++] = 0x00;
+                    buffer[outIdx++] = 0x69;
+                    buffer[outIdx++] = 0x69;
+                    buffer[outIdx++] = m;
+                }
+                else
+                {
+                    buffer[outIdx++] = 0x69;
+                    buffer[outIdx++] = 0x69;
+                    buffer[outIdx++] = m;
+                }
+            }
+            _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
+        }
     }
 
     public int Read(byte[] buffer, int offset, int count)
@@ -189,6 +222,25 @@ public sealed class DoPStreamProvider : IWaveProvider
             int framesRead = _reader.ReadRawDsdMsbPairs(_pairScratch, 0, dataFramesWanted);
             if (framesRead <= 0)
             {
+                // Pad EOF with alternating 0x05/0xFA + 0x6969 DSD zero-energy silence instead of
+                // letting the transport emit 0x00 (-100% DC rail slam) into the DAC.
+                int remainingTail;
+                lock (_stateLock)
+                {
+                    if (!_eofSilenceArmed)
+                    {
+                        _eofSilenceArmed = true;
+                        _eofSilenceFramesRemaining = Math.Max(256, WaveFormat.SampleRate / 50); // ~20 ms tail
+                    }
+                    remainingTail = Math.Min(dataFramesWanted, _eofSilenceFramesRemaining);
+                    _eofSilenceFramesRemaining -= remainingTail;
+                }
+                if (remainingTail > 0)
+                {
+                    FillDoPSilence(buffer, cursor, remainingTail);
+                    writtenFrames += remainingTail;
+                    return writtenFrames * _bytesPerFrame;
+                }
                 if (writtenFrames == 0)
                 {
                     Volatile.Write(ref _reachedEndOfStream, true);
@@ -222,6 +274,26 @@ public sealed class DoPStreamProvider : IWaveProvider
                 _marker = m == 0x05 ? (byte)0xFA : (byte)0x05;
             }
             writtenFrames += framesRead;
+            if (framesRead < dataFramesWanted)
+            {
+                int gap = dataFramesWanted - framesRead;
+                int padFrames;
+                lock (_stateLock)
+                {
+                    if (!_eofSilenceArmed)
+                    {
+                        _eofSilenceArmed = true;
+                        _eofSilenceFramesRemaining = Math.Max(256, WaveFormat.SampleRate / 50);
+                    }
+                    padFrames = Math.Min(gap, _eofSilenceFramesRemaining);
+                    _eofSilenceFramesRemaining -= padFrames;
+                }
+                if (padFrames > 0)
+                {
+                    FillDoPSilence(buffer, cursor, padFrames);
+                    writtenFrames += padFrames;
+                }
+            }
         }
 
         return writtenFrames * _bytesPerFrame;

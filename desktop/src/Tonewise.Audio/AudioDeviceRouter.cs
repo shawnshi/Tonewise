@@ -9,12 +9,34 @@ public sealed record AudioOutputEndpoint(
     string FriendlyName,
     bool IsUsbDevice,
     bool IsDefault,
-    bool IsAsio = false
+    bool IsAsio = false,
+    bool IsBluetooth = false
 );
 
 public static class AudioDeviceRouter
 {
     public const string AsioIdPrefix = "asio:";
+
+    private static readonly string[] BluetoothMarkers =
+    [
+        "BTHENUM", "Bluetooth", "A2DP", "Hands-Free", "AirPods",
+        "WH-1000", "WF-1000", "TWS", "BT Stereo", "Beats Studio",
+        "Bose QC", "Sennheiser MOMENTUM", "LE Audio"
+    ];
+
+    public static bool IsBluetoothEndpoint(string? id, string? friendlyName, string? deviceFriendlyName = null)
+    {
+        foreach (var marker in BluetoothMarkers)
+        {
+            if ((!string.IsNullOrEmpty(id) && id.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(friendlyName) && friendlyName.Contains(marker, StringComparison.OrdinalIgnoreCase))
+                || (!string.IsNullOrEmpty(deviceFriendlyName) && deviceFriendlyName.Contains(marker, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static IReadOnlyList<AudioOutputEndpoint> EnumerateRenderEndpoints()
     {
@@ -47,7 +69,8 @@ public static class AudioDeviceRouter
                             name.Contains("USB", StringComparison.OrdinalIgnoreCase)
                             || name.Contains("DAC", StringComparison.OrdinalIgnoreCase)
                             || devFriendly.Contains("USB", StringComparison.OrdinalIgnoreCase);
-                        list.Add(new AudioOutputEndpoint(id, name, isUsb, id == defaultId, IsAsio: false));
+                        bool isBluetooth = IsBluetoothEndpoint(id, name, devFriendly);
+                        list.Add(new AudioOutputEndpoint(id, name, isUsb, id == defaultId, IsAsio: false, IsBluetooth: isBluetooth));
                     }
                     catch
                     {

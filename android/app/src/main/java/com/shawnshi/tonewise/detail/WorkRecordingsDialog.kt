@@ -91,6 +91,22 @@ class WorkRecordingsDialog : BackportBottomSheetDialogFragment() {
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
 
+    override fun onStart() {
+        super.onStart()
+        val bsDialog = dialog as? com.google.android.material.bottomsheet.BackportBottomSheetDialog ?: return
+        bsDialog.window?.let { androidx.core.view.WindowCompat.setDecorFitsSystemWindows(it, false) }
+        var ancestor = view?.parent
+        while (ancestor is View) {
+            ancestor.fitsSystemWindows = false
+            ancestor = ancestor.parent
+        }
+        view?.let { androidx.core.view.ViewCompat.requestApplyInsets(it) }
+        bsDialog.behavior.apply {
+            skipCollapsed = true
+            state = com.google.android.material.bottomsheet.BackportBottomSheetBehavior.STATE_EXPANDED
+        }
+    }
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,

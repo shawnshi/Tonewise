@@ -52,6 +52,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
@@ -71,6 +72,7 @@ import com.google.android.material.bottomsheet.BackportBottomSheetDialogFragment
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.Locale
 import javax.inject.Inject
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.dsp.DspControlDialog
@@ -112,7 +114,24 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
         return ComposeView(requireContext()).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
-                val pathState by playbackModel.signalPath.collectAsStateWithLifecycle()
+                val structuralFlow = remember(playbackModel) {
+                    playbackModel.signalPath.distinctUntilChanged { old, new ->
+                        old.copy(
+                            peakTruePeakDb = 0.0,
+                            limiterGrDb = 0.0,
+                            truePeakClipCount = 0L,
+                            underrunCount = 0L,
+                            ditherModeLabel = "",
+                        ) == new.copy(
+                            peakTruePeakDb = 0.0,
+                            limiterGrDb = 0.0,
+                            truePeakClipCount = 0L,
+                            underrunCount = 0L,
+                            ditherModeLabel = "",
+                        )
+                    }
+                }
+                val pathState by structuralFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
                 TonewiseComposeTheme(
                     roundMode = uiSettings.roundMode,
@@ -120,6 +139,7 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
                 ) {
                     SignalPathSheet(
                         state = pathState,
+                        signalPathFlow = playbackModel.signalPath,
                         onOpenDsp = {
                             dismiss()
                             DspControlDialog.newInstance()
@@ -148,6 +168,7 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
 @Composable
 private fun SignalPathSheet(
     state: SignalPathState,
+    signalPathFlow: kotlinx.coroutines.flow.StateFlow<SignalPathState>,
     onOpenDsp: () -> Unit,
     onConfirmUsbVolume: () -> Unit,
     onResetClipCount: () -> Unit,
@@ -257,7 +278,7 @@ private fun SignalPathSheet(
                 isLastStep = true,
             )
 
-            AudioHealthAuditCard(state = state, onResetClipCount = onResetClipCount)
+            AudioHealthAuditCard(signalPathFlow = signalPathFlow, onResetClipCount = onResetClipCount)
 
             if (state.usbVolumeProtectionNeeded) {
                 Surface(
@@ -414,7 +435,20 @@ private fun SignalStageCard(
 }
 
 @Composable
-private fun AudioHealthAuditCard(state: SignalPathState, onResetClipCount: () -> Unit) {
+private fun AudioHealthAuditCard(
+    signalPathFlow: kotlinx.coroutines.flow.StateFlow<SignalPathState>,
+    onResetClipCount: () -> Unit,
+) {
+    val telemetryFlow = remember(signalPathFlow) {
+        signalPathFlow.distinctUntilChanged { old, new ->
+            old.truePeakClipCount == new.truePeakClipCount &&
+                old.underrunCount == new.underrunCount &&
+                old.ditherModeLabel == new.ditherModeLabel &&
+                kotlin.math.round(old.peakTruePeakDb * 2.0) == kotlin.math.round(new.peakTruePeakDb * 2.0) &&
+                kotlin.math.round(old.limiterGrDb * 2.0) == kotlin.math.round(new.limiterGrDb * 2.0)
+        }
+    }
+    val state by telemetryFlow.collectAsStateWithLifecycle(initialValue = signalPathFlow.value)
     val basePeakText =
         if (state.peakTruePeakDb <= -119.0) {
             "--"

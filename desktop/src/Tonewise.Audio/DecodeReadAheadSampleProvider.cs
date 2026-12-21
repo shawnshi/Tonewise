@@ -3,13 +3,15 @@ using NAudio.Wave;
 namespace Tonewise.Audio;
 
 /// <summary>
-/// Lock-free consumer read-ahead ring buffer decoupling synchronous file decoding (FLAC/MP3/AAC/DSD)
-/// from real-time WASAPI/ASIO audio pulls and UI timer position queries.
+/// Lock-free single-producer single-consumer (SPSC) read-ahead ring buffer decoupling synchronous
+/// file decoding (FLAC/MP3/AAC/DSD) from real-time WASAPI/ASIO audio pulls and UI position queries.
+/// The consumer <see cref="Read"/> method never acquires a mutex or blocks on <see cref="Monitor.Wait"/>.
 /// </summary>
 public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
 {
     private readonly Lock _decoderLock = new();
-    private readonly object _ringLock = new();
+    private readonly AutoResetEvent _spaceEvent = new(false);
+    private readonly ManualResetEventSlim _dataReadyEvent = new(false);
     private readonly WaveStream? _waveStream;
     private readonly ISampleProvider _samples;
     private readonly IDisposable? _disposable;
@@ -24,18 +26,18 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     private readonly int _concealFadeFrames;
 
     private TimeSpan _duration;
-    private int _readPos;
-    private int _writePos;
-    private int _bufferedCount;
-    private int _partialFrameSamples;
+    // Monotonic 64-bit SPSC sample indices (never wrap in practice).
+    private long _readTotal;
+    private long _writeTotal;
+    private long _partialFrameSamples;
     private long _consumedFrames;
     private long _underrunCount;
     private readonly float[] _lastFrame;
     private bool _inUnderrun;
     private int _recoveryFadeFramesRemaining;
     private volatile bool _isProAudioMmcssActive;
-    private bool _eof;
-    private bool _seekInProgress;
+    private volatile bool _eof;
+    private volatile bool _seekInProgress;
     private long _seekGeneration;
     private volatile bool _disposed;
 
@@ -92,10 +94,8 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     {
         get
         {
-            lock (_ringLock)
-            {
-                return (int)Math.Round(_bufferedCount / (double)(_channels * _sampleRate) * 1000.0);
-            }
+            long avail = Math.Clamp(Volatile.Read(ref _writeTotal) - Volatile.Read(ref _readTotal), 0L, _capacity);
+            return (int)Math.Round(avail / (double)(_channels * _sampleRate) * 1000.0);
         }
     }
 
@@ -103,10 +103,8 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     {
         get
         {
-            lock (_ringLock)
-            {
-                return _capacity > 0 ? Math.Clamp(_bufferedCount / (double)_capacity, 0.0, 1.0) : 0.0;
-            }
+            long avail = Math.Clamp(Volatile.Read(ref _writeTotal) - Volatile.Read(ref _readTotal), 0L, _capacity);
+            return _capacity > 0 ? Math.Clamp(avail / (double)_capacity, 0.0, 1.0) : 0.0;
         }
     }
 
@@ -115,8 +113,8 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     internal int ConcealFadeFrameCount => _concealFadeFrames;
 
     /// <summary>
-    /// Waits briefly for the background decoder thread to pre-populate the ring buffer before
-    /// starting WASAPI/ASIO output, avoiding cold-start underrun silence clicks on Hi-Res tracks.
+    /// Waits briefly (control thread only, never RT callback) for the background decoder thread to
+    /// pre-populate the ring buffer before starting WASAPI/ASIO output.
     /// </summary>
     public void PrewarmInitialBuffer(int targetMs = 80, int maxWaitMs = 120)
     {
@@ -125,14 +123,14 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
             _capacity / 2,
             Math.Max(_channels * 256, (int)((long)_sampleRate * _channels * Math.Clamp(targetMs, 10, 400) / 1000L)));
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        lock (_ringLock)
+        while (!_disposed && !_eof && !_seekInProgress)
         {
-            while (!_disposed && !_eof && !_seekInProgress && _bufferedCount < targetSamples)
-            {
-                int remaining = maxWaitMs - (int)sw.ElapsedMilliseconds;
-                if (remaining <= 0) break;
-                Monitor.Wait(_ringLock, Math.Min(remaining, 15));
-            }
+            long avail = Volatile.Read(ref _writeTotal) - Volatile.Read(ref _readTotal);
+            if (avail >= targetSamples) break;
+            int remaining = maxWaitMs - (int)sw.ElapsedMilliseconds;
+            if (remaining <= 0) break;
+            _dataReadyEvent.Wait(Math.Min(remaining, 10));
+            _dataReadyEvent.Reset();
         }
     }
 
@@ -141,13 +139,9 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         if (_disposed) return;
         double clamped = Math.Clamp(fraction, 0.0, 1.0);
 
-        lock (_ringLock)
-        {
-            if (_disposed) return;
-            _seekInProgress = true;
-            _seekGeneration++;
-            Monitor.PulseAll(_ringLock);
-        }
+        _seekInProgress = true;
+        Interlocked.Increment(ref _seekGeneration);
+        _spaceEvent.Set();
 
         try
         {
@@ -177,30 +171,28 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                     _duration = dsd.TotalTime;
                 }
 
-                lock (_ringLock)
-                {
-                    _readPos = 0;
-                    _writePos = 0;
-                    _bufferedCount = 0;
-                    _partialFrameSamples = 0;
-                    _inUnderrun = false;
-                    _recoveryFadeFramesRemaining = 0;
-                    Array.Clear(_lastFrame);
-                    _eof = false;
-                    Interlocked.Exchange(ref _consumedFrames, Math.Max(0L, targetFrame));
-                }
+                // Reset SPSC indices cleanly while consumer is emitting concealment silence.
+                long curRead = Volatile.Read(ref _readTotal);
+                Volatile.Write(ref _writeTotal, curRead);
+                _partialFrameSamples = 0;
+                _inUnderrun = false;
+                _recoveryFadeFramesRemaining = 0;
+                Array.Clear(_lastFrame);
+                _eof = false;
+                Interlocked.Exchange(ref _consumedFrames, Math.Max(0L, targetFrame));
             }
         }
         finally
         {
-            lock (_ringLock)
-            {
-                _seekInProgress = false;
-                Monitor.PulseAll(_ringLock);
-            }
+            _seekInProgress = false;
+            _spaceEvent.Set();
         }
     }
 
+    /// <summary>
+    /// Lock-free real-time consumer read: never takes a mutex and never calls Monitor.Wait.
+    /// Emits a clickless cosine concealment fade-out if a seek or transient underrun occurs.
+    /// </summary>
     public int Read(float[] buffer, int offset, int count)
     {
         if (count <= 0) return 0;
@@ -208,120 +200,107 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
 
         while (totalRead < count)
         {
-            bool waited = false;
-            lock (_ringLock)
+            if (_disposed) break;
+
+            if (_seekInProgress)
             {
-                if (_disposed) break;
-
-                if (_seekInProgress)
-                {
-                    int remaining = count - totalRead;
-                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, remaining);
-                    totalRead += remaining;
-                    break;
-                }
-
-                int waitAttempts = 0;
-                while (_bufferedCount == 0 && !_eof && !_disposed && !_seekInProgress && waitAttempts < 2)
-                {
-                    Monitor.Wait(_ringLock, 2);
-                    waitAttempts++;
-                    waited = true;
-                }
-
-                if (_disposed) break;
-
-                if (_seekInProgress)
-                {
-                    int remaining = count - totalRead;
-                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, remaining);
-                    totalRead += remaining;
-                    break;
-                }
-
-                if (_bufferedCount > 0)
-                {
-                    int toCopy = Math.Min(count - totalRead, _bufferedCount);
-                    int first = Math.Min(toCopy, _capacity - _readPos);
-                    CopyFloatSamples(_ringBuffer, _readPos, buffer, offset + totalRead, first);
-                    int second = toCopy - first;
-                    if (second > 0)
-                    {
-                        CopyFloatSamples(_ringBuffer, 0, buffer, offset + totalRead + first, second);
-                    }
-                    _readPos = (_readPos + toCopy) % _capacity;
-                    _bufferedCount -= toCopy;
-
-                    if (_inUnderrun)
-                    {
-                        _inUnderrun = false;
-                        _recoveryFadeFramesRemaining = _concealFadeFrames;
-                    }
-                    if (_recoveryFadeFramesRemaining > 0)
-                    {
-                        int copiedFrames = toCopy / _channels;
-                        int fadeFrames = Math.Min(copiedFrames, _recoveryFadeFramesRemaining);
-                        int doneBefore = _concealFadeFrames - _recoveryFadeFramesRemaining;
-                        for (int f = 0; f < fadeFrames; f++)
-                        {
-                            double t = (doneBefore + f + 1) / (double)_concealFadeFrames;
-                            float gain = (float)(0.5 * (1.0 - Math.Cos(Math.PI * t)));
-                            int frameBase = offset + totalRead + f * _channels;
-                            for (int c = 0; c < _channels; c++)
-                            {
-                                buffer[frameBase + c] *= gain;
-                            }
-                        }
-                        _recoveryFadeFramesRemaining -= fadeFrames;
-                    }
-
-                    if (toCopy >= _channels)
-                    {
-                        int lastBase = offset + totalRead + toCopy - _channels;
-                        for (int c = 0; c < _channels; c++)
-                        {
-                            _lastFrame[c] = buffer[lastBase + c];
-                        }
-                    }
-
-                    totalRead += toCopy;
-
-                    _partialFrameSamples += toCopy;
-                    long wholeFrames = _partialFrameSamples / _channels;
-                    if (wholeFrames > 0)
-                    {
-                        _partialFrameSamples %= _channels;
-                        Interlocked.Add(ref _consumedFrames, wholeFrames);
-                    }
-
-                    Monitor.PulseAll(_ringLock);
-                    continue;
-                }
-
-                if (_eof)
-                {
-                    break;
-                }
-
-                // Ring temporarily empty while decoder thread is still running: emit clickless
-                // 64-frame cosine fade-out from last sample to silence (even after a partial read)
-                // so downstream WASAPI/Gapless never receives an unconcealed short read or pops.
-                if (waited || totalRead > 0)
-                {
-                    Interlocked.Increment(ref _underrunCount);
-                    int remaining = count - totalRead;
-                    int silence = totalRead == 0 ? Math.Min(remaining, _channels * 256) : remaining;
-                    EmitConcealmentFadeOutLocked(buffer, offset + totalRead, silence);
-                    totalRead += silence;
-                }
+                int remaining = count - totalRead;
+                EmitConcealmentFadeOut(buffer, offset + totalRead, remaining);
+                totalRead += remaining;
                 break;
             }
+
+            long r = Volatile.Read(ref _readTotal);
+            long w = Volatile.Read(ref _writeTotal);
+            long availLong = w - r;
+
+            if (availLong > 0)
+            {
+                int avail = (int)Math.Min(availLong, _capacity);
+                int toCopy = Math.Min(count - totalRead, avail);
+                int readIdx = (int)(r % _capacity);
+                if (readIdx < 0) readIdx += _capacity;
+                int first = Math.Min(toCopy, _capacity - readIdx);
+                CopyFloatSamples(_ringBuffer, readIdx, buffer, offset + totalRead, first);
+                int second = toCopy - first;
+                if (second > 0)
+                {
+                    CopyFloatSamples(_ringBuffer, 0, buffer, offset + totalRead + first, second);
+                }
+                // Guard against concurrent Seek resetting writeTotal mid-copy.
+                if (_seekInProgress)
+                {
+                    EmitConcealmentFadeOut(buffer, offset + totalRead, toCopy);
+                    totalRead += toCopy;
+                    break;
+                }
+                Volatile.Write(ref _readTotal, r + toCopy);
+
+                if (_inUnderrun)
+                {
+                    _inUnderrun = false;
+                    _recoveryFadeFramesRemaining = _concealFadeFrames;
+                }
+                if (_recoveryFadeFramesRemaining > 0)
+                {
+                    int copiedFrames = toCopy / _channels;
+                    int fadeFrames = Math.Min(copiedFrames, _recoveryFadeFramesRemaining);
+                    int doneBefore = _concealFadeFrames - _recoveryFadeFramesRemaining;
+                    for (int f = 0; f < fadeFrames; f++)
+                    {
+                        double t = (doneBefore + f + 1) / (double)_concealFadeFrames;
+                        float gain = (float)(0.5 * (1.0 - Math.Cos(Math.PI * t)));
+                        int frameBase = offset + totalRead + f * _channels;
+                        for (int c = 0; c < _channels; c++)
+                        {
+                            buffer[frameBase + c] *= gain;
+                        }
+                    }
+                    _recoveryFadeFramesRemaining -= fadeFrames;
+                }
+
+                if (toCopy >= _channels)
+                {
+                    int lastBase = offset + totalRead + toCopy - _channels;
+                    for (int c = 0; c < _channels; c++)
+                    {
+                        _lastFrame[c] = buffer[lastBase + c];
+                    }
+                }
+
+                totalRead += toCopy;
+
+                _partialFrameSamples += toCopy;
+                long wholeFrames = _partialFrameSamples / _channels;
+                if (wholeFrames > 0)
+                {
+                    _partialFrameSamples %= _channels;
+                    Interlocked.Add(ref _consumedFrames, wholeFrames);
+                }
+
+                _spaceEvent.Set();
+                continue;
+            }
+
+            if (_eof)
+            {
+                break;
+            }
+
+            // Lock-free underrun concealment: emit clickless cosine fade-out without blocking RT thread.
+            Interlocked.Increment(ref _underrunCount);
+            int rem = count - totalRead;
+            int silence = totalRead == 0 ? Math.Min(rem, _channels * 256) : rem;
+            EmitConcealmentFadeOut(buffer, offset + totalRead, silence);
+            totalRead += silence;
+            _spaceEvent.Set();
+            break;
         }
 
         return totalRead;
     }
 
-    private void EmitConcealmentFadeOutLocked(float[] buffer, int dstOffset, int sampleCount)
+    private void EmitConcealmentFadeOut(float[] buffer, int dstOffset, int sampleCount)
     {
         if (sampleCount <= 0) return;
         int frames = sampleCount / _channels;
@@ -381,28 +360,29 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         {
             while (!_disposed)
             {
-                int alignedFree;
-                long capturedSeekGen;
-                lock (_ringLock)
+                if (_seekInProgress || _eof)
                 {
-                    while (!_disposed && (_seekInProgress || _eof || (_capacity - _bufferedCount) < _channels))
-                    {
-                        Monitor.Wait(_ringLock, 50);
-                    }
-                    if (_disposed) return;
-
-                    int free = _capacity - _bufferedCount;
-                    alignedFree = (free / _channels) * _channels;
-                    if (alignedFree < _channels) continue;
-                    capturedSeekGen = _seekGeneration;
+                    _spaceEvent.WaitOne(20);
+                    continue;
                 }
 
+                long r = Volatile.Read(ref _readTotal);
+                long w = Volatile.Read(ref _writeTotal);
+                long freeLong = _capacity - (w - r);
+                if (freeLong < _channels)
+                {
+                    _spaceEvent.WaitOne(20);
+                    continue;
+                }
+                int alignedFree = ((int)Math.Min(freeLong, _capacity) / _channels) * _channels;
                 int toDecode = Math.Min(_decodeChunk.Length, alignedFree);
+                long capturedSeekGen = Interlocked.Read(ref _seekGeneration);
+
                 int decoded;
                 lock (_decoderLock)
                 {
                     if (_disposed) return;
-                    if (_seekInProgress) continue;
+                    if (_seekInProgress || Interlocked.Read(ref _seekGeneration) != capturedSeekGen) continue;
 
                     try
                     {
@@ -410,48 +390,46 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                     }
                     catch
                     {
-                        lock (_ringLock)
-                        {
-                            _eof = true;
-                            Monitor.PulseAll(_ringLock);
-                        }
+                        _eof = true;
+                        _dataReadyEvent.Set();
                         return;
                     }
 
-                    lock (_ringLock)
+                    if (_disposed) return;
+                    if (_seekInProgress || Interlocked.Read(ref _seekGeneration) != capturedSeekGen) continue;
+
+                    if (decoded <= 0)
                     {
-                        if (_disposed) return;
-                        if (_seekInProgress || _seekGeneration != capturedSeekGen) continue;
+                        _eof = true;
+                        _dataReadyEvent.Set();
+                        continue;
+                    }
 
-                        if (decoded <= 0)
-                        {
-                            _eof = true;
-                            Monitor.PulseAll(_ringLock);
-                            continue;
-                        }
-
-                        int writable = Math.Min(decoded, _capacity - _bufferedCount);
-                        int first = Math.Min(writable, _capacity - _writePos);
-                        Array.Copy(_decodeChunk, 0, _ringBuffer, _writePos, first);
+                    long curR = Volatile.Read(ref _readTotal);
+                    long curW = Volatile.Read(ref _writeTotal);
+                    long curFree = _capacity - (curW - curR);
+                    int writable = (int)Math.Min(decoded, Math.Max(0L, curFree));
+                    if (writable > 0)
+                    {
+                        int writeIdx = (int)(curW % _capacity);
+                        if (writeIdx < 0) writeIdx += _capacity;
+                        int first = Math.Min(writable, _capacity - writeIdx);
+                        Array.Copy(_decodeChunk, 0, _ringBuffer, writeIdx, first);
                         int second = writable - first;
                         if (second > 0)
                         {
                             Array.Copy(_decodeChunk, first, _ringBuffer, 0, second);
                         }
-                        _writePos = (_writePos + writable) % _capacity;
-                        _bufferedCount += writable;
-                        Monitor.PulseAll(_ringLock);
+                        Volatile.Write(ref _writeTotal, curW + writable);
+                        _dataReadyEvent.Set();
                     }
                 }
             }
         }
         catch
         {
-            lock (_ringLock)
-            {
-                _eof = true;
-                Monitor.PulseAll(_ringLock);
-            }
+            _eof = true;
+            _dataReadyEvent.Set();
         }
         finally
         {
@@ -477,12 +455,9 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        lock (_ringLock)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            Monitor.PulseAll(_ringLock);
-        }
+        _disposed = true;
+        _spaceEvent.Set();
+        _dataReadyEvent.Set();
 
         if (_producerThread.IsAlive && Thread.CurrentThread != _producerThread)
         {
@@ -493,5 +468,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         {
             try { _disposable?.Dispose(); } catch { }
         }
+        _spaceEvent.Dispose();
+        _dataReadyEvent.Dispose();
     }
 }

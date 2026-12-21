@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -45,16 +47,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -67,6 +77,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.platform.rememberNestedScrollInteropConnection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
@@ -77,10 +89,15 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import coil3.ImageLoader
+import coil3.request.ImageRequest
+import coil3.request.SuccessResult
+import coil3.toBitmap
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.detail.DetailViewModel
 import com.shawnshi.tonewise.home.HomeViewModel
-import com.shawnshi.tonewise.image.CoverView
+import com.shawnshi.tonewise.image.coil.SmatteringCoverComposition
+import com.shawnshi.tonewise.image.coil.StackCoverComposition
 import com.shawnshi.tonewise.music.ClassicalWork
 import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
@@ -123,6 +140,7 @@ class QuickplayFragment : Fragment() {
     @Inject lateinit var lanSyncRepository: LanSyncRepository
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
+    @Inject lateinit var imageLoader: ImageLoader
 
     private val playbackModel: PlaybackViewModel by activityViewModels()
     private val detailModel: DetailViewModel by activityViewModels()
@@ -175,7 +193,8 @@ class QuickplayFragment : Fragment() {
                     roundMode = uiSettings.roundMode,
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
                 ) {
-                    QuickplayContent(
+                    CompositionLocalProvider(LocalQuickplayImageLoader provides imageLoader) {
+                        QuickplayContent(
                         pins = pins,
                         slots = slots,
                         presetScenes = presetScenes,
@@ -243,6 +262,7 @@ class QuickplayFragment : Fragment() {
                         },
                         onLaunchRediscovery = { launch90dRediscovery() },
                     )
+                    }
                 }
             }
         }
@@ -644,7 +664,7 @@ private fun QuickplayContent(
                 }
             }
 
-            item(key = "sec_pins") {
+            item(key = "sec_pins_header") {
                 Column {
                     ZuneSectionTitle(stringResource(R.string.lbl_hub_pins))
                     Spacer(modifier = Modifier.height(8.dp))
@@ -661,62 +681,64 @@ private fun QuickplayContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                    } else {
-                        val rows = pins.chunked(3)
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            for (row in rows) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    for (pin in row) {
-                                        val target =
-                                            remember(libraryRevision, pin.kind, pin.id) {
-                                                resolvePinCoverTarget(pin)
-                                            }
-                                        val tileShape = MaterialTheme.shapes.extraSmall
-                                        Column(
-                                            modifier =
-                                                Modifier.weight(1f)
-                                                    .combinedClickable(
-                                                        onClick = { onTapPin(pin) },
-                                                        onLongClick = { pinPendingUnpin = pin },
-                                                    )
-                                        ) {
-                                            Box(
-                                                modifier =
-                                                    Modifier.fillMaxWidth()
-                                                        .aspectRatio(1f)
-                                                        .border(
-                                                            1.dp,
-                                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                                            tileShape,
-                                                        )
-                                                        .background(
-                                                            MaterialTheme.colorScheme.surfaceContainer,
-                                                            tileShape,
-                                                        )
-                                            ) {
-                                                ZuneBoundCoverTile(
-                                                    target = target,
-                                                    cachedCoverId = pin.coverId,
-                                                    fallbackLabel = pin.title,
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.height(4.dp))
-                                            Text(
-                                                text = pin.title,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                    repeat(3 - row.size) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
+                    }
+                }
+            }
+            if (pins.isNotEmpty()) {
+                val pinRows = pins.chunked(3)
+                itemsIndexed(
+                    items = pinRows,
+                    key = { idx, row -> "sec_pin_row_${row.firstOrNull()?.let { "${it.kind}:${it.id}" } ?: idx}" },
+                ) { _, row ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (pin in row) {
+                            val target =
+                                remember(libraryRevision, pin.kind, pin.id) {
+                                    resolvePinCoverTarget(pin)
                                 }
+                            val tileShape = MaterialTheme.shapes.extraSmall
+                            Column(
+                                modifier =
+                                    Modifier.weight(1f)
+                                        .combinedClickable(
+                                            onClick = { onTapPin(pin) },
+                                            onLongClick = { pinPendingUnpin = pin },
+                                        )
+                            ) {
+                                Box(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .aspectRatio(1f)
+                                            .border(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                                tileShape,
+                                            )
+                                            .background(
+                                                MaterialTheme.colorScheme.surfaceContainer,
+                                                tileShape,
+                                            )
+                                ) {
+                                    ZuneBoundCoverTile(
+                                        target = target,
+                                        cachedCoverId = pin.coverId,
+                                        fallbackLabel = pin.title,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = pin.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
+                        }
+                        repeat(3 - row.size) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -919,7 +941,7 @@ private fun QuickplayContent(
                         val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
                         Text(
                             text = if (isRtl) "◂" else "▸",
-                            modifier = Modifier.padding(end = 14.dp),
+                            modifier = Modifier.padding(end = 14.dp).semantics { contentDescription = "" },
                             style = MaterialTheme.typography.titleMedium,
                             color = accentInk,
                         )
@@ -1036,7 +1058,7 @@ private fun QuickplayAlbumTile(
                 text = "▸",
                 fontSize = 11.sp,
                 color = Color.White.copy(alpha = 0.88f),
-                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).semantics { contentDescription = "" },
             )
         }
         Spacer(modifier = Modifier.height(4.dp))
@@ -1057,6 +1079,8 @@ private fun QuickplayAlbumTile(
     }
 }
 
+private val LocalQuickplayImageLoader = staticCompositionLocalOf<ImageLoader?> { null }
+
 @Composable
 private fun ZuneBoundCoverTile(
     target: Any?,
@@ -1064,9 +1088,54 @@ private fun ZuneBoundCoverTile(
     fallbackLabel: String,
 ) {
     val context = LocalContext.current
+    val loader = LocalQuickplayImageLoader.current
+    val bgColor = MaterialTheme.colorScheme.surfaceContainer.toArgb()
+    val sizePx = with(LocalDensity.current) { 160.dp.roundToPx().coerceIn(96, 384) }
     val cachedCover =
         remember(cachedCoverId) { QuickplayCoverResolver.fromId(context, cachedCoverId) }
-    if (target == null && cachedCover == null) {
+    val coverData =
+        remember(target, cachedCover, bgColor) {
+            when (target) {
+                is Album -> {
+                    val covers = target.covers.covers
+                    when (covers.size) {
+                        0 -> cachedCover
+                        1 -> covers[0]
+                        else -> {
+                            var best = covers[0]
+                            var bestCount = 0
+                            val counts = HashMap<String, Int>(covers.size)
+                            for (c in covers) {
+                                val next = (counts[c.id] ?: 0) + 1
+                                counts[c.id] = next
+                                if (next > bestCount) {
+                                    bestCount = next
+                                    best = c
+                                }
+                            }
+                            best
+                        }
+                    }
+                }
+                is Song -> target.cover ?: cachedCover
+                is Artist ->
+                    SmatteringCoverComposition(
+                        target.covers,
+                        0f,
+                        target.uid.toString().hashCode(),
+                        bgColor,
+                    )
+                is Playlist ->
+                    StackCoverComposition(
+                        target.covers,
+                        0f,
+                        target.uid.toString().hashCode(),
+                        bgColor,
+                    )
+                else -> cachedCover
+            }
+        }
+    if (coverData == null || loader == null) {
         Box(
             modifier =
                 Modifier.fillMaxSize()
@@ -1081,41 +1150,36 @@ private fun ZuneBoundCoverTile(
         }
         return
     }
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = {
-            (LayoutInflater.from(context).inflate(R.layout.view_zune_cover_tile, null) as CoverView)
-        },
-        onReset = { coverView ->
-            coverView.tag = null
-        },
-        update = { coverView ->
-            val bindKey =
-                when (target) {
-                    is Album ->
-                        prominentAlbumCoverId(target)
-                            .takeIf { it.isNotEmpty() }
-                            ?.let { "cover:$it" } ?: "album:${target.uid}"
-                    is Song ->
-                        target.cover
-                            ?.id
-                            ?.takeIf { it.isNotEmpty() }
-                            ?.let { "cover:$it" } ?: "song:${target.uid}"
-                    is Artist -> "artist:${target.uid}"
-                    is Playlist -> "playlist:${target.uid}"
-                    else -> cachedCover?.let { "cover:${it.id}" }
-                }
-            if (bindKey != null && coverView.tag == bindKey) {
-                return@AndroidView
-            }
-            coverView.tag = bindKey
-            when (target) {
-                is Album -> coverView.bind(target)
-                is Artist -> coverView.bind(target)
-                is Playlist -> coverView.bind(target)
-                is Song -> coverView.bind(target)
-                else -> cachedCover?.let { coverView.bind(it, fallbackLabel) }
-            }
-        },
-    )
+    val bitmap by
+        produceState<ImageBitmap?>(initialValue = null, key1 = coverData, key2 = sizePx) {
+            val req =
+                ImageRequest.Builder(context)
+                    .data(coverData)
+                    .size(sizePx, sizePx)
+                    .build()
+            val result = loader.execute(req)
+            value = (result as? SuccessResult)?.image?.toBitmap()?.asImageBitmap()
+        }
+    val bmp = bitmap
+    if (bmp != null) {
+        Image(
+            bitmap = bmp,
+            contentDescription = fallbackLabel,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Box(
+            modifier =
+                Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = fallbackLabel.take(2).uppercase(),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
 }

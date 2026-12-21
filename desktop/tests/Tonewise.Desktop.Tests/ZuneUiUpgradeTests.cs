@@ -883,14 +883,17 @@ public sealed class ZuneUiUpgradeTests
         Assert.Contains("PickSelectionBackground", viewItems, StringComparison.Ordinal);
 
         string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string allUiXaml = mainXaml
+            + "\n"
+            + string.Join("\n", Directory.EnumerateFiles(Path.Combine(desktopRoot, "Controls"), "*.xaml").Select(File.ReadAllText));
         Assert.Contains("Visibility=\"{x:Bind ViewModel.IsWorkbenchCommandBarVisible, Mode=OneWay}\"", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalWorkCheckboxClick", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnEditClassicalWorkClick", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalWorkRightTapped", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalMovementTapped", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalMovementDoubleTapped", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalMovementRightTapped", mainXaml, StringComparison.Ordinal);
-        Assert.Contains("OnClassicalMovementCheckboxClick", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalWorkCheckboxClick", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnEditClassicalWorkClick", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalWorkRightTapped", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalMovementTapped", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalMovementDoubleTapped", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalMovementRightTapped", allUiXaml, StringComparison.Ordinal);
+        Assert.Contains("OnClassicalMovementCheckboxClick", allUiXaml, StringComparison.Ordinal);
 
         string mainCs = ReadAllMainWindowSources(desktopRoot);
         Assert.Contains("IsClassicalComposerDetailSelectionActive", mainCs, StringComparison.Ordinal);

@@ -519,8 +519,14 @@ public sealed partial class DeskClockWidgetWindow : Window
 
         long now = System.Diagnostics.Stopwatch.GetTimestamp();
         long prev = _lastOledVinylTickTimestamp;
+        double rawDt = prev > 0 ? (double)(now - prev) / System.Diagnostics.Stopwatch.Frequency : 0.033;
+        // Pace to ~30 fps for OLED vinyl rotation to cut GPU/DWM power draw 4x-8x on 120-240 Hz monitors.
+        if (prev > 0 && rawDt < 0.032)
+        {
+            return;
+        }
         _lastOledVinylTickTimestamp = now;
-        double dt = prev > 0 ? Math.Clamp((double)(now - prev) / System.Diagnostics.Stopwatch.Frequency, 0.0, 0.05) : 0.016;
+        double dt = Math.Clamp(rawDt, 0.0, 0.06);
         bool keepGoing = _oledVinylRenderer.AdvanceFrame(dt, ViewModel.IsPlaying, motionEnabled);
         if (OledVinylCanvas is { ActualWidth: > 0, ActualHeight: > 0 })
         {

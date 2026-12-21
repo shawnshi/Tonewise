@@ -83,6 +83,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
     private var mosaicBuildJob: Job? = null
     private var mosaicBuildGen = 0L
     private var inFlightMosaicKey: String? = null
+    private val mosaicDestRect = RectF()
     private val bitmapBlitPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val dstRect = RectF()
     private val srcRect = Rect()
@@ -242,6 +243,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
         if (panAnimator != null) return
         val maxDrift = resources.displayMetrics.density * 28f
+        var lastInvalidatedOffset = Float.NaN
         panAnimator =
             ValueAnimator.ofFloat(0f, maxDrift).apply {
                 duration = 26_000L
@@ -249,8 +251,12 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 repeatMode = ValueAnimator.REVERSE
                 interpolator = LinearInterpolator()
                 addUpdateListener { anim ->
-                    panOffsetPx = anim.animatedValue as Float
-                    invalidate()
+                    val next = anim.animatedValue as Float
+                    panOffsetPx = next
+                    if (lastInvalidatedOffset.isNaN() || kotlin.math.abs(next - lastInvalidatedOffset) >= 0.5f) {
+                        lastInvalidatedOffset = next
+                        invalidate()
+                    }
                 }
                 start()
             }
@@ -268,7 +274,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             cachedColorValid = true
         }
         val baseColor = cachedBaseColor
-        canvas.drawColor(baseColor)
+        if (!ambientEnabled) {
+            canvas.drawColor(baseColor)
+        }
 
         if (ambientEnabled) {
             val targetSeed =
@@ -357,12 +365,16 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     val cell = (w.toFloat() / cols).coerceAtLeast(1f)
                     val rows = (h / cell).toInt() + 2
                     val cacheW = (w + maxDriftPx + cell.toInt() * 2).coerceAtLeast(w)
+                    val cacheScale = 0.4f
+                    val scaledW = (cacheW * cacheScale).toInt().coerceAtLeast(1)
+                    val scaledH = (h * cacheScale).toInt().coerceAtLeast(1)
                     mosaicBuildJob?.cancel()
                     val scope = mosaicBuildScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default).also { mosaicBuildScope = it }
                     mosaicBuildJob =
                         scope.launch {
-                            val offscreen = Bitmap.createBitmap(cacheW, h, Bitmap.Config.ARGB_8888)
+                            val offscreen = Bitmap.createBitmap(scaledW, scaledH, Bitmap.Config.ARGB_8888)
                             val cCanvas = Canvas(offscreen)
+                            cCanvas.scale(cacheScale, cacheScale)
                             val localPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = alphaSnapshot }
                             val localSrc = Rect()
                             val localDst = RectF()
@@ -399,7 +411,10 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             val baked = mosaicCacheBitmap
             if (baked != null && !baked.isRecycled) {
                 val cell = (w.toFloat() / (if (w > h) 8 else 5)).coerceAtLeast(1f)
-                canvas.drawBitmap(baked, -(cell + panOffsetPx), 0f, bitmapBlitPaint)
+                val destW = (w + maxDriftPx + cell * 2f).coerceAtLeast(w.toFloat())
+                val left = -(cell + panOffsetPx)
+                mosaicDestRect.set(left, 0f, left + destW, h.toFloat())
+                canvas.drawBitmap(baked, null, mosaicDestRect, bitmapBlitPaint)
             }
         }
 

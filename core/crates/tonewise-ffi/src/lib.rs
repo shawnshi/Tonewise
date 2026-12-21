@@ -12,10 +12,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::SystemTime;
 use tonewise_dsp_core::{
     AutoEqPolicy, ChannelScope, CrossfeedModel, DspProfile, FilterKind, ResolvedAutoEq,
-    RtBiquadBand, RtDspConfig, TonewiseRtDspEngine, TrackAutoEqInput, compose_dsp_profiles_at_rate,
+    ResamplerPhaseMode, RtBiquadBand, RtDspConfig, RustHighPrecisionResampler,
+    TonewiseRtDspEngine, TrackAutoEqInput, compose_dsp_profiles_at_rate,
     compute_effective_preamp_and_rms_shift, default_auto_eq_catalog, parse_equalizer_apo,
     resolve_auto_eq,
 };
+pub mod uac2_usb;
 use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene, evaluate_scenes_batch};
 use tonewise_sync::{
     LwwTrackState, SessionSlot, TagMutationEvent, WAVEFORM_POINTS,
@@ -238,70 +240,54 @@ fn fingerprint_fd_impl(_fd: i32) -> String {
     json_error("raw fd fingerprinting is only supported on Unix/Android targets")
 }
 
-type CachedWfIndexEntry = (Option<SystemTime>, u64, Vec<u8>, Arc<WaveformArchiveIndex>);
+struct CachedWfIndexEntry {
+    mtime: Option<SystemTime>,
+    len: u64,
+    last_access: u64,
+    file: Arc<File>,
+    index: Arc<WaveformArchiveIndex>,
+}
+static WAVEFORM_CACHE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static WAVEFORM_INDEX_CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedWfIndexEntry>>> =
     OnceLock::new();
 
-fn compute_waveform_archive_stamp(file: &mut File, file_len: u64) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+static WAVEFORM_FD_INDEX_CACHE: OnceLock<RwLock<HashMap<(u64, u64), (u64, i64, u64, Arc<WaveformArchiveIndex>)>>> =
+    OnceLock::new();
 
-    let mut stamp = Vec::with_capacity(256);
-    let mut head = [0u8; 128];
-    file.seek(SeekFrom::Start(0)).map_err(|e| format!("seek failed: {e}"))?;
-    let head_len = file_len.min(head.len() as u64) as usize;
-    if head_len > 0 {
-        file.read_exact(&mut head[..head_len])
-            .map_err(|e| format!("read failed: {e}"))?;
-        stamp.extend_from_slice(&head[..head_len]);
-    }
-    if file_len > 128 {
-        let tail_start = file_len.saturating_sub(128);
-        let tail_len = (file_len - tail_start) as usize;
-        let mut tail = [0u8; 128];
-        file.seek(SeekFrom::Start(tail_start))
-            .map_err(|e| format!("seek failed: {e}"))?;
-        file.read_exact(&mut tail[..tail_len])
-            .map_err(|e| format!("read failed: {e}"))?;
-        stamp.extend_from_slice(&tail[..tail_len]);
-    }
-    Ok(stamp)
-}
-
-fn get_or_load_waveform_index(
-    archive_path: &Path,
-    file: &mut File,
-) -> Result<Option<Arc<WaveformArchiveIndex>>, String> {
-    let meta = file.metadata().map_err(|e| format!("stat failed: {e}"))?;
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-    let stamp = compute_waveform_archive_stamp(file, len)?;
-
-    let cache = WAVEFORM_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(guard) = cache.read()
-        && let Some((c_mtime, c_len, c_stamp, idx)) = guard.get(archive_path)
-        && *c_len == len
-        && *c_mtime == mtime
-        && *c_stamp == stamp
+fn read_waveform_at_offset(file: &File, offset: u64) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
+    let mut out = [0u8; WAVEFORM_POINTS];
+    #[cfg(windows)]
     {
-        return Ok(Some(Arc::clone(idx)));
-    }
-
-    let loaded = WaveformArchiveIndex::from_reader(file)
-        .map_err(|e| format!("index read failed: {e}"))?;
-    let Some(idx) = loaded else {
-        return Ok(None);
-    };
-    let arc = Arc::new(idx);
-    if let Ok(mut guard) = cache.write() {
-        if guard.len() >= 8 {
-            guard.clear();
+        use std::os::windows::fs::FileExt;
+        let mut read = 0usize;
+        while read < WAVEFORM_POINTS {
+            match file.seek_read(&mut out[read..], offset + read as u64) {
+                Ok(0) => return Ok(None),
+                Ok(n) => read += n,
+                Err(e) => return Err(format!("read failed: {e}")),
+            }
         }
-        guard.insert(
-            archive_path.to_path_buf(),
-            (mtime, len, stamp, Arc::clone(&arc)),
-        );
+        Ok(Some(out))
     }
-    Ok(Some(arc))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut read = 0usize;
+        while read < WAVEFORM_POINTS {
+            match file.read_at(&mut out[read..], offset + read as u64) {
+                Ok(0) => return Ok(None),
+                Ok(n) => read += n,
+                Err(e) => return Err(format!("read failed: {e}")),
+            }
+        }
+        Ok(Some(out))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, offset);
+        Err("platform does not support positional read".to_string())
+    }
 }
 
 fn lookup_waveform_bytes_path_impl(
@@ -311,15 +297,63 @@ fn lookup_waveform_bytes_path_impl(
     let Some(prefix16) = decode_hex_prefix16(blake3_hex) else {
         return Err("invalid blake3 hex".to_string());
     };
-    let mut file = File::open(archive_path).map_err(|e| format!("open failed: {e}"))?;
     let path_ref = Path::new(archive_path);
-    if let Some(index) = get_or_load_waveform_index(path_ref, &mut file)? {
-        index
-            .lookup_reader(&mut file, &prefix16)
-            .map_err(|e| format!("lookup failed: {e}"))
-    } else {
-        Ok(None)
+    let meta = std::fs::metadata(path_ref).map_err(|e| format!("stat failed: {e}"))?;
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+
+    let cache = WAVEFORM_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let hit = {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(path_ref).and_then(|entry| {
+            if entry.len == len && entry.mtime == mtime {
+                Some((Arc::clone(&entry.file), Arc::clone(&entry.index)))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((file, index)) = hit {
+        let Some(offset) = index.find_offset(&prefix16) else {
+            return Ok(None);
+        };
+        return read_waveform_at_offset(&file, offset);
     }
+
+    let mut file = File::open(path_ref).map_err(|e| format!("open failed: {e}"))?;
+    let loaded = WaveformArchiveIndex::from_reader(&mut file)
+        .map_err(|e| format!("index read failed: {e}"))?;
+    let Some(idx) = loaded else {
+        return Ok(None);
+    };
+    let arc_idx = Arc::new(idx);
+    let arc_file = Arc::new(file);
+    let tick = WAVEFORM_CACHE_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 8
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, e)| e.last_access)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            path_ref.to_path_buf(),
+            CachedWfIndexEntry {
+                mtime,
+                len,
+                last_access: tick,
+                file: Arc::clone(&arc_file),
+                index: Arc::clone(&arc_idx),
+            },
+        );
+    }
+    let Some(offset) = arc_idx.find_offset(&prefix16) else {
+        return Ok(None);
+    };
+    read_waveform_at_offset(&arc_file, offset)
 }
 
 fn lookup_waveform_path_impl(archive_path: &str, blake3_hex: &str) -> String {
@@ -336,12 +370,54 @@ fn lookup_waveform_bytes_fd_impl(
     fd: i32,
     blake3_hex: &str,
 ) -> Result<Option<[u8; WAVEFORM_POINTS]>, String> {
+    use std::os::unix::fs::MetadataExt;
     let Some(prefix16) = decode_hex_prefix16(blake3_hex) else {
         return Err("invalid blake3 hex".to_string());
     };
     let mut guard = FdSeekGuard::borrow_cloned(fd)?;
-    tonewise_sync::WaveformArchive::lookup_reader(&mut guard.file, &prefix16)
-        .map_err(|e| format!("lookup failed: {e}"))
+    let meta = guard.file.metadata().map_err(|e| format!("fstat failed: {e}"))?;
+    let key = (meta.dev(), meta.ino());
+    let len = meta.len();
+    let mtime_sec = meta.mtime();
+
+    let cache = WAVEFORM_FD_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let cached_idx = {
+        let r = cache.read().unwrap_or_else(|e| e.into_inner());
+        r.get(&key).and_then(|(c_len, c_mtime, _, idx)| {
+            if *c_len == len && *c_mtime == mtime_sec {
+                Some(Arc::clone(idx))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(index) = cached_idx {
+        let Some(offset) = index.find_offset(&prefix16) else {
+            return Ok(None);
+        };
+        return read_waveform_at_offset(&guard.file, offset);
+    }
+
+    let loaded = WaveformArchiveIndex::from_reader(&mut guard.file)
+        .map_err(|e| format!("index read failed: {e}"))?;
+    let Some(idx) = loaded else {
+        return Ok(None);
+    };
+    let arc_idx = Arc::new(idx);
+    let tick = WAVEFORM_CACHE_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
+        if w.len() >= 8
+            && let Some(oldest_key) = w.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| *k)
+        {
+            w.remove(&oldest_key);
+        }
+        w.insert(key, (len, mtime_sec, tick, Arc::clone(&arc_idx)));
+    }
+    let Some(offset) = arc_idx.find_offset(&prefix16) else {
+        return Ok(None);
+    };
+    read_waveform_at_offset(&guard.file, offset)
 }
 
 #[cfg(not(unix))]
@@ -361,13 +437,29 @@ fn lookup_waveform_fd_impl(fd: i32, blake3_hex: &str) -> String {
     }
 }
 
+#[derive(Serialize)]
+struct LwwApplyResponse {
+    applied: usize,
+    state: LwwTrackState,
+}
+
+#[derive(Serialize)]
+struct LwwBatchApplyResponse {
+    applied: usize,
+    states: Vec<LwwTrackState>,
+}
+
 fn apply_lww_mutations_json_impl(request_json: &str) -> String {
     let mut req: LwwApplyRequest = match serde_json::from_str(request_json) {
         Ok(r) => r,
         Err(e) => return json_error(&format!("invalid lww request json: {e}")),
     };
     let applied = apply_lww_mutations(&mut req.state, &req.mutations);
-    serde_json::json!({ "applied": applied, "state": req.state }).to_string()
+    serde_json::to_string(&LwwApplyResponse {
+        applied,
+        state: req.state,
+    })
+    .unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
 fn apply_lww_mutations_batch_json_impl(request_json: &str) -> String {
@@ -388,7 +480,8 @@ fn apply_lww_mutations_batch_json_impl(request_json: &str) -> String {
             }
         }
     }
-    serde_json::json!({ "applied": applied, "states": states }).to_string()
+    serde_json::to_string(&LwwBatchApplyResponse { applied, states })
+        .unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
 fn merge_sessions_json_impl(request_json: &str) -> String {
@@ -482,7 +575,6 @@ fn extract_lyrics_hint_lightweight(path: &std::path::Path) -> Option<String> {
     use lofty::config::{ParseOptions, ParsingMode};
     use lofty::file::TaggedFileExt;
     use lofty::probe::Probe;
-    use lofty::tag::ItemKey;
 
     let tagged = Probe::open(path)
         .ok()?
@@ -495,31 +587,7 @@ fn extract_lyrics_hint_lightweight(path: &std::path::Path) -> Option<String> {
         .read()
         .ok()?;
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
-    if let Some(lyr) = tag.get_string(&ItemKey::Lyrics)
-        && let Some(hint) = classify_lyrics_text(lyr)
-    {
-        return Some(hint.to_string());
-    }
-    if let Some(lyricist) = tag.get_string(&ItemKey::Lyricist).map(str::trim)
-        && !lyricist.is_empty()
-        && !lyricist.eq_ignore_ascii_case("none")
-        && !lyricist.eq_ignore_ascii_case("instrumental")
-        && !lyricist.contains("纯音乐")
-    {
-        return Some("vocal".to_string());
-    }
-    for item in tag.items() {
-        if let ItemKey::Unknown(k) = item.key() {
-            let up = k.to_ascii_uppercase();
-            if matches!(up.as_str(), "LYRICS" | "UNSYNCEDLYRICS" | "USLT" | "SYLT")
-                && let Some(val) = item.value().text()
-                && let Some(hint) = classify_lyrics_text(val)
-            {
-                return Some(hint.to_string());
-            }
-        }
-    }
-    None
+    tonewise_metadata::probe::extract_lyrics_hint_from_tag(tag)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -594,10 +662,14 @@ fn analyze_audio_5d_batch_json_impl(paths_json: &str) -> String {
         Err(e) => return json_error(&format!("invalid 5d batch paths json: {e}")),
     };
 
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let max_threads = cores.clamp(2, 16);
+    static AUDIO_5D_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool_opt = AUDIO_5D_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let max_threads = (cores / 2).clamp(1, 6);
+        rayon::ThreadPoolBuilder::new().num_threads(max_threads).build().ok()
+    });
     let run_item = |path: String| -> Batch5DItem {
         let p = std::path::Path::new(&path);
         match tonewise_dsp_core::analyze_audio_5d_fast(p) {
@@ -619,11 +691,10 @@ fn analyze_audio_5d_batch_json_impl(paths_json: &str) -> String {
         }
     };
 
-    let results: Vec<Batch5DItem> =
-        match rayon::ThreadPoolBuilder::new().num_threads(max_threads).build() {
-            Ok(pool) => pool.install(|| paths.into_par_iter().map(run_item).collect()),
-            Err(_) => paths.into_iter().map(run_item).collect(),
-        };
+    let results: Vec<Batch5DItem> = match pool_opt {
+        Some(pool) => pool.install(|| paths.into_par_iter().map(run_item).collect()),
+        None => paths.into_iter().map(run_item).collect(),
+    };
 
     serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
@@ -1121,151 +1192,22 @@ struct ProbeTrackResult {
 }
 
 #[cfg(not(target_os = "android"))]
-fn classify_lyrics_text(raw: &str) -> Option<&'static str> {
-    let mut body = String::with_capacity(raw.len());
-    for line in raw.lines() {
-        let mut rest = line.trim();
-        while let Some(after_open) = rest.strip_prefix('[') {
-            let Some(close_idx) = after_open.find(']') else {
-                break;
-            };
-            let tag = after_open[..close_idx].trim();
-            let is_lrc_meta = tag.starts_with("ti:")
-                || tag.starts_with("ar:")
-                || tag.starts_with("al:")
-                || tag.starts_with("by:")
-                || tag.starts_with("offset:")
-                || tag.starts_with("re:")
-                || tag.starts_with("ve:");
-            if is_lrc_meta {
-                rest = "";
-                break;
-            }
-            let is_ts = tag
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | '-'));
-            if is_ts && !tag.is_empty() {
-                rest = after_open[close_idx + 1..].trim_start();
-            } else {
-                break;
-            }
-        }
-        if !rest.is_empty() {
-            body.push_str(rest);
-            body.push(' ');
-        }
-    }
-
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_lowercase();
-    let non_ws_chars = lower.chars().filter(|c| !c.is_whitespace()).count();
-    let inst_markers = [
-        "纯音乐",
-        "純音樂",
-        "instrumental",
-        "off vocal",
-        "no lyrics",
-        "伴奏",
-        "敬请欣赏",
-        "请欣赏",
-        "無歌詞",
-        "无歌词",
-    ];
-    if non_ws_chars <= 64 && inst_markers.iter().any(|m| lower.contains(m)) {
-        return Some("instrumental");
-    }
-    if non_ws_chars >= 24 {
-        return Some("vocal");
-    }
-    None
-}
-
-#[cfg(not(target_os = "android"))]
-fn canonical_codec_name(file_type: Option<lofty::file::FileType>, ext_lower: &str) -> String {
-    use lofty::file::FileType;
-    match file_type {
-        Some(FileType::Flac) => "flac".to_string(),
-        Some(FileType::Mpeg) => "mp3".to_string(),
-        Some(FileType::Vorbis) => "ogg".to_string(),
-        Some(FileType::Opus) => "opus".to_string(),
-        Some(FileType::Wav) => "wav".to_string(),
-        Some(FileType::Aiff) => "aiff".to_string(),
-        Some(FileType::Aac) => "aac".to_string(),
-        Some(FileType::Ape) => "ape".to_string(),
-        Some(FileType::WavPack) => "wv".to_string(),
-        Some(FileType::Mp4) => {
-            if matches!(ext_lower, "m4a" | "alac" | "aac") {
-                ext_lower.to_string()
-            } else {
-                "mp4".to_string()
-            }
-        }
-        Some(other) => {
-            if !ext_lower.is_empty() {
-                ext_lower.to_string()
-            } else {
-                format!("{other:?}").to_ascii_lowercase()
-            }
-        }
-        None => ext_lower.to_string(),
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn parse_probe_gain_db(s: &str) -> Option<f32> {
-    s.trim()
-        .trim_end_matches("dB")
-        .trim_end_matches("db")
-        .trim()
-        .parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite())
-}
-
-#[cfg(not(target_os = "android"))]
-fn parse_probe_movement_number(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    if let Some(roman) = tonewise_metadata::parse_roman_numeral(trimmed.trim_end_matches('.')) {
-        return Some(roman);
-    }
-    let digits: String = trimmed
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok().filter(|&n| n > 0)
-}
-
-#[cfg(not(target_os = "android"))]
-fn dedup_strings_ci(items: &mut Vec<String>) {
-    let mut seen = std::collections::HashSet::new();
-    items.retain(|s| seen.insert(s.to_ascii_lowercase()));
-}
-
-#[cfg(not(target_os = "android"))]
 fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, String> {
     use lofty::config::{ParseOptions, ParsingMode};
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
-    use lofty::tag::{Accessor, ItemKey};
-    use tonewise_metadata::{
-        DjEnergy, DjVocals, TempoBucket, bpm_to_tempo_bucket, is_classical_track,
-        normalize_album_artist, normalize_dj_scenes, normalize_genre, normalize_year,
-        split_artists_preserving_whitelist, split_composers_preserving_whitelist,
-        split_multi_value, split_work_and_movement,
+    use tonewise_metadata::bpm_to_tempo_bucket;
+    use tonewise_metadata::probe::{
+        ExtractedTagMetadata, apply_classical_work_movement_fallback, canonical_codec_name,
+        dedup_metadata_lists, extract_tags_from_tag,
     };
 
     let path = std::path::Path::new(path_str);
     let fp = File::open(path)
         .map_err(|e| format!("open failed: {e}"))
-        .and_then(|mut f| {
-            compute_audio_frame_fingerprint(&mut f)
+        .and_then(|f| {
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, f);
+            compute_audio_frame_fingerprint(&mut reader)
                 .map_err(|e| format!("fingerprint failed: {e}"))
         })?;
     if fp.file_size == 0 {
@@ -1318,319 +1260,26 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
     let primary_tag = tagged
         .as_ref()
         .and_then(|t| t.primary_tag().or_else(|| t.first_tag()));
+    let mut meta = primary_tag
+        .map(extract_tags_from_tag)
+        .unwrap_or_else(ExtractedTagMetadata::default);
 
-    let title = primary_tag
-        .and_then(|t| t.title().map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty());
-    let album = primary_tag
-        .and_then(|t| t.album().map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty());
-
-    let raw_genres: Vec<&str> = primary_tag
-        .map(|t| t.get_strings(&ItemKey::Genre).collect())
-        .unwrap_or_default();
-    let genre = if !raw_genres.is_empty() {
-        let joined = raw_genres.join("; ");
-        let norm = normalize_genre(&joined);
-        if norm.is_empty() { None } else { Some(norm) }
-    } else {
-        primary_tag
-            .and_then(|t| t.genre())
-            .map(|s| normalize_genre(&s))
-            .filter(|s| !s.is_empty())
-    };
-
-    let mut album_artist = None;
-    let mut artists = Vec::new();
-    let mut composers = Vec::new();
-    let mut conductors = Vec::new();
-    let mut work_name = None;
-    let mut movement_name = None;
-    let mut movement_number = None;
-    let disc_number = primary_tag.and_then(|t| t.disk()).unwrap_or(0);
-    let track_number = primary_tag.and_then(|t| t.track()).unwrap_or(0);
-    let mut publisher = primary_tag.and_then(|t| {
-        t.get_string(&ItemKey::Publisher)
-            .or_else(|| t.get_string(&ItemKey::Label))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    let mut year = primary_tag.and_then(|t| t.year()).map(|y| y as u16);
-    let mut original_date = None;
-    let mut release_type = None;
-    let mut replaygain_track_db = None;
-    let mut replaygain_album_db = None;
-    let mut replaygain_peak = None;
-    let mut dj_scene = Vec::new();
-    let mut dj_vocals = None;
-    let mut dj_energy = None;
-    let mut tempo_bpm = None;
-    let mut moods = Vec::new();
-    let mut lyrics_hint = None;
-    let mut isrc = None;
-    let mut musicbrainz_recording_id = None;
-    let mut musicbrainz_release_id = None;
-    let mut catalog_number = None;
-
-    if let Some(tag) = primary_tag {
-        album_artist = tag
-            .get_string(&ItemKey::AlbumArtist)
-            .or_else(|| {
-                tag.items().find_map(|it| match it.key() {
-                    ItemKey::Unknown(k) if k.eq_ignore_ascii_case("ALBUM ARTIST") => {
-                        it.value().text()
-                    }
-                    _ => None,
-                })
-            })
-            .map(normalize_album_artist)
-            .filter(|s| !s.is_empty());
-
-        for item in tag.get_strings(&ItemKey::TrackArtists) {
-            artists.extend(split_artists_preserving_whitelist(item));
-        }
-        if artists.is_empty()
-            && let Some(a) = tag.artist()
-        {
-            artists = split_artists_preserving_whitelist(&a);
-        }
-
-        for item in tag.get_strings(&ItemKey::Composer) {
-            composers.extend(split_composers_preserving_whitelist(item));
-        }
-        for item in tag.get_strings(&ItemKey::Conductor) {
-            conductors.extend(split_artists_preserving_whitelist(item));
-        }
-
-        work_name = tag
-            .get_string(&ItemKey::Work)
-            .or_else(|| tag.get_string(&ItemKey::ContentGroup))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        movement_name = tag
-            .get_string(&ItemKey::Movement)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        movement_number = tag
-            .get_string(&ItemKey::MovementNumber)
-            .and_then(parse_probe_movement_number);
-
-        original_date = tag
-            .get_string(&ItemKey::OriginalReleaseDate)
-            .or_else(|| tag.get_string(&ItemKey::RecordingDate))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        if year.is_none()
-            && let Some(ref d) = original_date
-        {
-            year = normalize_year(d);
-        }
-        release_type = tag
-            .get_string(&ItemKey::FlagCompilation)
-            .filter(|v| v.trim() == "1")
-            .map(|_| "compilation".to_string());
-
-        replaygain_track_db = tag
-            .get_string(&ItemKey::ReplayGainTrackGain)
-            .and_then(parse_probe_gain_db);
-        replaygain_album_db = tag
-            .get_string(&ItemKey::ReplayGainAlbumGain)
-            .and_then(parse_probe_gain_db);
-        replaygain_peak = tag
-            .get_string(&ItemKey::ReplayGainTrackPeak)
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite());
-
-        tempo_bpm = tag
-            .get_string(&ItemKey::Bpm)
-            .or_else(|| tag.get_string(&ItemKey::IntegerBpm))
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0);
-        for m in tag.get_strings(&ItemKey::Mood) {
-            moods.extend(split_multi_value(m));
-        }
-
-        if let Some(lyr) = tag.get_string(&ItemKey::Lyrics) {
-            lyrics_hint = classify_lyrics_text(lyr).map(str::to_string);
-        }
-        if lyrics_hint.is_none()
-            && let Some(lyricist) = tag.get_string(&ItemKey::Lyricist).map(str::trim)
-            && !lyricist.is_empty()
-            && !lyricist.eq_ignore_ascii_case("none")
-            && !lyricist.eq_ignore_ascii_case("instrumental")
-            && !lyricist.contains("纯音乐")
-        {
-            lyrics_hint = Some("vocal".to_string());
-        }
-        isrc = tag
-            .get_string(&ItemKey::Isrc)
-            .map(str::trim)
-            .filter(|s| s.len() >= 10)
-            .map(str::to_string);
-        musicbrainz_recording_id = tag
-            .get_string(&ItemKey::MusicBrainzRecordingId)
-            .or_else(|| tag.get_string(&ItemKey::MusicBrainzTrackId))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        musicbrainz_release_id = tag
-            .get_string(&ItemKey::MusicBrainzReleaseId)
-            .or_else(|| tag.get_string(&ItemKey::MusicBrainzReleaseGroupId))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        catalog_number = tag
-            .get_string(&ItemKey::CatalogNumber)
-            .or_else(|| tag.get_string(&ItemKey::Barcode))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        for item in tag.items() {
-            let desc = match item.key() {
-                ItemKey::Unknown(k) => k.to_ascii_uppercase(),
-                _ => continue,
-            };
-            let Some(val) = item.value().text() else {
-                continue;
-            };
-            match desc.as_str() {
-                "DJ_SCENE" => dj_scene.extend(normalize_dj_scenes(val)),
-                "DJ_VOCALS" if dj_vocals.is_none() => {
-                    dj_vocals = DjVocals::parse(val).map(|v| v.as_str().to_string());
-                }
-                "DJ_ENERGY" if dj_energy.is_none() => {
-                    dj_energy = DjEnergy::parse(val).map(|v| v.as_str().to_string());
-                }
-                "TEMPO" if tempo_bpm.is_none() => {
-                    if let Ok(b) = val.trim().parse::<f32>()
-                        && b.is_finite()
-                        && b > 0.0
-                    {
-                        tempo_bpm = Some(b);
-                    }
-                }
-                "WORK" | "GROUPING" | "CONTENTGROUP" if work_name.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        work_name = Some(trimmed.to_string());
-                    }
-                }
-                "MOVEMENT" | "MOVEMENTNAME" if movement_name.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        movement_name = Some(trimmed.to_string());
-                    }
-                }
-                "MOVEMENTNUMBER" if movement_number.is_none() => {
-                    movement_number = parse_probe_movement_number(val);
-                }
-                "COMPOSER" if composers.is_empty() => {
-                    composers.extend(split_composers_preserving_whitelist(val));
-                }
-                "CONDUCTOR" if conductors.is_empty() => {
-                    conductors.extend(split_artists_preserving_whitelist(val));
-                }
-                "REPLAYGAIN_ALBUM_GAIN" if replaygain_album_db.is_none() => {
-                    replaygain_album_db = parse_probe_gain_db(val);
-                }
-                "REPLAYGAIN_TRACK_GAIN" if replaygain_track_db.is_none() => {
-                    replaygain_track_db = parse_probe_gain_db(val);
-                }
-                "PUBLISHER" | "LABEL" | "ORGANIZATION" if publisher.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        publisher = Some(trimmed.to_string());
-                    }
-                }
-                "LYRICS" | "UNSYNCEDLYRICS" | "USLT" | "SYLT" if lyrics_hint.is_none() => {
-                    lyrics_hint = classify_lyrics_text(val).map(str::to_string);
-                }
-                "ISRC" | "TSRC" if isrc.is_none() => {
-                    let trimmed = val.trim();
-                    if trimmed.len() >= 10 {
-                        isrc = Some(trimmed.to_string());
-                    }
-                }
-                "MUSICBRAINZ_TRACKID"
-                | "MUSICBRAINZ TRACK ID"
-                | "MUSICBRAINZ_RELEASETRACKID"
-                    if musicbrainz_recording_id.is_none() =>
-                {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        musicbrainz_recording_id = Some(trimmed.to_string());
-                    }
-                }
-                "MUSICBRAINZ_ALBUMID" | "MUSICBRAINZ ALBUM ID"
-                    if musicbrainz_release_id.is_none() =>
-                {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        musicbrainz_release_id = Some(trimmed.to_string());
-                    }
-                }
-                "CATALOGNUMBER" | "CATALOG" | "BARCODE" if catalog_number.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        catalog_number = Some(trimmed.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let tempo_bucket = tempo_bpm
+    let tempo_bucket = meta
+        .tempo_bpm
         .and_then(bpm_to_tempo_bucket)
-        .map(|b| match b {
-            TempoBucket::VerySlow => "Very Slow",
-            TempoBucket::Slow => "Slow",
-            TempoBucket::Moderate => "Moderate",
-            TempoBucket::Fast => "Fast",
-            TempoBucket::VeryFast => "Very Fast",
-        })
-        .map(str::to_string);
+        .map(|b| b.as_str().to_string());
 
-    let title_for_classical = title.as_deref().unwrap_or("");
-    let genre_str = genre.as_deref().unwrap_or("");
-    let primary_composer = composers.first().map(String::as_str);
-    let primary_conductor = conductors.first().map(String::as_str);
-    if (!title_for_classical.is_empty() || work_name.is_some() || movement_name.is_some())
-        && is_classical_track(
-            genre_str,
-            work_name.as_deref(),
-            primary_composer,
-            primary_conductor,
-            title_for_classical,
-        )
-        && (work_name.is_none() || movement_name.is_none() || movement_number.is_none())
-    {
-        let parsed = split_work_and_movement(
-            title_for_classical,
-            work_name.as_deref(),
-            movement_name.as_deref(),
-            movement_number,
-        );
-        if work_name.is_none() && !parsed.work.is_empty() {
-            work_name = Some(parsed.work);
-        }
-        if movement_name.is_none() && !parsed.movement.is_empty() {
-            movement_name = Some(parsed.movement);
-        }
-        if movement_number.is_none() {
-            movement_number = parsed.movement_number;
-        }
-    }
-
-    dedup_strings_ci(&mut artists);
-    dedup_strings_ci(&mut composers);
-    dedup_strings_ci(&mut conductors);
-    dedup_strings_ci(&mut dj_scene);
-    dedup_strings_ci(&mut moods);
+    let title_for_classical = meta.title.as_deref().unwrap_or("");
+    apply_classical_work_movement_fallback(
+        title_for_classical,
+        meta.genre.as_deref(),
+        &meta.composers,
+        &meta.conductors,
+        &mut meta.work_name,
+        &mut meta.movement_name,
+        &mut meta.movement_number,
+    );
+    dedup_metadata_lists(&mut meta);
 
     let padding_bytes = fp.padding_bytes;
     Ok(ProbeTrackResult {
@@ -1645,36 +1294,36 @@ fn probe_track_result_for_path(path_str: &str) -> Result<ProbeTrackResult, Strin
         bit_depth,
         bitrate_kbps,
         duration_ms,
-        title,
-        album,
-        album_artist,
-        artists,
-        composers,
-        conductors,
-        work_name,
-        movement_name,
-        movement_number,
-        disc_number,
-        track_number,
-        publisher,
-        genre,
-        year,
-        original_date,
-        release_type,
-        replaygain_track_db,
-        replaygain_album_db,
-        replaygain_peak,
-        dj_scene,
-        dj_vocals,
-        dj_energy,
-        tempo_bpm,
+        title: meta.title,
+        album: meta.album,
+        album_artist: meta.album_artist,
+        artists: meta.artists,
+        composers: meta.composers,
+        conductors: meta.conductors,
+        work_name: meta.work_name,
+        movement_name: meta.movement_name,
+        movement_number: meta.movement_number,
+        disc_number: meta.disc_number,
+        track_number: meta.track_number,
+        publisher: meta.publisher,
+        genre: meta.genre,
+        year: meta.year,
+        original_date: meta.original_date,
+        release_type: meta.release_type,
+        replaygain_track_db: meta.replaygain_track_db,
+        replaygain_album_db: meta.replaygain_album_db,
+        replaygain_peak: meta.replaygain_peak,
+        dj_scene: meta.dj_scene,
+        dj_vocals: meta.dj_vocals.map(|v| v.as_str().to_string()),
+        dj_energy: meta.dj_energy.map(|v| v.as_str().to_string()),
+        tempo_bpm: meta.tempo_bpm,
         tempo_bucket,
-        moods,
-        lyrics_hint,
-        isrc,
-        musicbrainz_recording_id,
-        musicbrainz_release_id,
-        catalog_number,
+        moods: meta.moods,
+        lyrics_hint: meta.lyrics_hint,
+        isrc: meta.isrc,
+        musicbrainz_recording_id: meta.musicbrainz_recording_id,
+        musicbrainz_release_id: meta.musicbrainz_release_id,
+        catalog_number: meta.catalog_number,
     })
 }
 
@@ -1704,48 +1353,30 @@ fn probe_tracks_batch_json_impl(paths_json: &str) -> String {
         Err(e) => return json_error(&format!("invalid probe batch paths json: {e}")),
     };
     // Cap scan parallelism to avoid saturating CPUs during real-time WASAPI/ASIO audio playback.
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2);
-    let max_threads = (cores / 2).clamp(1, 4);
-    let pool = match rayon::ThreadPoolBuilder::new().num_threads(max_threads).build() {
-        Ok(p) => p,
-        Err(_) => {
-            let results: Vec<BatchProbeItem> = paths
-                .into_iter()
-                .map(|path| match probe_track_result_for_path(&path) {
-                    Ok(probe) => BatchProbeItem {
-                        path,
-                        probe: Some(probe),
-                        error: None,
-                    },
-                    Err(err) => BatchProbeItem {
-                        path,
-                        probe: None,
-                        error: Some(err),
-                    },
-                })
-                .collect();
-            return serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()));
-        }
-    };
-    let results: Vec<BatchProbeItem> = pool.install(|| {
-        paths
-            .into_par_iter()
-            .map(|path| match probe_track_result_for_path(&path) {
-                Ok(probe) => BatchProbeItem {
-                    path,
-                    probe: Some(probe),
-                    error: None,
-                },
-                Err(err) => BatchProbeItem {
-                    path,
-                    probe: None,
-                    error: Some(err),
-                },
-            })
-            .collect()
+    static PROBE_TRACK_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let pool_opt = PROBE_TRACK_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let max_threads = (cores / 2).clamp(1, 4);
+        rayon::ThreadPoolBuilder::new().num_threads(max_threads).build().ok()
     });
+    let map_item = |path: String| match probe_track_result_for_path(&path) {
+        Ok(probe) => BatchProbeItem {
+            path,
+            probe: Some(probe),
+            error: None,
+        },
+        Err(err) => BatchProbeItem {
+            path,
+            probe: None,
+            error: Some(err),
+        },
+    };
+    let results: Vec<BatchProbeItem> = match pool_opt {
+        Some(pool) => pool.install(|| paths.into_par_iter().map(map_item).collect()),
+        None => paths.into_iter().map(map_item).collect(),
+    };
     serde_json::to_string(&results).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
@@ -2628,6 +2259,84 @@ pub unsafe extern "C" fn tonewise_decoder_seek_ms(
     }
 }
 
+/// Opens a virtual track range (e.g. from a CUE sheet) starting at `start_ms` and stopping at `end_ms`.
+/// Pass `has_end == 0` to decode until file EOF.
+///
+/// # Safety
+/// `path_utf8` must be a valid NUL-terminated UTF-8 string.
+#[cfg(not(target_os = "android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_stream_open_range(
+    path_utf8: *const c_char,
+    start_ms: u64,
+    end_ms: u64,
+    has_end: i32,
+    out_sample_rate: *mut u32,
+    out_channels: *mut u32,
+    out_bits_per_sample: *mut u32,
+    out_duration_ms: *mut u64,
+) -> *mut std::ffi::c_void {
+    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+        return std::ptr::null_mut();
+    };
+    let end_opt = if has_end != 0 { Some(end_ms) } else { None };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tonewise_dsp_core::SymphoniaStreamDecoder::open_range(path, start_ms, end_opt)
+    }));
+    match res {
+        Ok(Ok(dec)) => {
+            unsafe {
+                if !out_sample_rate.is_null() {
+                    *out_sample_rate = dec.sample_rate();
+                }
+                if !out_channels.is_null() {
+                    *out_channels = dec.channels();
+                }
+                if !out_bits_per_sample.is_null() {
+                    *out_bits_per_sample = dec.bits_per_sample();
+                }
+                if !out_duration_ms.is_null() {
+                    *out_duration_ms = dec.duration_ms();
+                }
+            }
+            Box::into_raw(Box::new(dec)) as *mut std::ffi::c_void
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Parses a CUE sheet UTF-8 text into JSON. Caller must free with `tonewise_free_string`.
+///
+/// # Safety
+/// `cue_utf8` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_parse_cue_json(cue_utf8: *const c_char) -> *mut c_char {
+    let Some(text) = (unsafe { read_c_str(cue_utf8) }) else {
+        return into_c_string(json_error("null cue text"));
+    };
+    let sheet = tonewise_metadata::parse_cue_sheet(&text);
+    into_c_string(serde_json::to_string(&sheet).unwrap_or_else(|e| json_error(&e.to_string())))
+}
+
+/// Probes a Scarlet Book SACD ISO file and returns metadata JSON. Caller must free with `tonewise_free_string`.
+///
+/// # Safety
+/// `path_utf8` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_probe_sacd_iso_json(path_utf8: *const c_char) -> *mut c_char {
+    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+        return into_c_string(json_error("null path"));
+    };
+    let out = match File::open(&path) {
+        Ok(mut f) => match tonewise_metadata::parse_sacd_iso(&mut f) {
+            Ok(info) => serde_json::to_string(&info).unwrap_or_else(|e| json_error(&e.to_string())),
+            Err(e) => json_error(&e),
+        },
+        Err(e) => json_error(&format!("open failed: {e}")),
+    };
+    into_c_string(out)
+}
+
 /// Closes and frees a `SymphoniaStreamDecoder` opened by `tonewise_decoder_open`.
 ///
 /// # Safety
@@ -2769,18 +2478,7 @@ pub unsafe extern "C" fn tonewise_dsp_configure(
         } else {
             unsafe { std::slice::from_raw_parts(bands, count) }
         };
-        let mut rt_bands = Vec::with_capacity(count);
-        for b in band_slice {
-            rt_bands.push(RtBiquadBand {
-                kind: filter_kind_from_u8(b.kind),
-                channel: channel_scope_from_u8(b.channel),
-                enabled: b.enabled != 0,
-                freq_hz: b.freq_hz,
-                gain_db: b.gain_db,
-                q: b.q,
-            });
-        }
-        engine.configure(RtDspConfig {
+        let mut rt_cfg = RtDspConfig {
             enabled: c.enabled != 0,
             external_bridge_mode: c.external_bridge_mode != 0,
             gain_matched_bypass: c.gain_matched_bypass != 0,
@@ -2798,10 +2496,22 @@ pub unsafe extern "C" fn tonewise_dsp_configure(
             night_drc_strength: c.night_drc_strength,
             limiter_enabled: c.limiter_enabled != 0,
             limiter_ceiling_db: c.limiter_ceiling_db,
-            bands: rt_bands,
             precomputed_max_boost_db: c.precomputed_max_boost_db,
             precomputed_rms_shift_db: c.precomputed_rms_shift_db,
-        });
+            ..RtDspConfig::default()
+        };
+        for (i, b) in band_slice.iter().enumerate() {
+            rt_cfg.bands[i] = RtBiquadBand {
+                kind: filter_kind_from_u8(b.kind),
+                channel: channel_scope_from_u8(b.channel),
+                enabled: b.enabled != 0,
+                freq_hz: b.freq_hz,
+                gain_db: b.gain_db,
+                q: b.q,
+            };
+        }
+        rt_cfg.band_count = count;
+        engine.configure(rt_cfg);
         0
     }));
     res.unwrap_or(-1)
@@ -2822,14 +2532,17 @@ pub unsafe extern "C" fn tonewise_dsp_process_full_f64(
     if frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
-    engine.process_full_f64(slice, frames, replay_gain_db);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+        engine.process_full_f64(slice, frames, replay_gain_db);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2846,14 +2559,17 @@ pub unsafe extern "C" fn tonewise_dsp_process_biquad_f64(
     if frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
-    engine.process_biquad_f64(slice, frames);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+        engine.process_biquad_f64(slice, frames);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2871,14 +2587,17 @@ pub unsafe extern "C" fn tonewise_dsp_process_crossfeed_f64(
     if frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
-    engine.process_crossfeed_f64(slice, frames, active != 0);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+        engine.process_crossfeed_f64(slice, frames, active != 0);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2896,14 +2615,17 @@ pub unsafe extern "C" fn tonewise_dsp_process_night_drc_f64(
     if frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
-    engine.process_night_drc_f64(slice, frames, active != 0);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+        engine.process_night_drc_f64(slice, frames, active != 0);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2921,14 +2643,17 @@ pub unsafe extern "C" fn tonewise_dsp_process_limiter_f64(
     if frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
-    engine.process_limiter_f64(slice, frames, run_limiter != 0);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(interleaved, total) };
+        engine.process_limiter_f64(slice, frames, run_limiter != 0);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2945,13 +2670,16 @@ pub unsafe extern "C" fn tonewise_dsp_drain_limiter_f64(
     if max_frames == 0 {
         return 0;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let total = max_frames.saturating_mul(engine.channels());
-    if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, total) };
-    engine.drain_limiter_f64(slice, max_frames) as isize
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let total = max_frames.saturating_mul(engine.channels());
+        if total > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(out_buf, total) };
+        engine.drain_limiter_f64(slice, max_frames) as isize
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2967,20 +2695,23 @@ pub unsafe extern "C" fn tonewise_dsp_get_telemetry(
     if handle.is_null() {
         return -1;
     }
-    let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-    let snap = engine.read_telemetry(reset_peak != 0);
-    unsafe {
-        if !out_peak_tp_db.is_null() {
-            *out_peak_tp_db = snap.peak_true_peak_db;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
+        let snap = engine.read_telemetry(reset_peak != 0);
+        unsafe {
+            if !out_peak_tp_db.is_null() {
+                *out_peak_tp_db = snap.peak_true_peak_db;
+            }
+            if !out_gr_db.is_null() {
+                *out_gr_db = snap.limiter_gr_db;
+            }
+            if !out_clip_count.is_null() {
+                *out_clip_count = snap.true_peak_clip_count;
+            }
         }
-        if !out_gr_db.is_null() {
-            *out_gr_db = snap.limiter_gr_db;
-        }
-        if !out_clip_count.is_null() {
-            *out_clip_count = snap.true_peak_clip_count;
-        }
-    }
-    0
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 /// # Safety
@@ -2988,8 +2719,10 @@ pub unsafe extern "C" fn tonewise_dsp_get_telemetry(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tonewise_dsp_reset_clip_count(handle: *mut c_void) {
     if !handle.is_null() {
-        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-        engine.reset_clip_count();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
+            engine.reset_clip_count();
+        }));
     }
 }
 
@@ -3000,8 +2733,11 @@ pub unsafe extern "C" fn tonewise_dsp_is_settling(handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return 0;
     }
-    let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
-    if engine.is_settling() { 1 } else { 0 }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
+        if engine.is_settling() { 1 } else { 0 }
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -3009,9 +2745,176 @@ pub unsafe extern "C" fn tonewise_dsp_is_settling(handle: *mut c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tonewise_dsp_mark_processed(handle: *mut c_void) {
     if !handle.is_null() {
-        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
-        engine.mark_processed();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let engine = unsafe { &*(handle as *const TonewiseRtDspEngine) };
+            engine.mark_processed();
+        }));
     }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_set_iso226(
+    handle: *mut c_void,
+    enabled: i32,
+    ref_spl_db: f64,
+    volume_atten_db: f64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        engine.set_iso226(enabled != 0, ref_spl_db, volume_atten_db);
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// `handle`, `left_ir` (if `left_len > 0`), and `right_ir` (if `right_len > 0`) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_load_fir_ir(
+    handle: *mut c_void,
+    left_ir: *const f64,
+    left_len: usize,
+    right_ir: *const f64,
+    right_len: usize,
+    ir_sample_rate_hz: u32,
+    dry_wet_mix: f64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let l = if !left_ir.is_null() && left_len > 0 {
+            unsafe { std::slice::from_raw_parts(left_ir, left_len) }
+        } else {
+            &[]
+        };
+        let r = if !right_ir.is_null() && right_len > 0 {
+            unsafe { std::slice::from_raw_parts(right_ir, right_len) }
+        } else {
+            &[]
+        };
+        engine.load_fir_ir(l, r, ir_sample_rate_hz, dry_wet_mix);
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_clear_fir_ir(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+            engine.clear_fir_ir();
+        }));
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_dsp_set_fir_mix(handle: *mut c_void, dry_wet_mix: f64) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        engine.set_fir_mix(dry_wet_mix);
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tonewise_resampler_create(
+    in_rate_hz: u32,
+    out_rate_hz: u32,
+    channels: u32,
+    phase_mode: u8,
+) -> *mut c_void {
+    if in_rate_hz == 0 || out_rate_hz == 0 || channels == 0 {
+        return std::ptr::null_mut();
+    }
+    let resampler = RustHighPrecisionResampler::new(
+        in_rate_hz,
+        out_rate_hz,
+        channels as usize,
+        ResamplerPhaseMode::from_u8(phase_mode),
+    );
+    Box::into_raw(Box::new(resampler)) as *mut c_void
+}
+
+/// # Safety
+/// `handle` must be null or returned by `tonewise_resampler_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_resampler_destroy(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Box::from_raw(handle as *mut RustHighPrecisionResampler));
+        }));
+    }
+}
+
+/// # Safety
+/// `handle` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_resampler_reset(handle: *mut c_void) {
+    if !handle.is_null() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = unsafe { &mut *(handle as *mut RustHighPrecisionResampler) };
+            r.reset();
+        }));
+    }
+}
+
+/// # Safety
+/// `handle`, `in_buf`, and `out_buf` must be valid and properly sized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_resampler_process_f64(
+    handle: *mut c_void,
+    in_buf: *const f64,
+    in_frames: usize,
+    out_buf: *mut f64,
+    out_max_frames: usize,
+) -> usize {
+    if handle.is_null() || in_buf.is_null() || out_buf.is_null() || in_frames == 0 || out_max_frames == 0 {
+        return 0;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *(handle as *mut RustHighPrecisionResampler) };
+        let ch = r.channels();
+        let inp = unsafe { std::slice::from_raw_parts(in_buf, in_frames * ch) };
+        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_max_frames * ch) };
+        r.process_interleaved(inp, in_frames, out)
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `handle` and `out_buf` must be valid and properly sized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_resampler_flush_f64(
+    handle: *mut c_void,
+    out_buf: *mut f64,
+    out_max_frames: usize,
+) -> usize {
+    if handle.is_null() || out_buf.is_null() || out_max_frames == 0 {
+        return 0;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *(handle as *mut RustHighPrecisionResampler) };
+        let ch = r.channels();
+        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_max_frames * ch) };
+        r.flush(out)
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -3571,18 +3474,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspCon
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
-        let mut bands = Vec::with_capacity(count);
-        for i in 0..count {
-            bands.push(RtBiquadBand {
-                kind: filter_kind_from_u8(types_buf[i].clamp(0, 5) as u8),
-                channel: channel_scope_from_u8(chans_buf[i].clamp(0, 2) as u8),
-                enabled: en_buf[i] != 0,
-                freq_hz: freq_buf[i],
-                gain_db: gain_buf[i],
-                q: q_buf[i],
-            });
-        }
-        engine.configure(RtDspConfig {
+        let mut rt_cfg = RtDspConfig {
             enabled: (flags & (1 << 0)) != 0,
             external_bridge_mode: (flags & (1 << 1)) != 0,
             gain_matched_bypass: (flags & (1 << 2)) != 0,
@@ -3602,8 +3494,20 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspCon
             limiter_ceiling_db: scalar_buf[6],
             precomputed_max_boost_db: scalar_buf[7],
             precomputed_rms_shift_db: scalar_buf[8],
-            bands,
-        });
+            ..RtDspConfig::default()
+        };
+        for i in 0..count {
+            rt_cfg.bands[i] = RtBiquadBand {
+                kind: filter_kind_from_u8(types_buf[i].clamp(0, 5) as u8),
+                channel: channel_scope_from_u8(chans_buf[i].clamp(0, 2) as u8),
+                enabled: en_buf[i] != 0,
+                freq_hz: freq_buf[i],
+                gain_db: gain_buf[i],
+                q: q_buf[i],
+            };
+        }
+        rt_cfg.band_count = count;
+        engine.configure(rt_cfg);
         0
     }));
     res.unwrap_or(-1)
@@ -3632,15 +3536,18 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspPro
     if ptr.is_null() || !(ptr as *const f64).is_aligned() {
         return -1;
     }
-    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
-    let samples = (frames as usize).saturating_mul(engine.channels());
-    let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
-    if needed_bytes > cap_bytes {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
-    engine.process_full_f64(slice, frames as usize, replay_gain_db);
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+        let samples = (frames as usize).saturating_mul(engine.channels());
+        let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
+        if needed_bytes > cap_bytes {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
+        engine.process_full_f64(slice, frames as usize, replay_gain_db);
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
@@ -3665,14 +3572,17 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspDra
     if ptr.is_null() || !(ptr as *const f64).is_aligned() {
         return -1;
     }
-    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
-    let samples = (max_frames as usize).saturating_mul(engine.channels());
-    let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
-    if needed_bytes > cap_bytes {
-        return -1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
-    engine.drain_limiter_f64(slice, max_frames as usize) as jint
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
+        let samples = (max_frames as usize).saturating_mul(engine.channels());
+        let needed_bytes = samples.saturating_mul(std::mem::size_of::<f64>());
+        if needed_bytes > cap_bytes {
+            return -1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr as *mut f64, samples) };
+        engine.drain_limiter_f64(slice, max_frames as usize) as jint
+    }))
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
@@ -3687,17 +3597,20 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspGet
     if handle == 0 {
         return -1;
     }
-    let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
-    let snap = engine.read_telemetry(reset_peak != 0);
-    let doubles = [snap.peak_true_peak_db, snap.limiter_gr_db];
-    let longs = [snap.true_peak_clip_count as jlong];
-    if env.set_double_array_region(&out_doubles, 0, &doubles).is_err() {
-        return -1;
-    }
-    if env.set_long_array_region(&out_longs, 0, &longs).is_err() {
-        return -1;
-    }
-    0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
+        let snap = engine.read_telemetry(reset_peak != 0);
+        let doubles = [snap.peak_true_peak_db, snap.limiter_gr_db];
+        let longs = [snap.true_peak_clip_count as jlong];
+        if env.set_double_array_region(&out_doubles, 0, &doubles).is_err() {
+            return -1;
+        }
+        if env.set_long_array_region(&out_longs, 0, &longs).is_err() {
+            return -1;
+        }
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
@@ -3707,8 +3620,10 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspRes
     handle: jlong,
 ) {
     if handle != 0 {
-        let engine = unsafe { &mut *(handle as usize as *mut TonewiseRtDspEngine) };
-        engine.reset_clip_count();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
+            engine.reset_clip_count();
+        }));
     }
 }
 
@@ -3721,8 +3636,322 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspIsS
     if handle == 0 {
         return 0;
     }
-    let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
-    if engine.is_settling() { 1 } else { 0 }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
+        if engine.is_settling() { 1 } else { 0 }
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspSetIso226(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    enabled: jboolean,
+    ref_spl_db: jdouble,
+    volume_atten_db: jdouble,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    unsafe {
+        tonewise_dsp_set_iso226(
+            handle as usize as *mut c_void,
+            if enabled != 0 { 1 } else { 0 },
+            ref_spl_db,
+            volume_atten_db,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspLoadFirIr<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    left_ir: JDoubleArray<'local>,
+    right_ir: JDoubleArray<'local>,
+    ir_sample_rate_hz: jint,
+    dry_wet_mix: jdouble,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    let l_len = env.get_array_length(&left_ir).unwrap_or(0).max(0) as usize;
+    let r_len = env.get_array_length(&right_ir).unwrap_or(0).max(0) as usize;
+    let max_taps = tonewise_dsp_core::MAX_FIR_TAPS;
+    let l_take = l_len.min(max_taps);
+    let r_take = r_len.min(max_taps);
+    let mut l_vec = vec![0.0f64; l_take];
+    let mut r_vec = vec![0.0f64; r_take];
+    if l_take > 0 && env.get_double_array_region(&left_ir, 0, &mut l_vec).is_err() {
+        return -1;
+    }
+    if r_take > 0 && env.get_double_array_region(&right_ir, 0, &mut r_vec).is_err() {
+        return -1;
+    }
+    unsafe {
+        tonewise_dsp_load_fir_ir(
+            handle as usize as *mut c_void,
+            l_vec.as_ptr(),
+            l_vec.len(),
+            r_vec.as_ptr(),
+            r_vec.len(),
+            ir_sample_rate_hz.max(0) as u32,
+            dry_wet_mix,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspClearFirIr(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe { tonewise_dsp_clear_fir_ir(handle as usize as *mut c_void) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspSetFirMix(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+    dry_wet_mix: jdouble,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    unsafe { tonewise_dsp_set_fir_mix(handle as usize as *mut c_void, dry_wet_mix) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeResamplerCreate(
+    _env: JNIEnv,
+    _cls: JClass,
+    in_rate: jint,
+    out_rate: jint,
+    channels: jint,
+    phase_mode: jint,
+) -> jlong {
+    if in_rate <= 0 || out_rate <= 0 || channels <= 0 {
+        return 0;
+    }
+    tonewise_resampler_create(
+        in_rate as u32,
+        out_rate as u32,
+        channels as u32,
+        phase_mode.clamp(0, 2) as u8,
+    ) as usize as jlong
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeResamplerDestroy(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe { tonewise_resampler_destroy(handle as usize as *mut c_void) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeResamplerReset(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        unsafe { tonewise_resampler_reset(handle as usize as *mut c_void) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeResamplerProcessDirect<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    in_direct: JByteBuffer<'local>,
+    in_frames: jint,
+    out_direct: JByteBuffer<'local>,
+    out_max_frames: jint,
+) -> jint {
+    if handle == 0 || in_frames <= 0 || out_max_frames <= 0 {
+        return 0;
+    }
+    let (Ok(in_ptr), Ok(in_cap), Ok(out_ptr), Ok(out_cap)) = (
+        env.get_direct_buffer_address(&in_direct),
+        env.get_direct_buffer_capacity(&in_direct),
+        env.get_direct_buffer_address(&out_direct),
+        env.get_direct_buffer_capacity(&out_direct),
+    ) else {
+        return -1;
+    };
+    if in_ptr.is_null()
+        || out_ptr.is_null()
+        || !(in_ptr as *const f64).is_aligned()
+        || !(out_ptr as *mut f64).is_aligned()
+    {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *(handle as usize as *mut RustHighPrecisionResampler) };
+        let ch = r.channels();
+        let in_samples = (in_frames as usize).saturating_mul(ch);
+        let out_samples = (out_max_frames as usize).saturating_mul(ch);
+        if in_samples.saturating_mul(8) > in_cap || out_samples.saturating_mul(8) > out_cap {
+            return -1;
+        }
+        let inp = unsafe { std::slice::from_raw_parts(in_ptr as *const f64, in_samples) };
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f64, out_samples) };
+        r.process_interleaved(inp, in_frames as usize, out) as jint
+    }))
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeResamplerFlushDirect<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    out_direct: JByteBuffer<'local>,
+    out_max_frames: jint,
+) -> jint {
+    if handle == 0 || out_max_frames <= 0 {
+        return 0;
+    }
+    let (Ok(out_ptr), Ok(out_cap)) = (
+        env.get_direct_buffer_address(&out_direct),
+        env.get_direct_buffer_capacity(&out_direct),
+    ) else {
+        return -1;
+    };
+    if out_ptr.is_null() || !(out_ptr as *mut f64).is_aligned() {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let r = unsafe { &mut *(handle as usize as *mut RustHighPrecisionResampler) };
+        let ch = r.channels();
+        let out_samples = (out_max_frames as usize).saturating_mul(ch);
+        if out_samples.saturating_mul(8) > out_cap {
+            return -1;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut f64, out_samples) };
+        r.flush(out) as jint
+    }))
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Open(
+    _env: JNIEnv,
+    _cls: JClass,
+    fd: jint,
+    endpoint_out: jint,
+    sample_rate_hz: jint,
+    channels: jint,
+    subslot_bytes: jint,
+    max_packet_bytes: jint,
+    is_high_speed: jboolean,
+) -> jlong {
+    if fd < 0 || sample_rate_hz <= 0 || channels <= 0 || subslot_bytes <= 0 {
+        return 0;
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        uac2_usb::Uac2UsbStream::open(
+            fd,
+            endpoint_out as u8,
+            sample_rate_hz as u32,
+            channels as u32,
+            subslot_bytes as u32,
+            max_packet_bytes.max(0) as u32,
+            is_high_speed != 0,
+        )
+    }));
+    match res {
+        Ok(Ok(stream)) => Box::into_raw(Box::new(stream)) as usize as jlong,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2WritePcmDirect<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    direct_buf: JByteBuffer<'local>,
+    byte_count: jint,
+) -> jint {
+    if handle == 0 || byte_count <= 0 {
+        return 0;
+    }
+    let (Ok(ptr), Ok(cap)) = (
+        env.get_direct_buffer_address(&direct_buf),
+        env.get_direct_buffer_capacity(&direct_buf),
+    ) else {
+        return -1;
+    };
+    if ptr.is_null() {
+        return -1;
+    }
+    let take = (byte_count as usize).min(cap);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let stream = unsafe { &*(handle as usize as *const uac2_usb::Uac2UsbStream) };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, take) };
+        stream.write_pcm(bytes) as jint
+    }))
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Close(
+    _env: JNIEnv,
+    _cls: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let mut boxed = Box::from_raw(handle as usize as *mut uac2_usb::Uac2UsbStream);
+            boxed.close();
+        }));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2GetStats<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    handle: jlong,
+    out_longs: JLongArray<'local>,
+) -> jint {
+    if handle == 0 {
+        return -1;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let stream = unsafe { &*(handle as usize as *const uac2_usb::Uac2UsbStream) };
+        let st = stream.stats();
+        let vals = [
+            st.frames_written as jlong,
+            st.underruns as jlong,
+            st.urb_errors as jlong,
+            if st.active { 1 } else { 0 },
+        ];
+        if env.set_long_array_region(&out_longs, 0, &vals).is_err() {
+            return -1;
+        }
+        0
+    }))
+    .unwrap_or(-1)
 }
 
 pub fn workspace_banner() -> String {
@@ -4676,16 +4905,16 @@ mod tests {
     #[test]
     fn classifies_embedded_lyrics_and_writes_disc_track_numbers() {
         assert_eq!(
-            classify_lyrics_text("[00:00.00]纯音乐，请欣赏\n[00:05.00]Instrumental"),
+            tonewise_metadata::classify_lyrics_text("[00:00.00]纯音乐，请欣赏\n[00:05.00]Instrumental"),
             Some("instrumental")
         );
         assert_eq!(
-            classify_lyrics_text(
+            tonewise_metadata::classify_lyrics_text(
                 "[ti:Test]\n[00:12.30]Walking down the boulevard tonight\n[00:18.50]Underneath the silver city lights"
             ),
             Some("vocal")
         );
-        assert_eq!(classify_lyrics_text("[ti:OnlyHeader]"), None);
+        assert_eq!(tonewise_metadata::classify_lyrics_text("[ti:OnlyHeader]"), None);
     }
 
     #[cfg(not(target_os = "android"))]
@@ -4981,5 +5210,28 @@ mod tests {
         assert!(arr[1]["error"].as_str().is_some());
 
         let _ = std::fs::remove_file(&tmp_flac);
+    }
+
+    #[test]
+    fn waveform_index_cache_serves_repeated_lookups_via_positional_read() {
+        let dir = std::env::temp_dir().join(format!("tw_wf_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wf_path = dir.join("waveforms.bin");
+        let mut h1 = [0u8; 32];
+        h1[0] = 0x12;
+        h1[1] = 0x34;
+        let mut p1 = [0u8; WAVEFORM_POINTS];
+        p1[0] = 77;
+        p1[WAVEFORM_POINTS - 1] = 222;
+        let encoded = tonewise_sync::WaveformArchive::encode(&[(h1, p1)]);
+        std::fs::write(&wf_path, &encoded).unwrap();
+        let hex: String = h1.iter().map(|b| format!("{b:02x}")).collect();
+        let wf_str = wf_path.to_str().unwrap();
+        let first = lookup_waveform_bytes_path_impl(wf_str, &hex).unwrap();
+        let second = lookup_waveform_bytes_path_impl(wf_str, &hex).unwrap();
+        assert_eq!(first, Some(p1));
+        assert_eq!(second, Some(p1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

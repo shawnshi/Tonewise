@@ -420,15 +420,26 @@ constructor(
      */
     fun setAlbum(uid: Music.UID) {
         L.d("Opening album $uid")
-        if (uid === currentAlbum.value?.uid) {
+        if (uid == currentAlbum.value?.uid) {
             return
         }
         albumInvalidateJob?.cancel()
-        val album = detailGenerator.album(uid)
-        refreshDetail(album, currentAlbum, albumSongList, albumSongInstructions, null)
-        if (currentAlbum.value == null) {
+        val found = musicRepository.library?.findAlbum(uid)
+        if (found == null) {
+            currentAlbum.value = null
+            albumSongList.value = emptyList()
+            albumSongInstructions.put(UpdateInstructions.Replace(0))
             L.w("Given album UID was invalid")
+            return
         }
+        currentAlbum.value = found
+        albumSongList.value = emptyList()
+        albumInvalidateJob =
+            viewModelScope.launch {
+                val album = withContext(Dispatchers.Default) { detailGenerator.album(uid) }
+                if (currentAlbum.value?.uid != uid) return@launch
+                refreshDetail(album, currentAlbum, albumSongList, albumSongInstructions, null)
+            }
     }
 
     /**
@@ -448,12 +459,25 @@ constructor(
      */
     fun setArtist(uid: Music.UID) {
         L.d("Opening artist $uid")
-        if (uid === currentArtist.value?.uid) {
+        if (uid == currentArtist.value?.uid) {
             return
         }
         artistInvalidateJob?.cancel()
-        val artist = detailGenerator.artist(uid)
-        refreshDetail(artist, currentArtist, _artistSongList, artistSongInstructions, null)
+        val found = musicRepository.findArtist(uid)
+        if (found == null) {
+            currentArtist.value = null
+            _artistSongList.value = emptyList()
+            artistSongInstructions.put(UpdateInstructions.Replace(0))
+            return
+        }
+        currentArtist.value = found
+        _artistSongList.value = emptyList()
+        artistInvalidateJob =
+            viewModelScope.launch {
+                val artist = withContext(Dispatchers.Default) { detailGenerator.artist(uid) }
+                if (currentArtist.value?.uid != uid) return@launch
+                refreshDetail(artist, currentArtist, _artistSongList, artistSongInstructions, null)
+            }
     }
 
     /**
@@ -473,12 +497,25 @@ constructor(
      */
     fun setGenre(uid: Music.UID) {
         L.d("Opening genre $uid")
-        if (uid === currentGenre.value?.uid) {
+        if (uid == currentGenre.value?.uid) {
             return
         }
         genreInvalidateJob?.cancel()
-        val genre = detailGenerator.genre(uid)
-        refreshDetail(genre, currentGenre, _genreSongList, genreSongInstructions, null)
+        val found = musicRepository.library?.findGenre(uid)
+        if (found == null) {
+            currentGenre.value = null
+            _genreSongList.value = emptyList()
+            genreSongInstructions.put(UpdateInstructions.Replace(0))
+            return
+        }
+        currentGenre.value = found
+        _genreSongList.value = emptyList()
+        genreInvalidateJob =
+            viewModelScope.launch {
+                val genre = withContext(Dispatchers.Default) { detailGenerator.genre(uid) }
+                if (currentGenre.value?.uid != uid) return@launch
+                refreshDetail(genre, currentGenre, _genreSongList, genreSongInstructions, null)
+            }
     }
 
     /**
@@ -551,10 +588,21 @@ constructor(
      *
      * @param sort The [Sort] to apply.
      */
+    private var playlistSortJob: Job? = null
+
     fun applyPlaylistSongSort(sort: Sort) {
         val playlist = currentPlaylist.value ?: return
-        editedPlaylist.value = sort.songs(editedPlaylist.value ?: return)
-        refreshPlaylist(playlist.uid, UpdateInstructions.Replace(1))
+        val snapshot = editedPlaylist.value ?: return
+        playlistSortJob?.cancel()
+        playlistSortJob =
+            viewModelScope.launch {
+                val sorted = withContext(Dispatchers.Default) { sort.songs(snapshot) }
+                if (currentPlaylist.value?.uid != playlist.uid || editedPlaylist.value == null) {
+                    return@launch
+                }
+                editedPlaylist.value = sorted
+                refreshPlaylist(playlist.uid, UpdateInstructions.Replace(1))
+            }
     }
 
     /**

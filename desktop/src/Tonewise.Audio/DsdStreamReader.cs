@@ -8,6 +8,7 @@ public enum DsdPlaybackMode
 {
     PcmDxd,
     DoP,
+    AsioNativeDsd,
 }
 
 /// <summary>
@@ -97,20 +98,31 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
                 _lsbFirst = false;
                 _blockSizePerChannel = 1;
             }
+            else if (TryParseSacdIsoHeader(_stream, out var isoParsed))
+            {
+                _isDsf = false;
+                Channels = isoParsed.Channels;
+                _dsdSampleRateHz = isoParsed.SampleRate;
+                _totalDsdBitsPerChannel = isoParsed.BitsPerChannel;
+                _dataStartOffset = isoParsed.DataOffset;
+                _dataLengthBytes = isoParsed.DataLen;
+                _lsbFirst = false;
+                _blockSizePerChannel = 1;
+            }
             else
             {
-                throw new InvalidDataException("Unsupported DSD container header (expected .dsf 'DSD ' or .dff 'FRM8')");
+                throw new InvalidDataException("Unsupported DSD container header (expected .dsf 'DSD ', .dff 'FRM8', or Scarlet Book SACD ISO)");
             }
 
             _decimationFactor = Math.Max(1, (int)Math.Round(_dsdSampleRateHz / (double)TargetDxdSampleRateHz));
             int effectiveOutRate = Math.Max(44100, _dsdSampleRateHz / _decimationFactor);
             WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(effectiveOutRate, Channels);
 
-            // Scale FIR tap count with decimation ratio (255 @ DSD64, 511 @ DSD128, 1023 @ DSD256)
-            // and lower cutoff floor to 0.001 so DSD256 ultrasonic noise does not alias into DXD Nyquist.
+            // Scale FIR tap count smoothly with decimation ratio: 257 @ DSD64, 513 @ DSD128, 1023 @ DSD256
+            // (avoids 4x CPU burn from clamping DSD64 up to 1023 taps).
             _filterTaps = _decimationFactor <= 1
                 ? BaseFilterTaps
-                : Math.Min(1023, (BaseFilterTaps * _decimationFactor) | 1);
+                : Math.Clamp((32 * _decimationFactor) | 1, BaseFilterTaps, 1023);
             double cutoffNorm = Math.Clamp(
                 (LowPassCutoffKhz * 1000.0) / _dsdSampleRateHz,
                 0.001,
@@ -272,6 +284,37 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads interleaved MSB-first raw 1-bit DSD bytes (1 byte = 8 bits per channel) for ASIO Native DSD output.
+    /// </summary>
+    public int ReadRawDsdBytes(byte[] dest, int offset, int maxBytes)
+    {
+        ArgumentNullException.ThrowIfNull(dest);
+        if (offset < 0 || maxBytes < Channels) return 0;
+        lock (_ioLock)
+        {
+            if (_disposed) return 0;
+            long bitRem = _currentBitIndex & 7L;
+            if (bitRem != 0) _currentBitIndex += 8 - bitRem;
+            int frames = maxBytes / Channels;
+            int outCursor = offset;
+            int written = 0;
+            for (int f = 0; f < frames; f++)
+            {
+                if (_currentBitIndex + 8 > _totalDsdBitsPerChannel) break;
+                EnsureBlockLoadedForBit(_currentBitIndex);
+                for (int ch = 0; ch < Channels; ch++)
+                {
+                    byte b = ReadChannelRawByte(_currentBitIndex, ch);
+                    dest[outCursor++] = _lsbFirst ? BitReverseLut[b] : b;
+                    written++;
+                }
+                _currentBitIndex += 8;
+            }
+            return written;
+        }
+    }
+
     private byte ReadChannelRawByte(long bitIndex, int channel)
     {
         long relBit = bitIndex - _blockBaseBitIndex;
@@ -325,7 +368,8 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             _stream.Seek(fileOffset, SeekOrigin.Begin);
             int toRead = (int)Math.Min(stride, Math.Max(0, _dataStartOffset + _dataLengthBytes - fileOffset));
             int read = ReadExactOrAvailable(_stream, _blockBuffer, toRead);
-            if (read < _blockBuffer.Length) Array.Clear(_blockBuffer, read, _blockBuffer.Length - read);
+            // Pad truncated EOF blocks with 0x69 (DSD zero-energy silence) instead of 0x00 (-100% DC).
+            if (read < _blockBuffer.Length) Array.Fill<byte>(_blockBuffer, 0x69, read, _blockBuffer.Length - read);
             _blockBaseBitIndex = blockStartBit;
             _blockBytesRead = read;
             _blockValidBytesPerChannel = Channels > 0 ? read / Channels : 0;
@@ -343,7 +387,7 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
             _stream.Seek(fileOffset, SeekOrigin.Begin);
             int toRead = (int)Math.Min(stride, Math.Max(0, _dataStartOffset + _dataLengthBytes - fileOffset));
             int read = ReadExactOrAvailable(_stream, _blockBuffer, toRead);
-            if (read < _blockBuffer.Length) Array.Clear(_blockBuffer, read, _blockBuffer.Length - read);
+            if (read < _blockBuffer.Length) Array.Fill<byte>(_blockBuffer, 0x69, read, _blockBuffer.Length - read);
             _blockBaseBitIndex = blockStartBit;
             _blockBytesRead = read;
             _blockValidBytesPerChannel = Channels > 0 ? read / Channels : 0;
@@ -504,6 +548,59 @@ public sealed class DsdStreamReader : ISampleProvider, IDisposable
 
         long bitsPerCh = channels > 0 ? (dataLen * 8L) / channels : 0;
         return (channels, sampleRate, bitsPerCh, dataOffset, dataLen);
+    }
+
+    private static bool TryParseSacdIsoHeader(
+        Stream s,
+        out (int Channels, int SampleRate, long BitsPerChannel, long DataOffset, long DataLen) info)
+    {
+        info = default;
+        const long masterTocLsn = 510;
+        Span<byte> magic = stackalloc byte[8];
+        int sectorSize = 0;
+        int dataOffsetInSector = 0;
+        foreach (var (sz, off) in new[] { (2048, 0), (2064, 12) })
+        {
+            long pos = masterTocLsn * sz + off;
+            if (pos + 2048 > s.Length) continue;
+            s.Seek(pos, SeekOrigin.Begin);
+            if (s.Read(magic) == 8 && Encoding.ASCII.GetString(magic) == "SACDMTOC")
+            {
+                sectorSize = sz;
+                dataOffsetInSector = off;
+                break;
+            }
+        }
+        if (sectorSize == 0) return false;
+
+        byte[] mtoc = new byte[2048];
+        s.Seek(masterTocLsn * sectorSize + dataOffsetInSector, SeekOrigin.Begin);
+        if (ReadExactOrAvailable(s, mtoc, 2048) < 2048) return false;
+        uint twoChLsn = BinaryPrimitives.ReadUInt32BigEndian(mtoc.AsSpan(64, 4));
+        if (twoChLsn == 0) throw new InvalidDataException("SACD ISO has no 2-channel stereo area.");
+
+        long atocPos = (long)twoChLsn * sectorSize + dataOffsetInSector;
+        if (atocPos + 2048 > s.Length) throw new InvalidDataException("SACD ISO 2-channel TOC out of bounds.");
+        byte[] atoc = new byte[2048];
+        s.Seek(atocPos, SeekOrigin.Begin);
+        if (ReadExactOrAvailable(s, atoc, 2048) < 2048 || Encoding.ASCII.GetString(atoc, 0, 8) != "TWOCHTOC")
+            throw new InvalidDataException("Invalid SACD ISO TWOCHTOC header.");
+
+        int frameFormat = atoc[0x40] & 0x0F;
+        if (frameFormat == 0)
+            throw new NotSupportedException("DST-compressed SACD ISO is not yet supported.");
+
+        uint rawSf = BinaryPrimitives.ReadUInt32BigEndian(atoc.AsSpan(0x0C, 4));
+        int sampleRate = rawSf is 2_822_400 or 5_644_800 or 11_289_600 ? (int)rawSf : 2_822_400;
+        int channels = Math.Clamp((int)atoc[0x42], 2, 8);
+        uint startLsn = BinaryPrimitives.ReadUInt32BigEndian(atoc.AsSpan(0x48, 4));
+        uint endLsn = BinaryPrimitives.ReadUInt32BigEndian(atoc.AsSpan(0x4C, 4));
+        long audioStartOffset = (long)startLsn * sectorSize + dataOffsetInSector;
+        long audioEndOffset = Math.Min(s.Length, (long)endLsn * sectorSize + dataOffsetInSector);
+        long dataLen = Math.Max(0L, audioEndOffset - audioStartOffset);
+        long bitsPerCh = channels > 0 ? (dataLen * 8L) / channels : 0;
+        info = (channels, sampleRate, bitsPerCh, audioStartOffset, dataLen);
+        return true;
     }
 
     private static double[] BuildBlackmanHarrisLowPass(int taps, double cutoffNorm)

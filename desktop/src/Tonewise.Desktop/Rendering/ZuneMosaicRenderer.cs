@@ -87,6 +87,9 @@ public sealed class ZuneMosaicRenderer : IDisposable
     private int _cachedAmbientHeight = -1;
     private bool _cachedAmbientDark;
     private bool _cachedAmbientPure;
+    private int _cachedVignetteWidth = -1;
+    private int _cachedVignetteHeight = -1;
+    private bool _cachedVignetteDark;
     private (byte R, byte G, byte B) _cachedAmbientSeedRgb;
     private (byte R, byte G, byte B)? _currentAmbientRgb;
     private (byte R, byte G, byte B)? _fromAmbientRgb;
@@ -275,9 +278,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
         {
             _cachedAmbientShader?.Dispose();
             _cachedAmbientSecondaryShader?.Dispose();
-            _cachedAmbientVignetteShader?.Dispose();
             _cachedAmbientSecondaryShader = null;
-            _cachedAmbientVignetteShader = null;
 
             static SKColor BlendOverBase(SKColor bg, (byte R, byte G, byte B) fg, float weight) =>
                 new(
@@ -295,6 +296,9 @@ public sealed class ZuneMosaicRenderer : IDisposable
                     [baseColor, new SKColor(0, 0, 0, edgeAlpha)],
                     [0.62f, 1f],
                     SKShaderTileMode.Clamp);
+                _cachedAmbientVignetteShader?.Dispose();
+                _cachedAmbientVignetteShader = null;
+                _cachedVignetteWidth = -1;
             }
             else
             {
@@ -326,15 +330,25 @@ public sealed class ZuneMosaicRenderer : IDisposable
                     [0f, 0.52f, 1f],
                     SKShaderTileMode.Clamp);
 
-                // Subtle editorial readability scrim across the center-right typography column
-                _cachedAmbientVignetteShader = SKShader.CreateLinearGradient(
-                    new SKPoint(0, 0),
-                    new SKPoint(width, height * 0.6f),
-                    isDarkTheme
-                        ? [new SKColor(0, 0, 0, 48), new SKColor(0, 0, 0, 88), new SKColor(0, 0, 0, 118)]
-                        : [new SKColor(255, 255, 255, 36), new SKColor(255, 255, 255, 68), new SKColor(255, 255, 255, 92)],
-                    [0f, 0.50f, 1f],
-                    SKShaderTileMode.Clamp);
+                if (_cachedAmbientVignetteShader is null
+                    || _cachedVignetteWidth != width
+                    || _cachedVignetteHeight != height
+                    || _cachedVignetteDark != isDarkTheme)
+                {
+                    _cachedAmbientVignetteShader?.Dispose();
+                    // Subtle editorial readability scrim across the center-right typography column
+                    _cachedAmbientVignetteShader = SKShader.CreateLinearGradient(
+                        new SKPoint(0, 0),
+                        new SKPoint(width, height * 0.6f),
+                        isDarkTheme
+                            ? [new SKColor(0, 0, 0, 48), new SKColor(0, 0, 0, 88), new SKColor(0, 0, 0, 118)]
+                            : [new SKColor(255, 255, 255, 36), new SKColor(255, 255, 255, 68), new SKColor(255, 255, 255, 92)],
+                        [0f, 0.50f, 1f],
+                        SKShaderTileMode.Clamp);
+                    _cachedVignetteWidth = width;
+                    _cachedVignetteHeight = height;
+                    _cachedVignetteDark = isDarkTheme;
+                }
             }
 
             _cachedAmbientWidth = width;

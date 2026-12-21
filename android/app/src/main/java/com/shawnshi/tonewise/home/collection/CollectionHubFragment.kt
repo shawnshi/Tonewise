@@ -250,11 +250,13 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         for (existing in childFragmentManager.fragments) {
             if (existing.tag != targetTag && existing.isVisible) {
                 tx.hide(existing)
+                tx.setMaxLifecycle(existing, androidx.lifecycle.Lifecycle.State.STARTED)
             }
         }
         val cached = childFragmentManager.findFragmentByTag(targetTag)
         if (cached != null) {
             tx.show(cached)
+            tx.setMaxLifecycle(cached, androidx.lifecycle.Lifecycle.State.RESUMED)
         } else {
             val fragment: Fragment =
                 when (pivot) {
@@ -268,6 +270,7 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
                     CollectionPivot.PLAYLISTS -> PlaylistListFragment()
                 }
             tx.add(R.id.collection_fragment_container, fragment, targetTag)
+            tx.setMaxLifecycle(fragment, androidx.lifecycle.Lifecycle.State.RESUMED)
         }
         tx.commitNowAllowingStateLoss()
     }

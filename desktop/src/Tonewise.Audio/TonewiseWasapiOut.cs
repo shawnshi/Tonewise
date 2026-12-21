@@ -55,9 +55,11 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
     public int ActualBufferLatencyMs { get; private set; }
 
     public int SinglePullPeriodMs =>
-        (_shareMode == AudioClientShareMode.Exclusive && _isUsingEventSync)
-            ? ActualBufferLatencyMs
-            : Math.Max(10, _deviceDefaultPeriodMs);
+        !_isUsingEventSync
+            ? Math.Max(ActualBufferLatencyMs / 2, 5)
+            : (_shareMode == AudioClientShareMode.Exclusive
+                ? ActualBufferLatencyMs
+                : Math.Max(10, _deviceDefaultPeriodMs));
 
     public int EffectiveDrainLatencyMs =>
         (_shareMode == AudioClientShareMode.Exclusive && _isUsingEventSync)
@@ -167,6 +169,37 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
             _frameEventWaitHandle?.Dispose();
             _frameEventWaitHandle = new EventWaitHandle(false, EventResetMode.AutoReset);
             _audioClient.SetEventHandle(_frameEventWaitHandle.SafeWaitHandle.DangerousGetHandle());
+        }
+        else if (_shareMode == AudioClientShareMode.Exclusive)
+        {
+            try
+            {
+                _audioClient.Initialize(
+                    AudioClientShareMode.Exclusive,
+                    AudioClientStreamFlags.None,
+                    latencyRefTimes,
+                    0,
+                    OutputWaveFormat,
+                    Guid.Empty);
+            }
+            catch (COMException ex) when (ex.ErrorCode == AudclntEBufferSizeNotAligned)
+            {
+                int alignedFrames = _audioClient.BufferSize;
+                long alignedRefTimes = (long)((10_000_000.0 / OutputWaveFormat.SampleRate * alignedFrames) + 0.5);
+                _audioClient.Dispose();
+                _audioClient = _mmDevice.AudioClient;
+                if (_mediaCategoryRequested)
+                {
+                    _ = WasapiMediaCategoryHelper.TryConfigureAudioClientMediaCategory(_audioClient);
+                }
+                _audioClient.Initialize(
+                    AudioClientShareMode.Exclusive,
+                    AudioClientStreamFlags.None,
+                    alignedRefTimes,
+                    0,
+                    OutputWaveFormat,
+                    Guid.Empty);
+            }
         }
         else
         {
@@ -420,7 +453,20 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
 
         if (bytesRead < bytesNeeded)
         {
-            Array.Clear(_readBuffer, bytesRead, bytesNeeded - bytesRead);
+            if (activeProvider is DoPStreamProvider dopPad)
+            {
+                int framesDone = bytesRead / _bytesPerFrame;
+                int partialOffset = framesDone * _bytesPerFrame;
+                int framesRem = frameCount - framesDone;
+                if (framesRem > 0)
+                {
+                    dopPad.FillDoPSilence(_readBuffer, partialOffset, framesRem);
+                }
+            }
+            else
+            {
+                Array.Clear(_readBuffer, bytesRead, bytesNeeded - bytesRead);
+            }
             hitEof = true;
         }
 
@@ -458,7 +504,18 @@ internal sealed class TonewiseWasapiOut : IWavePlayer
                 try
                 {
                     IntPtr ptr = _renderClient.GetBuffer(ActualBufferFrames);
-                    _renderClient.ReleaseBuffer(ActualBufferFrames, AudioClientBufferFlags.Silent);
+                    if (_sourceProvider is DoPStreamProvider dopDrain)
+                    {
+                        int bytesTotal = ActualBufferFrames * _bytesPerFrame;
+                        if (_readBuffer.Length < bytesTotal) _readBuffer = new byte[bytesTotal];
+                        dopDrain.FillDoPSilence(_readBuffer, 0, ActualBufferFrames);
+                        Marshal.Copy(_readBuffer, 0, ptr, bytesTotal);
+                        _renderClient.ReleaseBuffer(ActualBufferFrames, AudioClientBufferFlags.None);
+                    }
+                    else
+                    {
+                        _renderClient.ReleaseBuffer(ActualBufferFrames, AudioClientBufferFlags.Silent);
+                    }
                 }
                 catch
                 {

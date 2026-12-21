@@ -112,6 +112,58 @@ public sealed class VinylTurntableRenderer : IDisposable
     private readonly SKPaint _hcRingPaint = new() { IsAntialias = true, Style = SKPaintStyle.Stroke };
     private readonly SKPathBuilder _armPathBuilder = new();
     private readonly SKPathBuilder _clipCircleBuilder = new();
+    private SKPath? _cachedLabelClipPath;
+    private float _cachedClipCx = float.NaN;
+    private float _cachedClipCy = float.NaN;
+    private float _cachedClipRadius = float.NaN;
+    private SKPath? _cachedArmPath;
+    private float _cachedArmPathPivotX = float.NaN;
+    private float _cachedArmPathPivotY = float.NaN;
+    private float _cachedArmPathElbowX = float.NaN;
+    private float _cachedArmPathTipX = float.NaN;
+    private float _cachedArmPathTipY = float.NaN;
+
+    private SKPath GetOrBuildLabelClipPath(float cx, float cy, float radius)
+    {
+        if (_cachedLabelClipPath is null
+            || MathF.Abs(_cachedClipCx - cx) > 0.25f
+            || MathF.Abs(_cachedClipCy - cy) > 0.25f
+            || MathF.Abs(_cachedClipRadius - radius) > 0.25f)
+        {
+            _cachedLabelClipPath?.Dispose();
+            _clipCircleBuilder.Reset();
+            _clipCircleBuilder.AddCircle(cx, cy, radius);
+            _cachedLabelClipPath = _clipCircleBuilder.Detach();
+            _cachedClipCx = cx;
+            _cachedClipCy = cy;
+            _cachedClipRadius = radius;
+        }
+        return _cachedLabelClipPath;
+    }
+
+    private SKPath GetOrBuildArmPath(float pivotX, float pivotY, float elbowX, float elbowY, float tipX, float tipY)
+    {
+        if (_cachedArmPath is null
+            || MathF.Abs(_cachedArmPathPivotX - pivotX) > 0.25f
+            || MathF.Abs(_cachedArmPathPivotY - pivotY) > 0.25f
+            || MathF.Abs(_cachedArmPathElbowX - elbowX) > 0.25f
+            || MathF.Abs(_cachedArmPathTipX - tipX) > 0.25f
+            || MathF.Abs(_cachedArmPathTipY - tipY) > 0.25f)
+        {
+            _cachedArmPath?.Dispose();
+            _armPathBuilder.Reset();
+            _armPathBuilder.MoveTo(pivotX, pivotY);
+            _armPathBuilder.LineTo(elbowX, elbowY);
+            _armPathBuilder.LineTo(tipX, tipY);
+            _cachedArmPath = _armPathBuilder.Detach();
+            _cachedArmPathPivotX = pivotX;
+            _cachedArmPathPivotY = pivotY;
+            _cachedArmPathElbowX = elbowX;
+            _cachedArmPathTipX = tipX;
+            _cachedArmPathTipY = tipY;
+        }
+        return _cachedArmPath;
+    }
 
     public void UpdateCoverAsync(string? coverPath, Action onReady)
     {
@@ -594,9 +646,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         canvas.RotateDegrees(_discAngleDeg, cx, cy);
         if (coverImg is not null || prevCoverImg is not null)
         {
-            _clipCircleBuilder.Reset();
-            _clipCircleBuilder.AddCircle(cx, cy, labelRadius);
-            using var clipPath = _clipCircleBuilder.Detach();
+            var clipPath = GetOrBuildLabelClipPath(cx, cy, labelRadius);
             canvas.Save();
             canvas.ClipPath(clipPath, antialias: true);
             var labelRect = new SKRect(cx - labelRadius, cy - labelRadius, cx + labelRadius, cy + labelRadius);
@@ -670,11 +720,7 @@ public sealed class VinylTurntableRenderer : IDisposable
         canvas.Save();
         canvas.RotateDegrees(_tonearmAngleDeg, pivotX, pivotY);
 
-        _armPathBuilder.Reset();
-        _armPathBuilder.MoveTo(pivotX, pivotY);
-        _armPathBuilder.LineTo(elbowX, elbowY);
-        _armPathBuilder.LineTo(tipX, tipY);
-        using var armPath = _armPathBuilder.Detach();
+        var armPath = GetOrBuildArmPath(pivotX, pivotY, elbowX, elbowY, tipX, tipY);
 
         _armShadowPaint.StrokeWidth = 4.8f * scale;
         canvas.Save();
@@ -730,9 +776,7 @@ public sealed class VinylTurntableRenderer : IDisposable
 
         if (coverImg is not null)
         {
-            _clipCircleBuilder.Reset();
-            _clipCircleBuilder.AddCircle(cx, cy, labelRadius);
-            using var clipPath = _clipCircleBuilder.Detach();
+            var clipPath = GetOrBuildLabelClipPath(cx, cy, labelRadius);
             canvas.Save();
             canvas.ClipPath(clipPath, antialias: true);
             canvas.DrawImage(
@@ -1036,6 +1080,10 @@ public sealed class VinylTurntableRenderer : IDisposable
         _armAccentPaint.Dispose();
         _cartridgePaint.Dispose();
         _hcRingPaint.Dispose();
+        _cachedLabelClipPath?.Dispose();
+        _cachedLabelClipPath = null;
+        _cachedArmPath?.Dispose();
+        _cachedArmPath = null;
         _armPathBuilder.Dispose();
         _clipCircleBuilder.Dispose();
     }

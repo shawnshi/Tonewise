@@ -103,6 +103,8 @@ internal sealed class ZeroAllocPcmSampleToWaveProvider : IWaveProvider
         }
     }
 
+    public void ResetDither() => _dither.Reset();
+
     public void RevertRenderThreadMmcssIfCurrentThread()
     {
         var guard = _renderMmcssGuard;
@@ -356,10 +358,22 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
     private readonly ISampleProvider _source;
     private readonly int _srcChannels;
     private readonly int _dstChannels;
-    private readonly bool _includeLfeInDownmix;
+    private volatile bool _includeLfeInDownmix;
     private readonly double _lfeB0, _lfeB1, _lfeB2, _lfeA1, _lfeA2;
     private double _lfeZ1, _lfeZ2;
     private float[] _srcScratch = [];
+
+    public bool IncludeLfeInDownmix
+    {
+        get => _includeLfeInDownmix;
+        set => _includeLfeInDownmix = value;
+    }
+
+    public void Reset()
+    {
+        _lfeZ1 = 0.0;
+        _lfeZ2 = 0.0;
+    }
 
     public ChannelCountSampleProvider(ISampleProvider source, int targetChannels, bool includeLfeInDownmix = false)
     {
@@ -422,12 +436,28 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
             else if (_dstChannels == 1)
             {
                 double sum = 0.0;
+                double weightSum = 0.0;
                 for (int c = 0; c < _srcChannels; c++)
                 {
-                    if (_srcChannels >= 6 && c == 3 && !_includeLfeInDownmix) continue;
-                    sum += _srcScratch[sBase + c];
+                    if (_srcChannels >= 6 && c == 3)
+                    {
+                        if (_includeLfeInDownmix)
+                        {
+                            double xLfe = _srcScratch[sBase + 3];
+                            if (!double.IsFinite(xLfe)) xLfe = 0.0;
+                            double yLfe = _lfeB0 * xLfe + _lfeZ1;
+                            _lfeZ1 = _lfeB1 * xLfe - _lfeA1 * yLfe + _lfeZ2;
+                            _lfeZ2 = _lfeB2 * xLfe - _lfeA2 * yLfe;
+                            sum += yLfe * LfeGain;
+                            weightSum += LfeGain;
+                        }
+                        continue;
+                    }
+                    double s = _srcScratch[sBase + c];
+                    sum += double.IsFinite(s) ? s : 0.0;
+                    weightSum += 1.0;
                 }
-                buffer[dBase] = (float)(sum / Math.Max(1, _srcChannels));
+                buffer[dBase] = (float)(weightSum > 0.0 ? sum / weightSum : 0.0);
             }
             else if (_dstChannels == 2 && _srcChannels > 2)
             {
@@ -465,20 +495,22 @@ internal sealed class ChannelCountSampleProvider : ISampleProvider
                     r += c + _srcScratch[sBase + 4] * InvSqrt2;
                     norm = 1.0 / (1.0 + 2.0 * InvSqrt2);
                 }
-                else if (_srcChannels <= 7)
+                else if (_srcChannels == 6)
                 {
+                    // 5.1 WAVEFORMATEXTENSIBLE: L(0), R(1), C(2), LFE(3), BL/Ls(4), BR/Rs(5)
                     double c = _srcScratch[sBase + 2] * InvSqrt2;
                     l += c + _srcScratch[sBase + 4] * InvSqrt2 + lfeFiltered;
                     r += c + _srcScratch[sBase + 5] * InvSqrt2 + lfeFiltered;
-                    double maxSum = 1.0 + 2.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0);
-                    if (_srcChannels == 7)
-                    {
-                        double cb = _srcScratch[sBase + 6] * 0.5;
-                        l += cb;
-                        r += cb;
-                        maxSum += 0.5;
-                    }
-                    norm = 1.0 / maxSum;
+                    norm = 1.0 / (1.0 + 2.0 * InvSqrt2 + (_includeLfeInDownmix ? LfeGain : 0.0));
+                }
+                else if (_srcChannels == 7)
+                {
+                    // 6.1 WAVEFORMATEXTENSIBLE: L(0), R(1), C(2), LFE(3), BC(4), SL(5), SR(6)
+                    double c = _srcScratch[sBase + 2] * InvSqrt2;
+                    double bc = _srcScratch[sBase + 4] * 0.5;
+                    l += c + bc + _srcScratch[sBase + 5] * InvSqrt2 + lfeFiltered;
+                    r += c + bc + _srcScratch[sBase + 6] * InvSqrt2 + lfeFiltered;
+                    norm = 1.0 / (1.0 + 2.0 * InvSqrt2 + 0.5 + (_includeLfeInDownmix ? LfeGain : 0.0));
                 }
                 else
                 {

@@ -166,9 +166,9 @@ class TagParsingEdgeCasesTest {
             )
         assertEquals(2.5f, metadata.replayGainTrackAdjustment())
 
-        // Zero values filtered
+        // Zero values preserved as valid 0.0 dB ReplayGain tag (distinct from missing tag)
         metadata = createTestMetadata(xiphTags = mapOf("REPLAYGAIN_ALBUM_GAIN" to listOf("0.0 dB")))
-        assertNull(metadata.replayGainAlbumAdjustment())
+        assertEquals(0.0f, metadata.replayGainAlbumAdjustment())
 
         // R128 value with special parsing
         metadata = createTestMetadata(xiphTags = mapOf("R128_TRACK_GAIN" to listOf("-1280")))

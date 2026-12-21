@@ -26,6 +26,7 @@ import java.util.concurrent.Executors
 import javax.inject.Inject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.launch
 import com.shawnshi.tonewise.list.ListSettings
@@ -142,11 +143,7 @@ private class HomeGeneratorImpl(
 ) : HomeGenerator, HomeSettings.Listener, ListSettings.Listener, MusicRepository.UpdateListener {
     private val syncDb by lazy { TonewiseSyncDatabase.getInstance(context) }
     private val syncKvDao by lazy { syncDb.syncKvDao() }
-    private val dbDispatcher =
-        Executors.newSingleThreadExecutor { runnable ->
-                Thread(runnable, "Tonewise-HomeOrderDb").apply { isDaemon = true }
-            }
-            .asCoroutineDispatcher()
+    private val dbDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(1)
     private val ioScope = CoroutineScope(SupervisorJob() + dbDispatcher)
     private val mainHandler by lazy {
         runCatching { Looper.getMainLooper() }.getOrNull()?.let { Handler(it) }
@@ -279,6 +276,7 @@ private class HomeGeneratorImpl(
     }
 
     override fun release() {
+        ioScope.cancel()
         musicRepository.removeUpdateListener(this)
         listSettings.unregisterListener(this)
         homeSettings.unregisterListener(this)

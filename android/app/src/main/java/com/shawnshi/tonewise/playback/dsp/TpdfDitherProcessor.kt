@@ -39,7 +39,7 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         run {
             val seed =
                 if (deterministicSeed != null) {
-                    (deterministicSeed.toLong() and 0xFFFFFFFFL) or SEED_MIX
+                    (deterministicSeed.toLong() and 0xFFFFFFFFL) xor SEED_MIX
                 } else {
                     System.nanoTime() xor SEED_MIX
                 }
@@ -73,6 +73,7 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
                 when (value) {
                     16 -> 16
                     20 -> 20
+                    32 -> 32
                     else -> 24
                 }
             _targetBitDepth = clamped
@@ -118,8 +119,15 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         if (mode != NoiseShapingMode.OFF && _targetBitDepth == 16 && channel in 0 until MAX_CHANNELS) {
             val feedback =
                 when (mode) {
-                    NoiseShapingMode.LIPSHITZ_2 ->
-                        LIPSHITZ_C1 * err1[channel] + LIPSHITZ_C2 * err2[channel]
+                    NoiseShapingMode.LIPSHITZ_2 -> {
+                        val c =
+                            when {
+                                sampleRateHz <= 50_000 -> LIPSHITZ_44_48K
+                                sampleRateHz <= 100_000 -> LIPSHITZ_88_96K
+                                else -> LIPSHITZ_176_192K
+                            }
+                        c[0] * err1[channel] + c[1] * err2[channel]
+                    }
                     NoiseShapingMode.ATH_5TH -> {
                         val c =
                             when {
@@ -170,11 +178,13 @@ class TpdfDitherProcessor(deterministicSeed: Int? = null) {
         const val SEED_MIX = -0x61c8864680b583ebL // 0x9E3779B97F4A7C15L
         const val RNG_MULT = 0x2545F4914F6CDD1DL
         const val INV_2_POW_53 = 1.0 / (1L shl 53).toDouble()
-        const val LIPSHITZ_C1 = 1.623
-        const val LIPSHITZ_C2 = -0.982
-        val ATH_44_48K = doubleArrayOf(2.2061, -2.5313, 1.8565, -0.8404, 0.2140)
-        val ATH_88_96K = doubleArrayOf(1.65, -1.05, 0.38, -0.08, 0.02)
-        val ATH_176_192K = doubleArrayOf(1.10, -0.38, 0.0, 0.0, 0.0)
+        val LIPSHITZ_44_48K = doubleArrayOf(1.623, -0.982)
+        val LIPSHITZ_88_96K = doubleArrayOf(1.28, -0.58)
+        val LIPSHITZ_176_192K = doubleArrayOf(0.95, -0.28)
+        // Wannamaker 5th-order E-weighted / ATH coefficients with sample-rate-adaptive pole pullback
+        val ATH_44_48K = doubleArrayOf(2.033, -2.165, 1.959, -1.590, 0.6149)
+        val ATH_88_96K = doubleArrayOf(1.55, -0.95, 0.32, -0.05, 0.0)
+        val ATH_176_192K = doubleArrayOf(1.05, -0.35, 0.0, 0.0, 0.0)
         const val MAX_CHANNELS = 8
     }
 }

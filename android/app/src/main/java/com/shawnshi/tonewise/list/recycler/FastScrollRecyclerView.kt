@@ -292,6 +292,8 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
 
     private var lastThumbWidth = -1
     private var lastThumbHeight = -1
+    private var lastThumbLeft = Int.MIN_VALUE
+    private var lastThumbTop = Int.MIN_VALUE
 
     private fun onPreDraw() {
         updateThumbState()
@@ -304,6 +306,7 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
                 MeasureSpec.makeMeasureSpec(thumbWidth, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(thumbHeight, MeasureSpec.EXACTLY),
             )
+            lastThumbLeft = Int.MIN_VALUE
         }
         val thumbTop = thumbPadding.top + thumbOffset
         val thumbLeft =
@@ -312,7 +315,11 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
             } else {
                 width - thumbPadding.right - thumbWidth
             }
-        thumbView.layout(thumbLeft, thumbTop, thumbLeft + thumbWidth, thumbTop + thumbHeight)
+        if (thumbLeft != lastThumbLeft || thumbTop != lastThumbTop) {
+            lastThumbLeft = thumbLeft
+            lastThumbTop = thumbTop
+            thumbView.layout(thumbLeft, thumbTop, thumbLeft + thumbWidth, thumbTop + thumbHeight)
+        }
 
         if (!showingPopup) {
             if (!popupView.isInvisible) {
@@ -434,18 +441,18 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
     }
 
     private fun updateThumbState() {
-        // Then calculate the thumb position, which is just:
-        // [proportion of scroll position to scroll range] * [total thumb range]
-        // This is somewhat adapted from the androidx RecyclerView FastScroller implementation.
         val offsetY = computeVerticalScrollOffset()
-        if (computeVerticalScrollRange() < height || isEmpty()) {
+        val range = computeVerticalScrollRange()
+        val extentY = computeVerticalScrollExtent()
+        val scrollable = range - extentY
+        if (range < height || scrollable <= 0 || isEmpty()) {
             fastScrollingPossible = false
             hideThumb()
             hidePopup()
             return
         }
-        val extentY = computeVerticalScrollExtent()
-        val fraction = (offsetY).toFloat() / (computeVerticalScrollRange() - extentY)
+        fastScrollingPossible = true
+        val fraction = (offsetY.toFloat() / scrollable.toFloat()).coerceIn(0f, 1f)
         thumbOffset = (thumbOffsetRange * fraction).toInt()
     }
 

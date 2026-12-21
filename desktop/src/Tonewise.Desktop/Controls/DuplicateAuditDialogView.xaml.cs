@@ -12,6 +12,24 @@ public sealed partial class DuplicateAuditDialogView : UserControl
 {
     private readonly DuplicateAuditSelectionState _state;
     private DuplicateAuditFilterMode _filterMode = DuplicateAuditFilterMode.All;
+    private bool _initialized;
+    private Dictionary<string, bool> _fileExistsCache = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record RowVisualHandle(
+        Border RowBorder,
+        Border Rail,
+        CheckBox CheckBox,
+        Border StatusBadge,
+        TextBlock StatusBadgeText,
+        TextBlock PathText,
+        bool IsRecommendedKeep);
+    private sealed record GroupVisualHandle(
+        string GroupId,
+        int TotalEntries,
+        Border CardBorder,
+        TextBlock CountText,
+        Border OrphanBanner);
+    private readonly Dictionary<string, RowVisualHandle> _rowHandles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, GroupVisualHandle> _groupHandles = new(StringComparer.Ordinal);
 
     public event EventHandler? SelectionStateChanged;
 
@@ -28,17 +46,40 @@ public sealed partial class DuplicateAuditDialogView : UserControl
 
         Loaded += (_, _) =>
         {
-            UpdateSummaryAndTabs();
-            RenderGroups();
+            if (!_initialized)
+            {
+                _initialized = true;
+                UpdateSummaryAndTabs();
+                RenderGroups();
+            }
+            _ = PrecomputeFileExistsAsync(report);
         };
         ActualThemeChanged += (_, _) =>
         {
             UpdateSummaryAndTabs();
             RenderGroups();
         };
+    }
 
-        UpdateSummaryAndTabs();
-        RenderGroups();
+    private async Task PrecomputeFileExistsAsync(DuplicateAuditReport report)
+    {
+        var paths = report.Groups
+            .SelectMany(g => g.Entries)
+            .Select(e => e.FullPath)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var existsMap = await Task.Run(() =>
+        {
+            var map = new Dictionary<string, bool>(paths.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (string p in paths)
+            {
+                map[p] = LongPathHelper.FileExists(p);
+            }
+            return map;
+        });
+        _fileExistsCache = existsMap;
+        // Reveal buttons check existence lazily on click; no full UI rebuild required.
     }
 
     private void OnFilterTabClick(object sender, RoutedEventArgs e)
@@ -94,6 +135,58 @@ public sealed partial class DuplicateAuditDialogView : UserControl
     {
         UpdateSummaryAndTabs();
         RenderGroups();
+        SelectionStateChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void RefreshInPlaceAfterToggle(string groupId, DuplicateTrackEntry entry)
+    {
+        bool isSelected = _state.IsSelected(groupId, entry);
+        var emptiedGroupIds = _state.GetEmptiedGroupIds();
+        bool isGroupEmptied = emptiedGroupIds.Contains(groupId);
+        var dangerSurfaceBrush = ResolveBrush("ZuneDangerSurfaceBrush", Color.FromArgb(0x26, 0xB4, 0x23, 0x18));
+        var dangerInkBrush = ResolveBrush("ZuneDangerInkBrush", Color.FromArgb(0xFF, 0xFD, 0xA4, 0xAF));
+        var successBrush = ResolveBrush("ZuneStatusSuccessBrush", Color.FromArgb(0xFF, 0x34, 0xD3, 0x99));
+        var elevatedBrush = ResolveBrush("ZuneSurfaceElevatedBrush", Color.FromArgb(0xFF, 0x15, 0x15, 0x15));
+        var hairlineBrush = ResolveBrush("ZuneHairlineBrush", Color.FromArgb(0xFF, 0x29, 0x29, 0x29));
+        var inkPrimary = ResolveBrush("ZuneInkPrimaryBrush", Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+        var inkSecondary = ResolveBrush("ZuneInkSecondaryBrush", Color.FromArgb(0xFF, 0xB5, 0xB5, 0xB5));
+        var transparentBrush = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+
+        string rowKey = $"{groupId}::{entry.FullPath}";
+        if (_rowHandles.TryGetValue(rowKey, out var row))
+        {
+            row.RowBorder.Background = isSelected ? dangerSurfaceBrush : transparentBrush;
+            row.Rail.Background = isSelected
+                ? dangerInkBrush
+                : (row.IsRecommendedKeep ? successBrush : transparentBrush);
+            row.StatusBadge.Background = isSelected ? dangerSurfaceBrush : elevatedBrush;
+            row.StatusBadge.BorderBrush = isSelected
+                ? dangerInkBrush
+                : (row.IsRecommendedKeep ? successBrush : hairlineBrush);
+            row.StatusBadgeText.Text = isSelected ? "待清理" : "保留";
+            row.StatusBadgeText.Foreground = isSelected
+                ? dangerInkBrush
+                : (row.IsRecommendedKeep ? successBrush : inkSecondary);
+            row.PathText.Foreground = isSelected ? inkSecondary : inkPrimary;
+            if (row.CheckBox.IsChecked != isSelected)
+            {
+                row.CheckBox.IsChecked = isSelected;
+            }
+        }
+
+        if (_groupHandles.TryGetValue(groupId, out var grp))
+        {
+            int selectedInGroup = _state.CountSelectedInGroup(groupId);
+            long reclaimInGroup = _state.GetSelectedReclaimableBytesInGroup(groupId);
+            grp.CountText.Text = selectedInGroup > 0
+                ? $"已选 {selectedInGroup}/{grp.TotalEntries} · {FormatBytes(reclaimInGroup)}"
+                : $"保留全部 ({grp.TotalEntries})";
+            grp.CountText.Foreground = isGroupEmptied ? dangerInkBrush : inkSecondary;
+            grp.CardBorder.BorderBrush = isGroupEmptied ? dangerInkBrush : hairlineBrush;
+            grp.OrphanBanner.Visibility = isGroupEmptied ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        UpdateSummaryAndTabs();
         SelectionStateChanged?.Invoke(this, EventArgs.Empty);
     }
 
@@ -169,6 +262,8 @@ public sealed partial class DuplicateAuditDialogView : UserControl
     private void RenderGroups()
     {
         GroupsContainer.Children.Clear();
+        _rowHandles.Clear();
+        _groupHandles.Clear();
         var visibleGroups = _state.GetVisibleGroups(_filterMode, SearchBox?.Text);
         if (visibleGroups.Count == 0)
         {
@@ -277,7 +372,7 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 Spacing = 6,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            headerRight.Children.Add(new TextBlock
+            var groupCountText = new TextBlock
             {
                 Text = selectedInGroup > 0
                     ? $"已选 {selectedInGroup}/{group.Entries.Count} · {FormatBytes(reclaimInGroup)}"
@@ -287,7 +382,8 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 Foreground = isGroupEmptied ? dangerInkBrush : inkSecondary,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 4, 0),
-            });
+            };
+            headerRight.Children.Add(groupCountText);
 
             string gid = group.GroupId;
             var keepRecBtn = new Button
@@ -322,25 +418,24 @@ public sealed partial class DuplicateAuditDialogView : UserControl
             headerGrid.Children.Add(headerRight);
             cardStack.Children.Add(headerGrid);
 
-            // Inline Orphan Guard Banner
-            if (isGroupEmptied)
+            // Inline Orphan Guard Banner (always created so toggling updates Visibility in-place without rebuilding)
+            var orphanBanner = new Border
             {
-                cardStack.Children.Add(new Border
+                Visibility = isGroupEmptied ? Visibility.Visible : Visibility.Collapsed,
+                Background = dangerSurfaceBrush,
+                BorderBrush = dangerInkBrush,
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(12, 6, 12, 6),
+                Child = new TextBlock
                 {
-                    Background = dangerSurfaceBrush,
-                    BorderBrush = dangerInkBrush,
-                    BorderThickness = new Thickness(0, 0, 0, 1),
-                    Padding = new Thickness(12, 6, 12, 6),
-                    Child = new TextBlock
-                    {
-                        Text = "此组所有副本均被勾选删除，请至少取消勾选 1 个版本以保留孤本。",
-                        FontSize = 11.5,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = dangerInkBrush,
-                        TextWrapping = TextWrapping.Wrap,
-                    },
-                });
-            }
+                    Text = "此组所有副本均被勾选删除，请至少取消勾选 1 个版本以保留孤本。",
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = dangerInkBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            };
+            cardStack.Children.Add(orphanBanner);
 
             // Candidate Rows
             for (int i = 0; i < group.Entries.Count; i++)
@@ -386,13 +481,15 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 var capturedEntry = entry;
                 cb.Checked += (_, _) =>
                 {
+                    if (_state.IsSelected(capturedGroupId, capturedEntry)) return;
                     _state.SetSelected(capturedGroupId, capturedEntry, true);
-                    RefreshAll();
+                    RefreshInPlaceAfterToggle(capturedGroupId, capturedEntry);
                 };
                 cb.Unchecked += (_, _) =>
                 {
+                    if (!_state.IsSelected(capturedGroupId, capturedEntry)) return;
                     _state.SetSelected(capturedGroupId, capturedEntry, false);
-                    RefreshAll();
+                    RefreshInPlaceAfterToggle(capturedGroupId, capturedEntry);
                 };
                 Grid.SetColumn(cb, 1);
                 rowGrid.Children.Add(cb);
@@ -408,24 +505,26 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 infoPanel.Tapped += (_, _) =>
                 {
                     _state.ToggleSelected(capturedGroupId, capturedEntry);
-                    RefreshAll();
+                    RefreshInPlaceAfterToggle(capturedGroupId, capturedEntry);
                 };
 
                 var badgeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                badgeRow.Children.Add(new Border
+                var statusBadgeText = new TextBlock
+                {
+                    Text = isChecked ? "待清理" : "保留",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = isChecked ? dangerInkBrush : (entry.IsRecommendedKeep ? successBrush : inkSecondary),
+                };
+                var statusBadge = new Border
                 {
                     Padding = new Thickness(5, 1, 5, 1),
                     Background = isChecked ? dangerSurfaceBrush : elevatedBrush,
                     BorderBrush = isChecked ? dangerInkBrush : (entry.IsRecommendedKeep ? successBrush : hairlineBrush),
                     BorderThickness = new Thickness(1),
-                    Child = new TextBlock
-                    {
-                        Text = isChecked ? "待清理" : "保留",
-                        FontSize = 10.5,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = isChecked ? dangerInkBrush : (entry.IsRecommendedKeep ? successBrush : inkSecondary),
-                    },
-                });
+                    Child = statusBadgeText,
+                };
+                badgeRow.Children.Add(statusBadge);
 
                 if (entry.IsRecommendedKeep)
                 {
@@ -516,7 +615,7 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 specPanel.Tapped += (_, _) =>
                 {
                     _state.ToggleSelected(capturedGroupId, capturedEntry);
-                    RefreshAll();
+                    RefreshInPlaceAfterToggle(capturedGroupId, capturedEntry);
                 };
 
                 string sr = entry.SampleRateHz > 0 ? $"{entry.SampleRateHz / 1000.0:0.#}kHz" : "";
@@ -549,8 +648,8 @@ public sealed partial class DuplicateAuditDialogView : UserControl
                 Grid.SetColumn(specPanel, 3);
                 rowGrid.Children.Add(specPanel);
 
-                // Col 4: Reveal in Explorer button
-                bool fileExists = LongPathHelper.FileExists(entry.FullPath);
+                // Col 4: Reveal in Explorer button (never blocks UI thread with sync disk I/O)
+                bool fileExists = !_fileExistsCache.TryGetValue(entry.FullPath, out bool cachedExists) || cachedExists;
                 var revealBtn = new Button
                 {
                     Margin = new Thickness(0, 0, 10, 0),
@@ -572,29 +671,49 @@ public sealed partial class DuplicateAuditDialogView : UserControl
 
                 rowBorder.Child = rowGrid;
                 cardStack.Children.Add(rowBorder);
+                _rowHandles[$"{group.GroupId}::{entry.FullPath}"] = new RowVisualHandle(
+                    rowBorder, rail, cb, statusBadge, statusBadgeText, pathText, entry.IsRecommendedKeep);
             }
 
-            GroupsContainer.Children.Add(new Border
+            var groupCardBorder = new Border
             {
                 Background = cardBrush,
                 BorderBrush = isGroupEmptied ? dangerInkBrush : hairlineBrush,
                 BorderThickness = new Thickness(1),
                 Child = cardStack,
-            });
+            };
+            _groupHandles[group.GroupId] = new GroupVisualHandle(
+                group.GroupId, group.Entries.Count, groupCardBorder, groupCountText, orphanBanner);
+            GroupsContainer.Children.Add(groupCardBorder);
         }
     }
 
     private Brush ResolveBrush(string key, Color fallback)
     {
         string themeKey = ActualTheme == ElementTheme.Light ? "Light" : "Default";
-        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out object? dictObj)
+        var resources = Application.Current.Resources;
+        if (resources.ThemeDictionaries.TryGetValue(themeKey, out object? dictObj)
             && dictObj is ResourceDictionary dict
             && dict.TryGetValue(key, out object? themedBrushObj)
             && themedBrushObj is Brush themedBrush)
         {
             return themedBrush;
         }
-        if (Application.Current.Resources.TryGetValue(key, out object? brushObj) && brushObj is Brush brush)
+        foreach (var merged in resources.MergedDictionaries)
+        {
+            if (merged.ThemeDictionaries.TryGetValue(themeKey, out object? mDictObj)
+                && mDictObj is ResourceDictionary mDict
+                && mDict.TryGetValue(key, out object? mBrushObj)
+                && mBrushObj is Brush mBrush)
+            {
+                return mBrush;
+            }
+            if (merged.TryGetValue(key, out object? mDirectObj) && mDirectObj is Brush mDirect)
+            {
+                return mDirect;
+            }
+        }
+        if (resources.TryGetValue(key, out object? brushObj) && brushObj is Brush brush)
         {
             return brush;
         }

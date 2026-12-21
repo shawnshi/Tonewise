@@ -75,11 +75,8 @@ class PlaylistDetailFragment :
 
     override fun getToolbarParent() = detailModel.currentPlaylist.value
 
-    override fun onBindingCreated(binding: FragmentDetailBinding, savedInstanceState: Bundle?) {
-        super.onBindingCreated(binding, savedInstanceState)
-
-        editNavigationListener = DialogAwareNavigationListener(detailModel::dropPlaylistEdit)
-
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         getContentLauncher =
             registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
                 if (uri == null) {
@@ -90,6 +87,12 @@ class PlaylistDetailFragment :
                 L.d("Received playlist URI $uri")
                 musicModel.importPlaylist(uri, pendingImportTarget)
             }
+    }
+
+    override fun onBindingCreated(binding: FragmentDetailBinding, savedInstanceState: Bundle?) {
+        super.onBindingCreated(binding, savedInstanceState)
+
+        editNavigationListener = DialogAwareNavigationListener(detailModel::dropPlaylistEdit)
 
         // --- UI SETUP ---
 

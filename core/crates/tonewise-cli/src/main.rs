@@ -1,7 +1,7 @@
 use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::{Accessor, ItemKey, Tag};
+use lofty::tag::{ItemKey, Tag};
 use rayon::prelude::*;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -11,12 +11,13 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tonewise_dsp_core::{AudioAnalysisResult, analyze_audio_file};
-use tonewise_metadata::{
-    DjEnergy, DjVocals, TempoBucket, is_classical_track, normalize_album_artist,
-    normalize_dj_scenes, normalize_genre, normalize_year, parse_roman_numeral,
-    split_artists_preserving_whitelist, split_composers_preserving_whitelist, split_multi_value,
-    split_work_and_movement,
+use tonewise_metadata::probe::{
+    ExtractedTagMetadata, apply_classical_work_movement_fallback, canonical_codec_name,
+    dedup_metadata_lists, extract_tags_from_tag,
 };
+use tonewise_metadata::{DjEnergy, DjVocals, TempoBucket};
+#[cfg(test)]
+use tonewise_metadata::parse_movement_number;
 use tonewise_rules::{MoodDictionary, dj_scene_bitmask};
 use tonewise_sync::{
     AudioFrameFingerprint, WaveformArchive, WaveformArchiveIndex, compute_audio_frame_fingerprint,
@@ -216,7 +217,7 @@ pub fn scan_library_with_options(
     }
     let start = Instant::now();
 
-    let mut audio_files: Vec<PathBuf> = WalkDir::new(music_root)
+    let mut audio_files: Vec<(PathBuf, Option<fs::Metadata>)> = WalkDir::new(music_root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
@@ -225,9 +226,12 @@ pub fn scan_library_with_options(
         })
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file() && is_audio_file(e.path()))
-        .map(|e| e.into_path())
+        .map(|e| {
+            let meta = e.metadata().ok();
+            (e.into_path(), meta)
+        })
         .collect();
-    audio_files.sort();
+    audio_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let db_path = tonewise_dir.join("manifest.db");
     let existing_by_rel = if db_path.is_file() {
@@ -241,7 +245,7 @@ pub fn scan_library_with_options(
     let mut kept_hashes: HashSet<[u8; 32]> = HashSet::new();
     let mut to_process: Vec<PathBuf> = Vec::new();
 
-    for path in audio_files {
+    for (path, cached_meta) in audio_files {
         let rel_path = path
             .strip_prefix(music_root)
             .unwrap_or(&path)
@@ -250,7 +254,7 @@ pub fn scan_library_with_options(
         seen_rel_paths.insert(rel_path.clone());
 
         if let Some(existing) = existing_by_rel.get(&rel_path)
-            && let Ok(meta) = fs::metadata(&path)
+            && let Some(meta) = cached_meta.or_else(|| fs::metadata(&path).ok())
         {
             let file_size = meta.len();
             let mtime_ms = meta
@@ -337,8 +341,19 @@ pub fn scan_library_with_options(
 
         let waveforms_bin = WaveformArchive::encode_prefixes(&merged_entries);
         let len = waveforms_bin.len();
-        fs::write(&wf_path, &waveforms_bin)
-            .map_err(|e| format!("failed writing waveforms.bin: {e}"))?;
+        let wf_tmp = tonewise_dir.join(format!("waveforms.bin.twtmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&wf_tmp)
+                .map_err(|e| format!("failed creating temp waveforms.bin: {e}"))?;
+            f.write_all(&waveforms_bin)
+                .map_err(|e| format!("failed writing temp waveforms.bin: {e}"))?;
+            let _ = f.sync_all();
+        }
+        fs::rename(&wf_tmp, &wf_path).map_err(|e| {
+            let _ = fs::remove_file(&wf_tmp);
+            format!("failed committing waveforms.bin: {e}")
+        })?;
 
         let mut prefixes: Vec<[u8; 16]> = merged_entries.iter().map(|(p, _)| *p).collect();
         prefixes.sort_unstable();
@@ -520,205 +535,26 @@ fn process_single_track(
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Unknown".to_string());
-    let title = primary_tag
-        .and_then(|t| t.title().map(|s| s.to_string()))
-        .unwrap_or(fallback_title);
-    let album = primary_tag.and_then(|t| t.album().map(|s| s.to_string()));
-    let raw_genres: Vec<&str> = primary_tag
-        .map(|t| t.get_strings(&ItemKey::Genre).collect())
-        .unwrap_or_default();
-    let genre = if !raw_genres.is_empty() {
-        let norm = normalize_genre(&raw_genres.join("; "));
-        if norm.is_empty() { None } else { Some(norm) }
-    } else {
-        primary_tag
-            .and_then(|t| t.genre())
-            .map(|s| normalize_genre(&s))
-            .filter(|s| !s.is_empty())
-    };
-
-    let mut album_artist = None;
-    let mut raw_artists = Vec::new();
-    let mut composers = Vec::new();
-    let mut conductors = Vec::new();
-    let mut work_name = None;
-    let mut movement_name = None;
-    let mut movement_number = None;
-    let disc_number = primary_tag.and_then(|t| t.disk()).unwrap_or(0);
-    let track_number = primary_tag.and_then(|t| t.track()).unwrap_or(0);
-    let mut publisher = primary_tag.and_then(|t| {
-        t.get_string(&ItemKey::Publisher)
-            .or_else(|| t.get_string(&ItemKey::Label))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    let mut year = primary_tag.and_then(|t| t.year()).map(|y| y as u16);
-    let mut original_date = None;
-    let mut release_type = None;
-    let mut rg_track = None;
-    let mut rg_album = None;
-    let mut rg_peak = None;
-    let mut dj_scene = Vec::new();
-    let mut dj_vocals = None;
-    let mut dj_energy = None;
-    let mut tempo_bpm = None;
-    let mut moods = Vec::new();
-
-    if let Some(tag) = primary_tag {
-        album_artist = tag
-            .get_string(&ItemKey::AlbumArtist)
-            .or_else(|| {
-                tag.items().find_map(|it| match it.key() {
-                    ItemKey::Unknown(k) if k.eq_ignore_ascii_case("ALBUM ARTIST") => {
-                        it.value().text()
-                    }
-                    _ => None,
-                })
-            })
-            .map(normalize_album_artist)
-            .filter(|s| !s.is_empty());
-        for item in tag.get_strings(&ItemKey::TrackArtists) {
-            raw_artists.extend(split_artists_preserving_whitelist(item));
-        }
-        if raw_artists.is_empty()
-            && let Some(a) = tag.artist()
-        {
-            raw_artists = split_artists_preserving_whitelist(&a);
-        }
-
-        for item in tag.get_strings(&ItemKey::Composer) {
-            composers.extend(split_composers_preserving_whitelist(item));
-        }
-        for item in tag.get_strings(&ItemKey::Conductor) {
-            conductors.extend(split_artists_preserving_whitelist(item));
-        }
-        work_name = tag
-            .get_string(&ItemKey::Work)
-            .or_else(|| tag.get_string(&ItemKey::ContentGroup))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        movement_name = tag
-            .get_string(&ItemKey::Movement)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        movement_number = tag
-            .get_string(&ItemKey::MovementNumber)
-            .and_then(parse_movement_number);
-
-        original_date = tag
-            .get_string(&ItemKey::OriginalReleaseDate)
-            .or_else(|| tag.get_string(&ItemKey::RecordingDate))
-            .map(str::to_string);
-        if year.is_none()
-            && let Some(ref d) = original_date
-        {
-            year = normalize_year(d);
-        }
-        release_type = tag
-            .get_string(&ItemKey::FlagCompilation)
-            .filter(|v| v.trim() == "1")
-            .map(|_| "compilation".to_string());
-
-        rg_track = tag
-            .get_string(&ItemKey::ReplayGainTrackGain)
-            .and_then(parse_gain_db);
-        rg_album = tag
-            .get_string(&ItemKey::ReplayGainAlbumGain)
-            .and_then(parse_gain_db);
-        rg_peak = tag
-            .get_string(&ItemKey::ReplayGainTrackPeak)
-            .and_then(|s| s.trim().parse::<f32>().ok());
-
-        tempo_bpm = tag
-            .get_string(&ItemKey::Bpm)
-            .or_else(|| tag.get_string(&ItemKey::IntegerBpm))
-            .and_then(|s| s.trim().parse::<f32>().ok());
-        for m in tag.get_strings(&ItemKey::Mood) {
-            moods.extend(split_multi_value(m));
-        }
-
-        // Unknown/custom TXXX or Vorbis keys (DJ_SCENE / DJ_VOCALS / DJ_ENERGY / TEMPO)
-        for item in tag.items() {
-            let desc = match item.key() {
-                ItemKey::Unknown(k) => k.to_ascii_uppercase(),
-                _ => continue,
-            };
-            let Some(val) = item.value().text() else {
-                continue;
-            };
-            match desc.as_str() {
-                "DJ_SCENE" => dj_scene.extend(normalize_dj_scenes(val)),
-                "DJ_VOCALS" => {
-                    if let Some(parsed) = DjVocals::parse(val) {
-                        dj_vocals = Some(parsed);
-                    }
-                }
-                "DJ_ENERGY" => {
-                    if let Some(parsed) = DjEnergy::parse(val) {
-                        dj_energy = Some(parsed);
-                    }
-                }
-                "TEMPO" if tempo_bpm.is_none() => {
-                    if let Ok(b) = val.trim().parse::<f32>() {
-                        tempo_bpm = Some(b);
-                    }
-                }
-                "WORK" | "GROUPING" | "CONTENTGROUP" if work_name.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        work_name = Some(trimmed.to_string());
-                    }
-                }
-                "MOVEMENT" | "MOVEMENTNAME" if movement_name.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        movement_name = Some(trimmed.to_string());
-                    }
-                }
-                "MOVEMENTNUMBER" if movement_number.is_none() => {
-                    movement_number = parse_movement_number(val);
-                }
-                "COMPOSER" if composers.is_empty() => {
-                    composers.extend(split_composers_preserving_whitelist(val));
-                }
-                "CONDUCTOR" if conductors.is_empty() => {
-                    conductors.extend(split_artists_preserving_whitelist(val));
-                }
-                "REPLAYGAIN_ALBUM_GAIN" if rg_album.is_none() => {
-                    rg_album = parse_gain_db(val);
-                }
-                "REPLAYGAIN_TRACK_GAIN" if rg_track.is_none() => {
-                    rg_track = parse_gain_db(val);
-                }
-                "PUBLISHER" | "LABEL" | "ORGANIZATION" if publisher.is_none() => {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        publisher = Some(trimmed.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let mut meta = primary_tag
+        .map(extract_tags_from_tag)
+        .unwrap_or_else(ExtractedTagMetadata::default);
+    let title = meta.title.take().unwrap_or(fallback_title);
 
     let mut tempo_backfilled = false;
-    if tempo_bpm.is_none()
+    if meta.tempo_bpm.is_none()
         && let Some(est) = analysis.estimated_bpm
     {
-        tempo_bpm = Some(est);
+        meta.tempo_bpm = Some(est);
         tempo_backfilled = true;
     }
-    let tempo_bucket = tempo_bpm.and_then(tonewise_metadata::bpm_to_tempo_bucket);
+    let tempo_bucket = meta.tempo_bpm.and_then(tonewise_metadata::bpm_to_tempo_bucket);
 
     let mut replaygain_backfilled = false;
-    if rg_track.is_none()
+    if meta.replaygain_track_db.is_none()
         && let Some(est_rg) = analysis.replaygain_track_db
     {
-        rg_track = Some(est_rg);
-        rg_peak = Some(analysis.peak_linear);
+        meta.replaygain_track_db = Some(est_rg);
+        meta.replaygain_peak = Some(analysis.peak_linear);
         replaygain_backfilled = true;
     }
 
@@ -731,12 +567,12 @@ fn process_single_track(
             tf.insert_tag(Tag::new(tag_type));
         }
         if let Some(tag) = tf.primary_tag_mut() {
-            if tempo_backfilled && let Some(bpm) = tempo_bpm {
+            if tempo_backfilled && let Some(bpm) = meta.tempo_bpm {
                 tag.insert_text(ItemKey::Bpm, format!("{bpm:.1}"));
             }
-            if replaygain_backfilled && let Some(gain) = rg_track {
+            if replaygain_backfilled && let Some(gain) = meta.replaygain_track_db {
                 tag.insert_text(ItemKey::ReplayGainTrackGain, format!("{gain:+.2} dB"));
-                if let Some(pk) = rg_peak {
+                if let Some(pk) = meta.replaygain_peak {
                     tag.insert_text(ItemKey::ReplayGainTrackPeak, format!("{pk:.6}"));
                 }
             }
@@ -744,33 +580,15 @@ fn process_single_track(
         save_tagged_file_atomically(path, tf)?;
     }
 
-    let genre_str = genre.as_deref().unwrap_or("");
-    let primary_composer = composers.first().map(String::as_str);
-    let primary_conductor = conductors.first().map(String::as_str);
-    if is_classical_track(
-        genre_str,
-        work_name.as_deref(),
-        primary_composer,
-        primary_conductor,
+    apply_classical_work_movement_fallback(
         &title,
-    ) && (work_name.is_none() || movement_name.is_none() || movement_number.is_none())
-    {
-        let parsed = split_work_and_movement(
-            &title,
-            work_name.as_deref(),
-            movement_name.as_deref(),
-            movement_number,
-        );
-        if work_name.is_none() && !parsed.work.is_empty() {
-            work_name = Some(parsed.work);
-        }
-        if movement_name.is_none() && !parsed.movement.is_empty() {
-            movement_name = Some(parsed.movement);
-        }
-        if movement_number.is_none() {
-            movement_number = parsed.movement_number;
-        }
-    }
+        meta.genre.as_deref(),
+        &meta.composers,
+        &meta.conductors,
+        &mut meta.work_name,
+        &mut meta.movement_name,
+        &mut meta.movement_number,
+    );
 
     let fp = compute_fingerprint_from_path(path)?;
     let audio_frame_blake3 = hex_to_32(&fp.audio_frame_blake3_hex)
@@ -779,16 +597,42 @@ fn process_single_track(
         hex_to_32(&fp.header_blake3_hex).ok_or_else(|| "invalid header blake3 hex".to_string())?;
     let padding_bytes = fp.padding_bytes;
 
-    let meta = fs::metadata(path).map_err(|e| format!("{}: metadata failed: {e}", path.display()))?;
-    let mtime_ms = meta
+    let meta_fs = fs::metadata(path).map_err(|e| format!("{}: metadata failed: {e}", path.display()))?;
+    let mtime_ms = meta_fs
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
 
-    dedup_preserve_order(&mut dj_scene);
-    dedup_preserve_order(&mut moods);
+    dedup_metadata_lists(&mut meta);
+
+    let ExtractedTagMetadata {
+        album,
+        album_artist,
+        artists: raw_artists,
+        composers,
+        conductors,
+        genre,
+        work_name,
+        movement_name,
+        movement_number,
+        disc_number,
+        track_number,
+        publisher,
+        year,
+        original_date,
+        release_type,
+        replaygain_track_db: rg_track,
+        replaygain_album_db: rg_album,
+        replaygain_peak: rg_peak,
+        dj_scene,
+        dj_vocals,
+        dj_energy,
+        tempo_bpm,
+        moods,
+        ..
+    } = meta;
 
     let serialize_vec = |v: &[String]| -> String {
         if v.is_empty() {
@@ -884,7 +728,7 @@ fn save_tagged_file_atomically(
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("{}: tag writeback failed: {e}", path.display()));
     }
-    if let Ok(f) = fs::File::open(&tmp_path) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&tmp_path) {
         let _ = f.sync_data();
     }
 
@@ -1232,13 +1076,7 @@ fn write_manifest_db(
                 .map_err(|e| format!("sqlite audio_frame_blake3 dedup failed: {e}"))?;
             let dj_vocals_str = t.dj_vocals.map(DjVocals::as_str);
             let dj_energy_str = t.dj_energy.map(DjEnergy::as_str);
-            let tempo_bucket_str = t.tempo_bucket.map(|b| match b {
-                TempoBucket::VerySlow => "Very Slow",
-                TempoBucket::Slow => "Slow",
-                TempoBucket::Moderate => "Moderate",
-                TempoBucket::Fast => "Fast",
-                TempoBucket::VeryFast => "Very Fast",
-            });
+            let tempo_bucket_str = t.tempo_bucket.map(TempoBucket::as_str);
             let wf_offset = if t.analysis.waveform_150.is_empty() {
                 None::<i64>
             } else {
@@ -1491,45 +1329,6 @@ fn is_audio_file(path: &Path) -> bool {
         })
 }
 
-fn canonical_codec_name(file_type: Option<lofty::file::FileType>, ext_lower: &str) -> String {
-    use lofty::file::FileType;
-    match file_type {
-        Some(FileType::Flac) => "flac".to_string(),
-        Some(FileType::Mpeg) => "mp3".to_string(),
-        Some(FileType::Vorbis) => "ogg".to_string(),
-        Some(FileType::Opus) => "opus".to_string(),
-        Some(FileType::Wav) => "wav".to_string(),
-        Some(FileType::Aiff) => "aiff".to_string(),
-        Some(FileType::Aac) => "aac".to_string(),
-        Some(FileType::Ape) => "ape".to_string(),
-        Some(FileType::WavPack) => "wv".to_string(),
-        Some(FileType::Mp4) => {
-            if matches!(ext_lower, "m4a" | "alac" | "aac") {
-                ext_lower.to_string()
-            } else {
-                "mp4".to_string()
-            }
-        }
-        Some(other) => {
-            if !ext_lower.is_empty() {
-                ext_lower.to_string()
-            } else {
-                format!("{other:?}").to_ascii_lowercase()
-            }
-        }
-        None => ext_lower.to_string(),
-    }
-}
-
-fn parse_gain_db(s: &str) -> Option<f32> {
-    s.trim()
-        .trim_end_matches("dB")
-        .trim_end_matches("db")
-        .trim()
-        .parse::<f32>()
-        .ok()
-}
-
 fn compute_fingerprint_from_path(path: &Path) -> Result<AudioFrameFingerprint, String> {
     let f = fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
     let mut reader = BufReader::new(f);
@@ -1545,11 +1344,6 @@ fn hex_to_32(hex: &str) -> Option<[u8; 32]> {
         *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
-}
-
-fn dedup_preserve_order(items: &mut Vec<String>) {
-    let mut seen = HashSet::new();
-    items.retain(|s| seen.insert(s.to_ascii_lowercase()));
 }
 
 #[cfg(test)]
@@ -1970,20 +1764,4 @@ mod tests {
             );
         }
     }
-}
-
-fn parse_movement_number(raw: &str) -> Option<u32> {
-    let trimmed = raw.trim();
-    if let Some(roman) = parse_roman_numeral(trimmed.trim_end_matches('.')) {
-        return Some(roman);
-    }
-    let digits: String = trimmed
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<u32>().ok().filter(|&n| n > 0)
 }

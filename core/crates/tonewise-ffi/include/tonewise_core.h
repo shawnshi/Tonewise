@@ -72,9 +72,17 @@ char* tonewise_apply_header_patch_path(
     const char* path_utf8,
     const char* expected_old_hex_utf8,
     const uint8_t* new_header_ptr,
-    uintptr_t new_header_len);
+    size_t new_header_len);
 
 char* tonewise_analyze_audio_path(const char* path_utf8);
+
+char* tonewise_analyze_audio_5d_fast_path(const char* path_utf8);
+
+char* tonewise_analyze_audio_5d_batch_json(const char* paths_json);
+
+char* tonewise_extract_embedded_cover_json(const char* path_utf8);
+
+char* tonewise_read_header_tags_batch_json(const char* paths_json);
 
 char* tonewise_probe_track_path(const char* path_utf8);
 

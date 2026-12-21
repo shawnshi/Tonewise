@@ -45,15 +45,8 @@ internal fun softLimitSample(normalized: Double, ceiling: Double): Double {
     if (normalized.isNaN()) return 0.0
     val c = (if (ceiling.isFinite()) ceiling else 1.0).coerceIn(0.1, 1.0)
     if (!normalized.isFinite()) return if (normalized > 0.0) c else -c
-    val knee = c * 0.97
-    val absX = abs(normalized)
-    if (absX <= knee) return normalized
-    val headroom = c - knee
-    val u = (absX - knee) / headroom
-    // C1 algebraic soft-knee u/(1+u): maintains exact transparency up to 0.97*c while staying
-    // strictly monotonic in IEEE-754 double (unlike tanh(u), which saturates to 1.0 around u > 19).
-    val shaped = knee + headroom * (u / (1.0 + u))
-    return if (normalized >= 0.0) shaped else -shaped
+    // Strictly linear & 0.000% THD below ceiling; only clamp samples exceeding ceiling.
+    return normalized.coerceIn(-c, c)
 }
 
 data class DspTelemetrySnapshot(
@@ -124,13 +117,18 @@ data class DspChainConfig(
     val nightDrcStrength: Int = 0,
     val noiseShapingMode: NoiseShapingMode =
         if (noiseShapingEnabled) NoiseShapingMode.ATH_5TH else NoiseShapingMode.OFF,
+    val iso226Enabled: Boolean = false,
+    val iso226RefSplDb: Double = 80.0,
+    val firWavPath: String? = null,
+    val firDryWetMix: Double = 1.0,
 ) {
     fun resolvedNoiseShapingMode(): NoiseShapingMode =
         if (!noiseShapingEnabled) NoiseShapingMode.OFF else noiseShapingMode
 
     fun hasNonIdentityProcessing(): Boolean {
         if (externalBridgeMode) return false
-        if (abs(headroomDb) > 1e-4 || nightDrcStrength > 0) return true
+        if (abs(headroomDb) > 1e-4 || nightDrcStrength > 0 || iso226Enabled) return true
+        if (!firWavPath.isNullOrBlank()) return true
         if (!enabled) return false
         if (gainMatchedBypass) return true
         if (abs(preampDb) > 1e-4) return true
@@ -173,6 +171,10 @@ data class DspChainConfig(
                 "night_drc_strength" to nightDrcStrength.coerceIn(0, 3),
                 "noise_shaping_mode" to effectiveMode.name,
                 "noise_shaping_enabled" to (effectiveMode != NoiseShapingMode.OFF),
+                "iso226_enabled" to iso226Enabled,
+                "iso226_ref_spl_db" to iso226RefSplDb.coerceIn(70.0, 90.0),
+                "fir_wav_path" to firWavPath,
+                "fir_dry_wet_mix" to firDryWetMix.coerceIn(0.0, 1.0),
                 "bands" to
                     bands.map { b ->
                         linkedMapOf(
@@ -211,6 +213,10 @@ data class DspChainConfig(
             .put("night_drc_strength", nightDrcStrength.coerceIn(0, 3))
             .put("noise_shaping_mode", effectiveMode.name)
             .put("noise_shaping_enabled", effectiveMode != NoiseShapingMode.OFF)
+            .put("iso226_enabled", iso226Enabled)
+            .put("iso226_ref_spl_db", iso226RefSplDb.coerceIn(70.0, 90.0))
+            .put("fir_wav_path", firWavPath ?: JSONObject.NULL)
+            .put("fir_dry_wet_mix", firDryWetMix.coerceIn(0.0, 1.0))
             .put(
                 "bands",
                 JSONArray().apply {
@@ -359,6 +365,10 @@ data class DspChainConfig(
                         .getOrDefault(CrossfeedModel.BAUER),
                 nightDrcStrength = ((obj["night_drc_strength"] as? Number)?.toInt() ?: 0).coerceIn(0, 3),
                 noiseShapingMode = resolvedMode,
+                iso226Enabled = obj["iso226_enabled"] as? Boolean ?: false,
+                iso226RefSplDb = ((obj["iso226_ref_spl_db"] as? Number)?.toDouble() ?: 80.0).coerceIn(70.0, 90.0),
+                firWavPath = obj["fir_wav_path"]?.toString()?.takeIf { it.isNotBlank() && it != "null" },
+                firDryWetMix = ((obj["fir_dry_wet_mix"] as? Number)?.toDouble() ?: 1.0).coerceIn(0.0, 1.0),
             )
         }
 
@@ -416,6 +426,10 @@ data class DspChainConfig(
                         .getOrDefault(CrossfeedModel.BAUER),
                 nightDrcStrength = obj.optInt("night_drc_strength", 0).coerceIn(0, 3),
                 noiseShapingMode = resolvedMode,
+                iso226Enabled = obj.optBoolean("iso226_enabled", false),
+                iso226RefSplDb = obj.optDouble("iso226_ref_spl_db", 80.0).coerceIn(70.0, 90.0),
+                firWavPath = obj.optString("fir_wav_path", "").takeIf { it.isNotBlank() && it != "null" },
+                firDryWetMix = obj.optDouble("fir_dry_wet_mix", 1.0).coerceIn(0.0, 1.0),
             )
         }
     }
@@ -719,6 +733,11 @@ class TonewiseDspEngine : AutoCloseable {
     private var sampleRateHz: Int = 48000
     private var channels: Int = 2
     private var config: DspChainConfig = DspChainConfig()
+    private val pendingConfig = java.util.concurrent.atomic.AtomicReference<DspChainConfig?>(null)
+    @Volatile private var limiterCeilingOverrideDb: Double? = null
+    @Volatile private var appliedLimiterCeilingOverrideDb: Double? = null
+    @Volatile private var iso226VolumeAttenDb: Double = 0.0
+    @Volatile private var appliedIso226VolumeAttenDb: Double = 0.0
 
     private var nativeHandle: Long = 0L
     private var nativeSampleRateHz: Int = -1
@@ -726,6 +745,14 @@ class TonewiseDspEngine : AutoCloseable {
     private var nativeLimiterBufferedFrames: Int = 0
     private var directByteBuffer: ByteBuffer? = null
     private var directDoubleView: DoubleBuffer? = null
+    private val nativeBandTypes = IntArray(64)
+    private val nativeBandChannels = IntArray(64)
+    private val nativeBandEnabled = BooleanArray(64)
+    private val nativeBandFreqs = DoubleArray(64)
+    private val nativeBandGains = DoubleArray(64)
+    private val nativeBandQs = DoubleArray(64)
+    @Volatile private var latestTelemetry = DspTelemetrySnapshot()
+    private val pendingTelemetryReset = java.util.concurrent.atomic.AtomicBoolean(false)
     private val nativeScalars = DoubleArray(9)
     private val telemetryDoubles = DoubleArray(2)
     private val telemetryLongs = LongArray(1)
@@ -826,6 +853,17 @@ class TonewiseDspEngine : AutoCloseable {
     override fun close() = release()
 
     private fun ensureNativeEngineLocked(): Long {
+        // Rust RT engine supports up to RT_MAX_CHANNELS = 8; bypass native for >8ch tracks
+        // instead of scrambling interleaved surround frames.
+        if (channels > 8) {
+            if (nativeHandle != 0L) {
+                TonewiseCore.dspDestroy(nativeHandle)
+                nativeHandle = 0L
+                nativeSampleRateHz = -1
+                nativeChannels = -1
+            }
+            return 0L
+        }
         if (nativeHandle != 0L && nativeSampleRateHz == sampleRateHz && nativeChannels == channels) {
             return nativeHandle
         }
@@ -843,7 +881,7 @@ class TonewiseDspEngine : AutoCloseable {
         return created
     }
 
-    private fun ensureDirectDoubleBufferLocked(neededDoubles: Int): Pair<ByteBuffer, DoubleBuffer> {
+    private fun ensureDirectDoubleBufferLocked(neededDoubles: Int): DoubleBuffer {
         val neededBytes = neededDoubles * 8
         var bb = directByteBuffer
         var dv = directDoubleView
@@ -854,22 +892,16 @@ class TonewiseDspEngine : AutoCloseable {
             directByteBuffer = bb
             directDoubleView = dv
         }
-        return bb to dv
+        return dv
     }
 
     private fun pushNativeConfigLocked(handle: Long = nativeHandle) {
         if (handle == 0L) return
-        val bands = config.bands.take(64)
-        val count = bands.size
-        val types = IntArray(count)
-        val chans = IntArray(count)
-        val enabled = BooleanArray(count)
-        val freqs = DoubleArray(count)
-        val gains = DoubleArray(count)
-        val qs = DoubleArray(count)
+        val bands = config.bands
+        val count = min(bands.size, 64)
         for (i in 0 until count) {
             val b = bands[i]
-            types[i] =
+            nativeBandTypes[i] =
                 when (b.type) {
                     BiquadType.PEAKING -> 0
                     BiquadType.LOW_SHELF -> 1
@@ -878,12 +910,18 @@ class TonewiseDspEngine : AutoCloseable {
                     BiquadType.HIGH_PASS -> 4
                     BiquadType.NOTCH -> 5
                 }
-            chans[i] = b.channelMask.coerceIn(0, 2)
-            enabled[i] = b.enabled
-            freqs[i] = b.freqHz
-            gains[i] = b.gainDb
-            qs[i] = b.q
+            nativeBandChannels[i] = b.channelMask.coerceIn(0, 2)
+            nativeBandEnabled[i] = b.enabled
+            nativeBandFreqs[i] = b.freqHz
+            nativeBandGains[i] = b.gainDb
+            nativeBandQs[i] = b.q
         }
+        val types = if (count == 64) nativeBandTypes else nativeBandTypes.copyOf(count)
+        val chans = if (count == 64) nativeBandChannels else nativeBandChannels.copyOf(count)
+        val enabled = if (count == 64) nativeBandEnabled else nativeBandEnabled.copyOf(count)
+        val freqs = if (count == 64) nativeBandFreqs else nativeBandFreqs.copyOf(count)
+        val gains = if (count == 64) nativeBandGains else nativeBandGains.copyOf(count)
+        val qs = if (count == 64) nativeBandQs else nativeBandQs.copyOf(count)
         var flags = 0
         if (config.enabled) flags = flags or (1 shl 0)
         if (config.externalBridgeMode) flags = flags or (1 shl 1)
@@ -906,9 +944,11 @@ class TonewiseDspEngine : AutoCloseable {
         nativeScalars[3] = config.crossfeedFeedDb
         nativeScalars[4] = config.crossfeedDelayMs
         nativeScalars[5] = config.balanceDb
-        nativeScalars[6] = config.limiterCeilingDb
-        nativeScalars[7] = cachedMaxPositiveBoostDb
-        nativeScalars[8] = cachedRmsShiftDb
+        nativeScalars[6] = limiterCeilingOverrideDb?.let { min(config.limiterCeilingDb, it) } ?: config.limiterCeilingDb
+        // Pass sentinel -1.0 / NaN so Rust computes exact L/R-separated peak boost
+        // and ITU-R BS.1770 K-weighted 128-point A/B RMS shift at native sampleRateHz.
+        nativeScalars[7] = -1.0
+        nativeScalars[8] = Double.NaN
         TonewiseCore.dspConfigure(
             handle = handle,
             flags = flags,
@@ -922,6 +962,11 @@ class TonewiseDspEngine : AutoCloseable {
             bandGains = gains,
             bandQs = qs,
         )
+        runCatching {
+            TonewiseCore.dspSetIso226(handle, config.iso226Enabled, config.iso226RefSplDb, iso226VolumeAttenDb)
+        }
+        appliedLimiterCeilingOverrideDb = limiterCeilingOverrideDb
+        appliedIso226VolumeAttenDb = iso226VolumeAttenDb
     }
 
     fun configure(sampleRateHz: Int, channels: Int) =
@@ -935,34 +980,83 @@ class TonewiseDspEngine : AutoCloseable {
             if (dryWork.size < this.channels) {
                 dryWork = DoubleArray(this.channels)
             }
-            rebuildStages()
+            val handle = ensureNativeEngineLocked()
+            if (handle == 0L) {
+                rebuildStages()
+            } else {
+                limiterDelaySamples = ((0.003) * this.sampleRateHz).roundToInt().coerceIn(8, 2048) + 6
+            }
             resetState()
-            ensureNativeEngineLocked()
         }
 
-    fun updateConfig(newConfig: DspChainConfig) =
+    /**
+     * Lock-free config handoff: UI/control threads never block on [stateLock] while the RT thread renders.
+     * The audio thread atomically drains [pendingConfig] at block boundaries.
+     */
+    fun updateConfig(newConfig: DspChainConfig) {
+        pendingConfig.set(newConfig)
+    }
+
+    fun setLimiterCeilingOverrideDb(ceilingDb: Double?) {
+        limiterCeilingOverrideDb = ceilingDb?.takeIf { it.isFinite() }?.coerceIn(-6.0, -0.05)
+    }
+
+    fun setIso226VolumeAttenuationDb(attenDb: Double) {
+        iso226VolumeAttenDb = if (attenDb.isFinite()) attenDb.coerceIn(-60.0, 0.0) else 0.0
+    }
+
+    fun loadFirImpulse(left: DoubleArray, right: DoubleArray, irSampleRateHz: Int, dryWetMix: Double = 1.0): Boolean =
         synchronized(stateLock) {
-            if (this.config != newConfig) {
-                val eqTurnedOff = this.config.enabled && !newConfig.enabled
-                val limiterTurnedOff = this.config.limiterEnabled && !newConfig.limiterEnabled
-                this.config = newConfig
+            val handle = ensureNativeEngineLocked()
+            if (handle == 0L) return@synchronized false
+            TonewiseCore.dspLoadFirIr(handle, left, right, irSampleRateHz, dryWetMix) == 0
+        }
+
+    fun clearFirImpulse() =
+        synchronized(stateLock) {
+            if (nativeHandle != 0L) TonewiseCore.dspClearFirIr(nativeHandle)
+        }
+
+    fun setFirDryWetMix(mix: Double) =
+        synchronized(stateLock) {
+            if (nativeHandle != 0L) TonewiseCore.dspSetFirMix(nativeHandle, mix.coerceIn(0.0, 1.0))
+        }
+
+    private fun applyPendingConfigLocked() {
+        val next = pendingConfig.getAndSet(null)
+        val ceilingChanged = appliedLimiterCeilingOverrideDb != limiterCeilingOverrideDb
+        val isoChanged = abs(appliedIso226VolumeAttenDb - iso226VolumeAttenDb) > 0.01
+        if (next != null && next != this.config) {
+            this.config = next
+            lastStage1ReplayGainDb = Double.NaN
+            if (nativeHandle != 0L) {
+                // Never call dspReset() on EQ/Limiter OFF so Rust executes its clickless crossfade.
+                pushNativeConfigLocked(nativeHandle)
+            } else {
                 rebuildStages()
-                if (eqTurnedOff || limiterTurnedOff) {
-                    resetLimiterStateLocked()
-                    currentLimiterMix = 0.0
-                    nativeLimiterBufferedFrames = 0
-                    if (nativeHandle != 0L) {
-                        TonewiseCore.dspReset(nativeHandle)
-                    }
-                }
-                if (nativeHandle != 0L) {
+            }
+        } else if (ceilingChanged || isoChanged) {
+            if (nativeHandle != 0L) {
+                if (ceilingChanged) {
                     pushNativeConfigLocked(nativeHandle)
+                } else {
+                    runCatching {
+                        TonewiseCore.dspSetIso226(nativeHandle, config.iso226Enabled, config.iso226RefSplDb, iso226VolumeAttenDb)
+                    }
+                    appliedIso226VolumeAttenDb = iso226VolumeAttenDb
                 }
+            } else {
+                val eff = limiterCeilingOverrideDb?.let { min(config.limiterCeilingDb, it) } ?: config.limiterCeilingDb
+                limiterCeiling = 10.0.pow(eff.coerceIn(-6.0, -0.05) / 20.0)
+                appliedLimiterCeilingOverrideDb = limiterCeilingOverrideDb
+                appliedIso226VolumeAttenDb = iso226VolumeAttenDb
             }
         }
+    }
 
     fun hasSettlingState(): Boolean =
         synchronized(stateLock) {
+            applyPendingConfigLocked()
             if (nativeHandle != 0L) {
                 return@synchronized TonewiseCore.dspIsSettling(nativeHandle)
             }
@@ -995,13 +1089,24 @@ class TonewiseDspEngine : AutoCloseable {
 
     fun shouldProcessStages(replayGainLinear: Double): Boolean =
         synchronized(stateLock) {
+            applyPendingConfigLocked()
             if (config.hasNonIdentityProcessing()) return@synchronized true
             abs(replayGainLinear - 1.0) > 1e-6
         }
 
     fun computeStage1LinearGain(replayGainDb: Double): Double {
+        applyPendingConfigLocked()
         if (replayGainDb == lastStage1ReplayGainDb) {
             return cachedStage1LinearGain
+        }
+        if (lastStage1ReplayGainDb.isNaN() && nativeHandle != 0L) {
+            cachedMaxPositiveBoostDb = computeCascadedPeakBoostDb(config.bands, sampleRateHz)
+            cachedRmsShiftDb =
+                if (config.gainMatchedBypass) {
+                    estimateRmsLoudnessShiftDb(config, sampleRateHz)
+                } else {
+                    0.0
+                }
         }
         val headroom = if (config.externalBridgeMode) 0.0 else config.headroomDb.coerceIn(-6.0, 0.0)
         val gain =
@@ -1024,11 +1129,13 @@ class TonewiseDspEngine : AutoCloseable {
 
     fun processInterleaved(samples: DoubleArray, frameCount: Int, replayGainDb: Double) =
         synchronized(stateLock) {
+            applyPendingConfigLocked()
             val usedSamples = frameCount * channels
             if (frameCount <= 0 || usedSamples > samples.size) return@synchronized
             val handle = ensureNativeEngineLocked()
             if (handle != 0L) {
-                val (bb, dv) = ensureDirectDoubleBufferLocked(usedSamples)
+                val dv = ensureDirectDoubleBufferLocked(usedSamples)
+                val bb = directByteBuffer ?: return@synchronized
                 dv.clear()
                 dv.put(samples, 0, usedSamples)
                 val status = TonewiseCore.dspProcessFullDirect(handle, bb, frameCount, replayGainDb)
@@ -1045,8 +1152,21 @@ class TonewiseDspEngine : AutoCloseable {
                                 config.nightDrcStrength in 1..3)
                     nativeLimiterBufferedFrames =
                         if (activeLim) min(limiterDelaySamples, nativeLimiterBufferedFrames + frameCount) else 0
+                    // Refresh volatile snapshot lock-free for UI telemetry readers
+                    val resetPeak = pendingTelemetryReset.getAndSet(false)
+                    if (TonewiseCore.dspGetTelemetry(handle, telemetryDoubles, telemetryLongs, resetPeak) == 0) {
+                        latestTelemetry =
+                            DspTelemetrySnapshot(
+                                peakTruePeakDb = telemetryDoubles[0],
+                                limiterGrDb = telemetryDoubles[1],
+                                truePeakClipCount = telemetryLongs[0],
+                            )
+                    }
                     return@synchronized
                 }
+            }
+            if (channels > 8) {
+                return@synchronized
             }
             processInterleavedLocked(samples, frameCount, replayGainDb)
         }
@@ -1143,13 +1263,23 @@ class TonewiseDspEngine : AutoCloseable {
                     filteredL = crossLpL
                     filteredR = crossLpR
                 }
-                val delayedR = crossDelayBufR[crossDelayPos]
-                val delayedL = crossDelayBufL[crossDelayPos]
-                crossDelayBufL[crossDelayPos] = filteredL
-                crossDelayBufR[crossDelayPos] = filteredR
-                crossDelayPos = (crossDelayPos + 1) % crossDelaySamples
-                val wetL = inL * crossDirectGain + delayedR * crossFeedGain
-                val wetR = inR * crossDirectGain + delayedL * crossFeedGain
+                val delayedR: Double
+                val delayedL: Double
+                if (crossDelaySamples <= 0) {
+                    delayedL = filteredL
+                    delayedR = filteredR
+                } else {
+                    if (crossDelayPos >= crossDelaySamples) crossDelayPos = 0
+                    delayedR = crossDelayBufR[crossDelayPos]
+                    delayedL = crossDelayBufL[crossDelayPos]
+                    crossDelayBufL[crossDelayPos] = filteredL
+                    crossDelayBufR[crossDelayPos] = filteredR
+                    crossDelayPos = (crossDelayPos + 1) % crossDelaySamples
+                }
+                val dirL = crossDirectGain * filteredL + (inL - filteredL)
+                val dirR = crossDirectGain * filteredR + (inR - filteredR)
+                val wetL = dirL + delayedR * crossFeedGain
+                val wetR = dirR + delayedL * crossFeedGain
                 val mix = currentCrossfeedMix
                 frameWork[0] = inL + (wetL - inL) * mix
                 frameWork[1] = inR + (wetR - inR) * mix
@@ -1363,6 +1493,7 @@ class TonewiseDspEngine : AutoCloseable {
 
     fun pendingLimiterFrames(): Int =
         synchronized(stateLock) {
+            applyPendingConfigLocked()
             if (nativeHandle != 0L) {
                 nativeLimiterBufferedFrames
             } else {
@@ -1372,11 +1503,13 @@ class TonewiseDspEngine : AutoCloseable {
 
     fun drainLimiterTail(outSamples: DoubleArray): Int =
         synchronized(stateLock) {
+            applyPendingConfigLocked()
             val handle = nativeHandle
             if (handle != 0L) {
                 val maxFrames = outSamples.size / max(channels, 1)
                 if (maxFrames <= 0) return@synchronized 0
-                val (bb, dv) = ensureDirectDoubleBufferLocked(maxFrames * channels)
+                val dv = ensureDirectDoubleBufferLocked(maxFrames * channels)
+                val bb = directByteBuffer ?: return@synchronized 0
                 val drained = TonewiseCore.dspDrainLimiterDirect(handle, bb, maxFrames)
                 if (drained > 0) {
                     val used = min(drained * channels, outSamples.size)
@@ -1495,16 +1628,11 @@ class TonewiseDspEngine : AutoCloseable {
     }
 
     fun readAndResetTelemetry(): DspTelemetrySnapshot {
-        synchronized(stateLock) {
-            if (nativeHandle != 0L &&
-                TonewiseCore.dspGetTelemetry(nativeHandle, telemetryDoubles, telemetryLongs, true) == 0
-            ) {
-                return DspTelemetrySnapshot(
-                    peakTruePeakDb = telemetryDoubles[0],
-                    limiterGrDb = telemetryDoubles[1],
-                    truePeakClipCount = telemetryLongs[0],
-                )
-            }
+        if (nativeHandle != 0L) {
+            val snap = latestTelemetry
+            pendingTelemetryReset.set(true)
+            latestTelemetry = DspTelemetrySnapshot(truePeakClipCount = snap.truePeakClipCount)
+            return snap
         }
         val peak = java.lang.Double.longBitsToDouble(peakTruePeakBits.getAndSet(0L))
         val minGain = java.lang.Double.longBitsToDouble(minLimiterGainBits.getAndSet(ONE_DOUBLE_BITS))
@@ -1579,20 +1707,27 @@ class TonewiseDspEngine : AutoCloseable {
                         delayMs = config.crossfeedDelayMs.coerceIn(0.05, 0.50),
                         twoPole = false,
                     )
-                CrossfeedModel.BS2B_CMOY -> CrossfeedModelParams(700.0, 6.0, 0.28, false)
-                CrossfeedModel.BS2B_JMEIER -> CrossfeedModelParams(650.0, 9.5, 0.25, false)
+                CrossfeedModel.BS2B_CMOY -> CrossfeedModelParams(700.0, 4.5, 0.0, false)
+                CrossfeedModel.BS2B_JMEIER -> CrossfeedModelParams(650.0, 9.5, 0.0, false)
                 CrossfeedModel.LINKWITZ -> CrossfeedModelParams(700.0, 4.5, 0.30, true)
             }
         crossTwoPole = isTwoPole
-        crossAlphaLp = (1.0 - exp(-2.0 * PI * effCutoff / sampleRateHz)).coerceIn(0.001, 0.999)
+        val cornerHz = if (isTwoPole) effCutoff * 1.553773974 else effCutoff
+        crossAlphaLp = (1.0 - exp(-2.0 * PI * cornerHz / sampleRateHz)).coerceIn(0.001, 0.999)
         val rawFeed = 10.0.pow(-effFeedDb / 20.0)
-        val norm = 1.0 / sqrt(1.0 + rawFeed * rawFeed)
+        // Exact complementary DC normalization: direct_dc = 1/(1+r), feed = r/(1+r)
+        val norm = 1.0 / (1.0 + rawFeed)
         crossDirectGain = norm
         crossFeedGain = rawFeed * norm
+        val lpGdSamples = if (isTwoPole) 2.0 * (1.0 - crossAlphaLp) / crossAlphaLp else (1.0 - crossAlphaLp) / crossAlphaLp
         val newCrossDelaySamples =
-            ((effDelayMs / 1000.0) * sampleRateHz)
-                .roundToInt()
-                .coerceIn(1, 256)
+            if (effDelayMs <= 1e-6) {
+                0
+            } else {
+                ((effDelayMs / 1000.0) * sampleRateHz - lpGdSamples)
+                    .roundToInt()
+                    .coerceIn(0, 256)
+            }
         crossDelaySamples = newCrossDelaySamples
         if (crossDelayBufL.size < crossDelaySamples) {
             crossDelayBufL = DoubleArray(crossDelaySamples)

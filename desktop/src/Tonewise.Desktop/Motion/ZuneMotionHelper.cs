@@ -375,7 +375,7 @@ public static class ZuneMotionHelper
             ElementCompositionPreview.SetIsTranslationEnabled(target, true);
             var visual = ElementCompositionPreview.GetElementVisual(target);
             var compositor = visual.Compositor;
-            var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
+            using var ease = compositor.CreateCubicBezierEasingFunction(new Vector2(0.1f, 0.9f), new Vector2(0.2f, 1.0f));
             float w = (float)Math.Max(1.0, target.ActualWidth);
             float h = (float)Math.Max(1.0, target.ActualHeight);
             visual.CenterPoint = new Vector3(w * 0.5f, h * 0.5f, 0f);
@@ -384,11 +384,11 @@ public static class ZuneMotionHelper
             Vector3 targetScale = lifted ? new Vector3(liftScale, liftScale, 1f) : Vector3.One;
             Vector3 targetTranslation = lifted ? new Vector3(0f, liftY, 0f) : Vector3.Zero;
 
-            var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
+            using var scaleAnim = compositor.CreateVector3KeyFrameAnimation();
             scaleAnim.InsertKeyFrame(1.0f, targetScale, ease);
             scaleAnim.Duration = TimeSpan.FromMilliseconds(clamped);
 
-            var transAnim = compositor.CreateVector3KeyFrameAnimation();
+            using var transAnim = compositor.CreateVector3KeyFrameAnimation();
             transAnim.InsertKeyFrame(1.0f, targetTranslation, ease);
             transAnim.Duration = TimeSpan.FromMilliseconds(clamped);
 
@@ -408,6 +408,8 @@ public static class ZuneMotionHelper
                         visual.StopAnimation("Translation");
                         visual.Scale = Vector3.One;
                         visual.Properties.InsertVector3("Translation", Vector3.Zero);
+                        // Releasing Composition Translation restores subpixel ClearType DirectWrite crispness.
+                        ElementCompositionPreview.SetIsTranslationEnabled(target, false);
                     }
                 }
                 catch

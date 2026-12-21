@@ -75,6 +75,27 @@ interface PlaybackSettings : Settings<PlaybackSettings.Listener> {
     /** Update whether peak-aware ReplayGain anti-clipping is enabled. */
     fun setReplayGainPreventClipping(enabled: Boolean) {}
 
+    /** Target integrated loudness in LUFS for ReplayGain playback (-18 LUFS Hi-Fi, -14 LUFS streaming). */
+    val replayGainTargetLufs: Float
+        get() = -18f
+
+    /** Update target ReplayGain loudness preset in LUFS (clamped -23..-10). */
+    fun setReplayGainTargetLufs(lufs: Float) {}
+
+    /** Whether to run Rust high-precision resampling when AudioFlinger locks output rate (e.g. 48 kHz). */
+    val internalResamplerEnabled: Boolean
+        get() = true
+
+    /** Update whether internal Rust resampling is enabled. */
+    fun setInternalResamplerEnabled(enabled: Boolean) {}
+
+    /** Whether to attempt Tier-1 user-space USB Audio Class 2.0 (UAC2) direct streaming. */
+    val usbUac2Direct: Boolean
+        get() = false
+
+    /** Update whether Tier-1 user-space UAC2 direct streaming is enabled. */
+    fun setUsbUac2Direct(enabled: Boolean) {}
+
     interface Listener {
         /** Called when one of the ReplayGain configurations have changed. */
         fun onReplayGainSettingsChanged() {}
@@ -175,6 +196,34 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
         }
     }
 
+    override val replayGainTargetLufs: Float
+        get() = sharedPreferences.getFloat(KEY_REPLAY_GAIN_TARGET_LUFS, -18f).coerceIn(-23f, -10f)
+
+    override fun setReplayGainTargetLufs(lufs: Float) {
+        val safe = if (lufs.isFinite()) lufs.coerceIn(-23f, -10f) else -18f
+        sharedPreferences.edit {
+            putFloat(KEY_REPLAY_GAIN_TARGET_LUFS, safe)
+        }
+    }
+
+    override val internalResamplerEnabled: Boolean
+        get() = sharedPreferences.getBoolean(KEY_INTERNAL_RESAMPLER_ENABLED, true)
+
+    override fun setInternalResamplerEnabled(enabled: Boolean) {
+        sharedPreferences.edit {
+            putBoolean(KEY_INTERNAL_RESAMPLER_ENABLED, enabled)
+        }
+    }
+
+    override val usbUac2Direct: Boolean
+        get() = sharedPreferences.getBoolean(KEY_USB_UAC2_DIRECT, false)
+
+    override fun setUsbUac2Direct(enabled: Boolean) {
+        sharedPreferences.edit {
+            putBoolean(KEY_USB_UAC2_DIRECT, enabled)
+        }
+    }
+
     override fun migrate() {
         // MusicMode was converted to PlaySong in 3.2.0
         fun Int.migrateMusicMode() =
@@ -228,7 +277,8 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
             getString(R.string.set_key_replay_gain),
             getString(R.string.set_key_pre_amp_with),
             getString(R.string.set_key_pre_amp_without),
-            KEY_REPLAY_GAIN_PREVENT_CLIPPING -> {
+            KEY_REPLAY_GAIN_PREVENT_CLIPPING,
+            KEY_REPLAY_GAIN_TARGET_LUFS -> {
                 L.d("Dispatching ReplayGain setting change")
                 listener.onReplayGainSettingsChanged()
             }
@@ -241,7 +291,9 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
                 listener.onPauseOnRepeatChanged()
             }
             getString(R.string.set_key_float_output),
-            getString(R.string.set_key_usb_bit_perfect) -> {
+            getString(R.string.set_key_usb_bit_perfect),
+            KEY_INTERNAL_RESAMPLER_ENABLED,
+            KEY_USB_UAC2_DIRECT -> {
                 L.d("Dispatching audio output setting change")
                 listener.onAudioOutputSettingsChanged()
             }
@@ -250,6 +302,9 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
 
     private companion object {
         const val KEY_REPLAY_GAIN_PREVENT_CLIPPING = "tonewise_replay_gain_prevent_clipping"
+        const val KEY_REPLAY_GAIN_TARGET_LUFS = "tonewise_replay_gain_target_lufs"
+        const val KEY_INTERNAL_RESAMPLER_ENABLED = "tonewise_internal_resampler_enabled"
+        const val KEY_USB_UAC2_DIRECT = "tonewise_usb_uac2_direct"
         const val OLD_KEY_LIB_MUSIC_PLAYBACK_MODE = "auxio_library_playback_mode"
         const val OLD_KEY_DETAIL_MUSIC_PLAYBACK_MODE = "auxio_detail_playback_mode"
     }

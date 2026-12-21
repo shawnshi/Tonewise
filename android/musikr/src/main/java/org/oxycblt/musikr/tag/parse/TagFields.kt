@@ -434,7 +434,11 @@ internal fun Metadata.replayGainTrackAdjustment() =
     (xiph["R128_TRACK_GAIN"]?.parseR128Adjustment()
         ?: xiph["REPLAYGAIN_TRACK_GAIN"]?.parseReplayGainAdjustment()
         ?: mp4["----:COM.APPLE.ITUNES:REPLAYGAIN_TRACK_GAIN"]?.parseReplayGainAdjustment()
-        ?: id3v2["TXXX:REPLAYGAIN_TRACK_GAIN"]?.parseReplayGainAdjustment())
+        ?: id3v2["TXXX:REPLAYGAIN_TRACK_GAIN"]?.parseReplayGainAdjustment()
+        ?: xiph["ITUNNORM"]?.parseItunNormAdjustment()
+        ?: mp4["----:COM.APPLE.ITUNES:ITUNNORM"]?.parseItunNormAdjustment()
+        ?: id3v2["TXXX:ITUNNORM"]?.parseItunNormAdjustment()
+        ?: id3v2["COMM:ITUNNORM"]?.parseItunNormAdjustment())
 
 internal fun Metadata.replayGainAlbumAdjustment() =
     (xiph["R128_ALBUM_GAIN"]?.parseR128Adjustment()
@@ -464,6 +468,28 @@ private fun List<String>.parseReplayGainPeak(): Float? =
         ?.toFloatOrNull()
         ?.takeIf { it.isFinite() && it > 1e-6f && it <= 10.0f }
 
+private fun List<String>.parseItunNormAdjustment(): Float? {
+    val raw = firstOrNull() ?: return null
+    val tokens =
+        raw.trim()
+            .split(Regex("\\s+"))
+            .take(4)
+            .mapNotNull { it.removePrefix("0x").removePrefix("0X").toLongOrNull(16) }
+    if (tokens.size < 2) return null
+    val v01 = maxOf(tokens[0], tokens[1])
+    val db =
+        if (v01 > 0L) {
+            -10.0 * kotlin.math.log10(v01.toDouble() / 1000.0)
+        } else if (tokens.size >= 4) {
+            val v23 = maxOf(tokens[2], tokens[3])
+            if (v23 > 0L) -10.0 * kotlin.math.log10(v23.toDouble() / 2500.0) else return null
+        } else {
+            return null
+        }
+    if (!db.isFinite()) return null
+    return db.coerceIn(-24.0, 24.0).toFloat()
+}
+
 private fun List<String>.parseR128Adjustment() =
     first().replace(REPLAYGAIN_ADJUSTMENT_FILTER_REGEX, "").toFloatOrNull()?.run {
         // Convert to fixed-point and adjust to LUFS 18 to match the ReplayGain scale
@@ -476,7 +502,7 @@ private fun List<String>.parseR128Adjustment() =
  * @return A parsed adjustment float, or null if the adjustment had invalid formatting.
  */
 private fun List<String>.parseReplayGainAdjustment() =
-    first().replace(REPLAYGAIN_ADJUSTMENT_FILTER_REGEX, "").toFloatOrNull()?.nonZeroOrNull()
+    first().replace(REPLAYGAIN_ADJUSTMENT_FILTER_REGEX, "").toFloatOrNull()?.takeIf { it.isFinite() }
 
 /**
  * Matches non-float information from ReplayGain adjustments. Derived from vanilla music:

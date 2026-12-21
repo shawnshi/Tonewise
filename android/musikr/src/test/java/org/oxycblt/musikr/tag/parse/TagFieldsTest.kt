@@ -291,9 +291,9 @@ class TagFieldsTest {
         // R128 is converted to match ReplayGain scale (0/256 + 5 = 5.0)
         assertEquals(5.0f, metadata.replayGainAlbumAdjustment())
 
-        // Test zero value
+        // Test zero value (valid 0.0 dB ReplayGain tag must be preserved, not dropped as null)
         metadata = createTestMetadata(xiphTags = mapOf("REPLAYGAIN_TRACK_GAIN" to listOf("0.0 dB")))
-        assertNull(metadata.replayGainTrackAdjustment())
+        assertEquals(0.0f, metadata.replayGainTrackAdjustment())
 
         // Test MP4 ReplayGain tags
         metadata =
@@ -307,6 +307,29 @@ class TagFieldsTest {
                 mp4Tags = mapOf("----:COM.APPLE.ITUNES:REPLAYGAIN_ALBUM_GAIN" to listOf("-8.72 dB"))
             )
         assertEquals(-8.72f, metadata.replayGainAlbumAdjustment())
+
+        // Test Apple Sound Check iTunNORM fallback (0x00000FA0 = 4000 -> -6.02 dB)
+        metadata =
+            createTestMetadata(
+                mp4Tags =
+                    mapOf(
+                        "----:COM.APPLE.ITUNES:ITUNNORM" to
+                            listOf("00000FA0 00000FA0 000009C4 000009C4 00000000 00000000 00007FFF 00007FFF 00000000 00000000")
+                    )
+            )
+        assertEquals(-6.0206f, metadata.replayGainTrackAdjustment()!!, 0.02f)
+
+        // Standard ReplayGain takes precedence over iTunNORM
+        metadata =
+            createTestMetadata(
+                xiphTags =
+                    mapOf(
+                        "REPLAYGAIN_TRACK_GAIN" to listOf("-2.5 dB"),
+                        "ITUNNORM" to
+                            listOf("00000FA0 00000FA0 000009C4 000009C4 00000000 00000000 00007FFF 00007FFF 00000000 00000000"),
+                    )
+            )
+        assertEquals(-2.5f, metadata.replayGainTrackAdjustment()!!, 1e-4f)
     }
 
     @Test
@@ -429,6 +452,20 @@ class TagFieldsTest {
             )
         assertNull(invalid.replayGainTrackPeak())
         assertNull(invalid.replayGainAlbumPeak())
+    }
+
+    @Test
+    fun metadata_replaygain_preserves_zero_db_value() {
+        val zero =
+            createTestMetadata(
+                xiphTags =
+                    mapOf(
+                        "REPLAYGAIN_TRACK_GAIN" to listOf("0.00 dB"),
+                        "REPLAYGAIN_ALBUM_GAIN" to listOf("+0.0 dB"),
+                    )
+            )
+        assertEquals(0.0f, zero.replayGainTrackAdjustment()!!, 1e-6f)
+        assertEquals(0.0f, zero.replayGainAlbumAdjustment()!!, 1e-6f)
     }
 
     private fun createTestMetadata(

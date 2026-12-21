@@ -26,20 +26,24 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import androidx.core.graphics.drawable.toDrawable
+import coil3.ImageLoader
 import coil3.asImage
 import coil3.decode.DataSource
 import coil3.fetch.FetchResult
 import coil3.fetch.Fetcher
 import coil3.fetch.ImageFetchResult
+import coil3.request.Options
 import coil3.size.Size
 import coil3.size.pxOrElse
 import kotlin.math.min
 import kotlin.random.Random
 import kotlin.random.nextInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import org.oxycblt.musikr.covers.CoverCollection
 
 interface CoverComposition {
@@ -51,8 +55,22 @@ abstract class CoverCompositionFetcher(
     private val context: Context,
     private val data: CoverComposition,
     private val size: Size,
+    private val options: Options,
+    private val imageLoader: ImageLoader,
+    private val diskCacheKey: String,
 ) : Fetcher {
     final override suspend fun fetch(): FetchResult? {
+        if (options.diskCachePolicy.readEnabled) {
+            val cached = readFromDiskCache()
+            if (cached != null) {
+                return ImageFetchResult(
+                    image = cached.toDrawable(context.resources).asImage(),
+                    isSampled = true,
+                    dataSource = DataSource.DISK,
+                )
+            }
+        }
+
         val squareSize =
             min(size.width.pxOrElse { 512 }, size.height.pxOrElse { 512 }).coerceAtLeast(1)
         val targetCellPx = (squareSize / 2).coerceAtLeast(128)
@@ -108,11 +126,52 @@ abstract class CoverCompositionFetcher(
                 bmp.recycle()
             }
         }
+        if (options.diskCachePolicy.writeEnabled) {
+            writeToDiskCache(composed)
+        }
         return ImageFetchResult(
             image = composed.toDrawable(context.resources).asImage(),
             isSampled = true,
             dataSource = DataSource.DISK,
         )
+    }
+
+    private suspend fun readFromDiskCache(): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val cache = imageLoader.diskCache ?: return@withContext null
+            cache.openSnapshot(diskCacheKey)?.use { snapshot ->
+                runCatching { BitmapFactory.decodeFile(snapshot.data.toFile().absolutePath) }.getOrNull()
+            }
+        }
+
+    private suspend fun writeToDiskCache(bitmap: Bitmap) {
+        withContext(Dispatchers.IO) {
+            val cache = imageLoader.diskCache ?: return@withContext
+            val editor = cache.openEditor(diskCacheKey) ?: return@withContext
+            try {
+                cache.fileSystem.write(editor.data) {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream())
+                }
+                editor.commit()
+            } catch (_: Throwable) {
+                runCatching { editor.abort() }
+            }
+        }
+    }
+
+    companion object {
+        internal fun buildDiskCacheKey(
+            prefix: String,
+            covers: CoverCollection,
+            size: Size,
+            cornerRadiusRatio: Float,
+            seed: Int,
+            backgroundColor: Int,
+        ): String {
+            val ids = covers.covers.take(4).joinToString(",") { it.id }
+            val sq = min(size.width.pxOrElse { 512 }, size.height.pxOrElse { 512 }).coerceAtLeast(1)
+            return "$prefix$sq:$cornerRadiusRatio:$seed:$backgroundColor:$ids"
+        }
     }
 
     private fun calculateInSampleSize(width: Int, height: Int, targetPx: Int): Int {

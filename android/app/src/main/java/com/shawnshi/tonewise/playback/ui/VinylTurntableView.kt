@@ -374,7 +374,16 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         prevCenterShader = null
         platterCacheBitmap?.let { if (!it.isRecycled) it.recycle() }
         platterCacheBitmap = null
+        cachedWidth = -1f
+        cachedHeight = -1f
+        cachedRadius = -1f
         super.onDetachedFromWindow()
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        onTogglePlayPause?.invoke()
+        return true
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -685,13 +694,13 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         }
         val gen = ++platterBuildGen
         val styleSnap = vinylStyle
-        val discColor = discPaint.color
-        val discShader = discPaint.shader
+        val seedSnap = coverSeedArgb
+        val isDarkSnap =
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
         val grooveColor = groovePaint.color
         val grooveLightColor = grooveLightPaint.color
-        val sheenShader = sheenPaint.shader
         val rimColor = rimPaint.color
-        val shadowShader = shadowPaint.shader
 
         platterBuildJob?.cancel()
         val scope = platterBuildScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default).also { platterBuildScope = it }
@@ -699,11 +708,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             scope.launch {
                 val offscreen = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
                 val c = Canvas(offscreen)
-                val localDisc = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    color = discColor
-                    shader = discShader
-                }
+                val localDisc = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
                 val localGroove = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
                     color = grooveColor
@@ -712,21 +717,43 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                     style = Paint.Style.STROKE
                     color = grooveLightColor
                 }
-                val localSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    shader = sheenShader
-                }
+                val localSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
                 val localRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
                     color = rimColor
                 }
-                val localShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    shader = shadowShader
-                }
+                val localShadow = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
                 when (styleSnap) {
                     VinylStyle.CLASSIC_BLACK -> {
+                        localDisc.shader =
+                            RadialGradient(
+                                cx,
+                                cy,
+                                discRadius,
+                                intArrayOf(
+                                    Color.parseColor("#181A20"),
+                                    Color.parseColor("#0B0C10"),
+                                    Color.parseColor("#13151B"),
+                                    Color.parseColor("#07080B"),
+                                ),
+                                floatArrayOf(0f, 0.45f, 0.78f, 1f),
+                                Shader.TileMode.CLAMP,
+                            )
+                        localSheen.shader =
+                            SweepGradient(
+                                cx,
+                                cy,
+                                intArrayOf(
+                                    Color.argb(32, 255, 255, 255),
+                                    Color.TRANSPARENT,
+                                    Color.TRANSPARENT,
+                                    Color.argb(28, 255, 255, 255),
+                                    Color.TRANSPARENT,
+                                    Color.argb(32, 255, 255, 255),
+                                ),
+                                floatArrayOf(0f, 0.16f, 0.44f, 0.54f, 0.78f, 1f),
+                            )
                         c.drawCircle(cx, cy, discRadius, localDisc)
                         localGroove.strokeWidth = 1f * density
                         for (frac in CLASSIC_GROOVE_FRACS) {
@@ -739,6 +766,25 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                         c.drawCircle(cx, cy, discRadius - localRim.strokeWidth * 0.5f, localRim)
                     }
                     VinylStyle.COVER_PEARL -> {
+                        val palette = VinylMaterialMath.derivePearlPalette(seedSnap, isDarkSnap)
+                        localShadow.shader =
+                            RadialGradient(
+                                cx,
+                                cy,
+                                discRadius * 1.045f,
+                                intArrayOf(palette.dropShadowArgb, palette.dropShadowArgb, Color.TRANSPARENT),
+                                floatArrayOf(0f, 0.90f, 1f),
+                                Shader.TileMode.CLAMP,
+                            )
+                        localDisc.shader =
+                            RadialGradient(
+                                cx,
+                                cy,
+                                discRadius,
+                                palette.bodyStops,
+                                floatArrayOf(0f, 0.44f, 0.78f, 1f),
+                                Shader.TileMode.CLAMP,
+                            )
                         c.drawCircle(cx, cy, discRadius * 1.045f, localShadow)
                         c.drawCircle(cx, cy, discRadius, localDisc)
                         localGroove.strokeWidth = 1.0f * density
@@ -757,6 +803,20 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                         c.drawCircle(cx, cy, discRadius - localRim.strokeWidth * 0.5f, localRim)
                     }
                     VinylStyle.GROOVE_DIFFRACTION -> {
+                        localDisc.shader =
+                            RadialGradient(
+                                cx,
+                                cy,
+                                discRadius,
+                                intArrayOf(
+                                    Color.parseColor("#232630"),
+                                    Color.parseColor("#0E1016"),
+                                    Color.parseColor("#1B1E28"),
+                                    Color.parseColor("#08090D"),
+                                ),
+                                floatArrayOf(0f, 0.42f, 0.76f, 1f),
+                                Shader.TileMode.CLAMP,
+                            )
                         c.drawCircle(cx, cy, discRadius, localDisc)
                         localGroove.strokeWidth = 0.9f * density
                         for (frac in DIFFRACTION_GROOVE_FRACS) {

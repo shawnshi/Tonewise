@@ -21,3 +21,4 @@ tonewise-sync = { path = "../tonewise-sync" }
 lofty.workspace = true
 rayon.workspace = true
 tonewise-dsp-core = { path = "../tonewise-dsp-core" }
+tonewise-metadata = { path = "../tonewise-metadata", features = ["probe"] }

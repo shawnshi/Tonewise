@@ -67,6 +67,8 @@ import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
+import com.shawnshi.tonewise.playback.audio.uac2.Uac2DelegatingAudioSink
+import com.shawnshi.tonewise.playback.audio.uac2.Uac2UsbSession
 import com.shawnshi.tonewise.playback.audio.OutputPipelineTarget
 import com.shawnshi.tonewise.playback.dsp.DspRepository
 import com.shawnshi.tonewise.playback.persist.PersistenceRepository
@@ -203,6 +205,10 @@ class ExoPlaybackStateHolder(
         player.addAnalyticsListener(analyticsListener)
         ffmpegReplayGainProcessor.attach()
         mediaCodecReplayGainProcessor.attach()
+        audioOutputManager.registerRouteDetailListener { routeType, lockedRate ->
+            ffmpegReplayGainProcessor.setActiveOutputRoute(routeType, lockedRate)
+            mediaCodecReplayGainProcessor.setActiveOutputRoute(routeType, lockedRate)
+        }
         audioOutputManager.registerPipelineTargetListener { target ->
             ffmpegSink?.setEnableFloatOutput(target.enableFloatOutput)
             ffmpegSink?.setEnableIntegerHighResPassthrough(
@@ -449,6 +455,9 @@ class ExoPlaybackStateHolder(
         if (playing) {
             consecutiveErrorCount = 0
             sessionOngoing = true
+            if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+                player.prepare()
+            }
             if (!player.isPlaying) {
                 ffmpegReplayGainProcessor.requestSmoothFadeIn()
                 mediaCodecReplayGainProcessor.requestSmoothFadeIn()
@@ -1103,12 +1112,17 @@ class ExoPlaybackStateHolder(
         val failedTitle =
             player.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
                 ?: "当前曲目"
+        android.util.Log.e(
+            "TonewisePlayback",
+            "Player error [${error.errorCodeName}] track=$failedTitle: ${error.message}",
+            error,
+        )
         consecutiveErrorCount++
         if (consecutiveErrorCount >= MAX_CONSECUTIVE_ERRORS || player.mediaItemCount <= 1) {
             L.w("Halting playback after $consecutiveErrorCount consecutive errors")
             player.pause()
             playbackManager.ack(this, StateAck.ProgressionChanged)
-            playbackManager.emitPlaybackError("播放出错（$failedTitle），已暂停播放")
+            playbackManager.emitPlaybackError("播放出错（$failedTitle · ${error.errorCodeName}），已暂停播放")
             return
         }
         playbackManager.emitPlaybackError("无法播放「$failedTitle」，已自动跳过")
@@ -1323,17 +1337,49 @@ class ExoPlaybackStateHolder(
                 target.enableIntegerHighResPassthrough,
                 target.preferredIntegerEncoding,
             )
+            val ffmpegAudioSink: AudioSink
+            val mediaCodecAudioSink: AudioSink
+            if (playbackSettings.usbUac2Direct) {
+                val uac2Session = Uac2UsbSession(context)
+                ffmpegAudioSink =
+                    Uac2DelegatingAudioSink(
+                        delegate = ffmpegSink,
+                        isUac2Enabled = { playbackSettings.usbUac2Direct },
+                        tryOpenUac2 = { sr, ch, enc ->
+                            val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
+                            uac2Session.open(sr, ch, minBits)
+                        },
+                        writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
+                        closeUac2 = { uac2Session.close() },
+                        onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
+                    )
+                mediaCodecAudioSink =
+                    Uac2DelegatingAudioSink(
+                        delegate = mediaCodecSink,
+                        isUac2Enabled = { playbackSettings.usbUac2Direct },
+                        tryOpenUac2 = { sr, ch, enc ->
+                            val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
+                            uac2Session.open(sr, ch, minBits)
+                        },
+                        writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
+                        closeUac2 = { uac2Session.close() },
+                        onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
+                    )
+            } else {
+                ffmpegAudioSink = ffmpegSink
+                mediaCodecAudioSink = mediaCodecSink
+            }
             // Since Auxio is a music player, only specify an audio renderer to save
             // battery/apk size/cache size]
             val audioRenderer = RenderersFactory { handler, _, audioListener, _, _ ->
                 arrayOf<BaseRenderer>(
-                    FfmpegAudioRenderer(handler, audioListener, ffmpegSink),
+                    FfmpegAudioRenderer(handler, audioListener, ffmpegAudioSink),
                     MediaCodecAudioRenderer(
                         context,
                         MediaCodecSelector.DEFAULT,
                         handler,
                         audioListener,
-                        mediaCodecSink,
+                        mediaCodecAudioSink,
                     ),
                 )
             }

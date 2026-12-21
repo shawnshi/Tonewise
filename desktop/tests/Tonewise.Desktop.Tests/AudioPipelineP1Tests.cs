@@ -105,12 +105,12 @@ public sealed class AudioPipelineP1Tests
         Assert.Equal(0.0, response[309], 7);
         Assert.Equal(0.0, response[311], 7);
 
-        // 3. DryWetMix = 0.5 blends 50% dry + 50% wet
+        // 3. DryWetMix = 0.5 blends peak-delay-aligned 50% dry + 50% wet (no slapback echo / comb filter)
         convolver.Reset();
         convolver.LoadImpulse([0.0, 1.0], [0.0, 1.0], normalizeEnergy: false);
         convolver.DryWetMix = 0.5;
-        Assert.Equal(0.5, convolver.ProcessSample(1.0, 0), 10);
-        Assert.Equal(0.5, convolver.ProcessSample(0.0, 0), 10);
+        Assert.Equal(0.0, convolver.ProcessSample(1.0, 0), 10);
+        Assert.Equal(1.0, convolver.ProcessSample(0.0, 0), 10);
     }
 
     [Fact]

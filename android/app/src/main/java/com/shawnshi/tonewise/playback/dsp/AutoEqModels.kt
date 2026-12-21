@@ -52,6 +52,25 @@ enum class AutoEqVocalClass(val slotKey: String, val displayName: String) {
     }
 }
 
+private fun parseChannelScope(raw: Any?): Int =
+    when (raw) {
+        is Number -> raw.toInt().coerceIn(0, 2)
+        is String ->
+            when (raw.trim().lowercase()) {
+                "left", "l" -> BiquadBand.CHANNEL_LEFT
+                "right", "r" -> BiquadBand.CHANNEL_RIGHT
+                else -> BiquadBand.CHANNEL_ALL
+            }
+        else -> BiquadBand.CHANNEL_ALL
+    }
+
+private fun channelMaskToRustScope(mask: Int): String =
+    when (mask) {
+        BiquadBand.CHANNEL_LEFT -> "Left"
+        BiquadBand.CHANNEL_RIGHT -> "Right"
+        else -> "All"
+    }
+
 private fun parseFilterList(rawList: Any?): List<BiquadBand> {
     @Suppress("UNCHECKED_CAST")
     val list = rawList as? List<Any?> ?: return DspChainConfig.defaultTenBands()
@@ -65,7 +84,7 @@ private fun parseFilterList(rawList: Any?): List<BiquadBand> {
             gainDb = (f["gain_db"] as? Number)?.toDouble() ?: 0.0,
             q = (f["q"] as? Number)?.toDouble() ?: 1.41,
             enabled = true,
-            channelMask = (f["channel_mask"] as? Number)?.toInt() ?: BiquadBand.CHANNEL_ALL,
+            channelMask = parseChannelScope(f["channel"] ?: f["channel_mask"]),
         )
     }.ifEmpty { DspChainConfig.defaultTenBands() }
 }
@@ -77,7 +96,7 @@ private fun bandsToMapList(bands: List<BiquadBand>): List<Map<String, Any?>> =
             "freq_hz" to b.freqHz,
             "gain_db" to b.gainDb,
             "q" to b.q,
-            "channel_mask" to b.channelMask,
+            "channel" to channelMaskToRustScope(b.channelMask),
         )
     }
 
@@ -292,11 +311,13 @@ object AutoEqResolverBridge {
         deviceBands: List<BiquadBand>,
         contentPreampDb: Double,
         contentBands: List<BiquadBand>,
+        sampleRateHz: Int = 48000,
     ): Pair<Double, List<BiquadBand>> {
         val activeDeviceBands = deviceBands.filter { it.enabled }
         val activeContentBands = contentBands.filter { it.enabled }
         val reqMap =
             linkedMapOf<String, Any?>(
+                "sample_rate_hz" to sampleRateHz.coerceAtLeast(8000),
                 "device_profile" to
                     linkedMapOf(
                         "preamp_db" to devicePreampDb,

@@ -300,6 +300,121 @@ object TonewiseCore {
     fun dspIsSettling(handle: Long): Boolean =
         handle != 0L && TonewiseCoreJNI.isLoaded && TonewiseCoreJNI.nativeDspIsSettling(handle)
 
+    fun dspSetIso226(handle: Long, enabled: Boolean, refSplDb: Double, volumeAttenDb: Double): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspSetIso226(handle, enabled, refSplDb, volumeAttenDb)
+        } else {
+            -1
+        }
+
+    fun dspLoadFirIr(
+        handle: Long,
+        leftIr: DoubleArray,
+        rightIr: DoubleArray,
+        irSampleRateHz: Int,
+        dryWetMix: Double,
+    ): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspLoadFirIr(handle, leftIr, rightIr, irSampleRateHz, dryWetMix)
+        } else {
+            -1
+        }
+
+    fun dspClearFirIr(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspClearFirIr(handle)
+        }
+    }
+
+    fun dspSetFirMix(handle: Long, dryWetMix: Double): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeDspSetFirMix(handle, dryWetMix)
+        } else {
+            -1
+        }
+
+    fun resamplerCreate(inRate: Int, outRate: Int, channels: Int, phaseMode: Int = 0): Long {
+        TonewiseCoreJNI.ensureLoaded()
+        return TonewiseCoreJNI.nativeResamplerCreate(inRate, outRate, channels, phaseMode)
+    }
+
+    fun resamplerDestroy(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeResamplerDestroy(handle)
+        }
+    }
+
+    fun resamplerReset(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeResamplerReset(handle)
+        }
+    }
+
+    fun resamplerProcessDirect(
+        handle: Long,
+        inDirect: ByteBuffer,
+        inFrames: Int,
+        outDirect: ByteBuffer,
+        outMaxFrames: Int,
+    ): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeResamplerProcessDirect(handle, inDirect, inFrames, outDirect, outMaxFrames)
+        } else {
+            -1
+        }
+
+    fun resamplerFlushDirect(
+        handle: Long,
+        outDirect: ByteBuffer,
+        outMaxFrames: Int,
+    ): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeResamplerFlushDirect(handle, outDirect, outMaxFrames)
+        } else {
+            -1
+        }
+
+    fun uac2Open(
+        fd: Int,
+        endpointOut: Int,
+        sampleRateHz: Int,
+        channels: Int,
+        subslotBytes: Int,
+        maxPacketBytes: Int,
+        isHighSpeed: Boolean,
+    ): Long {
+        TonewiseCoreJNI.ensureLoaded()
+        return TonewiseCoreJNI.nativeUac2Open(
+            fd,
+            endpointOut,
+            sampleRateHz,
+            channels,
+            subslotBytes,
+            maxPacketBytes,
+            isHighSpeed,
+        )
+    }
+
+    fun uac2WritePcmDirect(handle: Long, directBuf: ByteBuffer, byteCount: Int): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeUac2WritePcmDirect(handle, directBuf, byteCount)
+        } else {
+            -1
+        }
+
+    fun uac2Close(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeUac2Close(handle)
+        }
+    }
+
+    fun uac2GetStats(handle: Long, outLongs: LongArray): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeUac2GetStats(handle, outLongs)
+        } else {
+            -1
+        }
+
     private fun decodeWaveformBytes(bytes: ByteArray): FloatArray? {
         if (bytes.isEmpty()) return null
         return FloatArray(bytes.size) { i -> ((bytes[i].toInt() and 0xFF) / 255f).coerceIn(0f, 1f) }

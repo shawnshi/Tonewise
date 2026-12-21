@@ -6,7 +6,10 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Tonewise.Desktop.Models;
 using Tonewise.Desktop.Motion;
+using Tonewise.Desktop.Services;
 using Tonewise.SyncHost.Workbench;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Storage;
 using Windows.System;
 using Windows.UI;
 
@@ -15,6 +18,8 @@ namespace Tonewise.Desktop;
 public sealed partial class MainWindow : Window
 {
     private Controls.SettingsPanelView? _settingsPanelView;
+    private Controls.ClassicalCollectionView? _classicalCollectionView;
+    private Controls.CommandPaletteView? _commandPaletteView;
 
     private void InitializeLazyPanelHosts()
     {
@@ -42,6 +47,90 @@ public sealed partial class MainWindow : Window
                 return view;
             };
             if (SettingsPanelHost.IsActive) SettingsPanelHost.EnsureRealized();
+        }
+        if (ClassicalCollectionHost is not null)
+        {
+            ClassicalCollectionHost.ContentFactory = () =>
+            {
+                var view = new Controls.ClassicalCollectionView(this);
+                _classicalCollectionView = view;
+                return view;
+            };
+            if (ClassicalCollectionHost.IsActive) ClassicalCollectionHost.EnsureRealized();
+        }
+        if (CommandPaletteOverlay is not null)
+        {
+            CommandPaletteOverlay.ContentFactory = () =>
+            {
+                var view = new Controls.CommandPaletteView(this);
+                _commandPaletteView = view;
+                return view;
+            };
+            if (CommandPaletteOverlay.IsActive) CommandPaletteOverlay.EnsureRealized();
+        }
+    }
+
+    private void OnRootWorkbenchDragOver(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        e.AcceptedOperation = DataPackageOperation.Copy;
+        if (e.DragUIOverride is { } ui)
+        {
+            ui.Caption = "拖入播放音频或加载音乐目录";
+            ui.IsCaptionVisible = true;
+            ui.IsGlyphVisible = true;
+        }
+        e.Handled = true;
+    }
+
+    private async void OnRootWorkbenchDrop(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var deferral = e.GetDeferral();
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            var audioPaths = new List<string>();
+            var folders = new List<StorageFolder>();
+            foreach (IStorageItem item in items)
+            {
+                if (item is StorageFile file && LibraryStore.IsSupportedAudioPath(file.Path))
+                {
+                    audioPaths.Add(file.Path);
+                }
+                else if (item is StorageFolder folder && !string.IsNullOrWhiteSpace(folder.Path))
+                {
+                    folders.Add(folder);
+                }
+            }
+
+            if (audioPaths.Count > 0)
+            {
+                ViewModel.PlayDroppedAudioFiles(audioPaths);
+                e.Handled = true;
+            }
+            else if (folders.Count > 0)
+            {
+                _folderLoadCts?.Cancel();
+                _folderLoadCts?.Dispose();
+                var cts = new CancellationTokenSource();
+                _folderLoadCts = cts;
+                e.Handled = true;
+                await ViewModel.LoadMusicFolderAsync(folders[0].Path, cts.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Superseded by another folder open or window close
+        }
+        catch (Exception ex)
+        {
+            App.WriteCrashLog("OnRootWorkbenchDrop", ex);
+            ViewModel.StatusMessage = $"拖放加载失败：{ex.Message}";
+        }
+        finally
+        {
+            deferral.Complete();
         }
     }
 
@@ -193,7 +282,7 @@ public sealed partial class MainWindow : Window
     private void OnOpenCommandPaletteShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        if (CommandPaletteOverlay?.Visibility == Visibility.Visible)
+        if (CommandPaletteOverlay?.IsActive == true)
         {
             CloseCommandPalette();
         }
@@ -205,7 +294,7 @@ public sealed partial class MainWindow : Window
 
     private void OnOpenCommandPaletteClick(object sender, RoutedEventArgs e)
     {
-        if (CommandPaletteOverlay?.Visibility == Visibility.Visible)
+        if (CommandPaletteOverlay?.IsActive == true)
         {
             CloseCommandPalette();
         }
@@ -217,40 +306,30 @@ public sealed partial class MainWindow : Window
 
     private void OpenCommandPalette()
     {
-        if (CommandPaletteOverlay is null || CommandPaletteSearchBox is null || CommandPaletteListView is null)
-            return;
+        if (CommandPaletteOverlay is null) return;
+        CommandPaletteOverlay.IsActive = true;
+        CommandPaletteOverlay.EnsureRealized();
+        if (_commandPaletteView is null) return;
 
-        CommandPaletteSearchBox.Text = "";
+        _commandPaletteView.SearchBox.Text = "";
         RefreshCommandPaletteItems("");
-        CommandPaletteOverlay.Visibility = Visibility.Visible;
-        if (CommandPaletteCard is not null)
-        {
-            ZuneMotionHelper.PlayCrossfadeSwap(CommandPaletteCard, durationMs: 140);
-        }
-        DispatcherQueue?.TryEnqueue(() => CommandPaletteSearchBox.Focus(FocusState.Keyboard));
+        ZuneMotionHelper.PlayCrossfadeSwap(_commandPaletteView.Card, durationMs: 140);
+        DispatcherQueue?.TryEnqueue(() => _commandPaletteView?.FocusSearchBox());
     }
 
-    private void CloseCommandPalette(bool restoreFocus = true)
+    internal void CloseCommandPalette(bool restoreFocus = true)
     {
         if (CommandPaletteOverlay is null) return;
-        CommandPaletteOverlay.Visibility = Visibility.Collapsed;
+        CommandPaletteOverlay.IsActive = false;
         if (restoreFocus)
         {
             RootWorkbench?.Focus(FocusState.Programmatic);
         }
     }
 
-    private void OnCommandPaletteBackdropTapped(object sender, PointerRoutedEventArgs e)
+    internal void OnCommandPaletteSearchTextChanged(object sender, TextChangedEventArgs e)
     {
-        if (ReferenceEquals(e.OriginalSource, CommandPaletteOverlay))
-        {
-            CloseCommandPalette();
-        }
-    }
-
-    private void OnCommandPaletteSearchTextChanged(object sender, TextChangedEventArgs e)
-    {
-        _pendingCommandPaletteQuery = CommandPaletteSearchBox?.Text ?? "";
+        _pendingCommandPaletteQuery = _commandPaletteView?.SearchBox.Text ?? "";
         if (string.IsNullOrWhiteSpace(_pendingCommandPaletteQuery))
         {
             _commandPaletteDebounceTimer?.Stop();
@@ -270,9 +349,10 @@ public sealed partial class MainWindow : Window
         _commandPaletteDebounceTimer.Start();
     }
 
-    private void OnCommandPaletteSearchKeyDown(object sender, KeyRoutedEventArgs e)
+    internal void OnCommandPaletteSearchKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (CommandPaletteListView is null) return;
+        var listView = _commandPaletteView?.ListView;
+        if (listView is null) return;
 
         if (e.Key == VirtualKey.Escape)
         {
@@ -286,9 +366,9 @@ public sealed partial class MainWindow : Window
             int count = _commandPaletteItems.Count;
             if (count > 0)
             {
-                int next = Math.Min(count - 1, Math.Max(0, CommandPaletteListView.SelectedIndex + 1));
-                CommandPaletteListView.SelectedIndex = next;
-                CommandPaletteListView.ScrollIntoView(_commandPaletteItems[next]);
+                int next = Math.Min(count - 1, Math.Max(0, listView.SelectedIndex + 1));
+                listView.SelectedIndex = next;
+                listView.ScrollIntoView(_commandPaletteItems[next]);
             }
             e.Handled = true;
             return;
@@ -299,9 +379,9 @@ public sealed partial class MainWindow : Window
             int count = _commandPaletteItems.Count;
             if (count > 0)
             {
-                int prev = Math.Max(0, CommandPaletteListView.SelectedIndex - 1);
-                CommandPaletteListView.SelectedIndex = prev;
-                CommandPaletteListView.ScrollIntoView(_commandPaletteItems[prev]);
+                int prev = Math.Max(0, listView.SelectedIndex - 1);
+                listView.SelectedIndex = prev;
+                listView.ScrollIntoView(_commandPaletteItems[prev]);
             }
             e.Handled = true;
             return;
@@ -309,7 +389,7 @@ public sealed partial class MainWindow : Window
 
         if (e.Key == VirtualKey.Enter)
         {
-            var selected = CommandPaletteListView.SelectedItem as CommandPaletteEntry
+            var selected = listView.SelectedItem as CommandPaletteEntry
                 ?? (_commandPaletteItems.Count > 0 ? _commandPaletteItems[0] : null);
             if (selected is not null)
             {
@@ -319,7 +399,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnCommandPaletteItemClick(object sender, ItemClickEventArgs e)
+    internal void OnCommandPaletteItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is CommandPaletteEntry entry)
         {
@@ -329,7 +409,8 @@ public sealed partial class MainWindow : Window
 
     private void RefreshCommandPaletteItems(string query)
     {
-        if (CommandPaletteListView is null) return;
+        var listView = _commandPaletteView?.ListView;
+        if (listView is null) return;
 
         var candidates = BuildCommandPaletteEntries(query);
         var ranked = CommandPaletteMatcher.FilterAndRank(candidates, query, maxResults: 16);
@@ -337,12 +418,12 @@ public sealed partial class MainWindow : Window
         _commandPaletteItems.ReplaceAll(ranked);
         if (!_commandPaletteItemsBound)
         {
-            CommandPaletteListView.ItemsSource = _commandPaletteItems;
+            listView.ItemsSource = _commandPaletteItems;
             _commandPaletteItemsBound = true;
         }
         if (_commandPaletteItems.Count > 0)
         {
-            CommandPaletteListView.SelectedIndex = 0;
+            listView.SelectedIndex = 0;
         }
     }
 
@@ -405,15 +486,8 @@ public sealed partial class MainWindow : Window
         if (trimmed.Length >= 2)
         {
             _commandPaletteTrackMap.Clear();
-            int added = 0;
-            foreach (var track in ViewModel.FilteredTracks)
+            foreach (var track in ViewModel.SearchTracksQuick(trimmed, maxResults: 8))
             {
-                if (added >= 8) break;
-                bool hit = (track.Title?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
-                    || (track.ArtistsDisplay?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
-                    || (track.Album?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false);
-                if (!hit) continue;
-
                 string entryId = "track:" + track.TrackUid;
                 _commandPaletteTrackMap[entryId] = track;
                 list.Add(new CommandPaletteEntry(
@@ -426,7 +500,6 @@ public sealed partial class MainWindow : Window
                     SearchKeywords: $"{track.Title} {track.ArtistsDisplay} {track.Album}",
                     Kind: "track",
                     Payload: track.TrackUid));
-                added++;
             }
         }
 
@@ -554,6 +627,21 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ResetTrackRowHoverInstant(FrameworkElement root)
+    {
+        var refs = GetOrCreateTrackRowRefs(root);
+        if (refs.CoverPlayOverlay is { } coverOverlay)
+        {
+            coverOverlay.Opacity = 0.0;
+            coverOverlay.IsHitTestVisible = false;
+        }
+        if (refs.HoverActionsPanel is { } actionsPanel)
+        {
+            actionsPanel.Opacity = 0.0;
+            actionsPanel.IsHitTestVisible = false;
+        }
+    }
+
     private void OnTrackRowPointerEntered(object sender, PointerRoutedEventArgs e) =>
         SetTrackRowHoverVisible(sender, visible: true);
 
@@ -564,7 +652,60 @@ public sealed partial class MainWindow : Window
     {
         if ((sender as FrameworkElement)?.DataContext is not TrackItem track) return;
         if (sender is FrameworkElement fe) ZuneMotionHelper.PulseScale(fe, 0.88f);
-        ViewModel.PlayTrack(track);
+        ViewModel.PlayFromBrowseView(track);
+    }
+
+    private readonly HashSet<Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase> _syncedFlyoutBases = [];
+
+    internal void AttachFlyoutBaseThemeSync(Microsoft.UI.Xaml.Controls.Primitives.FlyoutBase? flyout)
+    {
+        if (flyout is null) return;
+        ElementTheme desiredTheme = RootWorkbench?.RequestedTheme ?? ElementTheme.Default;
+        if (flyout is MenuFlyout mf)
+        {
+            if (mf.MenuFlyoutPresenterStyle is null || _syncedFlyoutBases.Add(flyout))
+            {
+                mf.Opening += (s, _) =>
+                {
+                    if (s is MenuFlyout openMf)
+                    {
+                        var t = RootWorkbench?.RequestedTheme ?? ElementTheme.Default;
+                        foreach (var item in openMf.Items) item.RequestedTheme = t;
+                    }
+                };
+            }
+            foreach (var item in mf.Items) item.RequestedTheme = desiredTheme;
+        }
+        else if (flyout is CommandBarFlyout cbf)
+        {
+            if (_syncedFlyoutBases.Add(flyout))
+            {
+                cbf.Opening += (s, _) =>
+                {
+                    if (s is CommandBarFlyout openCbf)
+                    {
+                        var t = RootWorkbench?.RequestedTheme ?? ElementTheme.Default;
+                        foreach (var item in openCbf.PrimaryCommands.OfType<FrameworkElement>()) item.RequestedTheme = t;
+                        foreach (var item in openCbf.SecondaryCommands.OfType<FrameworkElement>()) item.RequestedTheme = t;
+                    }
+                };
+            }
+            foreach (var item in cbf.PrimaryCommands.OfType<FrameworkElement>()) item.RequestedTheme = desiredTheme;
+            foreach (var item in cbf.SecondaryCommands.OfType<FrameworkElement>()) item.RequestedTheme = desiredTheme;
+        }
+    }
+
+    private void AttachAllContextFlyoutThemeSync()
+    {
+        AttachFlyoutThemeSync(LexiconTagMatrixFlyout);
+        AttachFlyoutThemeSync(AcousticRackFlyout);
+        AttachFlyoutThemeSync(PlaybackQueueFlyout);
+        AttachFlyoutBaseThemeSync(TrackListView?.ContextFlyout);
+        AttachFlyoutBaseThemeSync(AlbumsCoverGridView?.ContextFlyout);
+        AttachFlyoutBaseThemeSync(EntityBrowserListView?.ContextFlyout);
+        AttachFlyoutBaseThemeSync(PlaylistsListView?.ContextFlyout);
+        AttachFlyoutBaseThemeSync(NowPlayingCoverFlyout);
+        AttachFlyoutBaseThemeSync(NowPlayingVinylFlyout);
     }
 
     private async void OnRowInlineLoveClick(object sender, RoutedEventArgs e)

@@ -10,11 +10,15 @@ public static class CoverArtImageCache
 {
     private const int MaxCacheEntries = 600;
     private const int MaxMissingEntries = 2000;
+    private const int MaxForceRefreshEntries = 256;
     private static readonly object CacheLock = new();
-    private static readonly Dictionary<string, (BitmapImage Image, LinkedListNode<string> Node)> Cache =
+    private static readonly Dictionary<string, (BitmapImage Image, LinkedListNode<string> Node, string Path)> Cache =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, HashSet<string>> KeysByPath =
         new(StringComparer.OrdinalIgnoreCase);
     private static readonly LinkedList<string> LruOrder = new();
     private static readonly HashSet<string> MissingPaths = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> ForceRefreshPaths = new(StringComparer.OrdinalIgnoreCase);
 
     public static BitmapImage? GetQuickplayCover(string? coverArtPath) =>
         GetBitmap(coverArtPath, decodeWidth: 220);
@@ -28,13 +32,19 @@ public static class CoverArtImageCache
         lock (CacheLock)
         {
             MissingPaths.Remove(coverArtPath);
-            int[] widths = [80, 164, 220, 256, 420, 480, 960];
-            foreach (int w in widths)
+            if (ForceRefreshPaths.Count >= MaxForceRefreshEntries)
             {
-                string key = $"{w}|{coverArtPath}";
-                if (Cache.Remove(key, out var entry))
+                ForceRefreshPaths.Clear();
+            }
+            ForceRefreshPaths.Add(coverArtPath);
+            if (KeysByPath.Remove(coverArtPath, out var keys))
+            {
+                foreach (string key in keys)
                 {
-                    LruOrder.Remove(entry.Node);
+                    if (Cache.Remove(key, out var entry))
+                    {
+                        LruOrder.Remove(entry.Node);
+                    }
                 }
             }
         }
@@ -45,8 +55,10 @@ public static class CoverArtImageCache
         lock (CacheLock)
         {
             Cache.Clear();
+            KeysByPath.Clear();
             LruOrder.Clear();
             MissingPaths.Clear();
+            ForceRefreshPaths.Clear();
         }
     }
 
@@ -57,6 +69,11 @@ public static class CoverArtImageCache
             if (Cache.Remove(cacheKey, out var entry))
             {
                 LruOrder.Remove(entry.Node);
+                if (KeysByPath.TryGetValue(entry.Path, out var keys))
+                {
+                    keys.Remove(cacheKey);
+                    if (keys.Count == 0) KeysByPath.Remove(entry.Path);
+                }
             }
             if (MissingPaths.Count >= MaxMissingEntries)
             {
@@ -71,6 +88,7 @@ public static class CoverArtImageCache
         if (string.IsNullOrWhiteSpace(coverArtPath)) return null;
 
         string cacheKey = $"{decodeWidth}|{coverArtPath}";
+        bool forceIgnoreCache = false;
         lock (CacheLock)
         {
             if (MissingPaths.Contains(coverArtPath)) return null;
@@ -80,6 +98,7 @@ public static class CoverArtImageCache
                 LruOrder.AddFirst(existing.Node);
                 return existing.Image;
             }
+            forceIgnoreCache = ForceRefreshPaths.Remove(coverArtPath);
         }
 
         try
@@ -94,6 +113,7 @@ public static class CoverArtImageCache
             {
                 DecodePixelWidth = decodeWidth,
                 DecodePixelType = DecodePixelType.Logical,
+                CreateOptions = forceIgnoreCache ? BitmapCreateOptions.IgnoreImageCache : BitmapCreateOptions.None,
                 UriSource = uri,
             };
             bmp.ImageFailed += (_, _) => MarkMissing(coverArtPath, cacheKey);
@@ -109,10 +129,21 @@ public static class CoverArtImageCache
                 while (Cache.Count >= MaxCacheEntries && LruOrder.Last is { } oldest)
                 {
                     LruOrder.RemoveLast();
-                    Cache.Remove(oldest.Value);
+                    if (Cache.Remove(oldest.Value, out var removed)
+                        && KeysByPath.TryGetValue(removed.Path, out var oldKeys))
+                    {
+                        oldKeys.Remove(oldest.Value);
+                        if (oldKeys.Count == 0) KeysByPath.Remove(removed.Path);
+                    }
                 }
                 var node = LruOrder.AddFirst(cacheKey);
-                Cache[cacheKey] = (bmp, node);
+                Cache[cacheKey] = (bmp, node, coverArtPath);
+                if (!KeysByPath.TryGetValue(coverArtPath, out var pathKeys))
+                {
+                    pathKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    KeysByPath[coverArtPath] = pathKeys;
+                }
+                pathKeys.Add(cacheKey);
             }
             return bmp;
         }

@@ -240,8 +240,7 @@ public sealed partial class MainWindow : Window
     {
         if (_accessibilitySettings.HighContrast)
         {
-            var ui = new Windows.UI.ViewManagement.UISettings();
-            return new SolidColorBrush(ui.GetColorValue(isLoved
+            return new SolidColorBrush(_uiSettings.GetColorValue(isLoved
                 ? Windows.UI.ViewManagement.UIColorType.Accent
                 : Windows.UI.ViewManagement.UIColorType.Foreground));
         }
@@ -254,8 +253,7 @@ public sealed partial class MainWindow : Window
     {
         if (_accessibilitySettings.HighContrast)
         {
-            var ui = new Windows.UI.ViewManagement.UISettings();
-            return new SolidColorBrush(ui.GetColorValue(active
+            return new SolidColorBrush(_uiSettings.GetColorValue(active
                 ? Windows.UI.ViewManagement.UIColorType.Accent
                 : Windows.UI.ViewManagement.UIColorType.Background));
         }
@@ -268,8 +266,7 @@ public sealed partial class MainWindow : Window
     {
         if (_accessibilitySettings.HighContrast)
         {
-            var ui = new Windows.UI.ViewManagement.UISettings();
-            return new SolidColorBrush(ui.GetColorValue(active
+            return new SolidColorBrush(_uiSettings.GetColorValue(active
                 ? Windows.UI.ViewManagement.UIColorType.Accent
                 : Windows.UI.ViewManagement.UIColorType.Foreground));
         }
@@ -659,6 +656,7 @@ public sealed partial class MainWindow : Window
             _oledWidget?.Close();
             _smtcPlayer?.Dispose();
             _activeBarPaint.Dispose();
+            DisposeCachedSkiaResources();
             _dialogGate.Dispose();
             ViewModel.Dispose();
         };
@@ -1020,9 +1018,7 @@ public sealed partial class MainWindow : Window
                 AppWindow.TitleBar.ButtonHoverForegroundColor = Color.FromArgb(0xFF, accentRgb.R, accentRgb.G, accentRgb.B);
             }
             catch { }
-            AttachFlyoutThemeSync(LexiconTagMatrixFlyout);
-            AttachFlyoutThemeSync(AcousticRackFlyout);
-            AttachFlyoutThemeSync(PlaybackQueueFlyout);
+            AttachAllContextFlyoutThemeSync();
             var defaultRgb = isDark ? ZuneColorMath.DefaultDarkAccentRgb : ZuneColorMath.DefaultLightAccentRgb;
             var defaultInkRgb = isDark ? ZuneColorMath.DefaultDarkAccentInkRgb : ZuneColorMath.DefaultLightAccentRgb;
             var defaultOnRgb = ZuneColorMath.ContrastingOnColor(defaultRgb.R, defaultRgb.G, defaultRgb.B);
@@ -1084,6 +1080,10 @@ public sealed partial class MainWindow : Window
         {
             TransportHeartIcon.Foreground = HeartForeground(ViewModel.CurrentTrackLoved);
         }
+        if (NowPlayingLoveIcon is not null)
+        {
+            NowPlayingLoveIcon.Foreground = HeartForeground(ViewModel.CurrentTrackLoved);
+        }
         if (DjFreezeButton is not null)
         {
             DjFreezeButton.Background = FreezePillBackground(ViewModel.IsDjFreezeActive);
@@ -1103,10 +1103,9 @@ public sealed partial class MainWindow : Window
 
         if (primaryNavId == "now_playing")
         {
+            FlushDeferredNowPlayingVisuals();
             SyncNowPlayingVinylHostSize();
             RefreshNowPlayingMosaic();
-            _vinylRenderer.UpdateCoverAsync(ViewModel.CurrentTrack?.CoverArtPath, () =>
-                DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
             NowPlayingVinylCanvas?.Invalidate();
         }
         RestoreNowPlayingChrome();
@@ -1298,7 +1297,7 @@ public sealed partial class MainWindow : Window
 
     // ---------------- Two-Stage Classical Collection Hierarchy ----------------
 
-    private void OnClassicalSubModeClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalSubModeClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string mode })
         {
@@ -1306,7 +1305,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalEraFilterClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalEraFilterClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement fe)
         {
@@ -1314,7 +1313,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnOpenClassicalJumpMatrixClick(object sender, RoutedEventArgs e) =>
+    internal void OnOpenClassicalJumpMatrixClick(object sender, RoutedEventArgs e) =>
         ViewModel.OpenClassicalJumpMatrix();
 
     private void OnOpenClassicalJumpMatrixTapped(object sender, TappedRoutedEventArgs e)
@@ -1323,10 +1322,10 @@ public sealed partial class MainWindow : Window
         ViewModel.OpenClassicalJumpMatrix();
     }
 
-    private void OnCloseClassicalJumpMatrixClick(object sender, RoutedEventArgs e) =>
+    internal void OnCloseClassicalJumpMatrixClick(object sender, RoutedEventArgs e) =>
         ViewModel.CloseClassicalJumpMatrix();
 
-    private void OnClassicalComposerItemClick(object sender, ItemClickEventArgs e)
+    internal void OnClassicalComposerItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is ClassicalComposerViewItem composer)
         {
@@ -1334,10 +1333,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnCloseClassicalComposerDetailClick(object sender, RoutedEventArgs e) =>
+    internal void OnCloseClassicalComposerDetailClick(object sender, RoutedEventArgs e) =>
         ViewModel.CloseClassicalComposerDetail();
 
-    private void OnClassicalFormFilterClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalFormFilterClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string form })
         {
@@ -1376,7 +1375,7 @@ public sealed partial class MainWindow : Window
         UpdateMultiSelectBarState();
     }
 
-    private void OnClassicalWorkHeaderClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalWorkHeaderClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender) is { } work)
         {
@@ -1396,7 +1395,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalWorkCheckboxClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalWorkCheckboxClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender) is { } work)
         {
@@ -1410,7 +1409,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnEditClassicalWorkClick(object sender, RoutedEventArgs e)
+    internal void OnEditClassicalWorkClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender) is { } work)
         {
@@ -1430,7 +1429,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalWorkRightTapped(object sender, RightTappedRoutedEventArgs e)
+    internal void OnClassicalWorkRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender) is { } work)
         {
@@ -1445,7 +1444,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnPlayClassicalWorkClick(object sender, RoutedEventArgs e)
+    internal void OnPlayClassicalWorkClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalWorkViewItem>(sender) is { } work)
         {
@@ -1453,7 +1452,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnSelectClassicalRecordingClick(object sender, RoutedEventArgs e)
+    internal void OnSelectClassicalRecordingClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalRecordingViewItem>(sender) is { } rec)
         {
@@ -1461,7 +1460,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalMovementTapped(object sender, TappedRoutedEventArgs e)
+    internal void OnClassicalMovementTapped(object sender, TappedRoutedEventArgs e)
     {
         if (IsDescendantOfButtonOrCheckBox(e.OriginalSource as DependencyObject, sender as DependencyObject))
         {
@@ -1476,7 +1475,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalMovementCheckboxClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalMovementCheckboxClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalMovementViewItem>(sender) is { } mov)
         {
@@ -1490,7 +1489,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalMovementDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    internal void OnClassicalMovementDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
         if (IsDescendantOfButtonOrCheckBox(e.OriginalSource as DependencyObject, sender as DependencyObject))
         {
@@ -1502,7 +1501,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalMovementKeyDown(object sender, KeyRoutedEventArgs e)
+    internal void OnClassicalMovementKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if ((e.Key == VirtualKey.Enter || e.Key == VirtualKey.Space)
             && !IsInteractiveInputFocused()
@@ -1513,7 +1512,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalMovementRightTapped(object sender, RightTappedRoutedEventArgs e)
+    internal void OnClassicalMovementRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalMovementViewItem>(sender) is { } mov)
         {
@@ -1526,7 +1525,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnPlayClassicalMovementClick(object sender, RoutedEventArgs e)
+    internal void OnPlayClassicalMovementClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalMovementViewItem>(sender) is { } mov)
         {
@@ -1534,7 +1533,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalJumpEraTileClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalJumpEraTileClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalJumpTileItem>(sender) is { } tile)
         {
@@ -1543,14 +1542,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalJumpInitialTileClick(object sender, RoutedEventArgs e)
+    internal void OnClassicalJumpInitialTileClick(object sender, RoutedEventArgs e)
     {
         if (ResolveClassicalBoundItem<ClassicalJumpTileItem>(sender) is { } tile)
         {
             var target = ViewModel.ResolveJumpTargetForInitial(tile.Key);
             if (target is not null)
             {
-                ClassicalComposerListView?.ScrollIntoView(target, ScrollIntoViewAlignment.Leading);
+                _classicalCollectionView?.ScrollComposerIntoView(target);
             }
         }
     }

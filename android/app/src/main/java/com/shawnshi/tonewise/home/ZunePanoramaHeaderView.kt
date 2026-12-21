@@ -118,10 +118,42 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                         performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         onSelectHub?.invoke(index)
                     }
+                    androidx.core.view.ViewCompat.setAccessibilityDelegate(
+                        this,
+                        object : androidx.core.view.AccessibilityDelegateCompat() {
+                            override fun onInitializeAccessibilityNodeInfo(
+                                host: android.view.View,
+                                info: androidx.core.view.accessibility.AccessibilityNodeInfoCompat,
+                            ) {
+                                super.onInitializeAccessibilityNodeInfo(host, info)
+                                info.setCollectionItemInfo(
+                                    androidx.core.view.accessibility.AccessibilityNodeInfoCompat.CollectionItemInfoCompat.obtain(
+                                        0, 1, index, 1, false, host.isSelected,
+                                    )
+                                )
+                            }
+                        },
+                    )
                 }
             itemViews.add(tv)
             strip.addView(tv)
         }
+        androidx.core.view.ViewCompat.setAccessibilityDelegate(
+            strip,
+            object : androidx.core.view.AccessibilityDelegateCompat() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: android.view.View,
+                    info: androidx.core.view.accessibility.AccessibilityNodeInfoCompat,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.setCollectionInfo(
+                        androidx.core.view.accessibility.AccessibilityNodeInfoCompat.CollectionInfoCompat.obtain(
+                            1, hubTitles.size, false,
+                        )
+                    )
+                }
+            },
+        )
         addView(strip)
     }
 

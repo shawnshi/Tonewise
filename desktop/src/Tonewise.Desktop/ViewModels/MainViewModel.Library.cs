@@ -345,11 +345,34 @@ public sealed partial class MainViewModel
 
     private static void ReplaceCollection<T>(ObservableCollection<T> target, IEnumerable<T> items)
     {
+        if (target is BulkObservableCollection<T> bulk)
+        {
+            bulk.ReplaceAll(items);
+            return;
+        }
         target.Clear();
         foreach (var item in items)
         {
             target.Add(item);
         }
+    }
+
+    public IReadOnlyList<TrackItem> SearchTracksQuick(string query, int maxResults = 8)
+    {
+        if (string.IsNullOrWhiteSpace(query) || maxResults <= 0) return [];
+        string trimmed = query.Trim();
+        var results = new List<TrackItem>(Math.Min(maxResults, 16));
+        foreach (var track in _allTracks)
+        {
+            if (results.Count >= maxResults) break;
+            bool hit = (track.Title?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (track.ArtistsDisplay?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (track.Album?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (track.WorkName?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false)
+                || (track.ComposersDisplay?.Contains(trimmed, StringComparison.OrdinalIgnoreCase) ?? false);
+            if (hit) results.Add(track);
+        }
+        return results;
     }
 
     private void ApplyLoadedLibraryState(string musicRoot)

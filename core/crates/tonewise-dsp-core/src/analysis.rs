@@ -70,16 +70,16 @@ struct BiquadState {
 }
 
 impl BiquadState {
-    /// ITU-R BS.1770-4 Stage 2 RLB high-pass with exact unity high-frequency gain.
+    /// ITU-R BS.1770-4 Stage 2 RLB high-pass with exact unnormalized numerator [1, -2, 1].
     fn bs1770_rlb_highpass(fs: f64, fc: f64, q: f64) -> Self {
         let f_clamped = fc.clamp(10.0, fs * 0.45);
         let k = (PI * f_clamped / fs).tan();
         let q_safe = q.max(0.1);
         let denom = 1.0 + k / q_safe + k * k;
         Self {
-            b0: 1.0 / denom,
-            b1: -2.0 / denom,
-            b2: 1.0 / denom,
+            b0: 1.0,
+            b1: -2.0,
+            b2: 1.0,
             a1: (2.0 * (k * k - 1.0)) / denom,
             a2: (1.0 - k / q_safe + k * k) / denom,
             z1: 0.0,
@@ -87,27 +87,47 @@ impl BiquadState {
         }
     }
 
-    fn high_shelf(fs: f64, fc: f64, q: f64, gain_db: f64) -> Self {
-        let w0 = 2.0 * PI * fc.clamp(100.0, fs * 0.45) / fs;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q.max(0.1));
-        let a = 10.0_f64.powf(gain_db / 40.0);
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
-        let b0 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha)) / a0;
-        let b1 = (-2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0)) / a0;
-        let b2 = (a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha)) / a0;
-        let a1 = (2.0 * ((a - 1.0) - (a + 1.0) * cos_w0)) / a0;
-        let a2 = ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha) / a0;
+    /// ITU-R BS.1770-4 Stage 1 K-weighting head-acoustics high-shelf (Brecht De Man 2018).
+    fn bs1770_high_shelf(fs: f64, fc: f64, q: f64, gain_db: f64) -> Self {
+        let f_clamped = fc.clamp(100.0, fs * 0.45);
+        let k = (PI * f_clamped / fs).tan();
+        let q_safe = q.max(0.1);
+        let vh = 10.0_f64.powf(gain_db / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q_safe + k * k;
         Self {
-            b0,
-            b1,
-            b2,
-            a1,
-            a2,
+            b0: (vh + vb * k / q_safe + k * k) / a0,
+            b1: 2.0 * (k * k - vh) / a0,
+            b2: (vh - vb * k / q_safe + k * k) / a0,
+            a1: 2.0 * (k * k - 1.0) / a0,
+            a2: (1.0 - k / q_safe + k * k) / a0,
             z1: 0.0,
             z2: 0.0,
         }
+    }
+
+    /// 2nd-order Butterworth low-pass anti-aliasing filter for decimated fast analysis.
+    fn butterworth_lowpass(fs: f64, fc: f64) -> Self {
+        let f_clamped = fc.clamp(20.0, fs * 0.45);
+        let k = (PI * f_clamped / fs).tan();
+        let k2 = k * k;
+        let sqrt2 = std::f64::consts::SQRT_2;
+        let norm = 1.0 / (1.0 + sqrt2 * k + k2);
+        Self {
+            b0: k2 * norm,
+            b1: 2.0 * k2 * norm,
+            b2: k2 * norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - sqrt2 * k + k2) * norm,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
     }
 
     #[inline]
@@ -144,8 +164,8 @@ fn bs1770_channel_weight(ch_count: usize, ch_idx: usize) -> f64 {
         _ => match ch_idx {
             0..=2 => 1.0,  // L, R, C
             3 => 0.0,      // LFE excluded per ITU-R BS.1770-4
-            4 | 5 => 1.41, // Ls, Rs (+1.5 dB surround weight)
-            _ => 1.0,      // Side/back extension
+            4..=7 => 1.41, // Surround / rear / side channels (+1.5 dB weight per ITU-R BS.1770-4)
+            _ => 1.0,
         },
     }
 }
@@ -276,9 +296,9 @@ impl StreamingFeatureAccumulator {
             cur_side_outer_sq: 0.0,
             cur_zero_crossings: 0,
             hops: Vec::with_capacity(est_hops),
-            k_hp: [BiquadState::bs1770_rlb_highpass(fs_filter, 38.135470876, 0.5003270373);
+            k_hp: [BiquadState::bs1770_rlb_highpass(fs_filter, 38.13547087602444, 0.5003270373238773);
                 MAX_LOUDNESS_CHANNELS],
-            k_hs: [BiquadState::high_shelf(fs_filter, 1681.97445, 0.707175237, 3.99984385);
+            k_hs: [BiquadState::bs1770_high_shelf(fs_filter, 1681.974450955533, 0.7071752369554196, 3.999843853973347);
                 MAX_LOUDNESS_CHANNELS],
             sub_block_frames,
             cur_sub_count: 0,
@@ -302,18 +322,30 @@ impl StreamingFeatureAccumulator {
         self.a_low = (1.0 - (-2.0 * PI * (220.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
         self.a_mid = (1.0 - (-2.0 * PI * (3400.0_f64).min(fs_raw * 0.45) / fs_raw).exp()) as f32;
         self.sub_block_frames = (sr as usize / 10).max(256);
-        self.k_hp = [BiquadState::bs1770_rlb_highpass(fs_filter, 38.135470876, 0.5003270373);
+        self.k_hp = [BiquadState::bs1770_rlb_highpass(fs_filter, 38.13547087602444, 0.5003270373238773);
             MAX_LOUDNESS_CHANNELS];
-        self.k_hs = [BiquadState::high_shelf(fs_filter, 1681.97445, 0.707175237, 3.99984385);
+        self.k_hs = [BiquadState::bs1770_high_shelf(fs_filter, 1681.974450955533, 0.7071752369554196, 3.999843853973347);
             MAX_LOUDNESS_CHANNELS];
+    }
+
+    fn reset_filter_states(&mut self) {
+        self.lp_low = 0.0;
+        self.lp_mid = 0.0;
+        self.side_lp_low = 0.0;
+        self.side_lp_mid = 0.0;
+        self.prev_sign_pos = false;
+        for c in 0..MAX_LOUDNESS_CHANNELS {
+            self.k_hp[c].reset();
+            self.k_hs[c].reset();
+        }
     }
 
     #[inline]
     fn update_true_peak(&mut self, frame: &[f32], peak_linear: &mut f32) {
         let active_ch = frame.len().min(MAX_LOUDNESS_CHANNELS);
         let mut pk = *peak_linear as f64;
-        let phases = true_peak_polyphase_table();
         let pos = self.tp_pos;
+        let mut phases: Option<&'static [[f64; TP_TAPS]; 3]> = None;
         for (c, &raw_s) in frame.iter().take(active_ch).enumerate() {
             let s = if raw_s.is_finite() { raw_s as f64 } else { 0.0 };
             self.tp_hist[c][pos] = s;
@@ -321,9 +353,17 @@ impl StreamingFeatureAccumulator {
             if abs_s > pk {
                 pk = abs_s;
             }
-            if abs_s > 0.55 {
-                let hist = &self.tp_hist[c];
-                for taps in phases {
+            // Check FIR center taps (not only newest sample) so delayed fs/4 and shifted impulses
+            // never bypass 4x inter-sample peak interpolation.
+            let hist = &self.tp_hist[c];
+            let c0 = hist[(pos + 5) % TP_TAPS].abs();
+            let c1 = hist[(pos + 6) % TP_TAPS].abs();
+            let c2 = hist[(pos + 7) % TP_TAPS].abs();
+            let c3 = hist[(pos + 8) % TP_TAPS].abs();
+            let center_max = c0.max(c1).max(c2).max(c3);
+            if center_max >= 0.35 || abs_s >= 0.35 {
+                let table = *phases.get_or_insert_with(true_peak_polyphase_table);
+                for taps in table {
                     let mut acc = 0.0f64;
                     let mut idx = (pos + 1) % TP_TAPS;
                     for &tap in taps {
@@ -340,7 +380,10 @@ impl StreamingFeatureAccumulator {
                 }
             }
         }
-        self.tp_pos = (pos + 1) % TP_TAPS;
+        self.tp_pos = pos + 1;
+        if self.tp_pos >= TP_TAPS {
+            self.tp_pos = 0;
+        }
         *peak_linear = pk as f32;
     }
 
@@ -1022,10 +1065,15 @@ fn analyze_hop_features(
 
 /// Estimates ReplayGain 2.0 track gain in dB using ITU-R BS.1770 K-weighted loudness (`-18.0 LUFS` target).
 pub fn estimate_track_replaygain_db(mono_samples: &[f32]) -> Option<f32> {
+    estimate_track_replaygain_db_with_sr(mono_samples, 44_100)
+}
+
+/// Estimates ReplayGain 2.0 track gain in dB at an explicit sample rate using ITU-R BS.1770-4 K-weighting.
+pub fn estimate_track_replaygain_db_with_sr(mono_samples: &[f32], sample_rate_hz: u32) -> Option<f32> {
     if mono_samples.is_empty() {
         return None;
     }
-    let mut acc = StreamingFeatureAccumulator::new(44_100, Some(mono_samples.len() as u64));
+    let mut acc = StreamingFeatureAccumulator::new(sample_rate_hz.max(8_000), Some(mono_samples.len() as u64));
     for &raw_s in mono_samples {
         let s = if raw_s.is_finite() { raw_s } else { 0.0 };
         acc.push_frame_channels(&[s], s, 0.0, false);
@@ -1508,40 +1556,66 @@ fn process_pcm_chunk_5d_fast(
     chunk_frames: usize,
     ch_count: usize,
     stride: usize,
+    aa_lp: &mut [BiquadState; MAX_LOUDNESS_CHANNELS],
     acc: &mut StreamingFeatureAccumulator,
 ) -> f64 {
     let mut sum_sq = 0.0f64;
     let step = stride.max(1);
+    let use_aa = step > 1;
+    let mut dec_buf = [0.0f32; MAX_LOUDNESS_CHANNELS];
     match ch_count {
         1 => {
             let slice = &interleaved[start_frame..start_frame + chunk_frames];
-            let mut idx = 0usize;
-            while idx < slice.len() {
-                let raw_s = slice[idx];
-                let s = if raw_s.is_finite() { raw_s } else { 0.0 };
-                let sd = s as f64;
-                sum_sq += sd * sd;
-                acc.push_frame_channels(&[s], s, 0.0, false);
-                idx += step;
+            if use_aa {
+                let lp = &mut aa_lp[0];
+                for (i, &raw_s) in slice.iter().enumerate() {
+                    let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                    let filt = lp.process(s as f64) as f32;
+                    if i % step == 0 {
+                        let fd = filt as f64;
+                        sum_sq += fd * fd;
+                        acc.push_frame_channels(&[filt], filt, 0.0, false);
+                    }
+                }
+            } else {
+                for &raw_s in slice {
+                    let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                    let sd = s as f64;
+                    sum_sq += sd * sd;
+                    acc.push_frame_channels(&[s], s, 0.0, false);
+                }
             }
         }
         2 => {
             let start = start_frame * 2;
             let end = start + chunk_frames * 2;
             let slice = &interleaved[start..end];
-            let mut idx = 0usize;
-            let step2 = step * 2;
-            while idx + 1 < slice.len() {
-                let raw0 = slice[idx];
-                let raw1 = slice[idx + 1];
-                let s0 = if raw0.is_finite() { raw0 } else { 0.0 };
-                let s1 = if raw1.is_finite() { raw1 } else { 0.0 };
-                let mono = (s0 + s1) * 0.5;
-                let side = (s0 - s1) * 0.5;
-                let md = mono as f64;
-                sum_sq += md * md;
-                acc.push_frame_channels(&[s0, s1], mono, side, true);
-                idx += step2;
+            if use_aa {
+                let mut f_idx = 0usize;
+                for pair in slice.chunks_exact(2) {
+                    let raw0 = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                    let raw1 = if pair[1].is_finite() { pair[1] } else { 0.0 };
+                    let s0 = aa_lp[0].process(raw0 as f64) as f32;
+                    let s1 = aa_lp[1].process(raw1 as f64) as f32;
+                    if f_idx % step == 0 {
+                        let mono = (s0 + s1) * 0.5;
+                        let side = (s0 - s1) * 0.5;
+                        let md = mono as f64;
+                        sum_sq += md * md;
+                        acc.push_frame_channels(&[s0, s1], mono, side, true);
+                    }
+                    f_idx += 1;
+                }
+            } else {
+                for pair in slice.chunks_exact(2) {
+                    let s0 = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                    let s1 = if pair[1].is_finite() { pair[1] } else { 0.0 };
+                    let mono = (s0 + s1) * 0.5;
+                    let side = (s0 - s1) * 0.5;
+                    let md = mono as f64;
+                    sum_sq += md * md;
+                    acc.push_frame_channels(&[s0, s1], mono, side, true);
+                }
             }
         }
         _ => {
@@ -1549,23 +1623,45 @@ fn process_pcm_chunk_5d_fast(
             let start = start_frame * ch_count;
             let end = start + chunk_frames * ch_count;
             let slice = &interleaved[start..end];
-            let mut idx = 0usize;
-            let step_ch = step * ch_count;
-            while idx + ch_count <= slice.len() {
-                let frame = &slice[idx..idx + ch_count];
-                let mut ch_sum = 0.0f32;
-                for &raw_s in frame {
-                    let s = if raw_s.is_finite() { raw_s } else { 0.0 };
-                    ch_sum += s;
+            let active_aa = ch_count.min(MAX_LOUDNESS_CHANNELS);
+            if use_aa {
+                let mut f_idx = 0usize;
+                for frame in slice.chunks_exact(ch_count) {
+                    for c in 0..active_aa {
+                        let raw_s = if frame[c].is_finite() { frame[c] } else { 0.0 };
+                        dec_buf[c] = aa_lp[c].process(raw_s as f64) as f32;
+                    }
+                    if f_idx % step == 0 {
+                        let mut ch_sum = 0.0f32;
+                        for &s in &dec_buf[..active_aa] {
+                            ch_sum += s;
+                        }
+                        let mono = ch_sum * inv_ch;
+                        let side = (dec_buf[0] - dec_buf[1]) * 0.5;
+                        let md = mono as f64;
+                        sum_sq += md * md;
+                        acc.push_frame_channels(&dec_buf[..active_aa], mono, side, true);
+                    }
+                    f_idx += 1;
                 }
-                let f0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
-                let f1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
-                let mono = ch_sum * inv_ch;
-                let side = (f0 - f1) * 0.5;
-                let md = mono as f64;
-                sum_sq += md * md;
-                acc.push_frame_channels(frame, mono, side, true);
-                idx += step_ch;
+            } else {
+                let mut idx = 0usize;
+                while idx + ch_count <= slice.len() {
+                    let frame = &slice[idx..idx + ch_count];
+                    let mut ch_sum = 0.0f32;
+                    for &raw_s in frame {
+                        let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                        ch_sum += s;
+                    }
+                    let f0 = if frame[0].is_finite() { frame[0] } else { 0.0 };
+                    let f1 = if frame[1].is_finite() { frame[1] } else { 0.0 };
+                    let mono = ch_sum * inv_ch;
+                    let side = (f0 - f1) * 0.5;
+                    let md = mono as f64;
+                    sum_sq += md * md;
+                    acc.push_frame_channels(frame, mono, side, true);
+                    idx += ch_count;
+                }
             }
         }
     }
@@ -1627,6 +1723,8 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
         1usize
     };
     let mut eff_sr = (sample_rate_hz / stride as u32).max(8_000);
+    let mut aa_lp = [BiquadState::butterworth_lowpass(sample_rate_hz.max(8_000) as f64, (eff_sr as f64) * 0.42);
+        MAX_LOUDNESS_CHANNELS];
     let mut feature_acc = StreamingFeatureAccumulator::new(eff_sr, total_frames_hint);
     let mut env_rate = eff_sr as f32 / feature_acc.hop_frames as f32;
 
@@ -1642,6 +1740,7 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                          decoder: &mut Box<dyn symphonia::core::codecs::Decoder>,
                          sample_buf: &mut Option<SampleBuffer<f32>>,
                          feature_acc: &mut StreamingFeatureAccumulator,
+                         aa_lp: &mut [BiquadState; MAX_LOUDNESS_CHANNELS],
                          sample_rate_hz: &mut u32,
                          stride: &mut usize,
                          eff_sr: &mut u32,
@@ -1690,6 +1789,10 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                     1usize
                 };
                 *eff_sr = (*sample_rate_hz / *stride as u32).max(8_000);
+                *aa_lp = [BiquadState::butterworth_lowpass(
+                    (*sample_rate_hz).max(8_000) as f64,
+                    (*eff_sr as f64) * 0.42,
+                ); MAX_LOUDNESS_CHANNELS];
                 feature_acc.reset_sample_rate(*eff_sr);
                 *env_rate = *eff_sr as f32 / feature_acc.hop_frames as f32;
             }
@@ -1716,6 +1819,7 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                 take_frames,
                 ch_count,
                 *stride,
+                aa_lp,
                 feature_acc,
             );
             *global_sum_sq += chunk_sq;
@@ -1754,6 +1858,10 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                 feature_acc.cur_zero_crossings = 0;
                 feature_acc.cur_sub_count = 0;
                 feature_acc.cur_sub_ch_sq = [0.0; MAX_LOUDNESS_CHANNELS];
+                feature_acc.reset_filter_states();
+                for lp in &mut aa_lp {
+                    lp.reset();
+                }
 
                 let max_frames = sample_rate_hz as u64 * len_sec;
                 decoded_raw_frames += decode_window(
@@ -1761,6 +1869,7 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                     &mut decoder,
                     &mut sample_buf,
                     &mut feature_acc,
+                    &mut aa_lp,
                     &mut sample_rate_hz,
                     &mut stride,
                     &mut eff_sr,
@@ -1778,6 +1887,7 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                     &mut decoder,
                     &mut sample_buf,
                     &mut feature_acc,
+                    &mut aa_lp,
                     &mut sample_rate_hz,
                     &mut stride,
                     &mut eff_sr,
@@ -1797,6 +1907,7 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
             &mut decoder,
             &mut sample_buf,
             &mut feature_acc,
+            &mut aa_lp,
             &mut sample_rate_hz,
             &mut stride,
             &mut eff_sr,
@@ -2186,5 +2297,30 @@ mod tests {
             "LUFS mismatch: full={full_lufs}, fast={fast_lufs}"
         );
         assert_eq!(full.tempo_bucket, fast.tempo_bucket);
+    }
+
+    #[test]
+    fn bs1770_k_weighting_997hz_calibration_within_ebu_01_lu() {
+        // EBU Tech 3341 calibration: 997 Hz mono sine at -20.00 dBFS RMS (-20 dBFS peak = 0.1 * sqrt(2) -> 0.1 RMS)
+        // Expected K-weighted loudness = -20.00 + 0.00 (wait: 997 Hz sine -20 dBFS RMS reads -20.00 LUFS ±0.1 LU)
+        // Reference check: -23 dBFS peak mono sine at 997 Hz => mean_sq = 0.5 * 10^(-23/10) => -23.00 - 3.01 = -26.01 LUFS
+        // Using EBU Tech 3341 exact 997 Hz stereo calibration: L=R=-23.0 dBFS peak => -23.0 LUFS ± 0.1 LU!
+        let sr = 48_000u32;
+        let frames = (sr * 4) as usize;
+        let peak = 10.0_f32.powf(-23.0 / 20.0);
+        let mut stereo = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = peak * (2.0 * std::f32::consts::PI * 997.0 * (i as f32 / sr as f32)).sin();
+            stereo.push(s);
+            stereo.push(s);
+        }
+        let tmp = std::env::temp_dir().join("tw_ebu_997hz_48k.wav");
+        write_pcm16_wav(&tmp, sr, 2, &stereo);
+        let lufs = analyze_audio_file(&tmp).unwrap().gated_lufs.unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            (lufs - (-23.0)).abs() <= 0.10,
+            "ITU-R BS.1770-4 / EBU Tech 3341 997 Hz calibration failed: expected -23.00 LUFS ±0.10, got {lufs:.3} LUFS"
+        );
     }
 }

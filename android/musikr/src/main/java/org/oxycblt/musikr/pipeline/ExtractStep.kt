@@ -88,7 +88,7 @@ private class ExtractStepImpl(
                     is NotAudio -> Finalized(NotAudio)
                 }
             }
-        val parsed = Channel<ParsedCachingItem>(Channel.UNLIMITED)
+        val parsed = Channel<ParsedCachingItem>(capacity = 512)
         val parsedTask =
             scope.mapParallel(PARALLELISM, extract, parsed, Dispatchers.IO) { item ->
                 when (item) {

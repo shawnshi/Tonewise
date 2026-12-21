@@ -143,7 +143,7 @@ public sealed partial class MainWindow : Window
         await RunSafeUiActionAsync(() => ShowDeleteAlbumsConfirmAndExecuteAsync(albums), "删除专辑");
     }
 
-    private async void OnContextDeleteTracksClick(object sender, RoutedEventArgs e)
+    internal async void OnContextDeleteTracksClick(object sender, RoutedEventArgs e)
     {
         var targets = ResolveTargetTracksForAction(sender);
         await RunSafeUiActionAsync(() => ShowDeleteTracksConfirmAndExecuteAsync(targets), "删除曲目");

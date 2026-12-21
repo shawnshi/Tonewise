@@ -136,7 +136,7 @@ internal sealed class TonewiseAsioOutput : IWavePlayer
         _staActor.Dispose();
     }
 
-    private sealed class BlockingQueueActor : IDisposable
+    internal sealed class BlockingQueueActor : IDisposable
     {
         private readonly System.Collections.Concurrent.BlockingCollection<Action> _queue = new();
         private readonly Thread _thread;

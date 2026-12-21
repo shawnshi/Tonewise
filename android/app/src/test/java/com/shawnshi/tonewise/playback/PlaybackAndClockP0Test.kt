@@ -21,24 +21,27 @@ class PlaybackAndClockP0Test {
         val ceiling = 10.0.let { 0.977237 } // -0.2 dBFS
         val knee = ceiling * 0.85
 
-        // Unity gain below knee
+        // Strictly linear unity gain (0% THD) for all |x| <= ceiling
         assertEquals(0.5, softLimitSample(0.5, ceiling), 1e-12)
         assertEquals(-knee, softLimitSample(-knee, ceiling), 1e-12)
+        assertEquals(ceiling, softLimitSample(ceiling, ceiling), 1e-12)
+        assertEquals(-ceiling, softLimitSample(-ceiling, ceiling), 1e-12)
 
-        // No 24% discontinuity crossing +/-ceiling (previous bug jumped from 0.977 to 0.744)
+        // Continuous across +/-ceiling and hard-clamped strictly above ceiling
         val belowCeiling = softLimitSample(ceiling - 1e-4, ceiling)
         val atCeiling = softLimitSample(ceiling, ceiling)
         val aboveCeiling = softLimitSample(ceiling + 1e-4, ceiling)
         assertTrue(abs(atCeiling - belowCeiling) < 0.001)
         assertTrue(abs(aboveCeiling - atCeiling) < 0.001)
-        assertTrue(belowCeiling < atCeiling && atCeiling < aboveCeiling)
+        assertTrue(belowCeiling < atCeiling && atCeiling == ceiling && aboveCeiling == ceiling)
 
-        // Strictly monotonic in active soft-knee region and monotonically non-decreasing up to +/-ceiling
+        // Strictly monotonic within [-ceiling, +ceiling] and non-decreasing bounded |y| <= ceiling everywhere
         var prev = Double.NEGATIVE_INFINITY
         for (i in -5000..5000) {
             val x = i / 1000.0
             val y = softLimitSample(x, ceiling)
-            if (abs(x) <= 2.0) {
+            if (abs(x) <= ceiling) {
+                assertEquals("Expected unity gain at x=$x", x, y, 1e-12)
                 assertTrue("Expected strictly monotonic at x=$x ($prev < $y)", y > prev)
             } else {
                 assertTrue("Expected non-decreasing at x=$x ($prev <= $y)", y >= prev)

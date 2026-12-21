@@ -88,6 +88,7 @@ internal constructor(
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var pendingSaveJob: Job? = null
+    private var pendingAutoEqSaveJob: Job? = null
     private val _romConflictHint = MutableStateFlow<String?>(null)
     val romConflictHint: StateFlow<String?> = _romConflictHint
 
@@ -130,6 +131,10 @@ internal constructor(
         val next =
             DspChainConfig.preset(presetId).copy(
                 externalBridgeMode = cur.externalBridgeMode,
+                balanceDb = cur.balanceDb,
+                invertLeftPhase = cur.invertLeftPhase,
+                invertRightPhase = cur.invertRightPhase,
+                monoFold = cur.monoFold,
                 noiseShapingEnabled = cur.noiseShapingEnabled,
                 noiseShapingMode = cur.resolvedNoiseShapingMode(),
                 headroomDb = cur.headroomDb,
@@ -138,6 +143,8 @@ internal constructor(
                 limiterCeilingDb = cur.limiterCeilingDb,
                 crossfeedDelayMs = cur.crossfeedDelayMs,
             )
+        pendingSaveJob?.cancel()
+        pendingSaveJob = null
         _deviceConfig.value = next
         saveConfigForFingerprint(_activeDeviceFingerprint.value, next)
         recomputeEffectiveConfig()
@@ -165,6 +172,8 @@ internal constructor(
                 crossfeedModel = cur.crossfeedModel,
                 nightDrcStrength = cur.nightDrcStrength,
             )
+        pendingSaveJob?.cancel()
+        pendingSaveJob = null
         _deviceConfig.value = updated
         saveConfigForFingerprint(_activeDeviceFingerprint.value, updated)
         recomputeEffectiveConfig()
@@ -198,6 +207,7 @@ internal constructor(
             buildString {
                 append(policy.updatedAtMs)
                 append('|').append(policy.customRules.size)
+                append('|').append(policy.classicalAutoCrossfeed)
                 append('|').append(policy.lockWithinClassicalWork)
                 append('|').append(if (policy.lockWithinClassicalWork) lastWorkKey.orEmpty() else "")
                 append('|').append(workKey.orEmpty())
@@ -233,12 +243,23 @@ internal constructor(
             transform(_autoEqPolicy.value)
                 .copy(updatedAtMs = System.currentTimeMillis())
         _autoEqPolicy.value = next
-        saveAutoEqPolicy(next)
-        if (next.enabled && !_deviceConfig.value.enabled && !_deviceConfig.value.externalBridgeMode) {
-            val enabledLayerA = _deviceConfig.value.copy(enabled = true)
-            _deviceConfig.value = enabledLayerA
-            saveConfigForFingerprint(_activeDeviceFingerprint.value, enabledLayerA)
-        }
+        val enableLayerA = next.enabled && !_deviceConfig.value.enabled && !_deviceConfig.value.externalBridgeMode
+        val fp = _activeDeviceFingerprint.value
+        val enabledLayerA =
+            if (enableLayerA) {
+                _deviceConfig.value.copy(enabled = true).also { _deviceConfig.value = it }
+            } else {
+                null
+            }
+        pendingAutoEqSaveJob?.cancel()
+        pendingAutoEqSaveJob =
+            ioScope.launch {
+                delay(180L)
+                saveAutoEqPolicy(next)
+                if (enabledLayerA != null) {
+                    saveConfigForFingerprint(fp, enabledLayerA)
+                }
+            }
         reResolveLastTrackAndCompose()
     }
 
@@ -327,7 +348,11 @@ internal constructor(
         policy: AutoEqPolicy,
         layerB: ResolvedAutoEq,
     ): DspChainConfig {
-        if (!layerA.enabled || layerA.externalBridgeMode || !policy.enabled || !layerB.applied) {
+        if (layerA.externalBridgeMode || !policy.enabled || !layerB.applied) {
+            return layerA
+        }
+        val activeLayerAEnabled = layerA.enabled || layerA.presetId == DspPresetId.FLAT
+        if (!activeLayerAEnabled) {
             return layerA
         }
         val (composedPreamp, composedBands) =

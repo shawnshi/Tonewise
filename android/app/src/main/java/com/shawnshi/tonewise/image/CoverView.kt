@@ -382,18 +382,38 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
      *
      * @param album The [Album] to bind to the view.
      */
+    private var outlineCornerRadiusPx = 0f
+    private val reusableRoundRectOutlineProvider =
+        object : android.view.ViewOutlineProvider() {
+            override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, outlineCornerRadiusPx)
+            }
+        }
+    private val styledErrorCache = HashMap<Int, coil3.Image>()
+
     fun bind(album: Album) {
         bindImpl(
             {
-                // Generally it's not desirable for many albums to show all of their covers since
-                // unlike artists/genres they don't really change. Therefore just pick the most
-                // "prominent" cover (the one with the most instances) and load that like you
-                // would a song instead.
-                album.covers.covers
-                    .groupBy { it.id }
-                    .maxByOrNull { it.value.size }
-                    ?.value
-                    ?.firstOrNull()
+                // Single-pass most prominent cover without allocating a groupBy Map per RecyclerView bind.
+                val covers = album.covers.covers
+                when (covers.size) {
+                    0 -> null
+                    1 -> covers[0]
+                    else -> {
+                        var bestCover = covers[0]
+                        var bestCount = 0
+                        val counts = HashMap<String, Int>(covers.size)
+                        for (c in covers) {
+                            val next = (counts[c.id] ?: 0) + 1
+                            counts[c.id] = next
+                            if (next > bestCount) {
+                                bestCount = next
+                                bestCover = c
+                            }
+                        }
+                        bestCover
+                    }
+                }
             },
             context.getString(R.string.desc_album_cover, album.name),
             R.drawable.ic_album_24,
@@ -533,12 +553,15 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
         size: Size,
         shapeAppearanceModel: ShapeAppearanceModel,
     ) {
+        val cachedError =
+            styledErrorCache.getOrPut(errorRes) {
+                StyledDrawable(context, context.getDrawableCompat(errorRes), iconSize).asImage()
+            }
         val request =
             ImageRequest.Builder(context)
                 .data(img(size))
-                .error(
-                    StyledDrawable(context, context.getDrawableCompat(errorRes), iconSize).asImage()
-                )
+                .size(size.width, size.height)
+                .error(cachedError)
                 .target(image)
 
         val bounds = RectF(0f, 0f, size.width.toFloat(), size.height.toFloat())
@@ -547,10 +570,10 @@ constructor(context: Context, attrs: AttributeSet? = null, @AttrRes defStyleAttr
         val useGpuOutline = !circular && cornerRadius > 0f && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.LOLLIPOP
         if (useGpuOutline) {
             image.scaleType = ImageView.ScaleType.CENTER_CROP
-            image.outlineProvider = object : android.view.ViewOutlineProvider() {
-                override fun getOutline(view: android.view.View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
-                }
+            if (image.outlineProvider !== reusableRoundRectOutlineProvider || outlineCornerRadiusPx != cornerRadius) {
+                outlineCornerRadiusPx = cornerRadius
+                image.outlineProvider = reusableRoundRectOutlineProvider
+                image.invalidateOutline()
             }
             image.clipToOutline = true
         } else if (!circular && cornerRadius <= 0f) {

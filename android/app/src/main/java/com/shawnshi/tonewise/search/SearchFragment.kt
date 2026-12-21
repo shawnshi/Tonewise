@@ -153,6 +153,16 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        getContentLauncher =
+            registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                if (uri == null) {
+                    L.w("No URI returned from file picker")
+                    return@registerForActivityResult
+                }
+
+                L.d("Received playlist URI $uri")
+                musicModel.importPlaylist(uri, pendingImportTarget)
+            }
         enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
         returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
         exitTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
@@ -169,17 +179,6 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
 
         imm = binding.context.getSystemServiceCompat(InputMethodManager::class)
         recentQueriesFlow.value = loadRecentQueries(binding.context)
-
-        getContentLauncher =
-            registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                if (uri == null) {
-                    L.w("No URI returned from file picker")
-                    return@registerForActivityResult
-                }
-
-                L.d("Received playlist URI $uri")
-                musicModel.importPlaylist(uri, pendingImportTarget)
-            }
 
         // --- UI SETUP ---
 
@@ -334,7 +333,7 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             adapter = searchAdapter
             (layoutManager as GridLayoutManager).setFullWidthLookup {
                 val item =
-                    searchModel.searchResults.value.getOrElse(it) {
+                    searchAdapter.currentList.getOrElse(it) {
                         return@setFullWidthLookup false
                     }
                 item is PlainDivider || item is PlainHeader
@@ -400,16 +399,14 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
         binding.searchRecycler.isInvisible = results.isEmpty()
         binding.searchEmptyState.isVisible = showEmpty
         searchAdapter.update(results.toMutableList(), null) {
-            // I would make it so that the position is only scrolled back to the top when
-            // the query actually changes instead of once every re-creation event, but sadly
-            // that doesn't seem possible.
+            val currentBinding = this@SearchFragment.binding ?: return@update
             L.d("Update finished, scrolling to top")
-            binding.searchRecycler.scrollToPosition(0)
+            currentBinding.searchRecycler.scrollToPosition(0)
             if (results.isEmpty()) {
                 // Expand the appbar when we no longer have results.
                 // This way the user can't softlock themselves by scrolling then
                 // switching to an empty-result query.
-                binding.searchAppbar.expandWithScrollingRecycler()
+                currentBinding.searchAppbar.expandWithScrollingRecycler()
             }
         }
     }

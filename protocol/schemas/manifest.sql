@@ -142,7 +142,18 @@ END;
 CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF
     title, album, album_artist, artists_json, composers_json,
     conductors_json, work_name, movement_name, genre, publisher
-ON tracks BEGIN
+ON tracks
+WHEN old.title IS NOT new.title
+  OR old.album IS NOT new.album
+  OR old.album_artist IS NOT new.album_artist
+  OR old.artists_json IS NOT new.artists_json
+  OR old.composers_json IS NOT new.composers_json
+  OR old.conductors_json IS NOT new.conductors_json
+  OR old.work_name IS NOT new.work_name
+  OR old.movement_name IS NOT new.movement_name
+  OR old.genre IS NOT new.genre
+  OR old.publisher IS NOT new.publisher
+BEGIN
     INSERT INTO tracks_fts(
         tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
         conductors_json, work_name, movement_name, genre, publisher

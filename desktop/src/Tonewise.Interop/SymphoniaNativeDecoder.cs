@@ -17,7 +17,11 @@ public sealed class SymphoniaNativeDecoder : IDisposable
     public uint BitsPerSample { get; }
     public ulong DurationMs { get; }
 
-    public SymphoniaNativeDecoder(string filePath)
+    public SymphoniaNativeDecoder(string filePath) : this(filePath, 0, null)
+    {
+    }
+
+    public SymphoniaNativeDecoder(string filePath, long startMs, long? endMs)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
@@ -33,7 +37,14 @@ public sealed class SymphoniaNativeDecoder : IDisposable
                 uint ch = 0;
                 uint bps = 0;
                 ulong dur = 0;
-                IntPtr handle = TonewiseCoreNative.tonewise_decoder_open(utf8Ptr, &sr, &ch, &bps, &dur);
+                IntPtr handle = (startMs > 0 || endMs.HasValue)
+                    ? TonewiseCoreNative.tonewise_stream_open_range(
+                        utf8Ptr,
+                        (ulong)Math.Max(0L, startMs),
+                        (ulong)Math.Max(0L, endMs ?? 0L),
+                        endMs.HasValue ? 1 : 0,
+                        &sr, &ch, &bps, &dur)
+                    : TonewiseCoreNative.tonewise_decoder_open(utf8Ptr, &sr, &ch, &bps, &dur);
                 if (handle == IntPtr.Zero)
                 {
                     throw new InvalidDataException($"Symphonia native decoder failed to open '{filePath}'.");
@@ -147,6 +158,38 @@ public sealed class SymphoniaNativeDecoder : IDisposable
         if (handleToClose != IntPtr.Zero)
         {
             TonewiseCoreNative.tonewise_decoder_close(handleToClose);
+        }
+    }
+
+    public static string ParseCueJson(string cueText)
+    {
+        IntPtr pCue = TonewiseCoreNative.AllocUtf8(cueText);
+        IntPtr pJson = IntPtr.Zero;
+        try
+        {
+            pJson = TonewiseCoreNative.tonewise_parse_cue_json(pCue);
+            return pJson == IntPtr.Zero ? "{}" : (Marshal.PtrToStringUTF8(pJson) ?? "{}");
+        }
+        finally
+        {
+            if (pJson != IntPtr.Zero) TonewiseCoreNative.tonewise_free_string(pJson);
+            Marshal.FreeHGlobal(pCue);
+        }
+    }
+
+    public static string ProbeSacdIsoJson(string filePath)
+    {
+        IntPtr pPath = TonewiseCoreNative.AllocUtf8(filePath);
+        IntPtr pJson = IntPtr.Zero;
+        try
+        {
+            pJson = TonewiseCoreNative.tonewise_probe_sacd_iso_json(pPath);
+            return pJson == IntPtr.Zero ? "{}" : (Marshal.PtrToStringUTF8(pJson) ?? "{}");
+        }
+        finally
+        {
+            if (pJson != IntPtr.Zero) TonewiseCoreNative.tonewise_free_string(pJson);
+            Marshal.FreeHGlobal(pPath);
         }
     }
 }

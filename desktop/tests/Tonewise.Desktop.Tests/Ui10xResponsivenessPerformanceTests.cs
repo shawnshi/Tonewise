@@ -208,6 +208,107 @@ public sealed class Ui10xResponsivenessPerformanceTests(ITestOutputHelper output
     }
 
     [Fact]
+    public void FiveDimBitmaskEvaluator_SlicedAndReorderedIndex_FallsBackSafelyWithExactParity()
+    {
+        var tracks = Enumerable.Range(0, 600).Select(MakeBenchTrack).ToList();
+        var fullIndex = FiveDimBitmaskEvaluator.BuildIndex(
+            tracks,
+            t => t.TrackUid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.ConductorsDisplay,
+            t => t.DjScene,
+            t => t.DjVocals,
+            t => t.DjEnergy,
+            t => t.TempoBucket,
+            t => t.Moods,
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            t => t.LastPlayedTsMs);
+
+        // Slice preserving original fullIndex[0] (which holds SharedMeta pointing to fullIndex).
+        var slicedWithStaleMeta = fullIndex.Take(200).ToArray();
+        var freshSlicedIndex = FiveDimBitmaskEvaluator.BuildIndex(
+            tracks.Take(200).ToList(),
+            t => t.TrackUid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.ConductorsDisplay,
+            t => t.DjScene,
+            t => t.DjVocals,
+            t => t.DjEnergy,
+            t => t.TempoBucket,
+            t => t.Moods,
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            t => t.LastPlayedTsMs);
+
+        long nowMs = 1_760_000_000_000L;
+        foreach (string arc in new[] { "flat", "energy_asc", "energy_desc_sleep", "rediscovery_90d" })
+        {
+            var query = new FiveDimFilterQuery(
+                Genres: ["Classical", "Ambient"],
+                Scene: "coding",
+                ExcludeVocal: true,
+                SortArc: arc);
+
+            var expected = FiveDimBitmaskEvaluator.Evaluate(freshSlicedIndex, query, nowMs, expandWholeWorks: true)
+                .Select(t => t.TrackUid)
+                .ToList();
+            var actual = FiveDimBitmaskEvaluator.Evaluate(slicedWithStaleMeta, query, nowMs, expandWholeWorks: true)
+                .Select(t => t.TrackUid)
+                .ToList();
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
+    public void FiveDimBitmaskEvaluator_ExpandWholeWorksFalse_MatchesFallbackAcrossAllSortArcs()
+    {
+        var tracks = Enumerable.Range(0, 600).Select(MakeBenchTrack).ToList();
+        var fastIndex = FiveDimBitmaskEvaluator.BuildIndex(
+            tracks,
+            t => t.TrackUid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.ConductorsDisplay,
+            t => t.DjScene,
+            t => t.DjVocals,
+            t => t.DjEnergy,
+            t => t.TempoBucket,
+            t => t.Moods,
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            t => t.LastPlayedTsMs);
+
+        // Shallow copy triggers OwnerArray mismatch -> EvaluateFallback path.
+        var fallbackIndex = (FiveDimTrackEntry<TrackItem>[])fastIndex.Clone();
+        long nowMs = 1_760_000_000_000L;
+        foreach (string arc in new[] { "flat", "energy_asc", "energy_desc_sleep", "rediscovery_90d" })
+        {
+            var query = new FiveDimFilterQuery(
+                Genres: ["Classical", "Jazz", "Electronic"],
+                Scene: "coding",
+                ExcludeVocal: true,
+                SortArc: arc);
+
+            var fast = FiveDimBitmaskEvaluator.Evaluate(fastIndex, query, nowMs, expandWholeWorks: false)
+                .Select(t => t.TrackUid)
+                .ToList();
+            var fallback = FiveDimBitmaskEvaluator.Evaluate(fallbackIndex, query, nowMs, expandWholeWorks: false)
+                .Select(t => t.TrackUid)
+                .ToList();
+            Assert.Equal(fallback, fast);
+        }
+    }
+
+    [Fact]
     public void TrackItem_IsClassical_CachedRepeatedAccess_30kTracks_Under2ms()
     {
         var tracks = Enumerable.Range(0, 30_000).Select(MakeBenchTrack).ToList();

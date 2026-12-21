@@ -176,4 +176,68 @@ internal object TonewiseCoreJNI {
     external fun nativeDspResetClipCount(handle: Long)
 
     external fun nativeDspIsSettling(handle: Long): Boolean
+
+    external fun nativeDspSetIso226(
+        handle: Long,
+        enabled: Boolean,
+        refSplDb: Double,
+        volumeAttenDb: Double,
+    ): Int
+
+    external fun nativeDspLoadFirIr(
+        handle: Long,
+        leftIr: DoubleArray,
+        rightIr: DoubleArray,
+        irSampleRateHz: Int,
+        dryWetMix: Double,
+    ): Int
+
+    external fun nativeDspClearFirIr(handle: Long)
+
+    external fun nativeDspSetFirMix(handle: Long, dryWetMix: Double): Int
+
+    external fun nativeResamplerCreate(
+        inRate: Int,
+        outRate: Int,
+        channels: Int,
+        phaseMode: Int,
+    ): Long
+
+    external fun nativeResamplerDestroy(handle: Long)
+
+    external fun nativeResamplerReset(handle: Long)
+
+    external fun nativeResamplerProcessDirect(
+        handle: Long,
+        inDirect: ByteBuffer,
+        inFrames: Int,
+        outDirect: ByteBuffer,
+        outMaxFrames: Int,
+    ): Int
+
+    external fun nativeResamplerFlushDirect(
+        handle: Long,
+        outDirect: ByteBuffer,
+        outMaxFrames: Int,
+    ): Int
+
+    external fun nativeUac2Open(
+        fd: Int,
+        endpointOut: Int,
+        sampleRateHz: Int,
+        channels: Int,
+        subslotBytes: Int,
+        maxPacketBytes: Int,
+        isHighSpeed: Boolean,
+    ): Long
+
+    external fun nativeUac2WritePcmDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        byteCount: Int,
+    ): Int
+
+    external fun nativeUac2Close(handle: Long)
+
+    external fun nativeUac2GetStats(handle: Long, outLongs: LongArray): Int
 }

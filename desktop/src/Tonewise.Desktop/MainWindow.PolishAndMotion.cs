@@ -18,7 +18,7 @@ public sealed partial class MainWindow : Window
     private readonly SolidColorBrush _darkHoverBrush = new(Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A));
     private readonly SolidColorBrush _lightHoverBrush = new(Color.FromArgb(0xFF, 0xEA, 0xEA, 0xEA));
     private readonly SolidColorBrush _darkCanvasBrush = new(Color.FromArgb(0xFF, 0x00, 0x00, 0x00));
-    private readonly SolidColorBrush _lightCanvasBrush = new(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF));
+    private readonly SolidColorBrush _lightCanvasBrush = new(Color.FromArgb(0xFF, 0xFA, 0xFA, 0xFA));
     private SolidColorBrush? _cachedHoverAccentBorderBrush;
     private (byte R, byte G, byte B) _cachedHoverAccentBorderRgb;
     private SolidColorBrush? _cachedHairlineBorderBrush;
@@ -248,6 +248,7 @@ public sealed partial class MainWindow : Window
             Color winInk = ToWinColor(inkRgb);
             Color winOn = ToWinColor(onRgb);
             Color winSubtle = ToWinColor(baseRgb, targetDark ? (byte)0x26 : (byte)0x1C);
+            Color winRowPlaying = ToWinColor(baseRgb, targetDark ? (byte)0x1A : (byte)0x12);
 
             SetBrush(dict, "ZuneAccentBrush", winAccent);
             SetBrush(dict, "ZuneAccentHoverBrush", winHover);
@@ -255,6 +256,7 @@ public sealed partial class MainWindow : Window
             SetBrush(dict, "ZuneAccentInkBrush", winInk);
             SetBrush(dict, "ZuneInkOnAccentBrush", winOn);
             SetBrush(dict, "ZuneAccentSubtleBrush", winSubtle);
+            SetBrush(dict, "ZuneRowPlayingBgBrush", winRowPlaying);
 
             SetControlBrush(dict, "AccentFillColorDefaultBrush", winAccent);
             SetControlBrush(dict, "AccentFillColorSecondaryBrush", winHover);
@@ -544,7 +546,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnClassicalRowPointerEntered(object sender, PointerRoutedEventArgs e)
+    internal void OnClassicalRowPointerEntered(object sender, PointerRoutedEventArgs e)
     {
         if (sender is not Border border) return;
         if (border.Tag is ClassicalWorkViewItem work && work.IsSelected) return;
@@ -554,7 +556,7 @@ public sealed partial class MainWindow : Window
         border.Background = isLight ? _lightHoverBrush : _darkHoverBrush;
     }
 
-    private void OnClassicalRowPointerExited(object sender, PointerRoutedEventArgs e)
+    internal void OnClassicalRowPointerExited(object sender, PointerRoutedEventArgs e)
     {
         if (sender is not Border border) return;
         if (border.Tag is ClassicalWorkViewItem work)
@@ -581,7 +583,7 @@ public sealed partial class MainWindow : Window
         ViewModel.NavigateToPrimary("settings", "audio");
     }
 
-    private static string ClassicalChevronGlyph(bool isExpanded) => isExpanded ? "\uE70D" : "\uE76C";
+    internal static string ClassicalChevronGlyph(bool isExpanded) => isExpanded ? "\uE70D" : "\uE76C";
 
     private void SetEntityCardHighlighted(object sender, bool highlighted)
     {

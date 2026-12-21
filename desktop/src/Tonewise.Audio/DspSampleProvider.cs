@@ -22,14 +22,16 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
 
     private double _targetPreampLinear = 1.0;
     private double _currentPreampLinear = 1.0;
+    private double _cachedPeakBoostDb;
     private double _baseEffectivePreampDb;
     private double _headroomDb;
+    private double _hwVolumeAttenuationDb;
     private double _userMasterLinear = 1.0;
     private double _sleepFadeLinear = 1.0;
     private double _targetMasterLinear = 1.0;
     private double _currentMasterLinear = 1.0;
     private double _gainRampCoeff = 0.002;
-    private bool _hasProcessedSamples;
+    private bool _hasActiveDspSamples;
     private bool _hasAnyAudioStreamed;
     private EqualizerApoProfile? _lastProfile;
     private double _lastReplayGainDb;
@@ -80,11 +82,18 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
     private bool _hasActiveNonZeroFilter;
     private int _activeFilterCount;
 
-    // L/R sub-sample fractional delay alignment (4-tap Lagrange cubic interpolation)
+    // L/R sub-sample fractional delay alignment (integer delay + 1st-order Thiran Allpass, flat 0.000 dB to Nyquist)
     private double _targetDelaySamplesL;
     private double _targetDelaySamplesR;
     private double _curDelaySamplesL;
     private double _curDelaySamplesR;
+    private int _delayIntL, _delayIntR;
+    private double _delayThiranAL, _delayThiranAR;
+    private double _delayThiranStateL, _delayThiranStateR;
+    private int _delayFadeOldIntL, _delayFadeOldIntR;
+    private double _delayFadeOldAL, _delayFadeOldAR;
+    private double _delayFadeOldStateL, _delayFadeOldStateR;
+    private double _delaySwapFade;
     private double[] _chanDelayBufL = new double[512];
     private double[] _chanDelayBufR = new double[512];
     private int _chanDelayWritePos;
@@ -103,6 +112,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
     // Pre-allocated RT scratch buffers (0 heap allocations in steady state)
     private float[] _floatReadScratch = [];
     private double[] _segmentDoubleScratch = [];
+    private double[] _offsetWorkScratch = [];
     private double[] _drySegmentScratch = [];
     private double[] _abSegmentScratch = [];
     private readonly NativeBiquadBand[] _nativeBandScratch = new NativeBiquadBand[64];
@@ -418,7 +428,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         EffectivePreampDb = effectiveDb;
         double linear = Math.Pow(10.0, effectiveDb / 20.0);
         _targetPreampLinear = linear;
-        if (!_hasProcessedSamples)
+        if (!_hasActiveDspSamples)
         {
             _currentPreampLinear = linear;
         }
@@ -446,6 +456,10 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         {
             _lastProfile = profile;
             _lastReplayGainDb = safeRg;
+            double profilePreamp = profile?.PreampDb ?? 0.0;
+            _cachedPeakBoostDb = profile is not null
+                ? Math.Max(0.0, (safeRg + profilePreamp) - baseEffectiveDb)
+                : 0.0;
             _baseEffectivePreampDb = baseEffectiveDb;
             UpdateTargetPreampLinearUnlocked();
             _rmsShiftDb = rmsShift;
@@ -477,12 +491,12 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
     public void SetReplayGainDb(double replayGainDb)
     {
         double safeRg = double.IsFinite(replayGainDb) ? Math.Clamp(replayGainDb, -48.0, 24.0) : 0.0;
-        int sr = Math.Max(WaveFormat.SampleRate, 8000);
         lock (_dspLock)
         {
             _lastReplayGainDb = safeRg;
+            // Reuse cached peak boost to keep gapless track transitions O(1) and zero-allocation.
             double baseEffectiveDb = _lastProfile is not null
-                ? _lastProfile.ComputeEffectivePreampDb(safeRg, sr)
+                ? Math.Min(safeRg - _cachedPeakBoostDb, safeRg + _lastProfile.PreampDb)
                 : safeRg;
             if (!double.IsFinite(baseEffectiveDb)) baseEffectiveDb = 0.0;
             _baseEffectivePreampDb = baseEffectiveDb;
@@ -542,12 +556,34 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             _lastCrossfeedFeedDb = safeFeed;
             _lastCrossfeedDelayMs = safeDelay;
 
-            _targetDelaySamplesL = safeDelayLUs * 1e-6 * sr;
-            _targetDelaySamplesR = safeDelayRUs * 1e-6 * sr;
+            double nextDelayL = safeDelayLUs * 1e-6 * sr;
+            double nextDelayR = safeDelayRUs * 1e-6 * sr;
+            bool delayChanged = Math.Abs(nextDelayL - _targetDelaySamplesL) > 1e-4
+                || Math.Abs(nextDelayR - _targetDelaySamplesR) > 1e-4;
+            _targetDelaySamplesL = nextDelayL;
+            _targetDelaySamplesR = nextDelayR;
             if (!_hasAnyAudioStreamed)
             {
                 _curDelaySamplesL = _targetDelaySamplesL;
                 _curDelaySamplesR = _targetDelaySamplesR;
+                ComputeThiranParams(_targetDelaySamplesL, _chanDelayBufL.Length, out _delayIntL, out _delayThiranAL);
+                ComputeThiranParams(_targetDelaySamplesR, _chanDelayBufR.Length, out _delayIntR, out _delayThiranAR);
+                _delaySwapFade = 0.0;
+            }
+            else if (delayChanged)
+            {
+                // Crossfade between old & new integer+Thiran taps over ~15 ms (zero Doppler pitch bend!)
+                _delayFadeOldIntL = _delayIntL;
+                _delayFadeOldAL = _delayThiranAL;
+                _delayFadeOldStateL = _delayThiranStateL;
+                _delayFadeOldIntR = _delayIntR;
+                _delayFadeOldAR = _delayThiranAR;
+                _delayFadeOldStateR = _delayThiranStateR;
+                ComputeThiranParams(_targetDelaySamplesL, _chanDelayBufL.Length, out _delayIntL, out _delayThiranAL);
+                ComputeThiranParams(_targetDelaySamplesR, _chanDelayBufR.Length, out _delayIntR, out _delayThiranAR);
+                _curDelaySamplesL = _targetDelaySamplesL;
+                _curDelaySamplesR = _targetDelaySamplesR;
+                _delaySwapFade = 1.0;
             }
 
             _nightDrcStrength = safeNightDrc;
@@ -593,6 +629,16 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             {
                 _currentIsoMix = 0.0;
             }
+        }
+    }
+
+    public void ConfigureHardwareVolumeAttenuation(double hwAttenuationDb)
+    {
+        lock (_dspLock)
+        {
+            _hwVolumeAttenuationDb = double.IsFinite(hwAttenuationDb)
+                ? Math.Clamp(hwAttenuationDb, -80.0, 0.0)
+                : 0.0;
         }
     }
 
@@ -647,7 +693,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         lock (_dspLock)
         {
             _targetFirMix = clamped;
-            if (!_hasProcessedSamples)
+            if (!_hasAnyAudioStreamed)
             {
                 _currentFirMix = clamped;
                 _firConvolver.DryWetMix = clamped;
@@ -682,8 +728,15 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         Array.Clear(_chanDelayBufL);
         Array.Clear(_chanDelayBufR);
         _chanDelayWritePos = 0;
+        _delayThiranStateL = 0.0;
+        _delayThiranStateR = 0.0;
+        _delayFadeOldStateL = 0.0;
+        _delayFadeOldStateR = 0.0;
+        _delaySwapFade = 0.0;
         _curDelaySamplesL = _targetDelaySamplesL;
         _curDelaySamplesR = _targetDelaySamplesR;
+        ComputeThiranParams(_targetDelaySamplesL, _chanDelayBufL.Length, out _delayIntL, out _delayThiranAL);
+        ComputeThiranParams(_targetDelaySamplesR, _chanDelayBufR.Length, out _delayIntR, out _delayThiranAR);
         _dither.Reset();
         _currentPreampLinear = _targetPreampLinear;
         _currentMasterLinear = _targetMasterLinear;
@@ -717,8 +770,28 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
                 _targetFirMix = clamped;
                 _currentFirMix = clamped;
                 _firConvolver.DryWetMix = clamped;
-                _firConvolver.LoadImpulse(leftIr, rightIr, normalizeEnergy: false, sourceLabel: sourceLabel);
+                _firConvolver.LoadImpulse(leftIr, rightIr, normalizeEnergy: false, sourceLabel: sourceLabel, crossfade: _hasAnyAudioStreamed);
             }
+        }
+    }
+
+    public void ApplyPreparedFirImpulse(PartitionedFirConvolver.PreparedImpulseSpec? prepared, double dryWetMix = 1.0)
+    {
+        double clamped = double.IsFinite(dryWetMix) ? Math.Clamp(dryWetMix, 0.0, 1.0) : 0.0;
+        lock (_dspLock)
+        {
+            if (prepared is null)
+            {
+                _firConvolver.Clear();
+                return;
+            }
+            _targetFirMix = clamped;
+            if (!_hasAnyAudioStreamed)
+            {
+                _currentFirMix = clamped;
+                _firConvolver.DryWetMix = clamped;
+            }
+            _firConvolver.ApplyPreparedImpulse(prepared, crossfade: _hasAnyAudioStreamed);
         }
     }
 
@@ -744,7 +817,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             _targetFirMix = clamped;
             _currentFirMix = clamped;
             _firConvolver.DryWetMix = clamped;
-            _firConvolver.ApplyPreparedImpulse(prepared);
+            _firConvolver.ApplyPreparedImpulse(prepared, crossfade: _hasAnyAudioStreamed);
         }
     }
 
@@ -1100,7 +1173,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
                 _nativeDsp.MarkProcessed();
                 return;
             }
-            _hasProcessedSamples = true;
+            _hasActiveDspSamples = true;
 
             bool abBypass = _gainMatchedBypass;
             bool abActiveOrSettling = abBypass || _currentAbBypassMix > 1e-6;
@@ -1147,19 +1220,13 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             bool isoMixRamping = Math.Abs(_targetIsoMix - _currentIsoMix) > 1e-6 || (_currentIsoMix > 1e-6 && _currentIsoMix < 1.0 - 1e-6);
             bool firMixRamping = Math.Abs(_targetFirMix - _currentFirMix) > 1e-6;
 
-            // Stage 1: Preamp + ISO 226 + save Dry/AB references
+            // Stage 1: Preamp + save Dry/AB references (ISO 226 runs at Stage 4.85 after Night DRC & Master Volume!)
             for (int f = 0; f < frameCount; f++)
             {
                 _currentPreampLinear += (_targetPreampLinear - _currentPreampLinear) * _gainRampCoeff;
                 if (Math.Abs(_targetPreampLinear - _currentPreampLinear) < 1e-6) _currentPreampLinear = _targetPreampLinear;
                 _currentGainMatchedBypassLinear += (_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) * _gainRampCoeff;
                 if (Math.Abs(_targetGainMatchedBypassLinear - _currentGainMatchedBypassLinear) < 1e-6) _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;
-
-                if (isoMixRamping || Math.Abs(_targetIsoMix - _currentIsoMix) > 1e-6)
-                {
-                    _currentIsoMix += (_targetIsoMix - _currentIsoMix) * _gainRampCoeff;
-                    if (Math.Abs(_targetIsoMix - _currentIsoMix) < 1e-6) _currentIsoMix = _targetIsoMix;
-                }
 
                 int segBase = f * channels;
                 int bufBase = offset + segBase;
@@ -1168,21 +1235,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
                     double raw = double.IsFinite(buffer[bufBase + c]) ? buffer[bufBase + c] : 0.0;
                     if (needDryCopy) _drySegmentScratch[segBase + c] = raw;
                     if (needAbCopy) _abSegmentScratch[segBase + c] = raw * _currentGainMatchedBypassLinear;
-
-                    if (runWetBranch)
-                    {
-                        double s = raw * _currentPreampLinear;
-                        if (anyIso)
-                        {
-                            double isoOut = _iso226.ProcessSample(s, c);
-                            s = _currentIsoMix >= 1.0 - 1e-6 ? isoOut : s + (isoOut - s) * _currentIsoMix;
-                        }
-                        buffer[bufBase + c] = s;
-                    }
-                    else
-                    {
-                        buffer[bufBase + c] = _abSegmentScratch[segBase + c];
-                    }
+                    buffer[bufBase + c] = runWetBranch ? raw * _currentPreampLinear : _abSegmentScratch[segBase + c];
                 }
             }
 
@@ -1213,17 +1266,17 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
                 }
             }
 
-            // If workBase != 0, process via temporary aligned slice at 0
+            // If workBase != 0, process via pre-allocated offset=0 scratch (zero RT heap allocation)
             if (workBase != 0)
             {
-                var tmp = new double[usedSamples];
-                Array.Copy(workBuf, workBase, tmp, 0, usedSamples);
-                RunRustAndDesktopMiddleStages(tmp, frameCount, channels, runWetBranch, anyEq, anyFir, anyVst3, anyCrossfeed, anyDelay, anyNightDrc, anyBalanceMono, abActiveOrSettling, firMixRamping, rampingBypass, runLimiter, applyLegacyFloatDither);
-                Array.Copy(tmp, 0, buffer, offset, usedSamples);
+                if (_offsetWorkScratch.Length < usedSamples) _offsetWorkScratch = new double[usedSamples];
+                Array.Copy(workBuf, workBase, _offsetWorkScratch, 0, usedSamples);
+                RunRustAndDesktopMiddleStages(_offsetWorkScratch, frameCount, channels, runWetBranch, anyEq, anyIso, anyFir, anyVst3, anyCrossfeed, anyDelay, anyNightDrc, anyBalanceMono, abActiveOrSettling, isoMixRamping, firMixRamping, rampingBypass, runLimiter, applyLegacyFloatDither);
+                Array.Copy(_offsetWorkScratch, 0, buffer, offset, usedSamples);
             }
             else
             {
-                RunRustAndDesktopMiddleStages(workBuf, frameCount, channels, runWetBranch, anyEq, anyFir, anyVst3, anyCrossfeed, anyDelay, anyNightDrc, anyBalanceMono, abActiveOrSettling, firMixRamping, rampingBypass, runLimiter, applyLegacyFloatDither);
+                RunRustAndDesktopMiddleStages(workBuf, frameCount, channels, runWetBranch, anyEq, anyIso, anyFir, anyVst3, anyCrossfeed, anyDelay, anyNightDrc, anyBalanceMono, abActiveOrSettling, isoMixRamping, firMixRamping, rampingBypass, runLimiter, applyLegacyFloatDither);
                 if (!ReferenceEquals(workBuf, buffer))
                 {
                     Array.Copy(workBuf, 0, buffer, offset, usedSamples);
@@ -1249,6 +1302,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         int channels,
         bool runWetBranch,
         bool anyEq,
+        bool anyIso,
         bool anyFir,
         bool anyVst3,
         bool anyCrossfeed,
@@ -1256,6 +1310,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         bool anyNightDrc,
         bool anyBalanceMono,
         bool abActiveOrSettling,
+        bool isoMixRamping,
         bool firMixRamping,
         bool rampingBypass,
         bool runLimiter,
@@ -1303,31 +1358,50 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             _nativeDsp.ProcessCrossfeedF64(work, frameCount, anyCrossfeed);
         }
 
-        // Desktop-only Stage 3.5: L/R Microsecond Fractional Delay
-        if (runWetBranch && anyDelay)
+        // Desktop-only Stage 3.5: L/R Microsecond Fractional Delay (Always-written buffer + 1st-order Thiran Allpass + clickless crossfade)
         {
             int dLen = _chanDelayBufL.Length;
+            bool needDelayRead = runWetBranch && (anyDelay || _delaySwapFade > 1e-6);
             for (int f = 0; f < frameCount; f++)
             {
-                _curDelaySamplesL += (_targetDelaySamplesL - _curDelaySamplesL) * _gainRampCoeff;
-                if (Math.Abs(_targetDelaySamplesL - _curDelaySamplesL) < 1e-4) _curDelaySamplesL = _targetDelaySamplesL;
-                _curDelaySamplesR += (_targetDelaySamplesR - _curDelaySamplesR) * _gainRampCoeff;
-                if (Math.Abs(_targetDelaySamplesR - _curDelaySamplesR) < 1e-4) _curDelaySamplesR = _targetDelaySamplesR;
-
                 int b = f * channels;
                 int wPos = _chanDelayWritePos;
-                _chanDelayBufL[wPos] = double.IsFinite(work[b]) ? work[b] : 0.0;
-                if (_curDelaySamplesL > 1e-4)
-                {
-                    work[b] = ReadFractionalLagrange(_chanDelayBufL, dLen, wPos, _curDelaySamplesL);
-                }
+                double inL = double.IsFinite(work[b]) ? work[b] : 0.0;
+                _chanDelayBufL[wPos] = inL;
+                double inR = channels >= 2 ? (double.IsFinite(work[b + 1]) ? work[b + 1] : 0.0) : 0.0;
                 if (channels >= 2)
                 {
-                    _chanDelayBufR[wPos] = double.IsFinite(work[b + 1]) ? work[b + 1] : 0.0;
-                    if (_curDelaySamplesR > 1e-4)
+                    _chanDelayBufR[wPos] = inR;
+                }
+                if (needDelayRead)
+                {
+                    double outL = _curDelaySamplesL > 1e-4
+                        ? ReadThiranAllpass(_chanDelayBufL, dLen, wPos, _delayIntL, _delayThiranAL, ref _delayThiranStateL)
+                        : inL;
+                    double outR = channels >= 2
+                        ? (_curDelaySamplesR > 1e-4
+                            ? ReadThiranAllpass(_chanDelayBufR, dLen, wPos, _delayIntR, _delayThiranAR, ref _delayThiranStateR)
+                            : inR)
+                        : 0.0;
+                    if (_delaySwapFade > 1e-6)
                     {
-                        work[b + 1] = ReadFractionalLagrange(_chanDelayBufR, dLen, wPos, _curDelaySamplesR);
+                        double oldL = ReadThiranAllpass(_chanDelayBufL, dLen, wPos, _delayFadeOldIntL, _delayFadeOldAL, ref _delayFadeOldStateL);
+                        outL += (oldL - outL) * _delaySwapFade;
+                        if (channels >= 2)
+                        {
+                            double oldR = ReadThiranAllpass(_chanDelayBufR, dLen, wPos, _delayFadeOldIntR, _delayFadeOldAR, ref _delayFadeOldStateR);
+                            outR += (oldR - outR) * _delaySwapFade;
+                        }
+                        _delaySwapFade += (0.0 - _delaySwapFade) * _gainRampCoeff;
+                        if (_delaySwapFade <= 1e-6)
+                        {
+                            _delaySwapFade = 0.0;
+                            _delayFadeOldStateL = 0.0;
+                            _delayFadeOldStateR = 0.0;
+                        }
                     }
+                    work[b] = outL;
+                    if (channels >= 2) work[b + 1] = outR;
                 }
                 _chanDelayWritePos = (wPos + 1) % dLen;
             }
@@ -1389,9 +1463,33 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
             _currentMasterLinear += (targetMaster - _currentMasterLinear) * _gainRampCoeff;
             if (Math.Abs(targetMaster - _currentMasterLinear) < 1e-6) _currentMasterLinear = targetMaster;
             double mGain = _currentMasterLinear;
+
+            // Stage 4.85: ISO 226 equal-loudness AFTER Night DRC & Master Volume
+            // with HW-endpoint headroom guard so digital output never clips when HW volume handles attenuation.
+            if (isoMixRamping || Math.Abs(_targetIsoMix - _currentIsoMix) > 1e-6)
+            {
+                _currentIsoMix += (_targetIsoMix - _currentIsoMix) * _gainRampCoeff;
+                if (Math.Abs(_targetIsoMix - _currentIsoMix) < 1e-6) _currentIsoMix = _targetIsoMix;
+            }
+            bool applyIsoHere = runWetBranch && anyIso;
+            double isoHeadroomGuard = 1.0;
+            if (applyIsoHere && _hwVolumeAttenuationDb < -0.5)
+            {
+                double maxBoostDb = Math.Max(_iso226.ActiveLowBoostDb, _iso226.ActiveHighBoostDb);
+                if (maxBoostDb > 0.01)
+                {
+                    isoHeadroomGuard = Math.Pow(10.0, -maxBoostDb / 20.0);
+                }
+            }
             for (int c = 0; c < channels; c++)
             {
-                work[b + c] *= mGain;
+                double s = work[b + c] * mGain;
+                if (applyIsoHere)
+                {
+                    double isoOut = _iso226.ProcessSample(s * isoHeadroomGuard, c);
+                    s = _currentIsoMix >= 1.0 - 1e-6 ? isoOut : s + (isoOut - s) * _currentIsoMix;
+                }
+                work[b + c] = s;
             }
         }
 
@@ -1428,28 +1526,37 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         }
     }
 
-    private static double ReadFractionalLagrange(double[] buf, int bufLen, int writePos, double delaySamples)
+    private static void ComputeThiranParams(double delaySamples, int bufLen, out int intDelay, out double thiranA)
     {
         double clamped = Math.Clamp(delaySamples, 0.0, bufLen - 4);
-        int d = (int)Math.Floor(clamped);
-        double t = clamped - d;
-        if (d < 1)
+        if (clamped < 1e-4)
         {
-            double y0 = buf[(writePos + bufLen) % bufLen];
-            double y1 = buf[(writePos - 1 + bufLen) % bufLen];
-            return y0 + (y1 - y0) * t;
+            intDelay = 0;
+            thiranA = 0.0;
+            return;
         }
+        // Choose integer delay so fractional part mu stays in [0.5, 1.5] when delay >= 0.5
+        // (optimal stability & maximally flat group delay for 1st-order Thiran allpass).
+        int dInt = clamped >= 0.5 ? Math.Max(0, (int)Math.Floor(clamped - 0.5)) : 0;
+        double mu = clamped - dInt;
+        intDelay = dInt;
+        thiranA = (1.0 - mu) / (1.0 + mu);
+    }
 
-        double ym1 = buf[(writePos - (d - 1) + bufLen) % bufLen];
-        double yp0 = buf[(writePos - d + bufLen) % bufLen];
-        double yp1 = buf[(writePos - (d + 1) + bufLen) % bufLen];
-        double yp2 = buf[(writePos - (d + 2) + bufLen) % bufLen];
-
-        double l0 = -t * (t - 1.0) * (t - 2.0) / 6.0;
-        double l1 = (t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0;
-        double l2 = -(t + 1.0) * t * (t - 2.0) / 2.0;
-        double l3 = (t + 1.0) * t * (t - 1.0) / 6.0;
-        return ym1 * l0 + yp0 * l1 + yp1 * l2 + yp2 * l3;
+    private static double ReadThiranAllpass(double[] buf, int bufLen, int writePos, int intDelay, double a, ref double state)
+    {
+        int readIdx = writePos - intDelay;
+        if (readIdx < 0) readIdx += bufLen;
+        double x = buf[readIdx];
+        if (Math.Abs(a) < 1e-12 && intDelay == 0)
+        {
+            state = x;
+            return x;
+        }
+        double y = a * x + state;
+        state = x - a * y;
+        if (!double.IsFinite(state) || Math.Abs(state) < 1e-25) state = 0.0;
+        return double.IsFinite(y) ? y : 0.0;
     }
 
     public static double SoftLimitSample(double normalized, double ceiling)
@@ -1459,12 +1566,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         {
             return double.IsNaN(normalized) ? 0.0 : (normalized > 0.0 ? c : -c);
         }
-        double knee = c * 0.97;
-        double absX = Math.Abs(normalized);
-        if (absX <= knee) return normalized;
-        double headroom = c - knee;
-        double u = (absX - knee) / headroom;
-        double shaped = knee + headroom * (u / (1.0 + u));
-        return normalized >= 0.0 ? shaped : -shaped;
+        // Strictly linear & 0.000% THD below ceiling; only catch samples strictly exceeding ceiling.
+        return Math.Clamp(normalized, -c, c);
     }
 }

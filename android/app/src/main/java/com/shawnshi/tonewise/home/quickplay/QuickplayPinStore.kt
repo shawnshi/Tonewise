@@ -160,6 +160,8 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
     /**
      * Toggles [record] pin state and returns true if now pinned, false if removed.
      */
+    private val pendingMutations = mutableListOf<Pair<QuickplayPinKind, QuickplayPinRecord?>>()
+
     fun togglePin(
         kind: QuickplayPinKind,
         id: String,
@@ -170,16 +172,21 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
     ): Boolean {
         val added: Boolean
         val next: List<QuickplayPinRecord>
+        val needDeferredCommit: Boolean
         synchronized(stateLock) {
             if (!dbLoaded && Looper.myLooper() != Looper.getMainLooper()) {
                 hydrateSynchronouslyIfNeededLocked()
             }
+            needDeferredCommit = !dbLoaded
             dirty = true
             val current = _pins.value
             val exists = current.any { it.kind == kind && it.id == id }
             if (exists) {
                 next = current.filterNot { it.kind == kind && it.id == id }
                 added = false
+                if (needDeferredCommit) {
+                    pendingMutations.add(kind to QuickplayPinRecord(kind, id, title, subtitle, nowMs, coverId).copy(pinnedAtMs = -1L))
+                }
             } else {
                 val item =
                     QuickplayPinRecord(
@@ -192,11 +199,52 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
                     )
                 next = (listOf(item) + current).take(24)
                 added = true
+                if (needDeferredCommit) {
+                    pendingMutations.add(kind to item)
+                }
             }
             _pins.value = next
         }
-        persistAsync(next)
+        if (needDeferredCommit) {
+            ioScope.launch {
+                val merged =
+                    synchronized(stateLock) {
+                        val base =
+                            if (!dbLoaded) {
+                                syncDb.ensureLegacyMigrated(context)
+                                dbLoaded = true
+                                QuickplayPinCodec.deserializePins(syncDb.syncKvDao().getValue(KEY_QUICKPLAY_PINS)).toMutableList()
+                            } else {
+                                _pins.value.toMutableList()
+                            }
+                        for ((mutKind, rec) in pendingMutations) {
+                            if (rec == null) continue
+                            if (rec.pinnedAtMs == -1L) {
+                                base.removeAll { it.kind == mutKind && it.id == rec.id }
+                            } else {
+                                base.removeAll { it.kind == mutKind && it.id == rec.id }
+                                base.add(0, rec)
+                            }
+                        }
+                        pendingMutations.clear()
+                        base.take(24).also { _pins.value = it }
+                    }
+                persistSync(merged)
+            }
+        } else {
+            persistAsync(next)
+        }
         return added
+    }
+
+    private fun persistSync(list: List<QuickplayPinRecord>) {
+        syncDb.ensureLegacyMigrated(context)
+        syncDb.syncKvDao().putValue(
+            SyncKvEntity(
+                key = KEY_QUICKPLAY_PINS,
+                value = QuickplayPinCodec.serializePins(list),
+            )
+        )
     }
 
     fun backfillCoverIds(resolved: Map<Pair<QuickplayPinKind, String>, String>) {

@@ -953,11 +953,15 @@ public sealed partial class MainWindow : Window
         if (args.InRecycleQueue)
         {
             img.Source = null;
+            if (root.FindName("EntityCoverHoverScrim") is UIElement scrim) scrim.Opacity = 0;
+            if (root.FindName("EntityQuickPlayButton") is UIElement qp) { qp.Opacity = 0; qp.IsHitTestVisible = false; }
             return;
         }
         if (args.Phase == 0)
         {
             img.Source = null;
+            if (root.FindName("EntityCoverHoverScrim") is UIElement scrim) scrim.Opacity = 0;
+            if (root.FindName("EntityQuickPlayButton") is UIElement qp) { qp.Opacity = 0; qp.IsHitTestVisible = false; }
             args.RegisterUpdateCallback(OnEntityCoverListContainerContentChanging);
             return;
         }
@@ -1186,8 +1190,14 @@ public sealed partial class MainWindow : Window
 
         long now = Stopwatch.GetTimestamp();
         long prev = _lastVinylTickTimestamp;
+        double rawDt = prev > 0 ? (double)(now - prev) / Stopwatch.Frequency : 0.016;
+        // Pace to ~60 fps max (never 120-240 fps) to cut GPU/power draw without losing silky tonearm motion.
+        if (prev > 0 && rawDt < 0.0158)
+        {
+            return;
+        }
         _lastVinylTickTimestamp = now;
-        double dt = prev > 0 ? Math.Clamp((double)(now - prev) / Stopwatch.Frequency, 0.0, 0.05) : 0.016;
+        double dt = Math.Clamp(rawDt, 0.0, 0.05);
 
         _vinylRenderer.SetTrackProgress((float)ViewModel.PlaybackProgress);
         bool keepGoing = _vinylRenderer.AdvanceFrame(dt, ViewModel.IsPlaying, motionEnabled);
@@ -1577,6 +1587,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private bool _nowPlayingArtworkDirty;
+
+    private void FlushDeferredNowPlayingVisuals()
+    {
+        if (!_nowPlayingArtworkDirty) return;
+        _nowPlayingArtworkDirty = false;
+        string? coverPath = ViewModel.CurrentTrack?.CoverArtPath;
+        UpdateCoverArtImage(NowPlayingCoverImage, coverPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+        _vinylRenderer.UpdateCoverAsync(coverPath, () =>
+            DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+        _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+    }
+
     private void SyncCurrentTrackVisuals()
     {
         SyncWindowTaskbarTitle();
@@ -1586,28 +1609,37 @@ public sealed partial class MainWindow : Window
         {
             _lastUiCurrentTrackUid = uid;
             UpdateCoverArtImage(TransportCoverImage, coverPath);
-            UpdateCoverArtImage(NowPlayingCoverImage, coverPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
-            if (ViewModel.IsNowPlayingViewVisible && NowPlayingCoverImage is not null)
+            if (ViewModel.IsNowPlayingViewVisible)
             {
-                ZuneMotionHelper.PlayCrossfadeSwap(NowPlayingCoverImage, durationMs: 180);
+                _nowPlayingArtworkDirty = false;
+                UpdateCoverArtImage(NowPlayingCoverImage, coverPath, decodeWidth: ComputeHiDpiDecodeWidth(420, 480, 960));
+                if (NowPlayingCoverImage is not null)
+                {
+                    ZuneMotionHelper.PlayCrossfadeSwap(NowPlayingCoverImage, durationMs: 180);
+                }
+                _vinylRenderer.UpdateCoverAsync(coverPath, () =>
+                    DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+                _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
+                NowPlayingMosaicCanvas?.Invalidate();
+                NowPlayingVinylCanvas?.Invalidate();
             }
-            _vinylRenderer.UpdateCoverAsync(coverPath, () =>
-                DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+            else
+            {
+                _nowPlayingArtworkDirty = true;
+            }
             RefreshQueuePlayingHighlights();
             RefreshTrackListPlayingHighlights();
             _ = ApplyDynamicAccentFromCoverAsync(coverPath);
             _ = UpdateSmtcMetadataAsync(ViewModel.CurrentTrack);
-            _ = LoadPlayingBookletForTrackAsync(ViewModel.CurrentTrack);
-            if (ViewModel.IsNowPlayingViewVisible)
-            {
-                NowPlayingMosaicCanvas?.Invalidate();
-                NowPlayingVinylCanvas?.Invalidate();
-            }
         }
-        else
+        else if (ViewModel.IsNowPlayingViewVisible)
         {
             _vinylRenderer.UpdateCoverAsync(coverPath, () =>
                 DispatcherQueue?.TryEnqueue(() => NowPlayingVinylCanvas?.Invalidate()));
+        }
+        else
+        {
+            _nowPlayingArtworkDirty = true;
         }
     }
 
@@ -1687,7 +1719,7 @@ public sealed partial class MainWindow : Window
         SyncSmtcTimeline(force: true);
     }
 
-    private void OnClassicalContextFlyoutOpening(object sender, object e)
+    internal void OnClassicalContextFlyoutOpening(object sender, object e)
     {
         if (sender is not CommandBarFlyout flyout) return;
         object? ctx = (flyout.Target as FrameworkElement)?.DataContext
@@ -2055,13 +2087,9 @@ public sealed partial class MainWindow : Window
             {
                 bool isLightHover = RootWorkbench?.ActualTheme == ElementTheme.Light;
                 float hoverX = (float)(hoverFraction * w);
-                using var hoverPaint = new SKPaint
-                {
-                    Color = isLightHover ? new SKColor(0x00, 0x00, 0x00, 0x78) : new SKColor(0xFF, 0xFF, 0xFF, 0x88),
-                    Style = SKPaintStyle.Fill,
-                    IsAntialias = false,
-                };
-                canvas.DrawRect(new SKRect(hoverX - 0.75f, 2f, hoverX + 0.75f, h - 2f), hoverPaint);
+                _waveformHoverPaint ??= new SKPaint { Style = SKPaintStyle.Fill, IsAntialias = false };
+                _waveformHoverPaint.Color = isLightHover ? new SKColor(0x00, 0x00, 0x00, 0x78) : new SKColor(0xFF, 0xFF, 0xFF, 0x88);
+                canvas.DrawRect(new SKRect(hoverX - 0.75f, 2f, hoverX + 0.75f, h - 2f), _waveformHoverPaint);
             }
 
             if (progressX > 0 && progressX < w)
@@ -2078,9 +2106,40 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private SKPaint? _waveformHoverPaint;
     private SKTypeface? _cachedDspLabelTypeface;
     private SKFont? _cachedDspLabelFont;
     private SKPaint? _cachedDspLabelPaint;
+    private SKPaint? _cachedDspGridPaint;
+    private SKPaint? _cachedDspZeroPaint;
+    private SKPaint? _cachedDspAreaFillPaint;
+    private SKPaint? _cachedDspLayerAPaint;
+    private SKPaint? _cachedDspCombinedPaint;
+    private SKPathEffect? _cachedDspDashEffect;
+
+    internal void DisposeCachedSkiaResources()
+    {
+        _waveformHoverPaint?.Dispose();
+        _waveformHoverPaint = null;
+        _cachedDspLabelFont?.Dispose();
+        _cachedDspLabelFont = null;
+        _cachedDspLabelTypeface?.Dispose();
+        _cachedDspLabelTypeface = null;
+        _cachedDspLabelPaint?.Dispose();
+        _cachedDspLabelPaint = null;
+        _cachedDspGridPaint?.Dispose();
+        _cachedDspGridPaint = null;
+        _cachedDspZeroPaint?.Dispose();
+        _cachedDspZeroPaint = null;
+        _cachedDspAreaFillPaint?.Dispose();
+        _cachedDspAreaFillPaint = null;
+        _cachedDspLayerAPaint?.Dispose();
+        _cachedDspLayerAPaint = null;
+        _cachedDspCombinedPaint?.Dispose();
+        _cachedDspCombinedPaint = null;
+        _cachedDspDashEffect?.Dispose();
+        _cachedDspDashEffect = null;
+    }
 
     internal void OnPaintDspResponse(object? sender, SKPaintGLSurfaceEventArgs e)
     {
@@ -2100,20 +2159,13 @@ public sealed partial class MainWindow : Window
             return (float)(h * (15.0 - clamped) / 30.0);
         }
 
-        using var gridPaint = new SKPaint
-        {
-            Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x22) : new SKColor(0xFF, 0xFF, 0xFF, 0x22),
-            StrokeWidth = 1f,
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = false,
-        };
-        using var zeroPaint = new SKPaint
-        {
-            Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x44) : new SKColor(0xFF, 0xFF, 0xFF, 0x44),
-            StrokeWidth = 1.25f,
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = false,
-        };
+        _cachedDspGridPaint ??= new SKPaint { StrokeWidth = 1f, Style = SKPaintStyle.Stroke, IsAntialias = false };
+        _cachedDspGridPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x22) : new SKColor(0xFF, 0xFF, 0xFF, 0x22);
+        var gridPaint = _cachedDspGridPaint;
+
+        _cachedDspZeroPaint ??= new SKPaint { StrokeWidth = 1.25f, Style = SKPaintStyle.Stroke, IsAntialias = false };
+        _cachedDspZeroPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x44) : new SKColor(0xFF, 0xFF, 0xFF, 0x44);
+        var zeroPaint = _cachedDspZeroPaint;
         foreach (double refDb in new[] { -12.0, -6.0, 6.0, 12.0 })
         {
             float y = dbToY(refDb);
@@ -2151,12 +2203,9 @@ public sealed partial class MainWindow : Window
         canvas.DrawText("-12", 4f, dbToY(-12.0) - 3f, SKTextAlign.Left, labelFont, labelPaint);
 
         var accent = _currentAccentInkRgb;
-        using var areaFillPaint = new SKPaint
-        {
-            Color = new SKColor(accent.R, accent.G, accent.B, isLight ? (byte)36 : (byte)48),
-            Style = SKPaintStyle.Fill,
-            IsAntialias = true,
-        };
+        _cachedDspAreaFillPaint ??= new SKPaint { Style = SKPaintStyle.Fill, IsAntialias = true };
+        _cachedDspAreaFillPaint.Color = new SKColor(accent.R, accent.G, accent.B, isLight ? (byte)36 : (byte)48);
+        var areaFillPaint = _cachedDspAreaFillPaint;
         if (layerADb.Length >= 2)
         {
             using var areaBuilder = new SKPathBuilder();
@@ -2172,22 +2221,14 @@ public sealed partial class MainWindow : Window
             canvas.DrawPath(areaPath, areaFillPaint);
         }
 
-        using var layerAPaint = new SKPaint
-        {
-            Color = new SKColor(accent.R, accent.G, accent.B, 0xFF),
-            StrokeWidth = 2f,
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = true,
-        };
-        using var dashEffect = SKPathEffect.CreateDash([6f, 4f], 0f);
-        using var combinedPaint = new SKPaint
-        {
-            Color = isLight ? new SKColor(0x11, 0x11, 0x11, 0xDD) : new SKColor(0xF5, 0xF5, 0xF5, 0xCC),
-            StrokeWidth = 1.75f,
-            Style = SKPaintStyle.Stroke,
-            IsAntialias = true,
-            PathEffect = dashEffect,
-        };
+        _cachedDspLayerAPaint ??= new SKPaint { StrokeWidth = 2f, Style = SKPaintStyle.Stroke, IsAntialias = true };
+        _cachedDspLayerAPaint.Color = new SKColor(accent.R, accent.G, accent.B, 0xFF);
+        var layerAPaint = _cachedDspLayerAPaint;
+
+        _cachedDspDashEffect ??= SKPathEffect.CreateDash([6f, 4f], 0f);
+        _cachedDspCombinedPaint ??= new SKPaint { StrokeWidth = 1.75f, Style = SKPaintStyle.Stroke, IsAntialias = true, PathEffect = _cachedDspDashEffect };
+        _cachedDspCombinedPaint.Color = isLight ? new SKColor(0x11, 0x11, 0x11, 0xDD) : new SKColor(0xF5, 0xF5, 0xF5, 0xCC);
+        var combinedPaint = _cachedDspCombinedPaint;
 
         void DrawCurve(double[] dbArr, SKPaint paint)
         {
@@ -2208,7 +2249,7 @@ public sealed partial class MainWindow : Window
         DrawCurve(combinedDb, combinedPaint);
     }
 
-    private async void OnContextEnrichClassicalWorkClick(object sender, RoutedEventArgs e)
+    internal async void OnContextEnrichClassicalWorkClick(object sender, RoutedEventArgs e)
     {
         try
         {
@@ -2225,7 +2266,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnContextRenumberClassicalWorkClick(object sender, RoutedEventArgs e)
+    internal async void OnContextRenumberClassicalWorkClick(object sender, RoutedEventArgs e)
     {
         try
         {

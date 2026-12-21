@@ -757,18 +757,7 @@ public sealed partial class MainWindow : Window
             SelectionMode = ListViewSelectionMode.None,
             IsItemClickEnabled = false,
             ItemsSource = visibleItems,
-            ItemTemplate = (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(
-                "<DataTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">" +
-                "<Grid ColumnSpacing=\"4\" Padding=\"2,1,2,1\">" +
-                "<Grid.ColumnDefinitions>" +
-                "<ColumnDefinition Width=\"*\"/>" +
-                "<ColumnDefinition Width=\"Auto\"/>" +
-                "<ColumnDefinition Width=\"Auto\"/>" +
-                "</Grid.ColumnDefinitions>" +
-                "<CheckBox Grid.Column=\"0\" FontSize=\"12\" MinWidth=\"0\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Center\"/>" +
-                "<Button Grid.Column=\"1\" Content=\"仅选\" FontSize=\"11\" Padding=\"6,2,6,2\" Height=\"24\" BorderThickness=\"0\" VerticalAlignment=\"Center\"/>" +
-                "<TextBlock Grid.Column=\"2\" FontSize=\"11\" VerticalAlignment=\"Center\" Margin=\"4,0,2,0\"/>" +
-                "</Grid></DataTemplate>"),
+        ItemTemplate = GetOrCreateGenreFlyoutItemTemplate(),
         };
         ScrollViewer.SetHorizontalScrollBarVisibility(listView, ScrollBarVisibility.Disabled);
 
@@ -940,6 +929,22 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
+    private static DataTemplate? _cachedGenreFlyoutItemTemplate;
+
+    private static DataTemplate GetOrCreateGenreFlyoutItemTemplate() =>
+        _cachedGenreFlyoutItemTemplate ??= (DataTemplate)Microsoft.UI.Xaml.Markup.XamlReader.Load(
+            "<DataTemplate xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\">" +
+            "<Grid ColumnSpacing=\"4\" Padding=\"2,1,2,1\">" +
+            "<Grid.ColumnDefinitions>" +
+            "<ColumnDefinition Width=\"*\"/>" +
+            "<ColumnDefinition Width=\"Auto\"/>" +
+            "<ColumnDefinition Width=\"Auto\"/>" +
+            "</Grid.ColumnDefinitions>" +
+            "<CheckBox Grid.Column=\"0\" FontSize=\"12\" MinWidth=\"0\" HorizontalAlignment=\"Stretch\" VerticalAlignment=\"Center\"/>" +
+            "<Button Grid.Column=\"1\" Content=\"仅选\" FontSize=\"11\" Padding=\"6,2,6,2\" Height=\"24\" BorderThickness=\"0\" VerticalAlignment=\"Center\"/>" +
+            "<TextBlock Grid.Column=\"2\" FontSize=\"11\" VerticalAlignment=\"Center\" Margin=\"4,0,2,0\"/>" +
+            "</Grid></DataTemplate>");
+
     private void OnTrackListContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
     {
         if (args.ItemContainer?.ContentTemplateRoot is not FrameworkElement root) return;
@@ -950,11 +955,13 @@ public sealed partial class MainWindow : Window
         if (args.InRecycleQueue)
         {
             rowImage.Source = null;
+            ResetTrackRowHoverInstant(root);
             return;
         }
 
         if (args.Phase == 0)
         {
+            ResetTrackRowHoverInstant(root);
             if (args.ItemContainer is ListViewItem container)
             {
                 ApplyTrackRowPlayingHighlight(container, args.Item as TrackItem);
@@ -1261,7 +1268,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnContextEnqueueNextClick(object sender, RoutedEventArgs e)
+    internal void OnContextEnqueueNextClick(object sender, RoutedEventArgs e)
     {
         var targets = ResolveTargetTracksForAction(sender);
         if (targets.Count > 0)
@@ -1270,7 +1277,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnContextEnqueueEndClick(object sender, RoutedEventArgs e)
+    internal void OnContextEnqueueEndClick(object sender, RoutedEventArgs e)
     {
         var targets = ResolveTargetTracksForAction(sender);
         if (targets.Count > 0)
@@ -1279,7 +1286,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnContextToggleLovedClick(object sender, RoutedEventArgs e)
+    internal async void OnContextToggleLovedClick(object sender, RoutedEventArgs e)
     {
         var targets = ResolveTargetTracksForAction(sender);
         if (targets.Count > 0)
@@ -1288,18 +1295,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnContextTagMatrixClick(object sender, RoutedEventArgs e)
+    internal void OnContextTagMatrixClick(object sender, RoutedEventArgs e)
     {
         ShowLexiconTagMatrixFlyout(ResolveTargetTracksForAction(sender));
     }
 
-    private async void OnContextAddToPlaylistClick(object sender, RoutedEventArgs e)
+    internal async void OnContextAddToPlaylistClick(object sender, RoutedEventArgs e)
     {
         var targets = ResolveTargetTracksForAction(sender);
         await RunSafeUiActionAsync(() => ShowAddToPlaylistDialogAsync(targets), "添加到歌单");
     }
 
-    private void OnContextRevealInExplorerClick(object sender, RoutedEventArgs e)
+    internal void OnContextRevealInExplorerClick(object sender, RoutedEventArgs e)
     {
         if (ResolveContextTrack(sender) is TrackItem track && !string.IsNullOrWhiteSpace(track.FullPath) && File.Exists(track.FullPath))
         {
@@ -1329,7 +1336,7 @@ public sealed partial class MainWindow : Window
         FocusInlineInspectorEditor(ResolveTargetTracksForAction(sender));
     }
 
-    private void OnContextF2BasicMetadataClick(object sender, RoutedEventArgs e)
+    internal void OnContextF2BasicMetadataClick(object sender, RoutedEventArgs e)
     {
         FocusInlineInspectorEditor(ResolveTargetTracksForAction(sender));
     }
@@ -1354,7 +1361,7 @@ public sealed partial class MainWindow : Window
         await RunSafeUiActionAsync(() => ViewModel.SendTracksToPhoneAsync(ResolveTargetTracksForAction(sender)), "发送曲目到手机");
     }
 
-    private async void OnContextSendTracksToPhoneClick(object sender, RoutedEventArgs e)
+    internal async void OnContextSendTracksToPhoneClick(object sender, RoutedEventArgs e)
     {
         await RunSafeUiActionAsync(() => ViewModel.SendTracksToPhoneAsync(ResolveTargetTracksForAction(sender)), "发送曲目到手机");
     }

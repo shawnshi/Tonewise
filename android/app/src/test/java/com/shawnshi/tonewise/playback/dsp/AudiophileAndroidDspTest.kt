@@ -98,7 +98,7 @@ class AudiophileAndroidDspTest {
         flatEngine.updateConfig(
             DspChainConfig(
                 enabled = false,
-                limiterEnabled = true,
+                limiterEnabled = false,
                 headroomDb = 0.0,
             )
         )
@@ -109,7 +109,7 @@ class AudiophileAndroidDspTest {
             hotSnap.truePeakClipCount > 0L,
         )
 
-        val headroomCfg = DspChainConfig(enabled = false, limiterEnabled = true, headroomDb = -3.0)
+        val headroomCfg = DspChainConfig(enabled = false, limiterEnabled = false, headroomDb = -3.0)
         assertTrue(headroomCfg.hasNonIdentityProcessing())
         val protectedEngine = TonewiseDspEngine()
         protectedEngine.configure(sr, 2)

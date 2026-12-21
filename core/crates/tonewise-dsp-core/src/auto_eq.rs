@@ -920,10 +920,12 @@ pub(crate) fn compute_cascade_peak_boost_db(filters: &[BiquadFilter], sample_rat
         .collect();
 
     let f_min = 10.0_f64.ln();
-    let f_max = (fs * 0.48).min(22000.0).max(100.0).ln();
-    let steps = 128usize;
+    let f_max = (fs * 0.49).max(100.0).ln();
+    let steps = 256usize;
     let inv_steps_minus_1 = 1.0 / ((steps - 1) as f64);
-    let mut probe_freqs = Vec::with_capacity(steps + active.len() * 2);
+    let mut probe_freqs = Vec::with_capacity(steps + 2 + active.len() * 9);
+    probe_freqs.push(0.0);
+    probe_freqs.push(fs * 0.49);
     for i in 0..steps {
         probe_freqs.push((f_min + (f_max - f_min) * (i as f64) * inv_steps_minus_1).exp());
     }
@@ -931,12 +933,16 @@ pub(crate) fn compute_cascade_peak_boost_db(filters: &[BiquadFilter], sample_rat
         if f.freq_hz.is_finite() {
             let fc = (f.freq_hz as f64).clamp(10.0, fs * 0.49);
             probe_freqs.push(fc);
-            // Resonant LP/HP filters (Q > 1/sqrt(2)) peak off-center at fc * sqrt(1 - 1/(2*Q^2))
-            if matches!(f.kind, FilterKind::LowPass | FilterKind::HighPass) && f.q.is_finite() {
+            // Resonant LP/HP and high-Q LowShelf/HighShelf filters (Q > 1/sqrt(2)) peak off-center.
+            if matches!(
+                f.kind,
+                FilterKind::LowPass | FilterKind::HighPass | FilterKind::LowShelf | FilterKind::HighShelf
+            ) && f.q.is_finite()
+            {
                 let q = (f.q as f64).clamp(0.05, 30.0);
                 if q > std::f64::consts::FRAC_1_SQRT_2 {
                     let factor = (1.0 - 1.0 / (2.0 * q * q)).max(0.0).sqrt();
-                    let f_res = if f.kind == FilterKind::LowPass {
+                    let f_res = if matches!(f.kind, FilterKind::LowPass | FilterKind::LowShelf) {
                         fc * factor
                     } else if factor > 1e-4 {
                         fc / factor
@@ -944,6 +950,11 @@ pub(crate) fn compute_cascade_peak_boost_db(filters: &[BiquadFilter], sample_rat
                         fc
                     };
                     probe_freqs.push(f_res.clamp(10.0, fs * 0.49));
+                    if matches!(f.kind, FilterKind::LowShelf | FilterKind::HighShelf) {
+                        for &mult in &[0.65, 0.75, 0.85, 0.92, 1.08, 1.18, 1.35] {
+                            probe_freqs.push((fc * mult).clamp(10.0, fs * 0.49));
+                        }
+                    }
                 }
             }
         }

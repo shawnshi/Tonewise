@@ -13,6 +13,7 @@
     xmlns:audio="using:Tonewise.Audio"
     xmlns:interop="using:Tonewise.Interop"
     xmlns:workbench="using:Tonewise.SyncHost.Workbench"
+    xmlns:controls="using:Tonewise.Desktop.Controls"
     mc:Ignorable="d">
 
                             <ScrollViewer x:Name="SettingsScrollViewer">
@@ -44,19 +45,24 @@
                                                 </Grid>
 
                                                 <ComboBox
-                                                    Width="420"
+                                                    HorizontalAlignment="Stretch"
+                                                    MaxWidth="460"
                                                     Header="输出设备（按设备自动记忆 DSP 配置）"
                                                     ItemsSource="{x:Bind ViewModel.OutputEndpoints, Mode=OneWay}"
                                                     SelectedItem="{x:Bind ViewModel.SelectedEndpoint, Mode=TwoWay}"
                                                     DisplayMemberPath="FriendlyName"
                                                     IsEnabled="{x:Bind ViewModel.IsDacHardwareUnlocked, Mode=OneWay}" />
 
-                                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="加载 Equalizer APO (.txt)" Click="OnLoadEqClick" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="加载 FIR 卷积脉冲 (.wav)" Click="OnLoadFirClick" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="清除 FIR" Command="{x:Bind ViewModel.ClearFirImpulseCommand}" />
-                                                    <TextBlock Text="{x:Bind ViewModel.ActiveEqSummary, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Text="{x:Bind ViewModel.FirImpulseFileName, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
+                                                <StackPanel Spacing="6">
+                                                    <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="6">
+                                                        <Button Style="{StaticResource StudioChipButtonStyle}" Content="加载 Equalizer APO (.txt)" Click="OnLoadEqClick" />
+                                                        <Button Style="{StaticResource StudioChipButtonStyle}" Content="加载 FIR 卷积脉冲 (.wav)" Click="OnLoadFirClick" />
+                                                        <Button Style="{StaticResource StudioChipButtonStyle}" Content="清除 FIR" Command="{x:Bind ViewModel.ClearFirImpulseCommand}" />
+                                                    </controls:WrapPanel>
+                                                    <controls:WrapPanel HorizontalSpacing="12" VerticalSpacing="4">
+                                                        <TextBlock Text="{x:Bind ViewModel.ActiveEqSummary, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                        <TextBlock Text="{x:Bind ViewModel.FirImpulseFileName, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                                    </controls:WrapPanel>
                                                 </StackPanel>
 
                                                 <Grid ColumnSpacing="24">
@@ -65,46 +71,48 @@
                                                         <ColumnDefinition Width="*" />
                                                     </Grid.ColumnDefinitions>
                                                     <StackPanel Grid.Column="0" Spacing="4">
-                                                        <Grid>
-                                                            <TextBlock Text="数字衰减精调 (dB，与播放栏音量同步)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.VolumeAttenuationDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="数字衰减精调 (dB，与播放栏音量同步)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.VolumeAttenuationDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="-80" Maximum="0" StepFrequency="0.5" Value="{x:Bind ViewModel.VolumeAttenuationDb, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsSoftwareVolumeControlEnabled, Mode=OneWay}" Tag="Volume" DoubleTapped="OnDspSliderDoubleTapped" AutomationProperties.Name="数字衰减 (dB)" />
                                                     </StackPanel>
                                                     <StackPanel Grid.Column="1" Spacing="4">
-                                                        <Grid>
-                                                            <TextBlock Text="FIR 卷积干湿比 (Dry/Wet)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind ViewModel.FirDryWetPercentDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="FIR 卷积干湿比 (Dry/Wet)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind ViewModel.FirDryWetPercentDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="0" Maximum="1" StepFrequency="0.05" Value="{x:Bind ViewModel.FirDryWetMix, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.HasFirImpulse, Mode=OneWay}" AutomationProperties.Name="FIR 干湿比" />
                                                     </StackPanel>
                                                 </Grid>
 
                                                 <TextBlock Text="{x:Bind ViewModel.SignalPathSummary, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneStatusSuccessBrush}" TextWrapping="Wrap" />
-                                                <TextBlock Text="{x:Bind ViewModel.SystemApoWarningText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneStatusWarnBrush}" Visibility="{x:Bind ViewModel.HasSystemApoConflict, Mode=OneWay}" />
+                                                <TextBlock Text="{x:Bind ViewModel.SystemApoWarningText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneStatusWarnBrush}" TextWrapping="Wrap" Visibility="{x:Bind ViewModel.HasSystemApoConflict, Mode=OneWay}" />
                                             </StackPanel>
                                         </Border>
 
                                         <Border Style="{StaticResource StudioCardStyle}" Padding="16">
                                             <StackPanel Spacing="10">
-                                                <Grid>
+                                                <Grid ColumnSpacing="12">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="内置 64-Bit 参数均衡、耳机声场与 A/B 盲测" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" VerticalAlignment="Center" />
-                                                    <ToggleSwitch Grid.Column="1" Header="启用内置 DSP" IsOn="{x:Bind ViewModel.IsDspEnabled, Mode=TwoWay}" Margin="0,0,16,0" />
+                                                    <TextBlock Grid.Column="0" Text="内置 64-Bit 参数均衡、耳机声场与 A/B 盲测" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                    <ToggleSwitch Grid.Column="1" Header="启用内置 DSP" IsOn="{x:Bind ViewModel.IsDspEnabled, Mode=TwoWay}" Margin="0,0,8,0" />
                                                     <ToggleSwitch Grid.Column="2" Header="等响度 A/B 旁路" IsOn="{x:Bind ViewModel.IsGainMatchedBypass, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsDspEnabled, Mode=OneWay}" />
                                                 </Grid>
 
-                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="6">
                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="平直 (Flat)" Command="{x:Bind ViewModel.SelectDspPresetCommand}" CommandParameter="Flat" />
                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="开放耳机补偿" Command="{x:Bind ViewModel.SelectDspPresetCommand}" CommandParameter="OpenEarBluetooth" />
                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="深夜专注" Command="{x:Bind ViewModel.SelectDspPresetCommand}" CommandParameter="FocusNight" />
                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="古典 Crossfeed" Command="{x:Bind ViewModel.SelectDspPresetCommand}" CommandParameter="ClassicalCrossfeed" />
                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="归零 10 段 EQ" Command="{x:Bind ViewModel.ResetTenBandEqCommand}" />
-                                                </StackPanel>
+                                                </controls:WrapPanel>
 
                                                 <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="8,6">
                                                     <Grid RowSpacing="4">
@@ -139,33 +147,36 @@
                                                         <ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
                                                     </Grid.ColumnDefinitions>
                                                     <StackPanel Grid.Column="0" Spacing="2">
-                                                        <Grid>
-                                                            <TextBlock Text="DSP 前级增益 Preamp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.DspPreampDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="DSP 前级增益 Preamp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.DspPreampDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="-15" Maximum="6" StepFrequency="0.5" Value="{x:Bind ViewModel.DspPreampDb, Mode=TwoWay}" Tag="Preamp" DoubleTapped="OnDspSliderDoubleTapped" AutomationProperties.Name="DSP Preamp" />
                                                     </StackPanel>
                                                     <StackPanel Grid.Column="1" Spacing="2">
-                                                        <Grid>
-                                                            <TextBlock Text="左右声道平衡 (-L / +R dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.DspBalanceDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="左右声道平衡 (-L / +R dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.DspBalanceDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="-6" Maximum="6" StepFrequency="0.5" Value="{x:Bind ViewModel.DspBalanceDb, Mode=TwoWay}" Tag="Balance" DoubleTapped="OnDspSliderDoubleTapped" AutomationProperties.Name="左右声道平衡" />
                                                     </StackPanel>
                                                     <StackPanel Grid.Column="2" Spacing="2">
-                                                        <Grid>
-                                                            <TextBlock Text="Crossfeed 馈送强度 (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.CrossfeedFeedDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="Crossfeed 馈送强度 (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.CrossfeedFeedDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="1.5" Maximum="9.5" StepFrequency="0.5" Value="{x:Bind ViewModel.CrossfeedFeedDb, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsCrossfeedFeedAdjustable, Mode=OneWay}" AutomationProperties.Name="Crossfeed 馈送" />
                                                     </StackPanel>
                                                 </Grid>
 
-                                                <StackPanel Orientation="Horizontal" Spacing="24">
+                                                <controls:WrapPanel HorizontalSpacing="24" VerticalSpacing="8">
                                                     <ToggleSwitch Header="耳机交叉馈送 (Crossfeed)" IsOn="{x:Bind ViewModel.IsCrossfeedEnabled, Mode=TwoWay}" />
                                                     <ToggleSwitch Header="单声道折叠 (Mono)" IsOn="{x:Bind ViewModel.IsMonoFoldEnabled, Mode=TwoWay}" />
                                                     <ToggleSwitch Header="防削波限幅器 (-0.2 dBFS)" IsOn="{x:Bind ViewModel.IsLimiterEnabled, Mode=TwoWay}" />
-                                                </StackPanel>
+                                                </controls:WrapPanel>
 
                                                 <Expander Header="专业声学与硬件协同（重采样 / DSD / Headroom / 时间对齐 / DAC）" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                                                     <StackPanel Spacing="12" Padding="4,8,4,4">
@@ -176,9 +187,10 @@
                                                                 <ColumnDefinition Width="Auto" />
                                                             </Grid.ColumnDefinitions>
                                                             <StackPanel Grid.Column="0" Spacing="2">
-                                                                <Grid>
-                                                                    <TextBlock Text="数字余量保护 Headroom (防 ISP 削波)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                                    <TextBlock HorizontalAlignment="Right" Text="{x:Bind ViewModel.HeadroomDbDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="数字余量保护 Headroom (防 ISP 削波)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind ViewModel.HeadroomDbDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                                 </Grid>
                                                                 <Slider Minimum="-6" Maximum="0" StepFrequency="0.5" Value="{x:Bind ViewModel.HeadroomDb, Mode=TwoWay}" AutomationProperties.Name="Headroom 余量" />
                                                             </StackPanel>
@@ -192,63 +204,68 @@
                                                             </StackPanel>
                                                         </Grid>
 
-                                                        <Grid ColumnSpacing="12">
+                                                        <Grid ColumnSpacing="12" RowSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
                                                             </Grid.ColumnDefinitions>
-                                                            <ComboBox Grid.Column="0" Header="128-Tap 重采样相位响应" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.ResamplerPhaseMode, Mode=TwoWay}">
+                                                            <Grid.RowDefinitions>
+                                                                <RowDefinition Height="Auto" />
+                                                                <RowDefinition Height="Auto" />
+                                                            </Grid.RowDefinitions>
+                                                            <ComboBox Grid.Row="0" Grid.Column="0" Header="128-Tap 重采样相位响应" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.ResamplerPhaseMode, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="线性相位 (Linear Phase)" Tag="LinearPhase" />
                                                                 <ComboBoxItem Content="最小相位 (Minimum Phase · 无前振铃)" Tag="MinimumPhase" />
                                                                 <ComboBoxItem Content="混合相位 (Intermediate)" Tag="IntermediatePhase" />
                                                                 <ComboBoxItem Content="变迹抗前振 (Apodizing)" Tag="Apodizing" />
                                                             </ComboBox>
-                                                            <ComboBox Grid.Column="1" Header="独占模式同族整数升频" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.UpsamplingMode, Mode=TwoWay}">
+                                                            <ComboBox Grid.Row="0" Grid.Column="1" Header="独占模式同族整数升频" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.UpsamplingMode, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="关闭 (原生采样率直通)" Tag="Off" />
                                                                 <ComboBoxItem Content="2× 倍频 (如 44.1→88.2k)" Tag="Integer2x" />
                                                                 <ComboBoxItem Content="4× 倍频 (如 44.1→176.4k)" Tag="Integer4x" />
                                                                 <ComboBoxItem Content="设备支持最大整数倍频" Tag="MaxIntegerMultiple" />
                                                             </ComboBox>
-                                                            <ComboBox Grid.Column="2" Header="DSD 输出路径" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.DsdPlaybackMode, Mode=TwoWay}">
+                                                            <ComboBox Grid.Row="1" Grid.Column="0" Header="DSD 输出路径" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.DsdPlaybackMode, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="255-Tap 64-bit DXD" Tag="PcmDxd" />
                                                                 <ComboBoxItem Content="DoP v1.1 源码打包" Tag="DoP" />
                                                             </ComboBox>
-                                                            <ComboBox Grid.Column="3" Header="DSD 超声低通截止频率" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.DsdLowPassCutoffKhzTag, Mode=TwoWay}">
+                                                            <ComboBox Grid.Row="1" Grid.Column="1" Header="DSD 超声低通截止频率" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.DsdLowPassCutoffKhzTag, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="30 kHz (Scarlet Book 标准)" Tag="30" />
                                                                 <ComboBoxItem Content="50 kHz (宽带高频延伸)" Tag="50" />
                                                             </ComboBox>
                                                         </Grid>
 
-                                                        <Grid ColumnSpacing="12">
+                                                        <Grid ColumnSpacing="12" RowSpacing="10">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
                                                             </Grid.ColumnDefinitions>
-                                                            <ComboBox Grid.Column="0" Header="声场 Crossfeed 模型" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.CrossfeedModel, Mode=TwoWay}">
+                                                            <Grid.RowDefinitions>
+                                                                <RowDefinition Height="Auto" />
+                                                                <RowDefinition Height="Auto" />
+                                                            </Grid.RowDefinitions>
+                                                            <ComboBox Grid.Row="0" Grid.Column="0" Header="声场 Crossfeed 模型" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.CrossfeedModel, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="Bauer (可调)" Tag="Bauer" />
                                                                 <ComboBoxItem Content="BS2B Chu Moy (经典)" Tag="Bs2bCmoy" />
                                                                 <ComboBoxItem Content="BS2B Jan Meier (温和)" Tag="Bs2bJmeier" />
                                                                 <ComboBoxItem Content="Linkwitz (12dB/oct 立体声场)" Tag="Linkwitz" />
                                                             </ComboBox>
-                                                            <ComboBox Grid.Column="1" Header="夜间轻动态压限 (Night DRC)" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.NightDrcStrengthTag, Mode=TwoWay}">
+                                                            <ComboBox Grid.Row="0" Grid.Column="1" Header="夜间轻动态压限 (Night DRC)" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.NightDrcStrengthTag, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="关闭 (全动态直通)" Tag="0" />
                                                                 <ComboBoxItem Content="轻度 (1.3:1 +2 dB)" Tag="1" />
                                                                 <ComboBoxItem Content="中度 (1.6:1 +3.5 dB)" Tag="2" />
                                                                 <ComboBoxItem Content="夜间强效 (2.0:1 +5 dB)" Tag="3" />
                                                             </ComboBox>
-                                                            <ComboBox Grid.Column="2" Header="TPDF 量化噪声整形曲线 (仅 16-bit 整型生效)" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.NoiseShapingMode, Mode=TwoWay}">
+                                                            <ComboBox Grid.Row="1" Grid.Column="0" Header="TPDF 量化噪声整形曲线 (仅 16-bit 整型生效)" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.NoiseShapingMode, Mode=TwoWay}">
                                                                 <ComboBoxItem Content="纯平直 TPDF 无整形" Tag="Off" />
                                                                 <ComboBoxItem Content="2阶 Lipshitz 经典" Tag="Lipshitz2" />
                                                                 <ComboBoxItem Content="5阶 ATH 等响度听觉掩蔽" Tag="Ath5th" />
                                                             </ComboBox>
-                                                            <StackPanel Grid.Column="3" Spacing="2" VerticalAlignment="Center">
-                                                                <Grid>
-                                                                    <TextBlock Text="DAC 切歌同步延时 (PLL/继电器)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                                    <TextBlock HorizontalAlignment="Right" Text="{x:Bind ViewModel.SampleRateResyncDelayMsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                            <StackPanel Grid.Row="1" Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="DAC 切歌同步延时 (PLL/继电器)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind ViewModel.SampleRateResyncDelayMsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                                 </Grid>
                                                                 <Slider Minimum="0" Maximum="500" StepFrequency="25" Value="{x:Bind ViewModel.SampleRateResyncDelayMs, Mode=TwoWay}" AutomationProperties.Name="DAC 采样率切换延时" />
                                                             </StackPanel>
@@ -258,27 +275,29 @@
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="*" />
                                                                 <ColumnDefinition Width="*" />
-                                                                <ColumnDefinition Width="*" />
                                                             </Grid.ColumnDefinitions>
                                                             <StackPanel Grid.Column="0" Spacing="2">
-                                                                <Grid>
-                                                                    <TextBlock Text="左声道时间对齐延时 (μs · 4-Tap 三次插值)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                                    <TextBlock HorizontalAlignment="Right" Text="{x:Bind ViewModel.LeftDelayUsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="左声道时间对齐延时 (μs · 4-Tap 三次插值)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind ViewModel.LeftDelayUsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                                 </Grid>
                                                                 <Slider Minimum="0" Maximum="2000" StepFrequency="10" Value="{x:Bind ViewModel.LeftDelayUs, Mode=TwoWay}" AutomationProperties.Name="左声道微秒延时" />
                                                             </StackPanel>
                                                             <StackPanel Grid.Column="1" Spacing="2">
-                                                                <Grid>
-                                                                    <TextBlock Text="右声道时间对齐延时 (μs · 4-Tap 三次插值)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                                    <TextBlock HorizontalAlignment="Right" Text="{x:Bind ViewModel.RightDelayUsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                <Grid ColumnSpacing="8">
+                                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                                    <TextBlock Grid.Column="0" Text="右声道时间对齐延时 (μs · 4-Tap 三次插值)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind ViewModel.RightDelayUsDisplay, Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                                 </Grid>
                                                                 <Slider Minimum="0" Maximum="2000" StepFrequency="10" Value="{x:Bind ViewModel.RightDelayUs, Mode=TwoWay}" AutomationProperties.Name="右声道微秒延时" />
                                                             </StackPanel>
-                                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
-                                                                <ToggleSwitch Header="UAC2 硬件端点音量" IsOn="{x:Bind ViewModel.UseHardwareEndpointVolume, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsHardwareVolumeToggleEnabled, Mode=OneWay}" />
-                                                                <ToggleSwitch Header="5.1/7.1 混入 LFE (120Hz -10dB)" IsOn="{x:Bind ViewModel.IncludeLfeInDownmix, Mode=TwoWay}" />
-                                                            </StackPanel>
                                                         </Grid>
+
+                                                        <controls:WrapPanel HorizontalSpacing="20" VerticalSpacing="8">
+                                                            <ToggleSwitch Header="UAC2 硬件端点音量" IsOn="{x:Bind ViewModel.UseHardwareEndpointVolume, Mode=TwoWay}" IsEnabled="{x:Bind ViewModel.IsHardwareVolumeToggleEnabled, Mode=OneWay}" />
+                                                            <ToggleSwitch Header="5.1/7.1 混入 LFE (120Hz -10dB)" IsOn="{x:Bind ViewModel.IncludeLfeInDownmix, Mode=TwoWay}" />
+                                                        </controls:WrapPanel>
                                                     </StackPanel>
                                                 </Expander>
 
@@ -296,18 +315,18 @@
                                                             <ToggleSwitch Grid.Column="1" Header="启用自动 EQ" IsOn="{x:Bind ViewModel.IsAutoEqEnabled, Mode=TwoWay}" />
                                                         </Grid>
 
-                                                        <StackPanel Orientation="Horizontal" Spacing="24">
+                                                        <controls:WrapPanel HorizontalSpacing="24" VerticalSpacing="8">
                                                             <ToggleSwitch Header="古典纯器乐自动 Crossfeed (Flat + 声场)" IsOn="{x:Bind ViewModel.IsAutoEqClassicalCrossfeedEnabled, Mode=TwoWay}" />
                                                             <ToggleSwitch Header="同一古典作品内锁定音色" IsOn="{x:Bind ViewModel.IsAutoEqLockClassicalWorkEnabled, Mode=TwoWay}" />
-                                                        </StackPanel>
+                                                        </controls:WrapPanel>
 
                                                         <Expander Header="按流派与人声自定义 Layer B 规则（支持双端同步）" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                                                             <StackPanel Spacing="10" Padding="0,8,0,0">
                                                                 <Grid ColumnSpacing="12">
                                                                     <Grid.ColumnDefinitions>
                                                                         <ColumnDefinition Width="*" />
-                                                                        <ColumnDefinition Width="160" />
-                                                                        <ColumnDefinition Width="160" />
+                                                                        <ColumnDefinition Width="*" />
+                                                                        <ColumnDefinition Width="*" />
                                                                     </Grid.ColumnDefinitions>
                                                                     <ComboBox Grid.Column="0" Header="流派家族" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.SelectedAutoEqGenre, Mode=TwoWay}">
                                                                         <ComboBoxItem Content="古典 (Classical)" Tag="classical" />
@@ -331,7 +350,7 @@
                                                                     </ComboBox>
                                                                 </Grid>
 
-                                                                <TextBlock Text="{x:Bind ViewModel.SelectedAutoEqRuleStatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                <TextBlock Text="{x:Bind ViewModel.SelectedAutoEqRuleStatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
 
                                                                 <Grid ColumnSpacing="8">
                                                                     <Grid.ColumnDefinitions>
@@ -350,10 +369,10 @@
                                                                     <StackPanel Grid.Column="9" HorizontalAlignment="Center" Spacing="2"><Slider Orientation="Vertical" Height="84" Minimum="-12" Maximum="12" StepFrequency="0.5" Value="{x:Bind ViewModel.AutoEqRuleBand9Db, Mode=TwoWay}" AutomationProperties.Name="规则 16k Hz" /><TextBlock Text="16k" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" HorizontalAlignment="Center" /><TextBlock Text="{x:Bind FormatDb(ViewModel.AutoEqRuleBand9Db), Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkPrimaryBrush}" HorizontalAlignment="Center" /></StackPanel>
                                                                 </Grid>
 
-                                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                                <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="6">
                                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="导入 EqualizerAPO (.txt) 到此规则" Click="OnImportAutoEqRuleApoClick" />
                                                                     <Button Style="{StaticResource StudioChipButtonStyle}" Content="恢复此槽位默认" Command="{x:Bind ViewModel.ResetSelectedAutoEqRuleCommand}" />
-                                                                </StackPanel>
+                                                                </controls:WrapPanel>
                                                             </StackPanel>
                                                         </Expander>
                                                     </StackPanel>
@@ -368,7 +387,7 @@
                                                 </Border>
                                                 <Grid ColumnSpacing="20">
                                                     <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="220" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" />
                                                     </Grid.ColumnDefinitions>
                                                     <ComboBox Grid.Column="0" Header="ReplayGain 模式" HorizontalAlignment="Stretch" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.ReplayGainMode, Mode=TwoWay}">
                                                         <ComboBoxItem Content="动态智能（专辑用 Album / 其余 Track）" Tag="dynamic" />
@@ -377,16 +396,18 @@
                                                         <ComboBoxItem Content="关闭 (Off)" Tag="off" />
                                                     </ComboBox>
                                                     <StackPanel Grid.Column="1" Spacing="2">
-                                                        <Grid>
-                                                            <TextBlock Text="含 RG 标签 PreAmp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.ReplayGainPreAmpWithTagDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="含 RG 标签 PreAmp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.ReplayGainPreAmpWithTagDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="-15" Maximum="15" StepFrequency="0.5" Value="{x:Bind ViewModel.ReplayGainPreAmpWithTagDb, Mode=TwoWay}" Tag="RgWithTag" DoubleTapped="OnDspSliderDoubleTapped" AutomationProperties.Name="有标签 PreAmp" />
                                                     </StackPanel>
                                                     <StackPanel Grid.Column="2" Spacing="2">
-                                                        <Grid>
-                                                            <TextBlock Text="无 RG 标签 PreAmp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.ReplayGainPreAmpWithoutTagDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                        <Grid ColumnSpacing="8">
+                                                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                            <TextBlock Grid.Column="0" Text="无 RG 标签 PreAmp (dB)" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" Text="{x:Bind FormatDb(ViewModel.ReplayGainPreAmpWithoutTagDb), Mode=OneWay}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         </Grid>
                                                         <Slider Minimum="-15" Maximum="15" StepFrequency="0.5" Value="{x:Bind ViewModel.ReplayGainPreAmpWithoutTagDb, Mode=TwoWay}" Tag="RgWithoutTag" DoubleTapped="OnDspSliderDoubleTapped" AutomationProperties.Name="无标签 PreAmp" />
                                                     </StackPanel>
@@ -402,7 +423,7 @@
                                                     <ToggleSwitch Grid.Row="0" Grid.Column="0" Header="上一曲优先重播当前曲（播放超过 3 秒时）" IsOn="{x:Bind ViewModel.RewindOnPrevious, Mode=TwoWay}" />
                                                     <ToggleSwitch Grid.Row="0" Grid.Column="1" Header="切歌 / 点选队列时保持暂停状态" IsOn="{x:Bind ViewModel.RememberPauseOnSkip, Mode=TwoWay}" />
                                                     <ToggleSwitch Grid.Row="1" Grid.Column="0" Header="单曲循环播完一次后自动暂停" IsOn="{x:Bind ViewModel.PauseOnSingleRepeat, Mode=TwoWay}" />
-                                                    <ComboBox Grid.Row="1" Grid.Column="1" Width="260" Header="WASAPI 独占暂停空闲自动释放声卡" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.ExclusiveIdleReleaseTag, Mode=TwoWay}">
+                                                    <ComboBox Grid.Row="1" Grid.Column="1" HorizontalAlignment="Stretch" MaxWidth="300" Header="WASAPI 独占暂停空闲自动释放声卡" SelectedValuePath="Tag" SelectedValue="{x:Bind ViewModel.ExclusiveIdleReleaseTag, Mode=TwoWay}">
                                                         <ComboBoxItem Content="不自动释放" Tag="0" />
                                                         <ComboBoxItem Content="暂停 5 分钟后释放" Tag="5" />
                                                         <ComboBoxItem Content="暂停 15 分钟后释放（推荐）" Tag="15" />
@@ -419,14 +440,14 @@
                                             <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
                                                 <TextBlock Text="曲库存储" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
                                             </Border>
-                                            <TextBlock Text="{x:Bind ViewModel.MusicRootDisplayPath, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" IsTextSelectionEnabled="True" />
-                                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="{x:Bind ViewModel.MusicRootDisplayPath, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                                            <controls:WrapPanel HorizontalSpacing="8" VerticalSpacing="6">
                                                 <Button Style="{StaticResource GoldActionButtonStyle}" Content="切换 / 打开本地音乐目录..." Click="OnOpenFolderClick" />
                                                 <Button Style="{StaticResource StudioChipButtonStyle}" Content="重建曲库索引" Command="{x:Bind ViewModel.RebuildLibraryManifestCommand}" AutomationProperties.Name="重建曲库索引" />
                                                 <Button Style="{StaticResource StudioChipButtonStyle}" Content="文件夹整理" Click="OnOrganizeLibraryFoldersClick" AutomationProperties.Name="文件夹整理" ToolTipService.ToolTip="按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 整理散落与超长路径文件" />
                                                 <Button x:Name="StorageDuplicateAuditButton" Style="{StaticResource StudioChipButtonStyle}" Content="检查重复曲目" Click="OnCheckDuplicatesClick" AutomationProperties.Name="检查重复曲目" />
                                                 <Button x:Name="StorageOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC" Click="OnConvertOggToFlacClick" AutomationProperties.Name="OGG 转 FLAC" />
-                                            </StackPanel>
+                                            </controls:WrapPanel>
                                             <TextBlock Text="{x:Bind ViewModel.StorageOrganizeStatus, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
                                             <Border Height="1" Background="{ThemeResource ZuneHairlineBrush}" Margin="0,2" />
                                             <ToggleSwitch Header="自动监测曲库文件变更" IsOn="{x:Bind ViewModel.EnableAutoWatchLibrary, Mode=TwoWay}" />

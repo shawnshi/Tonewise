@@ -92,20 +92,8 @@ class LocationsDialog : ViewBindingMaterialDialogFragment<DialogMusicLocationsBi
     private var pendingLocationCallback: ((Location.Unopened) -> Unit)? = null
     private var permissionGrantedInSession = false
 
-    override fun onCreateBinding(inflater: LayoutInflater) =
-        DialogMusicLocationsBinding.inflate(inflater)
-
-    override fun onConfigDialog(builder: AlertDialog.Builder) {
-        builder
-            .setTitle(R.string.set_locations)
-            .setNegativeButton(R.string.lbl_cancel, null)
-            .setPositiveButton(R.string.lbl_save) { _, _ -> saveChanges() }
-    }
-
-    override fun onBindingCreated(
-        binding: DialogMusicLocationsBinding,
-        savedInstanceState: Bundle?,
-    ) {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         openDocumentTreeLauncher =
             registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
                 addDocumentTreeUriToDirs(uri, false)
@@ -124,10 +112,25 @@ class LocationsDialog : ViewBindingMaterialDialogFragment<DialogMusicLocationsBi
                 if (isGranted && !permissionGrantedInSession) {
                     permissionGrantedInSession = true
                 }
-                updateModeUI(binding)
+                binding?.let(::updateModeUI)
                 updateSaveButtonState()
             }
+    }
 
+    override fun onCreateBinding(inflater: LayoutInflater) =
+        DialogMusicLocationsBinding.inflate(inflater)
+
+    override fun onConfigDialog(builder: AlertDialog.Builder) {
+        builder
+            .setTitle(R.string.set_locations)
+            .setNegativeButton(R.string.lbl_cancel, null)
+            .setPositiveButton(R.string.lbl_save) { _, _ -> saveChanges() }
+    }
+
+    override fun onBindingCreated(
+        binding: DialogMusicLocationsBinding,
+        savedInstanceState: Bundle?,
+    ) {
         binding.locationsIncludeRecycler.apply {
             adapter = includeLocationAdapter
             itemAnimator = null
@@ -281,11 +284,16 @@ class LocationsDialog : ViewBindingMaterialDialogFragment<DialogMusicLocationsBi
 
     override fun onDestroyBinding(binding: DialogMusicLocationsBinding) {
         super.onDestroyBinding(binding)
-        openDocumentTreeLauncher = null
-        storagePermissionLauncher = null
         binding.locationsIncludeRecycler.adapter = null
         binding.locationsExcludeRecycler.adapter = null
         binding.locationsFilterRecycler.adapter = null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        openDocumentTreeLauncher = null
+        localOnlyOpenDocumentTreeLauncher = null
+        storagePermissionLauncher = null
     }
 
     private fun onNewLocation(launcher: ActivityResultLauncher<Uri?>?) {

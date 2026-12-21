@@ -114,6 +114,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import java.util.Locale
 import javax.inject.Inject
 import com.shawnshi.tonewise.R
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import com.shawnshi.tonewise.playback.PlaybackSettings
@@ -185,17 +186,12 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                 val autoEqPolicy by dspRepository.autoEqPolicy.collectAsStateWithLifecycle()
                 val activeAutoEq by dspRepository.activeContentResolution.collectAsStateWithLifecycle()
                 val profileLabel by dspRepository.activeProfileLabel.collectAsStateWithLifecycle()
-                val signalPathFlow = remember(playbackModel) {
-                    playbackModel.signalPath.distinctUntilChanged { old, new ->
-                        old.dspBypassed == new.dspBypassed &&
-                            old.truePeakLimiterActive == new.truePeakLimiterActive &&
-                            old.ditherModeLabel == new.ditherModeLabel &&
-                            old.truePeakClipCount == new.truePeakClipCount &&
-                            (old.peakTruePeakDb * 2.0).roundToInt() == (new.peakTruePeakDb * 2.0).roundToInt() &&
-                            (old.limiterGrDb * 2.0).roundToInt() == (new.limiterGrDb * 2.0).roundToInt()
-                    }
+                val isBitPerfectFlow = remember(playbackModel) {
+                    playbackModel.signalPath.map { it.dspBypassed }.distinctUntilChanged()
                 }
-                val signalPath by signalPathFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
+                val isBitPerfect by isBitPerfectFlow.collectAsStateWithLifecycle(
+                    initialValue = playbackModel.signalPath.value.dspBypassed
+                )
                 val romHint by dspRepository.romConflictHint.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
 
@@ -210,8 +206,8 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                         autoEqPolicy = autoEqPolicy,
                         activeAutoEq = activeAutoEq,
                         profileLabel = profileLabel,
-                        isBitPerfect = signalPath.dspBypassed,
-                        signalPath = signalPath,
+                        isBitPerfect = isBitPerfect,
+                        signalPathFlow = playbackModel.signalPath,
                         romHint = romHint,
                         preventClipping = initiallyPreventClip.value,
                         onTogglePreventClipping = { enabled ->
@@ -269,7 +265,7 @@ private fun DspControlSheet(
     activeAutoEq: ResolvedAutoEq,
     profileLabel: String,
     isBitPerfect: Boolean,
-    signalPath: SignalPathState,
+    signalPathFlow: StateFlow<SignalPathState>,
     romHint: String?,
     preventClipping: Boolean,
     onTogglePreventClipping: (Boolean) -> Unit,
@@ -330,77 +326,7 @@ private fun DspControlSheet(
                 fontFamily = FontFamily.Monospace,
             )
 
-            val tpLabel =
-                if (signalPath.peakTruePeakDb <= -119.0) {
-                    "--"
-                } else {
-                    String.format(Locale.US, "%+.1f dBTP", signalPath.peakTruePeakDb)
-                }
-            val grLabel =
-                if (signalPath.limiterGrDb >= -0.05) {
-                    "0.0 dB"
-                } else {
-                    String.format(Locale.US, "%.1f dB", signalPath.limiterGrDb)
-                }
-            Column(
-                modifier =
-                    Modifier.fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (signalPath.truePeakLimiterActive) "4× True Peak" else "Limiter Off",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        color = accentInk,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "$tpLabel · GR $grLabel",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.lbl_signal_dither),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Text(
-                        text = signalPath.ditherModeLabel,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                    )
-                }
-            }
+            DspTelemetryBanner(signalPathFlow = signalPathFlow, accentInk = accentInk)
 
             if (isBitPerfect) {
                 ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
@@ -743,15 +669,10 @@ private fun DspControlSheet(
                                 style = MaterialTheme.typography.labelLarge,
                                 fontFamily = FontFamily.Monospace,
                             )
-                            if (signalPath.truePeakClipCount > 0) {
-                                Text(
-                                    text = stringResource(R.string.fmt_dsp_isp_clip_count, signalPath.truePeakClipCount),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.clickable(onClick = onResetClipCount),
-                                )
-                            }
+                            DspIspClipBadge(
+                                signalPathFlow = signalPathFlow,
+                                onResetClipCount = onResetClipCount,
+                            )
                         }
                         Text(
                             text = stringResource(R.string.lbl_dsp_headroom_desc),
@@ -1295,7 +1216,7 @@ private fun DspControlSheet(
                                             slotKey,
                                             AutoEqRuleOverride(
                                                 preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = slotBands,
+                                                bands = fullSlotBands,
                                                 crossfeedOverride = null,
                                             ),
                                         )
@@ -1312,7 +1233,7 @@ private fun DspControlSheet(
                                             slotKey,
                                             AutoEqRuleOverride(
                                                 preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = slotBands,
+                                                bands = fullSlotBands,
                                                 crossfeedOverride = true,
                                             ),
                                         )
@@ -1329,7 +1250,7 @@ private fun DspControlSheet(
                                             slotKey,
                                             AutoEqRuleOverride(
                                                 preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = slotBands,
+                                                bands = fullSlotBands,
                                                 crossfeedOverride = false,
                                             ),
                                         )
@@ -1861,4 +1782,111 @@ private fun computeRbjNormalizedCoeffs(band: BiquadBand, sampleRateHz: Double): 
         }
     }
     return NormalizedBiquad(rb0 / ra0, rb1 / ra0, rb2 / ra0, ra1 / ra0, ra2 / ra0)
+}
+
+@Composable
+private fun DspTelemetryBanner(
+    signalPathFlow: StateFlow<SignalPathState>,
+    accentInk: Color,
+) {
+    val bannerFlow = remember(signalPathFlow) {
+        signalPathFlow.distinctUntilChanged { old, new ->
+            old.truePeakLimiterActive == new.truePeakLimiterActive &&
+                old.ditherModeLabel == new.ditherModeLabel &&
+                (old.peakTruePeakDb * 2.0).roundToInt() == (new.peakTruePeakDb * 2.0).roundToInt() &&
+                (old.limiterGrDb * 2.0).roundToInt() == (new.limiterGrDb * 2.0).roundToInt()
+        }
+    }
+    val signalPath by bannerFlow.collectAsStateWithLifecycle(initialValue = signalPathFlow.value)
+    val tpLabel =
+        if (signalPath.peakTruePeakDb <= -119.0) {
+            "--"
+        } else {
+            String.format(Locale.US, "%+.1f dBTP", signalPath.peakTruePeakDb)
+        }
+    val grLabel =
+        if (signalPath.limiterGrDb >= -0.05) {
+            "0.0 dB"
+        } else {
+            String.format(Locale.US, "%.1f dB", signalPath.limiterGrDb)
+        }
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = if (signalPath.truePeakLimiterActive) "4× True Peak" else "Limiter Off",
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = accentInk,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "$tpLabel · GR $grLabel",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.lbl_signal_dither),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = signalPath.ditherModeLabel,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DspIspClipBadge(
+    signalPathFlow: StateFlow<SignalPathState>,
+    onResetClipCount: () -> Unit,
+) {
+    val clipFlow = remember(signalPathFlow) {
+        signalPathFlow.map { it.truePeakClipCount }.distinctUntilChanged()
+    }
+    val clipCount by clipFlow.collectAsStateWithLifecycle(initialValue = signalPathFlow.value.truePeakClipCount)
+    if (clipCount > 0) {
+        Text(
+            text = stringResource(R.string.fmt_dsp_isp_clip_count, clipCount),
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.clickable(onClick = onResetClipCount),
+        )
+    }
 }

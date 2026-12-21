@@ -172,7 +172,7 @@ private val FallbackLightColorScheme =
 
 private val FallbackDarkColorScheme =
     darkColorScheme(
-        primary = Color(0xFFE5006B),
+        primary = Color(0xFFD10061),
         onPrimary = Color(0xFFFFFFFF),
         primaryContainer = Color(0xFF4A0023),
         onPrimaryContainer = Color(0xFFFFD9E3),

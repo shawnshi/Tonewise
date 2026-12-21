@@ -83,12 +83,12 @@ private constructor(
     private val readDao: CacheReadDao,
     private val volumeResolverFactory: () -> ((String?) -> Volume?) = { { null } },
 ) : Cache {
-    private var mapping: Map<Uri, CachedFileData>? = null
+    private var mapping: MutableMap<Uri, CachedFileData>? = null
     private val mappingLock = Mutex()
 
     private suspend fun getOrLoadMapping(): Map<Uri, CachedFileData> =
         mappingLock.withLock {
-            mapping ?: readDao.selectAllSongs().associateBy { it.uri }.also { mapping = it }
+            mapping ?: readDao.selectAllSongs().associateByTo(HashMap()) { it.uri }.also { mapping = it }
         }
 
     override suspend fun read(file: File): CacheResult {
@@ -139,10 +139,7 @@ private constructor(
     internal suspend fun put(entry: CachedFileData) {
         mappingLock.withLock {
             val cur = mapping ?: return
-            mapping = HashMap<Uri, CachedFileData>(cur.size + 1).apply {
-                putAll(cur)
-                put(entry.uri, entry)
-            }
+            cur[entry.uri] = entry
         }
     }
 
@@ -150,12 +147,9 @@ private constructor(
         if (entries.isEmpty()) return
         mappingLock.withLock {
             val cur = mapping ?: return
-            val updated = HashMap<Uri, CachedFileData>(cur.size + entries.size)
-            updated.putAll(cur)
             for (entry in entries) {
-                updated[entry.uri] = entry
+                cur[entry.uri] = entry
             }
-            mapping = updated
         }
     }
 

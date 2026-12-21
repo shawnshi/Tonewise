@@ -152,6 +152,16 @@ class PlaybackPanelFragment :
         ResourcesCompat.getFont(requireContext(), R.font.inter_semibold) ?: Typeface.DEFAULT_BOLD
     }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // AudioEffect expects you to use startActivityForResult with the panel intent. There is no
+        // contract analogue for this intent, so the generic contract is used instead.
+        equalizerLauncher =
+            registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                // Nothing to do
+            }
+    }
+
     override fun onCreateBinding(inflater: LayoutInflater) =
         FragmentPlaybackPanelBinding.inflate(inflater)
 
@@ -160,13 +170,6 @@ class PlaybackPanelFragment :
         savedInstanceState: Bundle?,
     ) {
         super.onBindingCreated(binding, savedInstanceState)
-
-        // AudioEffect expects you to use startActivityForResult with the panel intent. There is no
-        // contract analogue for this intent, so the generic contract is used instead.
-        equalizerLauncher =
-            registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-                // Nothing to do
-            }
 
         // --- UI SETUP ---
         binding.root.setOnApplyWindowInsetsListener { view, insets ->
@@ -368,7 +371,9 @@ class PlaybackPanelFragment :
         }
 
         // --- VIEWMODEL SETUP --
-        collectImmediately(playbackModel.song, playbackModel.currentPlayCount, ::updateSong)
+        collectImmediately(playbackModel.song) { song ->
+            updateSong(song, playbackModel.currentPlayCount.value)
+        }
         collectImmediately(lanSyncRepository.pendingMutationCount) { _ ->
             updateLoveButton(playbackModel.song.value)
         }
@@ -425,7 +430,6 @@ class PlaybackPanelFragment :
         uiSettings.unregisterListener(this)
         accentSampleJob?.cancel()
         accentSampleJob = null
-        equalizerLauncher = null
         binding.playbackInfoContainer.animate().cancel()
         binding.playbackLove?.animate()?.cancel()
         binding.playbackVinylView.animate().cancel()
@@ -454,6 +458,11 @@ class PlaybackPanelFragment :
         binding.root.setOnApplyWindowInsetsListener(null)
         userAwarePagerCallback?.release()
         binding.playbackPager.adapter = null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        equalizerLauncher = null
     }
 
     override fun onRoundModeChanged() {
@@ -993,6 +1002,10 @@ class PlaybackPanelFragment :
 
     private fun refreshMosaicBackdrop() {
         val b = binding ?: return
+        applyBackdropStyle()
+        if (uiSettings.useAmbientPlaybackBackdrop) {
+            return
+        }
         val covers =
             musicRepository.library
                 ?.albums
@@ -1004,7 +1017,6 @@ class PlaybackPanelFragment :
             darkSurface = requireContext().isNight,
             scope = viewLifecycleOwner.lifecycleScope,
         )
-        applyBackdropStyle()
     }
 
     private fun updateDynamicCoverAccent(song: Song) {
@@ -1209,6 +1221,9 @@ class PlaybackPanelFragment :
         b.playbackMosaicBackdrop.setPlaybackSheetExpanded(expanded)
         b.playbackVinylView.setPlaybackSheetExpanded(expanded)
         b.playbackSeekBar?.setWaveEnabled(playbackModel.isPlaying.value && expanded)
+        if (expanded) {
+            updatePosition(playbackModel.positionDs.value)
+        }
     }
 
     private fun updatePlaying(isPlaying: Boolean) {

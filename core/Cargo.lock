@@ -819,6 +819,7 @@ dependencies = [
 name = "tonewise-metadata"
 version = "1.0.13"
 dependencies = [
+ "lofty",
  "serde",
  "serde_json",
 ]

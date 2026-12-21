@@ -70,6 +70,10 @@ class SongViewHolder private constructor(private val binding: ItemSongBinding) :
         binding.songMeta.text = formatSongMeta(binding.context, song)
     }
 
+    fun bindPlayCount(song: Song) {
+        binding.songMeta.text = formatSongMeta(binding.context, song)
+    }
+
     override fun updatePlayingIndicator(isActive: Boolean, isPlaying: Boolean) {
         binding.root.isSelected = isActive
         binding.songAlbumCover.setPlaying(isPlaying)

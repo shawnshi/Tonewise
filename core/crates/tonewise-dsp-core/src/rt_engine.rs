@@ -1,12 +1,19 @@
-use crate::{BiquadFilter, ChannelScope, FilterKind, auto_eq::compute_cascade_peak_boost_db};
+use crate::{
+    BiquadFilter, ChannelScope, FilterKind, auto_eq::compute_cascade_peak_boost_db,
+    fir_convolver::RustPartitionedFirConvolver, iso226::Iso226ContourProcessor,
+};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const RT_MAX_BIQUADS: usize = 64;
 pub const RT_MAX_CHANNELS: usize = 8;
 const TRUE_PEAK_TAPS: usize = 12;
+const TRUE_PEAK_HALF: usize = TRUE_PEAK_TAPS / 2;
 const CROSSFEED_BUF_CAP: usize = 512;
 const LIMITER_MAX_DELAY: usize = 2048;
+/// 1 / sqrt(sqrt(2) - 1): scales cascaded identical 1-pole LPF corners so combined -3 dB hits target fc.
+const TWO_POLE_CASCADE_CORNER_SCALE: f64 = 1.553_773_974_030_037_4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -71,7 +78,8 @@ pub struct RtDspConfig {
     pub night_drc_strength: u8,
     pub limiter_enabled: bool,
     pub limiter_ceiling_db: f64,
-    pub bands: Vec<RtBiquadBand>,
+    pub bands: [RtBiquadBand; RT_MAX_BIQUADS],
+    pub band_count: usize,
     /// Optional precomputed peak boost (if `< 0.0`, computed automatically on `configure`).
     pub precomputed_max_boost_db: f64,
     /// Optional precomputed A/B loudness shift (if non-finite, computed automatically on `configure`).
@@ -98,10 +106,24 @@ impl Default for RtDspConfig {
             night_drc_strength: 0,
             limiter_enabled: true,
             limiter_ceiling_db: -0.2,
-            bands: Vec::new(),
+            bands: [RtBiquadBand::default(); RT_MAX_BIQUADS],
+            band_count: 0,
             precomputed_max_boost_db: -1.0,
             precomputed_rms_shift_db: f64::NAN,
         }
+    }
+}
+
+impl RtDspConfig {
+    #[inline]
+    pub fn active_bands(&self) -> &[RtBiquadBand] {
+        &self.bands[..self.band_count.min(RT_MAX_BIQUADS)]
+    }
+
+    pub fn set_bands(&mut self, slice: &[RtBiquadBand]) {
+        let count = slice.len().min(RT_MAX_BIQUADS);
+        self.bands[..count].copy_from_slice(&slice[..count]);
+        self.band_count = count;
     }
 }
 
@@ -228,6 +250,31 @@ impl NormCoeffs {
         }
     }
 
+    fn unity_at(kind: FilterKind, freq_hz: f64, q: f64, sample_rate_hz: f64) -> Self {
+        let fs = sample_rate_hz.max(8000.0);
+        let fc = (if freq_hz.is_finite() { freq_hz } else { 1000.0 }).clamp(10.0, fs * 0.49);
+        let qq = (if q.is_finite() { q } else { 0.707 }).clamp(0.05, 30.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let (sin_w0, cos_w0) = w0.sin_cos();
+        let alpha = sin_w0 / (2.0 * qq);
+        let (a0, a1, a2) = match kind {
+            FilterKind::Peaking => (1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha),
+            FilterKind::LowShelf => (2.0 + 2.0 * alpha, -4.0 * cos_w0, 2.0 - 2.0 * alpha),
+            FilterKind::HighShelf => (2.0 + 2.0 * alpha, -4.0 * cos_w0, 2.0 - 2.0 * alpha),
+            FilterKind::LowPass | FilterKind::HighPass | FilterKind::Notch => {
+                return Self::IDENTITY;
+            }
+        };
+        let inv_a0 = if a0.abs() > 1e-18 { 1.0 / a0 } else { 1.0 };
+        Self {
+            b0: 1.0,
+            b1: a1 * inv_a0,
+            b2: a2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
+        }
+    }
+
     fn is_identity(&self) -> bool {
         (self.b0 - 1.0).abs() < 1e-9
             && self.b1.abs() < 1e-9
@@ -257,6 +304,10 @@ impl NormCoeffs {
 struct BiquadSlot {
     active: bool,
     channel: ChannelScope,
+    kind: FilterKind,
+    freq_hz: f64,
+    q: f64,
+    snap_to_identity_after_ramp: bool,
     cur: NormCoeffs,
     target: NormCoeffs,
     step: NormCoeffs,
@@ -271,6 +322,10 @@ impl Default for BiquadSlot {
         Self {
             active: false,
             channel: ChannelScope::All,
+            kind: FilterKind::Peaking,
+            freq_hz: 1000.0,
+            q: 1.41,
+            snap_to_identity_after_ramp: false,
             cur: NormCoeffs::IDENTITY,
             target: NormCoeffs::IDENTITY,
             step: NormCoeffs {
@@ -289,23 +344,76 @@ impl Default for BiquadSlot {
 }
 
 impl BiquadSlot {
-    fn set_target(&mut self, target: NormCoeffs, channel: ChannelScope, ramp_frames: usize, smooth: bool) {
+    fn is_shelf_or_peaking(kind: FilterKind) -> bool {
+        matches!(kind, FilterKind::Peaking | FilterKind::LowShelf | FilterKind::HighShelf)
+    }
+
+    fn set_target_band(
+        &mut self,
+        target: NormCoeffs,
+        channel: ChannelScope,
+        kind: FilterKind,
+        freq_hz: f64,
+        q: f64,
+        sample_rate_hz: f64,
+        ramp_frames: usize,
+        smooth: bool,
+    ) {
+        let target_is_id = target.is_identity();
         self.active = true;
-        self.channel = channel;
-        self.target = target;
         if !smooth || ramp_frames <= 1 {
+            self.channel = channel;
+            self.kind = kind;
+            self.freq_hz = freq_hz;
+            self.q = q;
             self.cur = target;
+            self.target = target;
+            self.snap_to_identity_after_ramp = false;
             self.ramp_remaining = 0;
-            self.is_steady_identity = target.is_identity();
+            self.is_steady_identity = target_is_id;
+            if target_is_id {
+                self.z1 = [0.0; RT_MAX_CHANNELS];
+                self.z2 = [0.0; RT_MAX_CHANNELS];
+            }
             return;
         }
+
+        // Prevent pole collapse when enabling/disabling Peaking/LowShelf/HighShelf filters:
+        // linear interpolation between RBJ poles and IDENTITY (0,0) collapses 98% of a low shelf
+        // on Sample 1. Instead, ramp to/from the 0 dB unity allpass pole/zero pair at the same (fc, q).
+        let (eff_target, snap_after) = if target_is_id
+            && !self.is_steady_identity
+            && Self::is_shelf_or_peaking(self.kind)
+        {
+            (
+                NormCoeffs::unity_at(self.kind, self.freq_hz, self.q, sample_rate_hz),
+                true,
+            )
+        } else {
+            if !target_is_id && self.is_steady_identity && Self::is_shelf_or_peaking(kind) {
+                self.cur = NormCoeffs::unity_at(kind, freq_hz, q, sample_rate_hz);
+                self.z1 = [0.0; RT_MAX_CHANNELS];
+                self.z2 = [0.0; RT_MAX_CHANNELS];
+                self.channel = channel;
+            }
+            (target, false)
+        };
+
+        if !target_is_id {
+            self.channel = channel;
+            self.kind = kind;
+            self.freq_hz = freq_hz;
+            self.q = q;
+        }
+        self.target = eff_target;
+        self.snap_to_identity_after_ramp = snap_after;
         let inv = 1.0 / (ramp_frames as f64);
         self.step = NormCoeffs {
-            b0: (target.b0 - self.cur.b0) * inv,
-            b1: (target.b1 - self.cur.b1) * inv,
-            b2: (target.b2 - self.cur.b2) * inv,
-            a1: (target.a1 - self.cur.a1) * inv,
-            a2: (target.a2 - self.cur.a2) * inv,
+            b0: (eff_target.b0 - self.cur.b0) * inv,
+            b1: (eff_target.b1 - self.cur.b1) * inv,
+            b2: (eff_target.b2 - self.cur.b2) * inv,
+            a1: (eff_target.a1 - self.cur.a1) * inv,
+            a2: (eff_target.a2 - self.cur.a2) * inv,
         };
         self.ramp_remaining = ramp_frames;
         self.is_steady_identity = false;
@@ -321,11 +429,20 @@ impl BiquadSlot {
             self.cur.a2 += self.step.a2;
             self.ramp_remaining -= 1;
             if self.ramp_remaining == 0 {
-                self.cur = self.target;
-                self.is_steady_identity = self.target.is_identity();
-                if self.is_steady_identity {
+                if self.snap_to_identity_after_ramp {
+                    self.cur = NormCoeffs::IDENTITY;
+                    self.target = NormCoeffs::IDENTITY;
+                    self.snap_to_identity_after_ramp = false;
+                    self.is_steady_identity = true;
                     self.z1 = [0.0; RT_MAX_CHANNELS];
                     self.z2 = [0.0; RT_MAX_CHANNELS];
+                } else {
+                    self.cur = self.target;
+                    self.is_steady_identity = self.target.is_identity();
+                    if self.is_steady_identity {
+                        self.z1 = [0.0; RT_MAX_CHANNELS];
+                        self.z2 = [0.0; RT_MAX_CHANNELS];
+                    }
                 }
             }
         }
@@ -379,15 +496,14 @@ pub fn soft_limit_sample(normalized: f64, ceiling: f64) -> f64 {
     if !normalized.is_finite() {
         return if normalized > 0.0 { c } else { -c };
     }
-    let knee = c * 0.97;
-    let abs_x = normalized.abs();
-    if abs_x <= knee {
-        return normalized;
+    // Strictly linear & 0.000% THD below ceiling; only catch samples strictly exceeding ceiling.
+    if normalized > c {
+        c
+    } else if normalized < -c {
+        -c
+    } else {
+        normalized
     }
-    let headroom = c - knee;
-    let u = (abs_x - knee) / headroom;
-    let shaped = knee + headroom * (u / (1.0 + u));
-    if normalized >= 0.0 { shaped } else { -shaped }
 }
 
 fn bessel_i0(x: f64) -> f64 {
@@ -457,6 +573,38 @@ pub fn compute_cascaded_peak_boost_db(bands: &[RtBiquadBand], sample_rate_hz: f6
     compute_cascade_peak_boost_db(&dto_filters, sample_rate_hz) as f64
 }
 
+/// Computes exact ITU-R BS.1770-4 K-weighting filter coefficients for any sample rate >= 8 kHz.
+fn bs1770_k_weighting_coeffs(fs: f64) -> (NormCoeffs, NormCoeffs) {
+    // Stage 1: Head acoustics high-shelf (Brecht De Man 2018 / ITU-R BS.1770-4 bilinear transform)
+    let f0_hs = 1681.974450955533_f64.clamp(100.0, fs * 0.45);
+    let q_hs = 0.7071752369554196_f64;
+    let db_hs = 3.999843853973347_f64;
+    let k_hs = (PI * f0_hs / fs).tan();
+    let vh = 10.0_f64.powf(db_hs / 20.0);
+    let vb = vh.powf(0.4996667741545416);
+    let a0_hs = 1.0 + k_hs / q_hs + k_hs * k_hs;
+    let hs = NormCoeffs {
+        b0: (vh + vb * k_hs / q_hs + k_hs * k_hs) / a0_hs,
+        b1: 2.0 * (k_hs * k_hs - vh) / a0_hs,
+        b2: (vh - vb * k_hs / q_hs + k_hs * k_hs) / a0_hs,
+        a1: 2.0 * (k_hs * k_hs - 1.0) / a0_hs,
+        a2: (1.0 - k_hs / q_hs + k_hs * k_hs) / a0_hs,
+    };
+    // Stage 2: RLB high-pass (unnormalized numerator [1, -2, 1] per ITU-R BS.1770-4)
+    let f0_hp = 38.13547087602444_f64.clamp(10.0, fs * 0.45);
+    let q_hp = 0.5003270373238773_f64;
+    let k_hp = (PI * f0_hp / fs).tan();
+    let a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp;
+    let hp = NormCoeffs {
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: 2.0 * (k_hp * k_hp - 1.0) / a0_hp,
+        a2: (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp,
+    };
+    (hs, hp)
+}
+
 pub fn compute_effective_preamp_and_rms_shift(
     bands: &[RtBiquadBand],
     preamp_db: f64,
@@ -488,12 +636,16 @@ pub fn compute_effective_preamp_and_rms_shift(
         return (max_boost, eff_preamp.clamp(-15.0, 6.0));
     }
 
-    let steps = 24usize;
-    let f_min = 40.0_f64.ln();
-    let f_max = (14000.0_f64).min(fs * 0.45).max(100.0).ln();
-    let mut power_sum = 0.0f64;
+    let (k_hs, k_hp) = bs1770_k_weighting_coeffs(fs);
+    let steps = 128usize;
+    let f_min = 20.0_f64.ln();
+    let f_max = (20000.0_f64).min(fs * 0.45).max(100.0).ln();
+    let mut weighted_power_sum = 0.0f64;
+    let mut weight_sum = 0.0f64;
     for i in 0..steps {
         let freq = (f_min + (f_max - f_min) * (i as f64) / ((steps - 1) as f64)).exp();
+        let kw = k_hs.magnitude_at(freq, fs) * k_hp.magnitude_at(freq, fs);
+        let w = kw * kw;
         let mut mag_l = 1.0f64;
         for c in &active_left {
             mag_l *= c.magnitude_at(freq, fs);
@@ -502,9 +654,15 @@ pub fn compute_effective_preamp_and_rms_shift(
         for c in &active_right {
             mag_r *= c.magnitude_at(freq, fs);
         }
-        power_sum += 0.5 * (mag_l * mag_l + mag_r * mag_r);
+        weighted_power_sum += w * 0.5 * (mag_l * mag_l + mag_r * mag_r);
+        weight_sum += w;
     }
-    let rms_gain_db = 10.0 * (power_sum / steps as f64).max(1e-6).log10();
+    let avg_power = if weight_sum > 1e-12 {
+        weighted_power_sum / weight_sum
+    } else {
+        1.0
+    };
+    let rms_gain_db = 10.0 * avg_power.max(1e-6).log10();
     let rms_shift = (eff_preamp + rms_gain_db).clamp(-15.0, 6.0);
     (max_boost, rms_shift)
 }
@@ -565,36 +723,54 @@ impl CrossfeedBank {
         delay_ms: f64,
         fs: f64,
     ) {
-        let (eff_cutoff, eff_feed_db, eff_delay_ms, two_pole, bs2b_shelf_comp) = match model {
+        let (eff_cutoff, eff_feed_db, eff_delay_ms, two_pole) = match model {
             CrossfeedModel::Bauer => (
                 cutoff_hz.clamp(300.0, 1500.0),
                 feed_db.clamp(1.0, 12.0),
                 delay_ms.clamp(0.05, 0.50),
                 false,
-                false,
             ),
-            CrossfeedModel::Bs2bCmoy => (700.0, 4.5, 0.28, false, true),
-            CrossfeedModel::Bs2bJmeier => (650.0, 9.5, 0.25, false, true),
-            CrossfeedModel::Linkwitz => (700.0, 4.5, 0.30, true, false),
+            // BS2B canonical models rely on the 1-pole LPF natural ~0.22 ms group delay
+            // with zero extra delay line to prevent midrange comb-filter craters.
+            CrossfeedModel::Bs2bCmoy => (700.0, 4.5, 0.0, false),
+            CrossfeedModel::Bs2bJmeier => (650.0, 9.5, 0.0, false),
+            CrossfeedModel::Linkwitz => (700.0, 4.5, 0.30, true),
         };
         self.two_pole = two_pole;
-        self.alpha_lp = (1.0 - (-2.0 * PI * eff_cutoff / fs).exp()).clamp(0.001, 0.999);
-        let raw_feed = 10.0_f64.powf(-eff_feed_db / 20.0);
-        if bs2b_shelf_comp {
-            // BS2B direct-path complementary high-shelf compensation:
-            // Direct = (1 - feed)*LP + 1.0*(in - LP) so L+R mono remains flat (~0 dB) from DC to HF.
-            self.direct_hf_gain = 1.0;
-            self.direct_dc_gain = (1.0 - raw_feed).clamp(0.15, 1.0);
-            self.feed_gain = raw_feed;
+        let corner_hz = if two_pole {
+            (eff_cutoff * TWO_POLE_CASCADE_CORNER_SCALE).min(fs * 0.45)
         } else {
-            let norm = 1.0 / (1.0 + raw_feed * raw_feed).sqrt();
-            self.direct_hf_gain = norm;
-            self.direct_dc_gain = norm;
-            self.feed_gain = raw_feed * norm;
+            eff_cutoff.min(fs * 0.45)
+        };
+        self.alpha_lp = (1.0 - (-2.0 * PI * corner_hz / fs).exp()).clamp(0.001, 0.999);
+        // Exact complementary high-shelf normalization for ALL 4 models:
+        // direct_dc = 1 / (1 + r), feed = r / (1 + r), direct_hf = 1.0
+        // => DC mono gain = 1.000 (0 dB bloat), HF mono gain = 1.000,
+        //    and direct_dc > feed for every feed_db > 0 (stereo bass polarity preserved).
+        let raw_feed = 10.0_f64.powf(-eff_feed_db / 20.0);
+        let norm = 1.0 / (1.0 + raw_feed);
+        self.direct_hf_gain = 1.0;
+        self.direct_dc_gain = norm;
+        self.feed_gain = raw_feed * norm;
+
+        let lp_gd_samples = if two_pole {
+            2.0 * (1.0 - self.alpha_lp) / self.alpha_lp
+        } else {
+            (1.0 - self.alpha_lp) / self.alpha_lp
+        };
+        let extra_samples = if eff_delay_ms <= 1e-6 {
+            0usize
+        } else {
+            ((eff_delay_ms / 1000.0) * fs - lp_gd_samples)
+                .round()
+                .clamp(0.0, (CROSSFEED_BUF_CAP - 1) as f64) as usize
+        };
+        self.delay_samples = extra_samples;
+        if self.delay_samples > 0 {
+            self.delay_pos %= self.delay_samples;
+        } else {
+            self.delay_pos = 0;
         }
-        self.delay_samples = ((eff_delay_ms / 1000.0) * fs)
-            .round()
-            .clamp(1.0, (CROSSFEED_BUF_CAP - 1) as f64) as usize;
     }
 
     #[inline]
@@ -622,24 +798,27 @@ impl CrossfeedBank {
             (self.lp_l, self.lp_r)
         };
 
-        let delayed_r = self.delay_buf_r[self.delay_pos];
-        let delayed_l = self.delay_buf_l[self.delay_pos];
-        self.delay_buf_l[self.delay_pos] = feed_src_l;
-        self.delay_buf_r[self.delay_pos] = feed_src_r;
-        self.delay_pos = (self.delay_pos + 1) % self.delay_samples;
+        let (delayed_l, delayed_r) = if self.delay_samples == 0 {
+            (feed_src_l, feed_src_r)
+        } else {
+            if self.delay_pos >= self.delay_samples {
+                self.delay_pos = 0;
+            }
+            let dr = self.delay_buf_r[self.delay_pos];
+            let dl = self.delay_buf_l[self.delay_pos];
+            self.delay_buf_l[self.delay_pos] = feed_src_l;
+            self.delay_buf_r[self.delay_pos] = feed_src_r;
+            self.delay_pos += 1;
+            if self.delay_pos >= self.delay_samples {
+                self.delay_pos = 0;
+            }
+            (dl, dr)
+        };
 
-        let dir_l = if (self.direct_hf_gain - self.direct_dc_gain).abs() > 1e-9 {
-            let hp_l = in_l - self.lp_l;
-            self.direct_dc_gain * self.lp_l + self.direct_hf_gain * hp_l
-        } else {
-            in_l * self.direct_hf_gain
-        };
-        let dir_r = if (self.direct_hf_gain - self.direct_dc_gain).abs() > 1e-9 {
-            let hp_r = in_r - self.lp_r;
-            self.direct_dc_gain * self.lp_r + self.direct_hf_gain * hp_r
-        } else {
-            in_r * self.direct_hf_gain
-        };
+        // Complementary direct path derived from the same filter node as feed_src
+        // so L+R mono remains flat from DC through the crossover region.
+        let dir_l = self.direct_dc_gain * feed_src_l + self.direct_hf_gain * (in_l - feed_src_l);
+        let dir_r = self.direct_dc_gain * feed_src_r + self.direct_hf_gain * (in_r - feed_src_r);
         (
             dir_l + delayed_r * self.feed_gain,
             dir_r + delayed_l * self.feed_gain,
@@ -652,7 +831,9 @@ pub struct TonewiseRtDspEngine {
     sample_rate_hz: usize,
     channels: usize,
     config: RtDspConfig,
-    has_processed_samples: bool,
+    has_processed_samples: AtomicBool,
+    uses_full_pipeline: AtomicBool,
+    settling_flag: AtomicBool,
     ramp_coeff: f64,
     biquad_ramp_frames: usize,
 
@@ -660,6 +841,7 @@ pub struct TonewiseRtDspEngine {
     cached_max_boost_db: f64,
     cached_rms_shift_db: f64,
     current_stage1_linear: f64,
+    last_stage1_target: f64,
     current_ab_bypass_linear: f64,
     current_ab_mix: f64,
     current_master_bypass_wet_mix: f64,
@@ -668,6 +850,10 @@ pub struct TonewiseRtDspEngine {
     biquad_slots: [BiquadSlot; RT_MAX_BIQUADS],
     active_biquad_count: usize,
     prev_band_count: usize,
+    any_biquad_ramping: bool,
+
+    // Stage 2.5: Optional Uniform Partitioned FFT Convolver (AutoEQ FIR / Room Correction)
+    fir: Option<RustPartitionedFirConvolver>,
 
     // Stage 3: Dual-bank Crossfeed (supports clickless model/delay crossfade + stale buffer clear on settle)
     cross_primary: CrossfeedBank,
@@ -683,15 +869,29 @@ pub struct TonewiseRtDspEngine {
     current_right_gain: f64,
     current_mono_mix: f64,
 
-    // Stage 4.5: Unified RMS Classical Night DRC
+    // Stage 4.5: Unified RMS Classical Night DRC (120 Hz sidechain HPF, symmetric RMS, dB smoother, silence gate)
     drc_rms_sq: f64,
+    drc_rms_coeff: f64,
     drc_attack_coeff: f64,
     drc_release_coeff: f64,
+    drc_sc_hp_coeff: f64,
+    drc_sc_hp_prev_x: [f64; RT_MAX_CHANNELS],
+    drc_sc_hp_prev_y: [f64; RT_MAX_CHANNELS],
     drc_ratio: f64,
     drc_makeup_db: f64,
+    drc_cur_ratio: f64,
+    drc_cur_makeup_db: f64,
+    drc_gr_db_env: f64,
+    drc_makeup_db_env: f64,
     current_drc_mix: f64,
+    drc_ctrl_counter: usize,
+    drc_gain_cur: f64,
+    drc_gain_step: f64,
 
-    // Stage 5: 3ms Lookahead 4x Oversampled True Peak Limiter
+    // Stage 4.85: ISO 226:2023 Dynamic Equal-Loudness Contour (95 Hz / 175 Hz / 11 kHz)
+    iso226: Iso226ContourProcessor,
+
+    // Stage 5: 3ms Lookahead + FIR-delay-compensated 4x Oversampled True Peak Limiter
     limiter_delay_samples: usize,
     limiter_delay_buf: [[f64; LIMITER_MAX_DELAY]; RT_MAX_CHANNELS],
     limiter_delay_pos: usize,
@@ -702,15 +902,23 @@ pub struct TonewiseRtDspEngine {
     limiter_avg_pos: usize,
     limiter_avg_sum: f64,
     limiter_release_env: f64,
-    limiter_release_coeff: f64,
+    limiter_release_fast: f64,
+    limiter_release_slow: f64,
+    limiter_release_fast_coeff: f64,
+    limiter_release_slow_coeff: f64,
+    limiter_slow_attack_coeff: f64,
     limiter_ceiling_linear: f64,
     current_limiter_mix: f64,
 
-    tp_hist: [[f64; TRUE_PEAK_TAPS]; RT_MAX_CHANNELS],
+    // Doubled history buffer eliminates wraparound branch inside 12-tap FIR
+    tp_table: &'static [[f64; TRUE_PEAK_TAPS]; 3],
+    tp_hist: [[f64; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS],
     tp_pos: usize,
-    peak_true_peak_linear: f64,
-    min_limiter_gain: f64,
-    true_peak_clip_count: u64,
+    tp_post_hist: [[f64; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS],
+    tp_post_pos: usize,
+    peak_true_peak_linear_bits: AtomicU64,
+    min_limiter_gain_bits: AtomicU64,
+    true_peak_clip_count: AtomicU64,
 
     // Pre-allocated per-frame scratch (no RT heap allocation)
     frame_work: [f64; RT_MAX_CHANNELS],
@@ -723,24 +931,31 @@ impl TonewiseRtDspEngine {
         let sr = (sample_rate_hz as usize).max(8000);
         let ch = (channels as usize).clamp(1, RT_MAX_CHANNELS);
         let fs = sr as f64;
-        let limiter_delay_samples = ((0.003 * fs).round() as usize).clamp(8, LIMITER_MAX_DELAY);
+        let limiter_attack_samples =
+            ((0.003 * fs).round() as usize).clamp(8, LIMITER_MAX_DELAY - TRUE_PEAK_HALF);
+        let limiter_delay_samples = limiter_attack_samples + TRUE_PEAK_HALF;
 
         let mut engine = Self {
             sample_rate_hz: sr,
             channels: ch,
             config: RtDspConfig::default(),
-            has_processed_samples: false,
+            has_processed_samples: AtomicBool::new(false),
+            uses_full_pipeline: AtomicBool::new(false),
+            settling_flag: AtomicBool::new(false),
             ramp_coeff: 1.0 - (-1.0 / (0.012 * fs)).exp(),
             biquad_ramp_frames: ((0.015 * fs).round() as usize).clamp(32, 4096),
             cached_max_boost_db: 0.0,
             cached_rms_shift_db: 0.0,
             current_stage1_linear: 1.0,
+            last_stage1_target: 1.0,
             current_ab_bypass_linear: 1.0,
             current_ab_mix: 0.0,
             current_master_bypass_wet_mix: 0.0,
             biquad_slots: [BiquadSlot::default(); RT_MAX_BIQUADS],
             active_biquad_count: 0,
             prev_band_count: 0,
+            any_biquad_ramping: false,
+            fir: None,
             cross_primary: CrossfeedBank::default(),
             cross_fade_old: CrossfeedBank::default(),
             cross_switch_fade: 0.0,
@@ -752,11 +967,23 @@ impl TonewiseRtDspEngine {
             current_right_gain: 1.0,
             current_mono_mix: 0.0,
             drc_rms_sq: 0.0,
-            drc_attack_coeff: 1.0 - (-1.0 / (0.030 * fs)).exp(),
+            drc_rms_coeff: 1.0 - (-1.0 / (0.025 * fs)).exp(),
+            drc_attack_coeff: 1.0 - (-1.0 / (0.015 * fs)).exp(),
             drc_release_coeff: 1.0 - (-1.0 / (0.400 * fs)).exp(),
+            drc_sc_hp_coeff: (-2.0 * PI * 120.0 / fs).exp().clamp(0.0, 0.9999),
+            drc_sc_hp_prev_x: [0.0; RT_MAX_CHANNELS],
+            drc_sc_hp_prev_y: [0.0; RT_MAX_CHANNELS],
             drc_ratio: 1.0,
             drc_makeup_db: 0.0,
+            drc_cur_ratio: 1.0,
+            drc_cur_makeup_db: 0.0,
+            drc_gr_db_env: 0.0,
+            drc_makeup_db_env: 0.0,
             current_drc_mix: 0.0,
+            drc_ctrl_counter: 0,
+            drc_gain_cur: 1.0,
+            drc_gain_step: 0.0,
+            iso226: Iso226ContourProcessor::new(fs),
             limiter_delay_samples,
             limiter_delay_buf: [[0.0; LIMITER_MAX_DELAY]; RT_MAX_CHANNELS],
             limiter_delay_pos: 0,
@@ -767,14 +994,21 @@ impl TonewiseRtDspEngine {
             limiter_avg_pos: 0,
             limiter_avg_sum: limiter_delay_samples as f64,
             limiter_release_env: 1.0,
-            limiter_release_coeff: (-1.0 / (0.08 * fs)).exp(),
+            limiter_release_fast: 1.0,
+            limiter_release_slow: 1.0,
+            limiter_release_fast_coeff: (-1.0 / (0.025 * fs)).exp(),
+            limiter_release_slow_coeff: (-1.0 / (0.300 * fs)).exp(),
+            limiter_slow_attack_coeff: (-1.0 / (0.030 * fs)).exp(),
             limiter_ceiling_linear: 10.0_f64.powf(-0.2 / 20.0),
             current_limiter_mix: 0.0,
-            tp_hist: [[0.0; TRUE_PEAK_TAPS]; RT_MAX_CHANNELS],
+            tp_table: true_peak_polyphase_table(),
+            tp_hist: [[0.0; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS],
             tp_pos: 0,
-            peak_true_peak_linear: 0.0,
-            min_limiter_gain: 1.0,
-            true_peak_clip_count: 0,
+            tp_post_hist: [[0.0; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS],
+            tp_post_pos: 0,
+            peak_true_peak_linear_bits: AtomicU64::new(0.0_f64.to_bits()),
+            min_limiter_gain_bits: AtomicU64::new(1.0_f64.to_bits()),
+            true_peak_clip_count: AtomicU64::new(0),
             frame_work: [0.0; RT_MAX_CHANNELS],
             dry_work: [0.0; RT_MAX_CHANNELS],
             ab_work: [0.0; RT_MAX_CHANNELS],
@@ -792,6 +1026,57 @@ impl TonewiseRtDspEngine {
         self.channels
     }
 
+    pub fn set_iso226(&mut self, enabled: bool, ref_spl_db: f64, volume_atten_db: f64) {
+        self.iso226.configure(enabled, ref_spl_db, volume_atten_db);
+        self.update_settling_flag();
+    }
+
+    pub fn iso226_gains_db(&self) -> (f64, f64, f64) {
+        self.iso226.active_gains_db()
+    }
+
+    pub fn load_fir_ir(
+        &mut self,
+        left_ir: &[f64],
+        right_ir: &[f64],
+        ir_sample_rate_hz: u32,
+        dry_wet_mix: f64,
+    ) {
+        if left_ir.is_empty() && right_ir.is_empty() {
+            self.clear_fir_ir();
+            return;
+        }
+        if let Some(ref mut existing) = self.fir {
+            existing.swap_ir(left_ir, right_ir, ir_sample_rate_hz, dry_wet_mix);
+        } else {
+            self.fir = Some(RustPartitionedFirConvolver::new(
+                self.sample_rate_hz as u32,
+                self.channels,
+                left_ir,
+                right_ir,
+                ir_sample_rate_hz,
+                dry_wet_mix,
+            ));
+        }
+        self.update_settling_flag();
+    }
+
+    pub fn set_fir_mix(&mut self, dry_wet_mix: f64) {
+        if let Some(ref mut fir) = self.fir {
+            fir.set_mix(dry_wet_mix);
+            self.update_settling_flag();
+        }
+    }
+
+    pub fn clear_fir_ir(&mut self) {
+        self.fir = None;
+        self.update_settling_flag();
+    }
+
+    pub fn fir_tap_count(&self) -> usize {
+        self.fir.as_ref().map(|f| f.tap_count()).unwrap_or(0)
+    }
+
     pub fn reset_state(&mut self) {
         for slot in &mut self.biquad_slots {
             slot.reset_state();
@@ -800,12 +1085,73 @@ impl TonewiseRtDspEngine {
         self.cross_fade_old.reset();
         self.cross_switch_fade = 0.0;
         self.drc_rms_sq = 0.0;
+        self.drc_sc_hp_prev_x = [0.0; RT_MAX_CHANNELS];
+        self.drc_sc_hp_prev_y = [0.0; RT_MAX_CHANNELS];
+        self.drc_gr_db_env = 0.0;
+        self.drc_makeup_db_env = 0.0;
+        self.drc_ctrl_counter = 0;
+        self.drc_gain_cur = 1.0;
+        self.drc_gain_step = 0.0;
+        self.iso226.reset();
+        if let Some(ref mut fir) = self.fir {
+            fir.reset();
+        }
         self.reset_limiter_state();
-        self.tp_hist = [[0.0; TRUE_PEAK_TAPS]; RT_MAX_CHANNELS];
+        self.tp_hist = [[0.0; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS];
         self.tp_pos = 0;
-        self.has_processed_samples = false;
-        self.peak_true_peak_linear = 0.0;
-        self.min_limiter_gain = 1.0;
+        self.tp_post_hist = [[0.0; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS];
+        self.tp_post_pos = 0;
+        self.has_processed_samples.store(false, Ordering::Relaxed);
+        self.uses_full_pipeline.store(false, Ordering::Relaxed);
+        self.settling_flag.store(false, Ordering::Relaxed);
+        self.peak_true_peak_linear_bits.store(0.0_f64.to_bits(), Ordering::Relaxed);
+        self.min_limiter_gain_bits.store(1.0_f64.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_peak_tp(&self, value: f64) {
+        if !value.is_finite() || value <= 0.0 {
+            return;
+        }
+        let mut cur_bits = self.peak_true_peak_linear_bits.load(Ordering::Relaxed);
+        loop {
+            let cur = f64::from_bits(cur_bits);
+            if value <= cur {
+                return;
+            }
+            match self.peak_true_peak_linear_bits.compare_exchange_weak(
+                cur_bits,
+                value.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur_bits = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn record_min_limiter_gain(&self, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let mut cur_bits = self.min_limiter_gain_bits.load(Ordering::Relaxed);
+        loop {
+            let cur = f64::from_bits(cur_bits);
+            if value >= cur {
+                return;
+            }
+            match self.min_limiter_gain_bits.compare_exchange_weak(
+                cur_bits,
+                value.to_bits(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur_bits = actual,
+            }
+        }
     }
 
     fn reset_limiter_state(&mut self) {
@@ -820,67 +1166,103 @@ impl TonewiseRtDspEngine {
         self.limiter_avg_pos = 0;
         self.limiter_avg_sum = self.limiter_delay_samples as f64;
         self.limiter_release_env = 1.0;
+        self.limiter_release_fast = 1.0;
+        self.limiter_release_slow = 1.0;
+        self.tp_post_hist = [[0.0; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS];
+        self.tp_post_pos = 0;
     }
 
-    pub fn reset_clip_count(&mut self) {
-        self.true_peak_clip_count = 0;
+    pub fn reset_clip_count(&self) {
+        self.true_peak_clip_count.store(0, Ordering::Relaxed);
     }
 
-    pub fn read_telemetry(&mut self, reset_peak: bool) -> DspTelemetry {
-        let peak_db = if self.peak_true_peak_linear > 1e-9 {
-            20.0 * self.peak_true_peak_linear.log10()
+    pub fn read_telemetry(&self, reset_peak: bool) -> DspTelemetry {
+        let peak_lin = f64::from_bits(if reset_peak {
+            self.peak_true_peak_linear_bits
+                .swap(0.0_f64.to_bits(), Ordering::Relaxed)
+        } else {
+            self.peak_true_peak_linear_bits.load(Ordering::Relaxed)
+        });
+        let min_gain = f64::from_bits(if reset_peak {
+            self.min_limiter_gain_bits
+                .swap(1.0_f64.to_bits(), Ordering::Relaxed)
+        } else {
+            self.min_limiter_gain_bits.load(Ordering::Relaxed)
+        });
+        let peak_db = if peak_lin > 1e-9 {
+            20.0 * peak_lin.log10()
         } else {
             -120.0
         };
-        let gr_db = if self.min_limiter_gain < 0.9999 {
-            20.0 * self.min_limiter_gain.max(1e-6).log10()
+        let gr_db = if min_gain < 0.9999 {
+            20.0 * min_gain.max(1e-6).log10()
         } else {
             0.0
         };
-        if reset_peak {
-            self.peak_true_peak_linear = 0.0;
-            self.min_limiter_gain = 1.0;
-        }
         DspTelemetry {
             peak_true_peak_db: peak_db,
             limiter_gr_db: gr_db,
-            true_peak_clip_count: self.true_peak_clip_count,
+            true_peak_clip_count: self.true_peak_clip_count.load(Ordering::Relaxed),
         }
     }
 
     pub fn configure(&mut self, cfg: RtDspConfig) {
         let fs = self.sample_rate_hz as f64;
-        let smooth = self.has_processed_samples;
+        let smooth = self.has_processed_samples.load(Ordering::Relaxed);
 
         // Reconcile biquad slots smoothly up to RT_MAX_BIQUADS
-        let new_count = cfg.bands.len().min(RT_MAX_BIQUADS);
+        let new_count = cfg.band_count.min(RT_MAX_BIQUADS);
         let common = self.prev_band_count.min(new_count);
         for i in 0..common {
             let b = &cfg.bands[i];
             let target = NormCoeffs::from_band(b, fs);
-            self.biquad_slots[i].set_target(target, b.channel, self.biquad_ramp_frames, smooth);
+            self.biquad_slots[i].set_target_band(
+                target,
+                b.channel,
+                b.kind,
+                b.freq_hz,
+                b.q,
+                fs,
+                self.biquad_ramp_frames,
+                smooth,
+            );
         }
         for i in common..new_count {
             let b = &cfg.bands[i];
             let target = NormCoeffs::from_band(b, fs);
-            if smooth {
-                self.biquad_slots[i] = BiquadSlot::default();
-                self.biquad_slots[i].set_target(target, b.channel, self.biquad_ramp_frames, true);
-            } else {
-                self.biquad_slots[i] = BiquadSlot::default();
-                self.biquad_slots[i].set_target(target, b.channel, 0, false);
-            }
+            self.biquad_slots[i] = BiquadSlot::default();
+            self.biquad_slots[i].set_target_band(
+                target,
+                b.channel,
+                b.kind,
+                b.freq_hz,
+                b.q,
+                fs,
+                if smooth { self.biquad_ramp_frames } else { 0 },
+                smooth,
+            );
         }
         for i in new_count..self.prev_band_count {
-            self.biquad_slots[i].set_target(
+            let keep_ch = self.biquad_slots[i].channel;
+            let keep_kind = self.biquad_slots[i].kind;
+            let keep_fc = self.biquad_slots[i].freq_hz;
+            let keep_q = self.biquad_slots[i].q;
+            self.biquad_slots[i].set_target_band(
                 NormCoeffs::IDENTITY,
-                ChannelScope::All,
+                keep_ch,
+                keep_kind,
+                keep_fc,
+                keep_q,
+                fs,
                 self.biquad_ramp_frames,
                 smooth,
             );
         }
         self.active_biquad_count = self.prev_band_count.max(new_count);
         self.prev_band_count = new_count;
+        self.any_biquad_ramping = self.biquad_slots[..self.active_biquad_count]
+            .iter()
+            .any(|s| s.ramp_remaining > 0);
 
         // Crossfeed setup with clickless crossfade on delay/model changes
         let mut next_bank = self.cross_primary;
@@ -905,13 +1287,17 @@ impl TonewiseRtDspEngine {
         }
         self.prev_cross_key = new_key;
 
-        // Night DRC parameters (RMS soft-knee)
+        // Night DRC parameters (RMS soft-knee; ratio & makeup ramp smoothly per-frame)
         (self.drc_ratio, self.drc_makeup_db) = match cfg.night_drc_strength.min(3) {
             1 => (1.3, 2.0),
             2 => (1.6, 3.5),
             3 => (2.0, 5.0),
             _ => (1.0, 0.0),
         };
+        if !smooth || self.current_drc_mix <= 1e-6 {
+            self.drc_cur_ratio = self.drc_ratio;
+            self.drc_cur_makeup_db = self.drc_makeup_db;
+        }
 
         // Limiter ceiling
         self.limiter_ceiling_linear = 10.0_f64.powf(cfg.limiter_ceiling_db.clamp(-3.0, -0.05) / 20.0);
@@ -942,12 +1328,13 @@ impl TonewiseRtDspEngine {
             self.cached_rms_shift_db = cfg.precomputed_rms_shift_db;
         } else {
             let (boost, shift) =
-                compute_effective_preamp_and_rms_shift(&cfg.bands, cfg.preamp_db, fs);
+                compute_effective_preamp_and_rms_shift(cfg.active_bands(), cfg.preamp_db, fs);
             self.cached_max_boost_db = boost;
             self.cached_rms_shift_db = shift;
         }
 
         self.config = cfg;
+        self.update_settling_flag();
     }
 
     #[inline]
@@ -979,25 +1366,34 @@ impl TonewiseRtDspEngine {
     }
 
     #[inline]
-    fn estimate_true_peak(&mut self, sample: f64, ch: usize, write_pos: usize) -> f64 {
+    fn eval_tp_in_buf(
+        table: &[[f64; TRUE_PEAK_TAPS]; 3],
+        buf: &mut [[f64; TRUE_PEAK_TAPS * 2]; RT_MAX_CHANNELS],
+        sample: f64,
+        ch: usize,
+        write_pos: usize,
+    ) -> f64 {
         let safe = if sample.is_finite() { sample } else { 0.0 };
-        self.tp_hist[ch][write_pos] = safe;
+        let hist = &mut buf[ch];
+        hist[write_pos] = safe;
+        hist[write_pos + TRUE_PEAK_TAPS] = safe;
+        let window = &hist[write_pos + 1..write_pos + 1 + TRUE_PEAK_TAPS];
+        // Check FIR center taps (not newest sample) so delayed fs/4 and shifted impulses
+        // never bypass 4x inter-sample peak interpolation.
+        let center_peak = window[4]
+            .abs()
+            .max(window[5].abs())
+            .max(window[6].abs())
+            .max(window[7].abs());
         let abs_s = safe.abs();
-        if abs_s < 0.65 {
-            return abs_s;
+        if center_peak < 0.35 && abs_s < 0.35 {
+            return center_peak.max(abs_s);
         }
-        let phases = true_peak_polyphase_table();
-        let mut max_tp = abs_s;
-        let hist = &self.tp_hist[ch];
-        for taps in phases {
+        let mut max_tp = abs_s.max(window[5].abs()).max(window[6].abs());
+        for taps in table {
             let mut acc = 0.0;
-            let mut idx = (write_pos + 1) % TRUE_PEAK_TAPS;
-            for &tap in taps {
-                acc += hist[idx] * tap;
-                idx += 1;
-                if idx == TRUE_PEAK_TAPS {
-                    idx = 0;
-                }
+            for k in 0..TRUE_PEAK_TAPS {
+                acc += window[k] * taps[k];
             }
             let a = acc.abs();
             if a > max_tp {
@@ -1005,6 +1401,68 @@ impl TonewiseRtDspEngine {
             }
         }
         max_tp
+    }
+
+    #[inline]
+    fn estimate_true_peak(&mut self, sample: f64, ch: usize, write_pos: usize) -> f64 {
+        Self::eval_tp_in_buf(self.tp_table, &mut self.tp_hist, sample, ch, write_pos)
+    }
+
+    #[inline]
+    fn estimate_post_true_peak(&mut self, sample: f64, ch: usize, write_pos: usize) -> f64 {
+        Self::eval_tp_in_buf(self.tp_table, &mut self.tp_post_hist, sample, ch, write_pos)
+    }
+
+    #[inline]
+    fn advance_limiter_envelope(&mut self, raw_gain: f64) -> f64 {
+        // Dual-stage program-dependent auto-release:
+        // Brief transients recover via 25 ms fast branch; sustained limiting holds 300 ms slow branch.
+        self.limiter_release_fast = if raw_gain < self.limiter_release_fast {
+            raw_gain
+        } else {
+            self.limiter_release_fast * self.limiter_release_fast_coeff
+                + raw_gain * (1.0 - self.limiter_release_fast_coeff)
+        };
+        self.limiter_release_slow = if raw_gain < self.limiter_release_slow {
+            self.limiter_release_slow * self.limiter_slow_attack_coeff
+                + raw_gain * (1.0 - self.limiter_slow_attack_coeff)
+        } else {
+            self.limiter_release_slow * self.limiter_release_slow_coeff
+                + raw_gain * (1.0 - self.limiter_release_slow_coeff)
+        };
+        self.limiter_release_env = self.limiter_release_fast.min(self.limiter_release_slow);
+        self.limiter_avg_sum -= self.limiter_avg_buf[self.limiter_avg_pos];
+        self.limiter_avg_buf[self.limiter_avg_pos] = self.limiter_release_env;
+        self.limiter_avg_sum += self.limiter_release_env;
+        self.limiter_avg_pos += 1;
+        if self.limiter_avg_pos >= self.limiter_delay_samples {
+            self.limiter_avg_pos = 0;
+            self.limiter_avg_sum = self.limiter_avg_buf[..self.limiter_delay_samples]
+                .iter()
+                .sum();
+        }
+        (self.limiter_avg_sum / self.limiter_delay_samples as f64).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn compute_drc_target_parts_db(&self) -> (f64, f64) {
+        let env_db = 10.0 * self.drc_rms_sq.max(1e-12).log10();
+        const THRESH_DB: f64 = -24.0;
+        const KNEE_DB: f64 = 12.0;
+        let ratio = self.drc_cur_ratio.max(1.0);
+        let comp_db = if 2.0 * (env_db - THRESH_DB) < -KNEE_DB {
+            0.0
+        } else if 2.0 * (env_db - THRESH_DB).abs() <= KNEE_DB {
+            let d = env_db - THRESH_DB + KNEE_DB * 0.5;
+            ((1.0 / ratio) - 1.0) * (d * d) / (2.0 * KNEE_DB)
+        } else {
+            (THRESH_DB + (env_db - THRESH_DB) / ratio) - env_db
+        };
+        // Silence floor gate: full makeup above -55 dBFS, smoothly tapered to 0 dB at -72 dBFS
+        // so quiet room tone / pauses are never pumped upward.
+        let gate = ((env_db + 72.0) / 17.0).clamp(0.0, 1.0);
+        let eff_makeup = self.drc_cur_makeup_db * gate;
+        (comp_db, eff_makeup)
     }
 
     #[inline]
@@ -1042,7 +1500,9 @@ impl TonewiseRtDspEngine {
         if frames == 0 || ch_count == 0 || interleaved.len() < frames * ch_count {
             return;
         }
+        self.uses_full_pipeline.store(true, Ordering::Relaxed);
         let (stage1_target, ab_target) = self.stage1_targets(replay_gain_db);
+        self.last_stage1_target = stage1_target;
         let active_internal =
             self.config.enabled && !self.config.external_bridge_mode;
         let target_wet_mix = if active_internal { 1.0 } else { 0.0 };
@@ -1051,28 +1511,28 @@ impl TonewiseRtDspEngine {
         } else {
             0.0
         };
+        // Keep Stage 3/4/4.5 active behind A/B crossfade so toggling A/B does not double-ramp
+        // or reset crossfeed/DRC states while blending against gain-matched dry `ab_work`.
         let run_crossfeed = active_internal
-            && !self.config.gain_matched_bypass
             && self.config.crossfeed_enabled
             && ch_count == 2;
         let target_cross_mix = if run_crossfeed { 1.0 } else { 0.0 };
-        let target_mono_mix = if active_internal && !self.config.gain_matched_bypass && self.config.mono_fold {
+        let target_mono_mix = if active_internal && self.config.mono_fold {
             1.0
         } else {
             0.0
         };
-        let target_left = if active_internal && !self.config.gain_matched_bypass {
+        let target_left = if active_internal {
             self.target_left_gain
         } else {
             1.0
         };
-        let target_right = if active_internal && !self.config.gain_matched_bypass {
+        let target_right = if active_internal {
             self.target_right_gain
         } else {
             1.0
         };
         let run_drc = !self.config.external_bridge_mode
-            && !self.config.gain_matched_bypass
             && self.config.night_drc_strength > 0;
         let target_drc_mix = if run_drc { 1.0 } else { 0.0 };
 
@@ -1083,7 +1543,7 @@ impl TonewiseRtDspEngine {
                 || self.config.headroom_db.abs() > 1e-4
                 || run_drc);
 
-        if !self.has_processed_samples {
+        if !self.has_processed_samples.load(Ordering::Relaxed) {
             self.current_stage1_linear = stage1_target;
             self.current_ab_bypass_linear = ab_target;
             self.current_ab_mix = target_ab_mix;
@@ -1094,7 +1554,7 @@ impl TonewiseRtDspEngine {
             self.current_mono_mix = target_mono_mix;
             self.current_drc_mix = target_drc_mix;
             self.current_limiter_mix = if run_limiter { 1.0 } else { 0.0 };
-            self.has_processed_samples = true;
+            self.has_processed_samples.store(true, Ordering::Relaxed);
         }
 
         let need_limiter_loop = run_limiter || self.current_limiter_mix > 1e-6;
@@ -1114,7 +1574,13 @@ impl TonewiseRtDspEngine {
             self.current_master_bypass_wet_mix +=
                 (target_wet_mix - self.current_master_bypass_wet_mix) * ramp;
             if (target_wet_mix - self.current_master_bypass_wet_mix).abs() < 1e-6 {
+                let was_non_zero = self.current_master_bypass_wet_mix > 0.0;
                 self.current_master_bypass_wet_mix = target_wet_mix;
+                if target_wet_mix == 0.0 && was_non_zero {
+                    for idx in 0..self.active_biquad_count {
+                        self.biquad_slots[idx].reset_state();
+                    }
+                }
             }
             self.current_ab_mix += (target_ab_mix - self.current_ab_mix) * ramp;
             if (target_ab_mix - self.current_ab_mix).abs() < 1e-6 {
@@ -1122,10 +1588,15 @@ impl TonewiseRtDspEngine {
             }
 
             let run_biquads = self.current_master_bypass_wet_mix > 1e-6 && self.active_biquad_count > 0;
-            if run_biquads {
+            if run_biquads && self.any_biquad_ramping {
+                let mut still_ramping = false;
                 for idx in 0..self.active_biquad_count {
                     self.biquad_slots[idx].advance_frame_ramp();
+                    if self.biquad_slots[idx].ramp_remaining > 0 {
+                        still_ramping = true;
+                    }
                 }
+                self.any_biquad_ramping = still_ramping;
             }
 
             // Stage 1 & 2: Preamp + RG + Headroom + Biquad64 (with smooth wet/dry blend for Master DSP toggle)
@@ -1144,6 +1615,19 @@ impl TonewiseRtDspEngine {
                 }
                 self.frame_work[c] = stage1_out
                     + (wet - stage1_out) * self.current_master_bypass_wet_mix;
+            }
+
+            // Stage 2.5: Optional Partitioned FFT Convolution (AutoEQ FIR / Room Correction)
+            if self.current_master_bypass_wet_mix > 1e-6
+                && let Some(ref mut fir) = self.fir
+            {
+                fir.begin_frame();
+                let wet_m = self.current_master_bypass_wet_mix;
+                for c in 0..ch_count {
+                    let dry_s = self.frame_work[c];
+                    let conv_s = fir.process_sample(dry_s, c);
+                    self.frame_work[c] = dry_s + (conv_s - dry_s) * wet_m;
+                }
             }
 
             // Stage 3: Crossfeed (clickless wet/dry + clickless model crossfade)
@@ -1203,46 +1687,61 @@ impl TonewiseRtDspEngine {
                 self.frame_work[0] *= self.current_left_gain;
             }
 
-            // Stage 4.5: Classical Night DRC (Unified RMS soft-knee + smooth wet/dry mix)
+            // Stage 4.5: Classical Night DRC (120 Hz sidechain HPF, symmetric RMS, dB smoother, silence gate)
             self.current_drc_mix += (target_drc_mix - self.current_drc_mix) * ramp;
             if (target_drc_mix - self.current_drc_mix).abs() < 1e-6 {
                 self.current_drc_mix = target_drc_mix;
             }
-            if self.current_drc_mix > 1e-6 && self.drc_ratio > 1.001 {
-                let mut inst_sq = 0.0f64;
+            self.drc_cur_ratio += (self.drc_ratio - self.drc_cur_ratio) * ramp;
+            self.drc_cur_makeup_db += (self.drc_makeup_db - self.drc_cur_makeup_db) * ramp;
+            if self.current_drc_mix > 1e-6 && (self.drc_cur_ratio > 1.001 || self.drc_cur_makeup_db.abs() > 1e-4) {
+                let mut sc_sq = 0.0f64;
+                let hp_c = self.drc_sc_hp_coeff;
                 for c in 0..ch_count {
-                    let sq = self.frame_work[c] * self.frame_work[c];
-                    if sq > inst_sq {
-                        inst_sq = sq;
+                    let x = self.frame_work[c];
+                    let y = hp_c * (self.drc_sc_hp_prev_y[c] + x - self.drc_sc_hp_prev_x[c]);
+                    self.drc_sc_hp_prev_x[c] = x;
+                    self.drc_sc_hp_prev_y[c] = if y.is_finite() && y.abs() >= 1e-25 { y } else { 0.0 };
+                    let sq = self.drc_sc_hp_prev_y[c] * self.drc_sc_hp_prev_y[c];
+                    if sq > sc_sq {
+                        sc_sq = sq;
                     }
                 }
-                let coeff = if inst_sq > self.drc_rms_sq {
+                self.drc_rms_sq += self.drc_rms_coeff * (sc_sq - self.drc_rms_sq);
+                if !self.drc_rms_sq.is_finite() || self.drc_rms_sq < 1e-24 {
+                    self.drc_rms_sq = 0.0;
+                }
+                let (target_comp_db, target_makeup_db) = self.compute_drc_target_parts_db();
+                let gr_coeff = if target_comp_db < self.drc_gr_db_env {
                     self.drc_attack_coeff
                 } else {
                     self.drc_release_coeff
                 };
-                self.drc_rms_sq += coeff * (inst_sq - self.drc_rms_sq);
-                if !self.drc_rms_sq.is_finite() || self.drc_rms_sq < 1e-24 {
-                    self.drc_rms_sq = 0.0;
+                self.drc_gr_db_env += gr_coeff * (target_comp_db - self.drc_gr_db_env);
+                self.drc_makeup_db_env += self.drc_attack_coeff * (target_makeup_db - self.drc_makeup_db_env);
+                if self.drc_ctrl_counter == 0 {
+                    let target_drc_gain =
+                        10.0_f64.powf((self.drc_gr_db_env + self.drc_makeup_db_env) / 20.0);
+                    self.drc_gain_step = (target_drc_gain - self.drc_gain_cur) * (1.0 / 16.0);
+                    self.drc_ctrl_counter = 16;
                 }
-                let env_db = 10.0 * self.drc_rms_sq.max(1e-12).log10();
-                const THRESH_DB: f64 = -24.0;
-                const KNEE_DB: f64 = 12.0;
-                let out_db = if 2.0 * (env_db - THRESH_DB) < -KNEE_DB {
-                    env_db
-                } else if 2.0 * (env_db - THRESH_DB).abs() <= KNEE_DB {
-                    let d = env_db - THRESH_DB + KNEE_DB * 0.5;
-                    env_db + ((1.0 / self.drc_ratio) - 1.0) * (d * d) / (2.0 * KNEE_DB)
-                } else {
-                    THRESH_DB + (env_db - THRESH_DB) / self.drc_ratio
-                };
-                let drc_gain = 10.0_f64.powf(((out_db - env_db) + self.drc_makeup_db) / 20.0);
-                let eff_drc_gain = 1.0 + (drc_gain - 1.0) * self.current_drc_mix;
+                self.drc_gain_cur += self.drc_gain_step;
+                self.drc_ctrl_counter -= 1;
+                let eff_drc_gain = 1.0 + (self.drc_gain_cur - 1.0) * self.current_drc_mix;
                 for c in 0..ch_count {
                     self.frame_work[c] *= eff_drc_gain;
                 }
             } else if target_drc_mix == 0.0 && self.current_drc_mix <= 1e-6 {
                 self.drc_rms_sq = 0.0;
+                self.drc_sc_hp_prev_x = [0.0; RT_MAX_CHANNELS];
+                self.drc_sc_hp_prev_y = [0.0; RT_MAX_CHANNELS];
+                self.drc_gr_db_env = 0.0;
+                self.drc_makeup_db_env = 0.0;
+                self.drc_ctrl_counter = 0;
+                self.drc_gain_cur = 1.0;
+                self.drc_gain_step = 0.0;
+                self.drc_cur_ratio = self.drc_ratio;
+                self.drc_cur_makeup_db = self.drc_makeup_db;
             }
 
             // Gain-matched A/B blend
@@ -1253,7 +1752,15 @@ impl TonewiseRtDspEngine {
                 }
             }
 
-            // Stage 5: 3ms Lookahead 4x True Peak Limiter (zero-pop mix out, completely transparent when OFF)
+            // Stage 4.85: ISO 226:2023 Dynamic Equal-Loudness Contour
+            if !self.config.external_bridge_mode && self.iso226.is_active_or_settling() {
+                self.iso226.begin_frame();
+                for c in 0..ch_count {
+                    self.frame_work[c] = self.iso226.process_sample(self.frame_work[c], c);
+                }
+            }
+
+            // Stage 5: 3ms Lookahead + FIR-delay-compensated 4x True Peak Limiter
             if need_limiter_loop {
                 let mut future_peak = 0.0f64;
                 let write_pos = self.tp_pos;
@@ -1269,11 +1776,14 @@ impl TonewiseRtDspEngine {
                     }
                     self.frame_work[c] = delayed;
                 }
-                if future_peak > 1.0 {
-                    self.true_peak_clip_count += 1;
+                self.tp_pos = write_pos + 1;
+                if self.tp_pos >= TRUE_PEAK_TAPS {
+                    self.tp_pos = 0;
                 }
-                self.tp_pos = (write_pos + 1) % TRUE_PEAK_TAPS;
-                self.limiter_delay_pos = (self.limiter_delay_pos + 1) % self.limiter_delay_samples;
+                self.limiter_delay_pos += 1;
+                if self.limiter_delay_pos >= self.limiter_delay_samples {
+                    self.limiter_delay_pos = 0;
+                }
                 if self.limiter_buffered_frames < self.limiter_delay_samples {
                     self.limiter_buffered_frames += 1;
                 }
@@ -1289,23 +1799,7 @@ impl TonewiseRtDspEngine {
                 } else {
                     1.0
                 };
-                self.limiter_release_env = if raw_gain < self.limiter_release_env {
-                    raw_gain
-                } else {
-                    self.limiter_release_env * self.limiter_release_coeff
-                        + raw_gain * (1.0 - self.limiter_release_coeff)
-                };
-                self.limiter_avg_sum -= self.limiter_avg_buf[self.limiter_avg_pos];
-                self.limiter_avg_buf[self.limiter_avg_pos] = self.limiter_release_env;
-                self.limiter_avg_sum += self.limiter_release_env;
-                self.limiter_avg_pos = (self.limiter_avg_pos + 1) % self.limiter_delay_samples;
-                if self.limiter_avg_pos == 0 {
-                    self.limiter_avg_sum = self.limiter_avg_buf[..self.limiter_delay_samples]
-                        .iter()
-                        .sum();
-                }
-                let smooth_gain =
-                    (self.limiter_avg_sum / self.limiter_delay_samples as f64).clamp(0.0, 1.0);
+                let smooth_gain = self.advance_limiter_envelope(raw_gain);
 
                 if run_limiter {
                     if self.limiter_buffered_frames >= self.limiter_delay_samples
@@ -1323,50 +1817,57 @@ impl TonewiseRtDspEngine {
                     }
                 }
 
-                if smooth_gain < 1.0 && self.current_limiter_mix > 1e-6 && smooth_gain < self.min_limiter_gain {
-                    self.min_limiter_gain = smooth_gain;
-                }
-                if self.current_limiter_mix > 1e-6 {
-                    let post_tp = (max_peak * smooth_gain).min(self.limiter_ceiling_linear);
-                    if post_tp > self.peak_true_peak_linear {
-                        self.peak_true_peak_linear = post_tp;
-                    }
-                } else {
-                    let mut pre_tp = 0.0f64;
-                    for c in 0..ch_count {
-                        pre_tp = pre_tp.max(self.dry_work[c].abs());
-                    }
-                    if pre_tp > self.peak_true_peak_linear {
-                        self.peak_true_peak_linear = pre_tp;
-                    }
+                if smooth_gain < 1.0 && self.current_limiter_mix > 1e-6 {
+                    self.record_min_limiter_gain(smooth_gain);
                 }
 
+                // When turning ON before delay buffer fills, output undelayed `self.dry_work[c]` so there
+                // is zero initial silence step. When ramping OFF (buffer full), crossfade delayed dry with
+                // delayed limited to eliminate the 3 ms metallic comb-filter notch.
                 let l_mix = self.current_limiter_mix;
+                let mut post_tp = 0.0f64;
+                let post_pos = self.tp_post_pos;
                 for c in 0..ch_count {
+                    let delayed_dry = self.frame_work[c];
                     let limited = soft_limit_sample(
-                        self.frame_work[c] * smooth_gain,
+                        delayed_dry * smooth_gain,
                         self.limiter_ceiling_linear,
                     );
                     let out = if l_mix >= 1.0 - 1e-7 {
                         limited
                     } else if l_mix <= 1e-7 {
-                        let d = self.dry_work[c];
                         if run_limiter {
-                            soft_limit_sample(d, self.limiter_ceiling_linear)
+                            soft_limit_sample(self.dry_work[c], self.limiter_ceiling_linear)
                         } else {
-                            d
+                            delayed_dry
                         }
                     } else {
-                        let d = self.dry_work[c];
-                        let safe_d = if run_limiter {
-                            soft_limit_sample(d, self.limiter_ceiling_linear)
+                        // Ramp ON: crossfade from undelayed dry_work to limited (no jump when delay fills).
+                        // Ramp OFF: crossfade from limited to delayed_dry (zero 3 ms comb filter).
+                        let base_dry = if run_limiter {
+                            self.dry_work[c]
                         } else {
-                            d
+                            delayed_dry
+                        };
+                        let safe_d = if run_limiter {
+                            soft_limit_sample(base_dry, self.limiter_ceiling_linear)
+                        } else {
+                            base_dry
                         };
                         safe_d + (limited - safe_d) * l_mix
                     };
                     interleaved[base + c] = out;
+                    let tp = self.estimate_post_true_peak(out, c, post_pos);
+                    post_tp = post_tp.max(out.abs()).max(tp);
                 }
+                self.tp_post_pos = post_pos + 1;
+                if self.tp_post_pos >= TRUE_PEAK_TAPS {
+                    self.tp_post_pos = 0;
+                }
+                if post_tp > 1.0 {
+                    self.true_peak_clip_count.fetch_add(1, Ordering::Relaxed);
+                }
+                self.record_peak_tp(post_tp);
             } else {
                 let mut frame_tp = 0.0f64;
                 let write_pos = self.tp_pos;
@@ -1376,13 +1877,14 @@ impl TonewiseRtDspEngine {
                     frame_tp = frame_tp.max(v.abs()).max(tp);
                     interleaved[base + c] = v;
                 }
-                self.tp_pos = (write_pos + 1) % TRUE_PEAK_TAPS;
+                self.tp_pos = write_pos + 1;
+                if self.tp_pos >= TRUE_PEAK_TAPS {
+                    self.tp_pos = 0;
+                }
                 if frame_tp > 1.0 {
-                    self.true_peak_clip_count += 1;
+                    self.true_peak_clip_count.fetch_add(1, Ordering::Relaxed);
                 }
-                if frame_tp > self.peak_true_peak_linear {
-                    self.peak_true_peak_linear = frame_tp;
-                }
+                self.record_peak_tp(frame_tp);
             }
         }
 
@@ -1391,6 +1893,7 @@ impl TonewiseRtDspEngine {
             self.current_limiter_mix = 0.0;
         }
         self.prune_settled_surplus_biquads();
+        self.update_settling_flag();
     }
 
     // -------------------------------------------------------------------------
@@ -1404,13 +1907,85 @@ impl TonewiseRtDspEngine {
         if frames == 0 || ch_count == 0 || interleaved.len() < frames * ch_count {
             return;
         }
+        self.has_processed_samples.store(true, Ordering::Relaxed);
         if self.active_biquad_count == 0 {
+            self.update_settling_flag();
+            return;
+        }
+        if !self.any_biquad_ramping && ch_count == 2 {
+            let count = self.active_biquad_count;
+            let total = frames * 2;
+            let slice = &mut interleaved[..total];
+            for idx in 0..count {
+                let slot = &mut self.biquad_slots[idx];
+                if slot.is_steady_identity {
+                    continue;
+                }
+                let (b0, b1, b2, a1, a2) =
+                    (slot.cur.b0, slot.cur.b1, slot.cur.b2, slot.cur.a1, slot.cur.a2);
+                match slot.channel {
+                    ChannelScope::All => {
+                        let (mut z1l, mut z2l) = (slot.z1[0], slot.z2[0]);
+                        let (mut z1r, mut z2r) = (slot.z1[1], slot.z2[1]);
+                        for pair in slice.chunks_exact_mut(2) {
+                            let xl = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                            let yl = b0 * xl + z1l;
+                            z1l = b1 * xl - a1 * yl + z2l;
+                            z2l = b2 * xl - a2 * yl;
+                            pair[0] = if yl.is_finite() { yl } else { 0.0 };
+
+                            let xr = if pair[1].is_finite() { pair[1] } else { 0.0 };
+                            let yr = b0 * xr + z1r;
+                            z1r = b1 * xr - a1 * yr + z2r;
+                            z2r = b2 * xr - a2 * yr;
+                            pair[1] = if yr.is_finite() { yr } else { 0.0 };
+                        }
+                        slot.z1[0] = if z1l.is_finite() && z1l.abs() >= 1e-25 { z1l } else { 0.0 };
+                        slot.z2[0] = if z2l.is_finite() && z2l.abs() >= 1e-25 { z2l } else { 0.0 };
+                        slot.z1[1] = if z1r.is_finite() && z1r.abs() >= 1e-25 { z1r } else { 0.0 };
+                        slot.z2[1] = if z2r.is_finite() && z2r.abs() >= 1e-25 { z2r } else { 0.0 };
+                    }
+                    ChannelScope::Left => {
+                        let (mut z1l, mut z2l) = (slot.z1[0], slot.z2[0]);
+                        for pair in slice.chunks_exact_mut(2) {
+                            let xl = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                            let yl = b0 * xl + z1l;
+                            z1l = b1 * xl - a1 * yl + z2l;
+                            z2l = b2 * xl - a2 * yl;
+                            pair[0] = if yl.is_finite() { yl } else { 0.0 };
+                        }
+                        slot.z1[0] = if z1l.is_finite() && z1l.abs() >= 1e-25 { z1l } else { 0.0 };
+                        slot.z2[0] = if z2l.is_finite() && z2l.abs() >= 1e-25 { z2l } else { 0.0 };
+                    }
+                    ChannelScope::Right => {
+                        let (mut z1r, mut z2r) = (slot.z1[1], slot.z2[1]);
+                        for pair in slice.chunks_exact_mut(2) {
+                            let xr = if pair[1].is_finite() { pair[1] } else { 0.0 };
+                            let yr = b0 * xr + z1r;
+                            z1r = b1 * xr - a1 * yr + z2r;
+                            z2r = b2 * xr - a2 * yr;
+                            pair[1] = if yr.is_finite() { yr } else { 0.0 };
+                        }
+                        slot.z1[1] = if z1r.is_finite() && z1r.abs() >= 1e-25 { z1r } else { 0.0 };
+                        slot.z2[1] = if z2r.is_finite() && z2r.abs() >= 1e-25 { z2r } else { 0.0 };
+                    }
+                }
+            }
+            self.prune_settled_surplus_biquads();
+            self.update_settling_flag();
             return;
         }
         for frame in 0..frames {
             let base = frame * ch_count;
-            for idx in 0..self.active_biquad_count {
-                self.biquad_slots[idx].advance_frame_ramp();
+            if self.any_biquad_ramping {
+                let mut still_ramping = false;
+                for idx in 0..self.active_biquad_count {
+                    self.biquad_slots[idx].advance_frame_ramp();
+                    if self.biquad_slots[idx].ramp_remaining > 0 {
+                        still_ramping = true;
+                    }
+                }
+                self.any_biquad_ramping = still_ramping;
             }
             for c in 0..ch_count {
                 let mut x = interleaved[base + c];
@@ -1421,6 +1996,7 @@ impl TonewiseRtDspEngine {
             }
         }
         self.prune_settled_surplus_biquads();
+        self.update_settling_flag();
     }
 
     pub fn process_crossfeed_f64(
@@ -1434,10 +2010,11 @@ impl TonewiseRtDspEngine {
             return;
         }
         let target_mix = if crossfeed_active { 1.0 } else { 0.0 };
-        if !self.has_processed_samples {
+        if !self.has_processed_samples.swap(true, Ordering::Relaxed) {
             self.current_crossfeed_mix = target_mix;
         }
         if !crossfeed_active && self.current_crossfeed_mix <= 1e-6 {
+            self.update_settling_flag();
             return;
         }
         let ramp = self.ramp_coeff;
@@ -1469,6 +2046,7 @@ impl TonewiseRtDspEngine {
             interleaved[base] = in_l + (wet_l - in_l) * mix;
             interleaved[base + 1] = in_r + (wet_r - in_r) * mix;
         }
+        self.update_settling_flag();
     }
 
     pub fn process_night_drc_f64(
@@ -1486,11 +2064,15 @@ impl TonewiseRtDspEngine {
         } else {
             0.0
         };
-        if !self.has_processed_samples {
+        if !self.has_processed_samples.swap(true, Ordering::Relaxed) {
             self.current_drc_mix = target_mix;
         }
         if target_mix == 0.0 && self.current_drc_mix <= 1e-6 {
             self.drc_rms_sq = 0.0;
+            self.drc_ctrl_counter = 0;
+            self.drc_gain_cur = 1.0;
+            self.drc_gain_step = 0.0;
+            self.update_settling_flag();
             return;
         }
         let ramp = self.ramp_coeff;
@@ -1500,44 +2082,60 @@ impl TonewiseRtDspEngine {
             if (target_mix - self.current_drc_mix).abs() < 1e-6 {
                 self.current_drc_mix = target_mix;
             }
-            if self.current_drc_mix <= 1e-6 || self.drc_ratio <= 1.001 {
+            self.drc_cur_ratio += (self.drc_ratio - self.drc_cur_ratio) * ramp;
+            self.drc_cur_makeup_db += (self.drc_makeup_db - self.drc_cur_makeup_db) * ramp;
+            if self.current_drc_mix <= 1e-6 || (self.drc_cur_ratio <= 1.001 && self.drc_cur_makeup_db.abs() <= 1e-4) {
                 self.drc_rms_sq = 0.0;
+                self.drc_sc_hp_prev_x = [0.0; RT_MAX_CHANNELS];
+                self.drc_sc_hp_prev_y = [0.0; RT_MAX_CHANNELS];
+                self.drc_gr_db_env = 0.0;
+                self.drc_ctrl_counter = 0;
+                self.drc_gain_cur = 1.0;
+                self.drc_gain_step = 0.0;
+                if target_mix == 0.0 {
+                    self.drc_cur_ratio = self.drc_ratio;
+                    self.drc_cur_makeup_db = self.drc_makeup_db;
+                }
                 continue;
             }
-            let mut inst_sq = 0.0f64;
+            let mut sc_sq = 0.0f64;
+            let hp_c = self.drc_sc_hp_coeff;
             for c in 0..ch_count {
-                let s = interleaved[base + c];
-                let sq = s * s;
-                if sq > inst_sq {
-                    inst_sq = sq;
+                let x = interleaved[base + c];
+                let y = hp_c * (self.drc_sc_hp_prev_y[c] + x - self.drc_sc_hp_prev_x[c]);
+                self.drc_sc_hp_prev_x[c] = x;
+                self.drc_sc_hp_prev_y[c] = if y.is_finite() && y.abs() >= 1e-25 { y } else { 0.0 };
+                let sq = self.drc_sc_hp_prev_y[c] * self.drc_sc_hp_prev_y[c];
+                if sq > sc_sq {
+                    sc_sq = sq;
                 }
             }
-            let coeff = if inst_sq > self.drc_rms_sq {
+            self.drc_rms_sq += self.drc_rms_coeff * (sc_sq - self.drc_rms_sq);
+            if !self.drc_rms_sq.is_finite() || self.drc_rms_sq < 1e-24 {
+                self.drc_rms_sq = 0.0;
+            }
+            let (target_comp_db, target_makeup_db) = self.compute_drc_target_parts_db();
+            let gr_coeff = if target_comp_db < self.drc_gr_db_env {
                 self.drc_attack_coeff
             } else {
                 self.drc_release_coeff
             };
-            self.drc_rms_sq += coeff * (inst_sq - self.drc_rms_sq);
-            if !self.drc_rms_sq.is_finite() || self.drc_rms_sq < 1e-24 {
-                self.drc_rms_sq = 0.0;
+            self.drc_gr_db_env += gr_coeff * (target_comp_db - self.drc_gr_db_env);
+            self.drc_makeup_db_env += self.drc_attack_coeff * (target_makeup_db - self.drc_makeup_db_env);
+            if self.drc_ctrl_counter == 0 {
+                let target_drc_gain =
+                    10.0_f64.powf((self.drc_gr_db_env + self.drc_makeup_db_env) / 20.0);
+                self.drc_gain_step = (target_drc_gain - self.drc_gain_cur) * (1.0 / 16.0);
+                self.drc_ctrl_counter = 16;
             }
-            let env_db = 10.0 * self.drc_rms_sq.max(1e-12).log10();
-            const THRESH_DB: f64 = -24.0;
-            const KNEE_DB: f64 = 12.0;
-            let out_db = if 2.0 * (env_db - THRESH_DB) < -KNEE_DB {
-                env_db
-            } else if 2.0 * (env_db - THRESH_DB).abs() <= KNEE_DB {
-                let d = env_db - THRESH_DB + KNEE_DB * 0.5;
-                env_db + ((1.0 / self.drc_ratio) - 1.0) * (d * d) / (2.0 * KNEE_DB)
-            } else {
-                THRESH_DB + (env_db - THRESH_DB) / self.drc_ratio
-            };
-            let drc_gain = 10.0_f64.powf(((out_db - env_db) + self.drc_makeup_db) / 20.0);
-            let eff_gain = 1.0 + (drc_gain - 1.0) * self.current_drc_mix;
+            self.drc_gain_cur += self.drc_gain_step;
+            self.drc_ctrl_counter -= 1;
+            let eff_gain = 1.0 + (self.drc_gain_cur - 1.0) * self.current_drc_mix;
             for c in 0..ch_count {
                 interleaved[base + c] *= eff_gain;
             }
         }
+        self.update_settling_flag();
     }
 
     pub fn process_limiter_f64(
@@ -1550,9 +2148,8 @@ impl TonewiseRtDspEngine {
         if frames == 0 || ch_count == 0 || interleaved.len() < frames * ch_count {
             return;
         }
-        if !self.has_processed_samples {
+        if !self.has_processed_samples.swap(true, Ordering::Relaxed) {
             self.current_limiter_mix = if run_limiter { 1.0 } else { 0.0 };
-            self.has_processed_samples = true;
         }
         let need_limiter_loop = run_limiter || self.current_limiter_mix > 1e-6;
         let ramp = self.ramp_coeff;
@@ -1569,14 +2166,16 @@ impl TonewiseRtDspEngine {
                     frame_tp = frame_tp.max(safe.abs()).max(tp);
                     interleaved[base + c] = safe;
                 }
-                self.tp_pos = (write_pos + 1) % TRUE_PEAK_TAPS;
+                self.tp_pos = write_pos + 1;
+                if self.tp_pos >= TRUE_PEAK_TAPS {
+                    self.tp_pos = 0;
+                }
                 if frame_tp > 1.0 {
-                    self.true_peak_clip_count += 1;
+                    self.true_peak_clip_count.fetch_add(1, Ordering::Relaxed);
                 }
-                if frame_tp > self.peak_true_peak_linear {
-                    self.peak_true_peak_linear = frame_tp;
-                }
+                self.record_peak_tp(frame_tp);
             }
+            self.update_settling_flag();
             return;
         }
 
@@ -1597,11 +2196,14 @@ impl TonewiseRtDspEngine {
                 }
                 self.frame_work[c] = delayed;
             }
-            if future_peak > 1.0 {
-                self.true_peak_clip_count += 1;
+            self.tp_pos = write_pos + 1;
+            if self.tp_pos >= TRUE_PEAK_TAPS {
+                self.tp_pos = 0;
             }
-            self.tp_pos = (write_pos + 1) % TRUE_PEAK_TAPS;
-            self.limiter_delay_pos = (self.limiter_delay_pos + 1) % self.limiter_delay_samples;
+            self.limiter_delay_pos += 1;
+            if self.limiter_delay_pos >= self.limiter_delay_samples {
+                self.limiter_delay_pos = 0;
+            }
             if self.limiter_buffered_frames < self.limiter_delay_samples {
                 self.limiter_buffered_frames += 1;
             }
@@ -1616,23 +2218,7 @@ impl TonewiseRtDspEngine {
             } else {
                 1.0
             };
-            self.limiter_release_env = if raw_gain < self.limiter_release_env {
-                raw_gain
-            } else {
-                self.limiter_release_env * self.limiter_release_coeff
-                    + raw_gain * (1.0 - self.limiter_release_coeff)
-            };
-            self.limiter_avg_sum -= self.limiter_avg_buf[self.limiter_avg_pos];
-            self.limiter_avg_buf[self.limiter_avg_pos] = self.limiter_release_env;
-            self.limiter_avg_sum += self.limiter_release_env;
-            self.limiter_avg_pos = (self.limiter_avg_pos + 1) % self.limiter_delay_samples;
-            if self.limiter_avg_pos == 0 {
-                self.limiter_avg_sum = self.limiter_avg_buf[..self.limiter_delay_samples]
-                    .iter()
-                    .sum();
-            }
-            let smooth_gain =
-                (self.limiter_avg_sum / self.limiter_delay_samples as f64).clamp(0.0, 1.0);
+            let smooth_gain = self.advance_limiter_envelope(raw_gain);
 
             if run_limiter {
                 if self.limiter_buffered_frames >= self.limiter_delay_samples
@@ -1650,49 +2236,62 @@ impl TonewiseRtDspEngine {
                 }
             }
 
-            if smooth_gain < 1.0 && self.current_limiter_mix > 1e-6 && smooth_gain < self.min_limiter_gain {
-                self.min_limiter_gain = smooth_gain;
-            }
-            if self.current_limiter_mix > 1e-6 {
-                let post_tp = (max_peak * smooth_gain).min(self.limiter_ceiling_linear);
-                if post_tp > self.peak_true_peak_linear {
-                    self.peak_true_peak_linear = post_tp;
-                }
+            if smooth_gain < 1.0 && self.current_limiter_mix > 1e-6 {
+                self.record_min_limiter_gain(smooth_gain);
             }
 
             let l_mix = self.current_limiter_mix;
+            let mut post_tp = 0.0f64;
+            let post_pos = self.tp_post_pos;
             for c in 0..ch_count {
+                let delayed_dry = self.frame_work[c];
                 let limited = soft_limit_sample(
-                    self.frame_work[c] * smooth_gain,
+                    delayed_dry * smooth_gain,
                     self.limiter_ceiling_linear,
                 );
-                interleaved[base + c] = if l_mix >= 1.0 - 1e-7 {
+                let out = if l_mix >= 1.0 - 1e-7 {
                     limited
                 } else if l_mix <= 1e-7 {
-                    let d = self.dry_work[c];
                     if run_limiter {
-                        soft_limit_sample(d, self.limiter_ceiling_linear)
+                        soft_limit_sample(self.dry_work[c], self.limiter_ceiling_linear)
                     } else {
-                        d
+                        delayed_dry
                     }
                 } else {
-                    let d = self.dry_work[c];
-                    let safe_d = if run_limiter {
-                        soft_limit_sample(d, self.limiter_ceiling_linear)
+                    let base_dry = if run_limiter {
+                        self.dry_work[c]
                     } else {
-                        d
+                        delayed_dry
+                    };
+                    let safe_d = if run_limiter {
+                        soft_limit_sample(base_dry, self.limiter_ceiling_linear)
+                    } else {
+                        base_dry
                     };
                     safe_d + (limited - safe_d) * l_mix
                 };
+                interleaved[base + c] = out;
+                let tp = self.estimate_post_true_peak(out, c, post_pos);
+                post_tp = post_tp.max(out.abs()).max(tp);
             }
+            self.tp_post_pos = post_pos + 1;
+            if self.tp_post_pos >= TRUE_PEAK_TAPS {
+                self.tp_post_pos = 0;
+            }
+            if post_tp > 1.0 {
+                self.true_peak_clip_count.fetch_add(1, Ordering::Relaxed);
+            }
+            self.record_peak_tp(post_tp);
         }
         if !run_limiter && self.current_limiter_mix <= 1e-6 && self.limiter_buffered_frames > 0 {
             self.reset_limiter_state();
             self.current_limiter_mix = 0.0;
         }
+        self.update_settling_flag();
     }
 
-    /// Drains up to `max_frames` remaining inside the 3 ms lookahead limiter buffer at EOF.
+    /// Drains up to `max_frames` remaining inside the lookahead limiter buffer at EOF
+    /// by feeding zero samples through the exact sliding-window boxcar smoother (zero notch/click).
     /// Zero heap allocations. Returns actual frames drained.
     pub fn drain_limiter_f64(&mut self, out: &mut [f64], max_frames: usize) -> usize {
         let ch_count = self.channels;
@@ -1701,49 +2300,122 @@ impl TonewiseRtDspEngine {
         }
         let cap_frames = (out.len() / ch_count).min(max_frames);
         let frames_to_drain = self.limiter_buffered_frames.min(cap_frames);
+        let fade_len = frames_to_drain.min(32);
+        let fade_start = frames_to_drain.saturating_sub(fade_len);
         for f in 0..frames_to_drain {
-            let fade = 1.0 - ((f as f64) + 1.0) / (frames_to_drain as f64);
             let base = f * ch_count;
+            let mut delayed_peak = 0.0f64;
+            let write_pos = self.tp_pos;
+            let mut zero_tp = 0.0f64;
             for c in 0..ch_count {
                 let delayed = self.limiter_delay_buf[c][self.limiter_delay_pos];
                 self.limiter_delay_buf[c][self.limiter_delay_pos] = 0.0;
+                self.frame_work[c] = delayed;
+                delayed_peak = delayed_peak.max(delayed.abs());
+                let tp = self.estimate_true_peak(0.0, c, write_pos);
+                zero_tp = zero_tp.max(tp);
+            }
+            self.tp_pos = write_pos + 1;
+            if self.tp_pos >= TRUE_PEAK_TAPS {
+                self.tp_pos = 0;
+            }
+            let window_peak = self.push_limiter_peak(zero_tp);
+            let max_peak = window_peak.max(delayed_peak);
+            let raw_gain = if max_peak > self.limiter_ceiling_linear {
+                self.limiter_ceiling_linear / max_peak
+            } else {
+                1.0
+            };
+            let smooth_gain = self.advance_limiter_envelope(raw_gain);
+            // Smooth raised-cosine taper on only the final <=32 drained frames so EOF hits 0.0 clicklessly
+            // without notching the preceding 3 ms limiter tail.
+            let tail_fade = if f >= fade_start && fade_len > 0 {
+                let t = ((f - fade_start + 1) as f64) / (fade_len as f64);
+                0.5 * (1.0 + (PI * t).cos())
+            } else {
+                1.0
+            };
+            for c in 0..ch_count {
+                let delayed = self.frame_work[c];
                 let s = if self.config.limiter_enabled {
-                    soft_limit_sample(delayed * self.limiter_release_env, self.limiter_ceiling_linear)
+                    soft_limit_sample(delayed * smooth_gain, self.limiter_ceiling_linear)
                 } else {
                     delayed
                 };
-                out[base + c] = s * fade;
+                out[base + c] = s * tail_fade;
             }
-            self.limiter_delay_pos = (self.limiter_delay_pos + 1) % self.limiter_delay_samples;
+            self.limiter_delay_pos += 1;
+            if self.limiter_delay_pos >= self.limiter_delay_samples {
+                self.limiter_delay_pos = 0;
+            }
         }
         self.limiter_buffered_frames -= frames_to_drain;
         if self.limiter_buffered_frames == 0 {
             self.reset_limiter_state();
         }
+        self.update_settling_flag();
         frames_to_drain
     }
 
-    pub fn is_settling(&self) -> bool {
-        if !self.has_processed_samples {
+    #[inline]
+    fn compute_is_settling(&self) -> bool {
+        if !self.has_processed_samples.load(Ordering::Relaxed) {
             return false;
         }
-        for i in 0..self.active_biquad_count {
-            if self.biquad_slots[i].ramp_remaining > 0 {
-                return true;
-            }
+        if self.any_biquad_ramping {
+            return true;
         }
-        self.current_crossfeed_mix > 1e-6
+        let active_internal = self.config.enabled && !self.config.external_bridge_mode;
+        let target_cross_mix = if active_internal && self.config.crossfeed_enabled && self.channels == 2 {
+            1.0
+        } else {
+            0.0
+        };
+        let target_drc_mix = if !self.config.external_bridge_mode && self.config.night_drc_strength > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let target_limiter_mix = if self.config.limiter_enabled && !self.config.external_bridge_mode {
+            1.0
+        } else {
+            0.0
+        };
+        let modular_settling = (self.current_crossfeed_mix - target_cross_mix).abs() > 1e-6
             || self.cross_switch_fade > 1e-6
-            || (self.current_left_gain - 1.0).abs() > 1e-6
-            || (self.current_right_gain - 1.0).abs() > 1e-6
-            || self.current_mono_mix > 1e-6
-            || self.current_ab_mix > 1e-6
-            || self.current_drc_mix > 1e-6
-            || (!self.config.limiter_enabled && self.current_limiter_mix > 1e-6)
+            || (self.current_drc_mix - target_drc_mix).abs() > 1e-6
+            || self.iso226.is_settling()
+            || self.fir.as_ref().is_some_and(|f| f.is_settling())
+            || (!self.config.limiter_enabled && (self.current_limiter_mix > 1e-6 || self.limiter_buffered_frames > 0));
+        if !self.uses_full_pipeline.load(Ordering::Relaxed) {
+            return modular_settling;
+        }
+        let target_wet_mix = if active_internal { 1.0 } else { 0.0 };
+        let target_ab_mix = if active_internal && self.config.gain_matched_bypass { 1.0 } else { 0.0 };
+        let target_mono_mix = if active_internal && self.config.mono_fold { 1.0 } else { 0.0 };
+        let target_left = if active_internal { self.target_left_gain } else { 1.0 };
+        let target_right = if active_internal { self.target_right_gain } else { 1.0 };
+        modular_settling
+            || (self.current_master_bypass_wet_mix - target_wet_mix).abs() > 1e-6
+            || (self.current_stage1_linear - self.last_stage1_target).abs() > 1e-6
+            || (self.current_left_gain - target_left).abs() > 1e-6
+            || (self.current_right_gain - target_right).abs() > 1e-6
+            || (self.current_mono_mix - target_mono_mix).abs() > 1e-6
+            || (self.current_ab_mix - target_ab_mix).abs() > 1e-6
+            || (self.current_limiter_mix - target_limiter_mix).abs() > 1e-6
     }
 
-    pub fn mark_processed(&mut self) {
-        self.has_processed_samples = true;
+    #[inline]
+    fn update_settling_flag(&self) {
+        self.settling_flag.store(self.compute_is_settling(), Ordering::Relaxed);
+    }
+
+    pub fn is_settling(&self) -> bool {
+        self.settling_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn mark_processed(&self) {
+        self.has_processed_samples.store(true, Ordering::Relaxed);
     }
 
     fn prune_settled_surplus_biquads(&mut self) {
@@ -1855,5 +2527,266 @@ mod tests {
         engine.process_full_f64(&mut buf2, frames, 0.0);
         let jump = (buf2[0] - prev_l).abs();
         assert!(jump < 0.04, "expected clickless limiter off ramp, got jump={jump:.5}");
+    }
+
+    #[test]
+    fn atomic_telemetry_resets_safely_and_steady_stereo_biquad_matches_reference() {
+        let mut engine = TonewiseRtDspEngine::new(48000, 2);
+        let mut cfg = RtDspConfig {
+            enabled: true,
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.2,
+            night_drc_strength: 2,
+            ..Default::default()
+        };
+        cfg.set_bands(&[RtBiquadBand {
+            kind: FilterKind::Peaking,
+            channel: ChannelScope::All,
+            enabled: true,
+            freq_hz: 1000.0,
+            gain_db: 3.0,
+            q: 1.0,
+        }]);
+        engine.configure(cfg);
+        let mut buf = vec![0.0f64; 2048 * 2];
+        for f in 0..2048 {
+            let v = 0.85 * (2.0 * PI * 1000.0 * (f as f64) / 48000.0).sin();
+            buf[f * 2] = v;
+            buf[f * 2 + 1] = v;
+        }
+        engine.process_full_f64(&mut buf, 2048, 0.0);
+        // Non-resetting read preserves peak
+        let t1 = engine.read_telemetry(false);
+        let t2 = engine.read_telemetry(true);
+        assert!(t1.peak_true_peak_db > -20.0, "expected active peak, got {}", t1.peak_true_peak_db);
+        assert!((t1.peak_true_peak_db - t2.peak_true_peak_db).abs() < 1e-6);
+        let t3 = engine.read_telemetry(false);
+        assert_eq!(t3.peak_true_peak_db, -120.0);
+
+        // Steady-state stereo biquad fast path yields finite output with positive gain at 1 kHz
+        let mut bq_eng = TonewiseRtDspEngine::new(48000, 2);
+        let mut bq_cfg = RtDspConfig {
+            enabled: true,
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        bq_cfg.set_bands(&[RtBiquadBand {
+            kind: FilterKind::Peaking,
+            channel: ChannelScope::All,
+            enabled: true,
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 1.0,
+        }]);
+        bq_eng.configure(bq_cfg);
+        let mut bq_buf = vec![0.0f64; 1024 * 2];
+        for f in 0..1024 {
+            let v = 0.25 * (2.0 * PI * 1000.0 * (f as f64) / 48000.0).sin();
+            bq_buf[f * 2] = v;
+            bq_buf[f * 2 + 1] = v;
+        }
+        bq_eng.process_biquad_f64(&mut bq_buf, 1024);
+        assert!(bq_buf.iter().all(|s| s.is_finite()));
+        let peak_l = bq_buf.iter().step_by(2).skip(512).fold(0.0f64, |m, &x| m.max(x.abs()));
+        assert!(peak_l > 0.45 && peak_l < 0.55, "expected ~+6dB boost peak ~0.50, got {peak_l}");
+    }
+
+    #[test]
+    fn crossfeed_all_4_models_preserve_stereo_polarity_and_flat_midrange_mono() {
+        for model in [
+            CrossfeedModel::Bauer,
+            CrossfeedModel::Bs2bCmoy,
+            CrossfeedModel::Bs2bJmeier,
+            CrossfeedModel::Linkwitz,
+        ] {
+            let mut engine = TonewiseRtDspEngine::new(48000, 2);
+            engine.configure(RtDspConfig {
+                enabled: true,
+                crossfeed_enabled: true,
+                crossfeed_model: model,
+                crossfeed_cutoff_hz: 700.0,
+                crossfeed_feed_db: 4.5,
+                crossfeed_delay_ms: 0.28,
+                limiter_enabled: false,
+                ..Default::default()
+            });
+
+            // 1. Low-frequency (50 Hz) left-only stereo polarity MUST stay positive (L > R, never inverted)
+            let frames = 4096usize;
+            let mut left_only = vec![0.0f64; frames * 2];
+            for f in 0..frames {
+                left_only[f * 2] = 0.5 * (2.0 * PI * 50.0 * (f as f64) / 48000.0).sin();
+            }
+            engine.process_full_f64(&mut left_only, frames, 0.0);
+            let rms_l = (left_only.iter().step_by(2).skip(frames / 2).map(|x| x * x).sum::<f64>()
+                / (frames / 2) as f64)
+                .sqrt();
+            let rms_r = (left_only.iter().skip(1).step_by(2).skip(frames / 2).map(|x| x * x).sum::<f64>()
+                / (frames / 2) as f64)
+                .sqrt();
+            let sep_db = 20.0 * (rms_l / rms_r.max(1e-9)).log10();
+            assert!(
+                sep_db > 3.5,
+                "model={model:?} inverted or collapsed stereo bass separation: {sep_db:.2} dB"
+            );
+
+            // 2. Mono response across 60..6000 Hz must have NO bass bloat or comb-filter crater
+            let measure_mono_db = |eng: &mut TonewiseRtDspEngine, freq: f64| -> f64 {
+                eng.reset_state();
+                let mut buf = vec![0.0f64; frames * 2];
+                for f in 0..frames {
+                    let s = 0.4 * (2.0 * PI * freq * (f as f64) / 48000.0).sin();
+                    buf[f * 2] = s;
+                    buf[f * 2 + 1] = s;
+                }
+                eng.process_full_f64(&mut buf, frames, 0.0);
+                let out_rms = (buf.iter().step_by(2).skip(frames / 2).map(|x| x * x).sum::<f64>()
+                    / (frames / 2) as f64)
+                    .sqrt();
+                let in_rms = 0.4 * std::f64::consts::FRAC_1_SQRT_2;
+                20.0 * (out_rms / in_rms).log10()
+            };
+            for freq in [60.0, 200.0, 700.0, 1000.0, 2000.0, 6000.0] {
+                let db = measure_mono_db(&mut engine, freq);
+                assert!(
+                    db.abs() < 1.25,
+                    "model={model:?} mono response anomaly at {freq} Hz: {db:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn limiter_has_zero_thd_below_ceiling_and_catches_shifted_impulse_isp() {
+        // 1. Clean sine at -0.25 dBFS (0.9716) with ceiling -0.20 dBFS (0.9772) => 0.000% THD
+        let mut engine = TonewiseRtDspEngine::new(48000, 2);
+        engine.configure(RtDspConfig {
+            enabled: true,
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.2,
+            ..Default::default()
+        });
+        let frames = 2048usize;
+        let amp = 10.0_f64.powf(-0.25 / 20.0);
+        let mut buf = vec![0.0f64; frames * 2];
+        for f in 0..frames {
+            let v = amp * (2.0 * PI * 1000.0 * (f as f64) / 48000.0).sin();
+            buf[f * 2] = v;
+            buf[f * 2 + 1] = v;
+        }
+        let orig = buf.clone();
+        engine.process_full_f64(&mut buf, frames, 0.0);
+        let delay = engine.limiter_delay_samples;
+        let mut max_err = 0.0f64;
+        for f in (delay + 128)..(frames - 16) {
+            let err = (buf[f * 2] - orig[(f - delay) * 2]).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(
+            max_err < 1e-12,
+            "limiter distorted clean -0.25 dBFS signal below -0.20 dBFS ceiling: max_err={max_err}"
+        );
+
+        // 2. fs/4 pattern [0.95, 0.95, -0.95, -0.95] with ISP = 1.343 (+2.56 dBTP) must be caught
+        engine.reset_state();
+        let mut isp = vec![0.0f64; frames * 2];
+        for f in 0..frames {
+            let v = if (f & 2) == 0 { 0.95 } else { -0.95 };
+            isp[f * 2] = v;
+            isp[f * 2 + 1] = v;
+        }
+        engine.process_full_f64(&mut isp, frames, 0.0);
+        let tel = engine.read_telemetry(true);
+        assert!(
+            tel.limiter_gr_db < -1.5,
+            "expected limiter to engage on fs/4 ISP, got gr={:.2} dB",
+            tel.limiter_gr_db
+        );
+        assert!(
+            tel.peak_true_peak_db <= -0.1,
+            "expected post-limiter true peak <= -0.1 dBTP, got {:.2} dBTP",
+            tel.peak_true_peak_db
+        );
+        assert_eq!(tel.true_peak_clip_count, 0);
+    }
+
+    #[test]
+    fn low_shelf_disable_ramp_has_no_sample1_pole_collapse_spike() {
+        let mut engine = TonewiseRtDspEngine::new(48000, 2);
+        let mut cfg_on = RtDspConfig {
+            enabled: true,
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        cfg_on.set_bands(&[RtBiquadBand {
+            kind: FilterKind::LowShelf,
+            channel: ChannelScope::All,
+            enabled: true,
+            freq_hz: 40.0,
+            gain_db: 6.0,
+            q: 0.707,
+        }]);
+        engine.configure(cfg_on);
+
+        let frames = 4096usize;
+        let mut warmup = vec![0.0f64; frames * 2];
+        for f in 0..frames {
+            let v = 0.25 * (2.0 * PI * 40.0 * (f as f64) / 48000.0).sin();
+            warmup[f * 2] = v;
+            warmup[f * 2 + 1] = v;
+        }
+        engine.process_full_f64(&mut warmup, frames, 0.0);
+        let prev = warmup[(frames - 1) * 2];
+        let prev2 = warmup[(frames - 2) * 2];
+        let steady_slope = (prev - prev2).abs().max(1e-4);
+
+        let mut cfg_off = RtDspConfig {
+            enabled: true,
+            limiter_enabled: false,
+            ..Default::default()
+        };
+        cfg_off.set_bands(&[RtBiquadBand {
+            kind: FilterKind::LowShelf,
+            channel: ChannelScope::All,
+            enabled: false,
+            freq_hz: 40.0,
+            gain_db: 6.0,
+            q: 0.707,
+        }]);
+        engine.configure(cfg_off);
+
+        let mut ramp_buf = vec![0.0f64; 1024 * 2];
+        for f in 0..1024 {
+            let v = 0.25 * (2.0 * PI * 40.0 * ((frames + f) as f64) / 48000.0).sin();
+            ramp_buf[f * 2] = v;
+            ramp_buf[f * 2 + 1] = v;
+        }
+        engine.process_full_f64(&mut ramp_buf, 1024, 0.0);
+        let first_step = (ramp_buf[0] - prev).abs();
+        assert!(
+            first_step < steady_slope * 3.0 + 0.01,
+            "Sample 1 pole-collapse spike detected: step={first_step:.5} vs steady_slope={steady_slope:.5}"
+        );
+    }
+
+    #[test]
+    fn resonant_low_shelf_peak_boost_is_detected_by_auto_eq() {
+        let boost = compute_cascaded_peak_boost_db(
+            &[RtBiquadBand {
+                kind: FilterKind::LowShelf,
+                channel: ChannelScope::All,
+                enabled: true,
+                freq_hz: 100.0,
+                gain_db: 6.0,
+                q: 4.0,
+            }],
+            48000.0,
+        );
+        assert!(
+            boost > 12.0,
+            "expected resonant LowShelf overshoot >12 dB at ~81 Hz, got {boost:.2} dB"
+        );
     }
 }

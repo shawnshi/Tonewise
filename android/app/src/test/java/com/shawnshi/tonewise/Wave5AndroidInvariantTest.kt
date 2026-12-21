@@ -160,7 +160,7 @@ class Wave5AndroidInvariantTest {
             )
         assertTrue(TonewiseDspEngine.computeCascadedPeakBoostDb(resLp.bands, 48000) > 10.0)
 
-        // Disabling EQ clears limiter delay buffer so stale audio isn't drained
+        // Disabling EQ keeps limiter delay buffer alive for clickless drain until explicit resetState()
         val eng = TonewiseDspEngine().apply {
             configure(48000, 2)
             updateConfig(DspChainConfig(enabled = true, limiterEnabled = true))
@@ -168,6 +168,8 @@ class Wave5AndroidInvariantTest {
         eng.processInterleaved(DoubleArray(64) { 0.2 }, 32, 0.0)
         assertTrue(eng.pendingLimiterFrames() > 0)
         eng.updateConfig(DspChainConfig(enabled = false, limiterEnabled = true))
+        assertTrue(eng.pendingLimiterFrames() > 0)
+        eng.resetState()
         assertEquals(0, eng.pendingLimiterFrames())
 
         // Mono CHANNEL_RIGHT filter settles isSteadyIdentity rather than hanging mid-ramp

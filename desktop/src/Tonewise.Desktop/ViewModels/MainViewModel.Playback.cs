@@ -145,6 +145,67 @@ public sealed partial class MainViewModel
         PlayTrack(PlaybackQueue[0]);
     }
 
+    public bool PlayDroppedAudioFiles(IReadOnlyList<string> filePaths)
+    {
+        if (filePaths is null || filePaths.Count == 0) return false;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tracks = new List<TrackItem>(filePaths.Count);
+        Dictionary<string, TrackItem>? byPath = null;
+        if (_allTracks.Count > 0)
+        {
+            byPath = new Dictionary<string, TrackItem>(_allTracks.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < _allTracks.Count; i++)
+            {
+                var t = _allTracks[i];
+                if (!string.IsNullOrWhiteSpace(t.FullPath))
+                {
+                    byPath.TryAdd(t.FullPath, t);
+                }
+            }
+        }
+
+        for (int i = 0; i < filePaths.Count; i++)
+        {
+            string? path = filePaths[i];
+            if (!LibraryStore.IsSupportedAudioPath(path) || !seen.Add(path!)) continue;
+            if (byPath is not null && byPath.TryGetValue(path!, out var existing))
+            {
+                tracks.Add(existing);
+            }
+            else
+            {
+                tracks.Add(new TrackItem(
+                    TrackUid: $"ext::{path}",
+                    AudioFrameBlake3Hex: "",
+                    RelPath: path!,
+                    FullPath: path!,
+                    Title: Path.GetFileNameWithoutExtension(path!),
+                    Album: "外部文件",
+                    ArtistsDisplay: "",
+                    ComposersDisplay: "",
+                    ConductorsDisplay: "",
+                    WorkDisplay: "",
+                    Genre: "",
+                    Year: null,
+                    SampleRateHz: 0,
+                    DurationMs: 0,
+                    ReplayGainTrackDb: null,
+                    DjScene: [],
+                    DjVocals: null,
+                    DjEnergy: null,
+                    TempoBpm: null,
+                    TempoBucket: null,
+                    Moods: [],
+                    Rating: 0,
+                    LastPlayedTsMs: 0));
+            }
+        }
+
+        if (tracks.Count == 0) return false;
+        PlaySelectedTracksImmediate(tracks);
+        return true;
+    }
+
     public void PlayQueueItem(TrackItem track)
     {
         if (track is null) return;
@@ -889,6 +950,8 @@ public sealed partial class MainViewModel
         StatusMessage = $"已切换录音版本（同步至 {syncClock} · {ratio:P0}）：{alternate.AlternateVersionLabel}";
     }
 
+    private int _biographyLookupGen;
+
     private void UpdateClassicalAndBiographyPanel(TrackItem track)
     {
         InspectedComposerChip = string.IsNullOrWhiteSpace(track.ComposersDisplay) ? "" : track.ComposersDisplay.Split(',')[0].Trim();
@@ -923,7 +986,8 @@ public sealed partial class MainViewModel
         HasAlternateRecordings = AlternateRecordings.Count > 0;
 
         var enc = _store.GetEncyclopediaService();
-        if (enc is null || !File.Exists(enc.DbPath))
+        int bioGen = Interlocked.Increment(ref _biographyLookupGen);
+        if (enc is null)
         {
             CurrentBiographySummary = track.IsClassical
                 ? $"{track.ClassicalFourLevelSummary}\n(Run biography sync or open populated encyclopedia.db for composer notes)"
@@ -937,19 +1001,45 @@ public sealed partial class MainViewModel
         string lookupType = track.IsClassical && !string.IsNullOrWhiteSpace(track.ComposersDisplay)
             ? EncyclopediaEntityType.Composer
             : EncyclopediaEntityType.Artist;
+        string fallbackSummary = track.IsClassical
+            ? $"{track.ClassicalFourLevelSummary}\n(Run biography sync or open populated encyclopedia.db for composer notes)"
+            : $"{track.ArtistsDisplay} — {track.Album}";
 
-        var bio = enc.GetBiography(lookupType, lookupName)
-                  ?? enc.GetBiography(EncyclopediaEntityType.Artist, lookupName);
-
-        if (bio is not null)
+        _ = Task.Run(() =>
         {
-            string body = !string.IsNullOrWhiteSpace(bio.SummaryZh) ? bio.SummaryZh : (bio.SummaryEn ?? "");
-            CurrentBiographySummary = $"{bio.DisplayName} ({bio.BirthDeathYears ?? bio.Era ?? bio.EntityType})\n{body}";
-        }
-        else
-        {
-            CurrentBiographySummary = $"本地百科暂无「{lookupName}」的条目。";
-        }
+            try
+            {
+                if (!File.Exists(enc.DbPath))
+                {
+                    if (Volatile.Read(ref _biographyLookupGen) == bioGen)
+                    {
+                        PostToUi(() =>
+                        {
+                            if (Volatile.Read(ref _biographyLookupGen) == bioGen)
+                                CurrentBiographySummary = fallbackSummary;
+                        });
+                    }
+                    return;
+                }
+                var bio = enc.GetBiography(lookupType, lookupName)
+                          ?? enc.GetBiography(EncyclopediaEntityType.Artist, lookupName);
+                string nextSummary = bio is not null
+                    ? $"{bio.DisplayName} ({bio.BirthDeathYears ?? bio.Era ?? bio.EntityType})\n{(!string.IsNullOrWhiteSpace(bio.SummaryZh) ? bio.SummaryZh : (bio.SummaryEn ?? ""))}"
+                    : $"本地百科暂无「{lookupName}」的条目。";
+                if (Volatile.Read(ref _biographyLookupGen) == bioGen)
+                {
+                    PostToUi(() =>
+                    {
+                        if (Volatile.Read(ref _biographyLookupGen) == bioGen)
+                            CurrentBiographySummary = nextSummary;
+                    });
+                }
+            }
+            catch
+            {
+                // Non-fatal encyclopedia read failure
+            }
+        });
     }
 
     [RelayCommand]
@@ -1650,7 +1740,7 @@ public sealed partial class MainViewModel
         {
             IsPlaying = _engine.IsPlaying;
         }
-        long ispClips = _engine.GetHealthTelemetry().TruePeakClipCount;
+        long ispClips = _engine.TruePeakClipCount;
         if (ispClips != TruePeakClipCount)
         {
             TruePeakClipCount = ispClips;
@@ -1804,14 +1894,13 @@ public sealed partial class MainViewModel
     {
         if (string.IsNullOrWhiteSpace(_store.MusicRoot)) return;
         string tonewiseDir = Path.Combine(_store.MusicRoot, ".tonewise");
-        var cfg = LastFmAccountConfig.Load(tonewiseDir);
-        if (cfg is not { HasWriteSession: true }) return;
-
         int durSec = track.DurationMs > 0 ? Math.Max(30, track.DurationMs / 1000) : 0;
         _ = Task.Run(async () =>
         {
             try
             {
+                var cfg = LastFmAccountConfig.Load(tonewiseDir);
+                if (cfg is not { HasWriteSession: true }) return;
                 var client = new LastFmWebApiClient();
                 await client.UpdateNowPlayingAsync(
                     cfg.ApiKey,

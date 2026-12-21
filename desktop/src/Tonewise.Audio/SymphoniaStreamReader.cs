@@ -13,7 +13,7 @@ public sealed class SymphoniaStreamReader : WaveStream, ISampleProvider
 {
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".flac", ".mp3", ".m4a", ".aac", ".alac", ".ogg", ".wav", ".mp4"
+        ".flac", ".mp3", ".m4a", ".aac", ".alac", ".ogg", ".wav", ".mp4", ".aiff", ".aif"
     };
 
     private readonly SymphoniaNativeDecoder _decoder;
@@ -27,9 +27,13 @@ public sealed class SymphoniaStreamReader : WaveStream, ISampleProvider
     public static bool IsSupportedExtension(string? ext) =>
         !string.IsNullOrWhiteSpace(ext) && SupportedExtensions.Contains(ext);
 
-    public SymphoniaStreamReader(string filePath)
+    public SymphoniaStreamReader(string filePath) : this(filePath, 0, null)
     {
-        _decoder = new SymphoniaNativeDecoder(filePath);
+    }
+
+    public SymphoniaStreamReader(string filePath, long startMs, long? endMs)
+    {
+        _decoder = new SymphoniaNativeDecoder(filePath, startMs, endMs);
         int sr = (int)_decoder.SampleRate;
         int ch = (int)_decoder.Channels;
         if (sr <= 0 || ch <= 0)

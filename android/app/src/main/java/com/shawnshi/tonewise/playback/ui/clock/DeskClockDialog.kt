@@ -63,6 +63,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,6 +103,7 @@ import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.image.CoverView
 import com.shawnshi.tonewise.music.resolve
@@ -210,7 +213,6 @@ class DeskClockDialog : DialogFragment() {
                     }
                 }
                 val signalPath by signalPathFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
-                val sleepTimerState by playbackModel.sleepTimerState.collectAsStateWithLifecycle()
                 val repeatMode by playbackModel.repeatMode.collectAsStateWithLifecycle()
                 val isShuffled by playbackModel.isShuffled.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
@@ -228,7 +230,7 @@ class DeskClockDialog : DialogFragment() {
                         repeatMode = repeatMode,
                         isShuffled = isShuffled,
                         signalPath = signalPath,
-                        sleepTimerState = sleepTimerState,
+                        sleepTimerStateFlow = playbackModel.sleepTimerState,
                         roundMode = uiSettings.roundMode,
                         onSetSleepMinutes = playbackModel::setSleepTimerMinutes,
                         onSetSleepEndOfTrack = playbackModel::setSleepTimerEndOfTrack,
@@ -279,7 +281,7 @@ private fun DeskClockScreen(
     repeatMode: RepeatMode,
     isShuffled: Boolean,
     signalPath: SignalPathState,
-    sleepTimerState: SleepTimerState,
+    sleepTimerStateFlow: StateFlow<SleepTimerState>,
     roundMode: Boolean,
     onSetSleepMinutes: (Int) -> Unit,
     onSetSleepEndOfTrack: () -> Unit,
@@ -301,11 +303,17 @@ private fun DeskClockScreen(
     var chromeVisible by remember { mutableStateOf(true) }
     var showSleepMenu by remember { mutableStateOf(false) }
     var sleepExpiredLockReleased by remember { mutableStateOf(false) }
-    var lastHandledExpiryMs by remember { mutableLongStateOf(sleepTimerState.expiredEpochMs) }
+    val expiredEpochFlow = remember(sleepTimerStateFlow) {
+        sleepTimerStateFlow.map { it.expiredEpochMs }.distinctUntilChanged()
+    }
+    val expiredEpochMs by expiredEpochFlow.collectAsStateWithLifecycle(
+        initialValue = sleepTimerStateFlow.value.expiredEpochMs
+    )
+    var lastHandledExpiryMs by remember { mutableLongStateOf(expiredEpochMs) }
 
-    LaunchedEffect(sleepTimerState.expiredEpochMs) {
-        if (sleepTimerState.expiredEpochMs > lastHandledExpiryMs) {
-            lastHandledExpiryMs = sleepTimerState.expiredEpochMs
+    LaunchedEffect(expiredEpochMs) {
+        if (expiredEpochMs > lastHandledExpiryMs) {
+            lastHandledExpiryMs = expiredEpochMs
             sleepExpiredLockReleased = true
             brightnessMode = ClockBrightnessMode.NIGHT
             onBrightnessChanged(0.02f)
@@ -352,66 +360,33 @@ private fun DeskClockScreen(
         }
     }
 
-    val chromeAlpha by
+    val chromeAlphaState =
         animateFloatAsState(
             targetValue = if (chromeVisible) 1f else 0f,
             animationSpec = tween(durationMillis = 450),
             label = "deskClockChromeAlpha",
         )
-    val transportAlpha by
+    val transportAlphaState =
         animateFloatAsState(
             targetValue = if (chromeVisible) 1f else 0.16f,
             animationSpec = tween(durationMillis = 450),
             label = "deskClockTransportAlpha",
         )
 
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // 1-minute ticker in parent solely for OLED pixel-shift orbit; 1 Hz ticking stays isolated in ClockHeroTimepiece.
+    var minuteTick by remember { mutableIntStateOf((System.currentTimeMillis() / 60_000L).toInt()) }
     LaunchedEffect(Unit) {
         while (true) {
             val current = System.currentTimeMillis()
-            nowMs = current
-            val delayMs = (1_000L - (current % 1_000L)).coerceIn(50L, 1_000L)
+            minuteTick = (current / 60_000L).toInt()
+            val delayMs = (60_000L - (current % 60_000L)).coerceIn(250L, 60_000L)
             delay(delayMs)
         }
     }
 
-    val secTick = nowMs / 1_000L
-    val minuteTick = (nowMs / 60_000L).toInt()
-    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
-    val locale = Locale.getDefault()
-
-    val hourFormat = remember(is24Hour, locale) { SimpleDateFormat(if (is24Hour) "HH" else "h", locale) }
-    val minuteFormat = remember(locale) { SimpleDateFormat("mm", locale) }
-    val amPmFormat = remember(is24Hour, locale) { if (is24Hour) null else SimpleDateFormat("a", locale) }
-    val dateFormat =
-        remember(locale) {
-            SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "EEEEMMMMd"), locale)
-        }
-
-    val hoursText = remember(minuteTick, hourFormat) { hourFormat.format(Date(nowMs)) }
-    val minutesText = remember(minuteTick, minuteFormat) { minuteFormat.format(Date(nowMs)) }
-    val amPmText = remember(minuteTick, amPmFormat) { amPmFormat?.format(Date(nowMs)) }
-    val secondsNum = remember(secTick) { ((secTick % 60L) + 60L).toInt() % 60 }
-    val secondsText = remember(secondsNum) { String.format(Locale.US, "%02d", secondsNum) }
-    val dateText = remember(minuteTick, dateFormat) { dateFormat.format(Date(nowMs)).uppercase(locale) }
-
     // Rotate offset every 60 seconds across a 16-point ±12dp orbit to mitigate OLED burn-in.
     val (shiftX, shiftY) = computePixelShiftDp(minuteTick)
     val accent = signalTierAccent(signalPath.qualityTier)
-    val sleepBadgeText =
-        when (sleepTimerState.mode) {
-            SleepTimerMode.OFF -> null
-            SleepTimerMode.COUNTDOWN -> {
-                val sec = ((sleepTimerState.remainingMs + 999L) / 1000L).coerceAtLeast(0L)
-                val h = sec / 3600L
-                val m = (sec % 3600L) / 60L
-                val s = sec % 60L
-                if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
-                else String.format(Locale.US, "%02d:%02d", m, s)
-            }
-            SleepTimerMode.END_OF_TRACK -> "TRACK"
-            SleepTimerMode.END_OF_WORK -> "WORK"
-        }
 
     BoxWithConstraints(
         modifier =
@@ -450,13 +425,13 @@ private fun DeskClockScreen(
         ) {
             val bodyWeightModifier =
                 if (isScrollable) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().weight(1f)
-            Box(modifier = Modifier.graphicsLayer { alpha = chromeAlpha }) {
+            Box(modifier = Modifier.graphicsLayer { alpha = chromeAlphaState.value }) {
                 ClockTopBar(
                     signalPath = signalPath,
                     accent = accent,
                     roundMode = roundMode,
                     brightnessLabel = brightnessMode.label,
-                    sleepBadgeText = sleepBadgeText,
+                    sleepTimerStateFlow = sleepTimerStateFlow,
                     onCycleBrightness = {
                         sleepExpiredLockReleased = false
                         val entries = ClockBrightnessMode.entries
@@ -480,24 +455,15 @@ private fun DeskClockScreen(
                         verticalArrangement = Arrangement.Center,
                     ) {
                         ClockHeroTimepiece(
-                            hours = hoursText,
-                            minutes = minutesText,
-                            seconds = secondsText,
-                            secondsInt = secondsNum,
-                            dateText = dateText,
-                            amPm = amPmText,
                             digitSize = wideDigitSp,
                             compact = isCompactHeight,
                         )
-                        if (sleepBadgeText != null) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            PersistentSleepBadge(
-                                sleepBadgeText = sleepBadgeText,
-                                roundMode = roundMode,
-                                chromeVisible = chromeVisible,
-                                onClick = { showSleepMenu = true },
-                            )
-                        }
+                        PersistentSleepBadge(
+                            sleepTimerStateFlow = sleepTimerStateFlow,
+                            roundMode = roundMode,
+                            chromeVisible = chromeVisible,
+                            onClick = { showSleepMenu = true },
+                        )
                         Spacer(modifier = Modifier.height(14.dp))
                         Text(
                             text = stringResource(R.string.lbl_clock_keep_screen_on),
@@ -505,7 +471,7 @@ private fun DeskClockScreen(
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             letterSpacing = 0.6.sp,
-                            modifier = Modifier.graphicsLayer { alpha = chromeAlpha },
+                            modifier = Modifier.graphicsLayer { alpha = chromeAlphaState.value },
                         )
                     }
 
@@ -519,7 +485,7 @@ private fun DeskClockScreen(
                         accent = accent,
                         roundMode = roundMode,
                         compact = isCompactHeight,
-                        transportAlpha = transportAlpha,
+                        transportAlphaState = transportAlphaState,
                         onSeekTo = onSeekTo,
                         onPrev = onPrev,
                         onPlayPause = onPlayPause,
@@ -540,25 +506,16 @@ private fun DeskClockScreen(
                         Spacer(modifier = Modifier.weight(0.9f))
                     }
                     ClockHeroTimepiece(
-                        hours = hoursText,
-                        minutes = minutesText,
-                        seconds = secondsText,
-                        secondsInt = secondsNum,
-                        dateText = dateText,
-                        amPm = amPmText,
                         digitSize = portraitDigitSp,
                         centered = true,
                         compact = isCompactPortrait,
                     )
-                    if (sleepBadgeText != null) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        PersistentSleepBadge(
-                            sleepBadgeText = sleepBadgeText,
-                            roundMode = roundMode,
-                            chromeVisible = chromeVisible,
-                            onClick = { showSleepMenu = true },
-                        )
-                    }
+                    PersistentSleepBadge(
+                        sleepTimerStateFlow = sleepTimerStateFlow,
+                        roundMode = roundMode,
+                        chromeVisible = chromeVisible,
+                        onClick = { showSleepMenu = true },
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
                         text = stringResource(R.string.lbl_clock_keep_screen_on),
@@ -566,7 +523,7 @@ private fun DeskClockScreen(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.5.sp,
-                        modifier = Modifier.graphicsLayer { alpha = chromeAlpha },
+                        modifier = Modifier.graphicsLayer { alpha = chromeAlphaState.value },
                     )
                     if (isScrollable) {
                         Spacer(modifier = Modifier.height(18.dp))
@@ -583,7 +540,7 @@ private fun DeskClockScreen(
                         accent = accent,
                         roundMode = roundMode,
                         compact = isCompactPortrait,
-                        transportAlpha = transportAlpha,
+                        transportAlphaState = transportAlphaState,
                         onSeekTo = onSeekTo,
                         onPrev = onPrev,
                         onPlayPause = onPlayPause,
@@ -598,6 +555,8 @@ private fun DeskClockScreen(
         }
 
         if (showSleepMenu) {
+            val sleepTimerState by sleepTimerStateFlow.collectAsStateWithLifecycle()
+            val sleepBadgeText = formatSleepBadgeText(sleepTimerState)
             Box(
                 modifier =
                     Modifier.fillMaxSize()
@@ -738,17 +697,34 @@ private fun signalTierAccent(tier: SignalQualityTier): Color =
         SignalQualityTier.SYSTEM_MIXER -> Color(0xFF9AA3AF)
     }
 
+private fun formatSleepBadgeText(sleepTimerState: SleepTimerState): String? =
+    when (sleepTimerState.mode) {
+        SleepTimerMode.OFF -> null
+        SleepTimerMode.COUNTDOWN -> {
+            val sec = ((sleepTimerState.remainingMs + 999L) / 1000L).coerceAtLeast(0L)
+            val h = sec / 3600L
+            val m = (sec % 3600L) / 60L
+            val s = sec % 60L
+            if (h > 0L) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+            else String.format(Locale.US, "%02d:%02d", m, s)
+        }
+        SleepTimerMode.END_OF_TRACK -> "TRACK"
+        SleepTimerMode.END_OF_WORK -> "WORK"
+    }
+
 @Composable
 private fun ClockTopBar(
     signalPath: SignalPathState,
     accent: Color,
     roundMode: Boolean,
     brightnessLabel: String,
-    sleepBadgeText: String?,
+    sleepTimerStateFlow: StateFlow<SleepTimerState>,
     onCycleBrightness: () -> Unit,
     onOpenSleepMenu: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val sleepTimerState by sleepTimerStateFlow.collectAsStateWithLifecycle()
+    val sleepBadgeText = formatSleepBadgeText(sleepTimerState)
     val pillCorner = if (roundMode) 999.dp else 0.dp
     val badgeCorner = if (roundMode) 4.dp else 0.dp
     val topBarHaptic = LocalHapticFeedback.current
@@ -897,11 +873,14 @@ private fun ClockTopBar(
 
 @Composable
 private fun PersistentSleepBadge(
-    sleepBadgeText: String,
+    sleepTimerStateFlow: StateFlow<SleepTimerState>,
     roundMode: Boolean,
     chromeVisible: Boolean,
     onClick: () -> Unit,
 ) {
+    val sleepTimerState by sleepTimerStateFlow.collectAsStateWithLifecycle()
+    val sleepBadgeText = formatSleepBadgeText(sleepTimerState) ?: return
+    Spacer(modifier = Modifier.height(10.dp))
     val corner = if (roundMode) 999.dp else 0.dp
     Row(
         modifier =
@@ -929,16 +908,35 @@ private fun PersistentSleepBadge(
 
 @Composable
 private fun ClockHeroTimepiece(
-    hours: String,
-    minutes: String,
-    seconds: String,
-    secondsInt: Int,
-    dateText: String,
-    amPm: String? = null,
     digitSize: TextUnit? = null,
     centered: Boolean = false,
     compact: Boolean = false,
 ) {
+    val context = LocalContext.current
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val current = System.currentTimeMillis()
+            nowMs = current
+            val delayMs = (1_000L - (current % 1_000L)).coerceIn(50L, 1_000L)
+            delay(delayMs)
+        }
+    }
+    val secTick = nowMs / 1_000L
+    val minuteTick = (nowMs / 60_000L).toInt()
+    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
+    val locale = Locale.getDefault()
+    val hourFormat = remember(is24Hour, locale) { SimpleDateFormat(if (is24Hour) "HH" else "h", locale) }
+    val minuteFormat = remember(locale) { SimpleDateFormat("mm", locale) }
+    val amPmFormat = remember(is24Hour, locale) { if (is24Hour) null else SimpleDateFormat("a", locale) }
+    val dateFormat = remember(locale) { SimpleDateFormat(DateFormat.getBestDateTimePattern(locale, "EEEEMMMMd"), locale) }
+    val hours = remember(minuteTick, hourFormat) { hourFormat.format(Date(nowMs)) }
+    val minutes = remember(minuteTick, minuteFormat) { minuteFormat.format(Date(nowMs)) }
+    val amPm = remember(minuteTick, amPmFormat) { amPmFormat?.format(Date(nowMs)) }
+    val secondsInt = remember(secTick) { ((secTick % 60L) + 60L).toInt() % 60 }
+    val seconds = remember(secondsInt) { String.format(Locale.US, "%02d", secondsInt) }
+    val dateText = remember(minuteTick, dateFormat) { dateFormat.format(Date(nowMs)).uppercase(locale) }
+
     val resolvedDigitSize = digitSize ?: if (compact) 68.sp else 84.sp
     val subDialSize = (resolvedDigitSize.value * 0.27f).coerceIn(16f, 32f).sp
     val colonColor = if (secondsInt % 2 == 0) Color(0xFF9EA4AE) else Color(0xFF3E434C)
@@ -1034,7 +1032,7 @@ private fun ClockStudioDeckCard(
     accent: Color,
     roundMode: Boolean,
     compact: Boolean,
-    transportAlpha: Float,
+    transportAlphaState: State<Float>,
     onSeekTo: (Long) -> Unit,
     onPrev: () -> Unit,
     onPlayPause: () -> Unit,
@@ -1188,7 +1186,7 @@ private fun ClockStudioDeckCard(
         val transportHaptic = LocalHapticFeedback.current
         // Balanced 5-button studio console transport row
         Row(
-            modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = transportAlpha },
+            modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = transportAlphaState.value },
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {

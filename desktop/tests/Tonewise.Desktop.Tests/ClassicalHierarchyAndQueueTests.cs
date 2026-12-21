@@ -265,7 +265,10 @@ public sealed class ClassicalHierarchyAndQueueTests
     public void ClassicalAllErasButton_AndStartupThemePreload_RegressionGuardsHold()
     {
         string repoRoot = FindRepoRoot();
-        string xaml = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml"));
+        string desktopDir = Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop");
+        string xaml = File.ReadAllText(Path.Combine(desktopDir, "MainWindow.xaml"))
+            + "\n"
+            + string.Join("\n", Directory.EnumerateFiles(Path.Combine(desktopDir, "Controls"), "*.xaml").Select(File.ReadAllText));
         string xamlCs = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml.cs"));
         string vmClassical = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "ViewModels", "MainViewModel.Classical.cs"));
         string appCs = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "App.xaml.cs"));

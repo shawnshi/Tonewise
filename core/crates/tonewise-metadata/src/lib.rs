@@ -3,11 +3,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub mod classical;
+pub mod cue;
+#[cfg(feature = "probe")]
+pub mod probe;
+pub mod sacd_iso;
 pub use classical::{
     ParsedWorkMovement, SeparatedPerformers, abbreviate_ensemble, build_classical_credit_tiers,
     classify_composer_era, classify_work_form, format_roman_numeral, is_classical_track,
     parse_movement_prefix, parse_roman_numeral, separate_performers, split_work_and_movement,
 };
+pub use cue::{CueSheet, CueTrack, parse_cue_sheet};
+pub use sacd_iso::{SacdFrameFormat, SacdIsoInfo, SacdTrackInfo, parse_sacd_iso};
 
 const ARTIST_WHITELIST_JSON: &str =
     include_str!("../../../../protocol/dictionaries/artist_whitelist.json");
@@ -128,11 +134,15 @@ pub enum DjVocals {
 
 impl DjVocals {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "vocal" => Some(Self::Vocal),
-            "instrumental" => Some(Self::Instrumental),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("vocal") {
+            Some(Self::Vocal)
+        } else if trimmed.eq_ignore_ascii_case("instrumental") {
+            Some(Self::Instrumental)
+        } else if trimmed.eq_ignore_ascii_case("unknown") {
+            Some(Self::Unknown)
+        } else {
+            None
         }
     }
 
@@ -156,12 +166,17 @@ pub enum DjEnergy {
 
 impl DjEnergy {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "unknown" => Some(Self::Unknown),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("low") {
+            Some(Self::Low)
+        } else if trimmed.eq_ignore_ascii_case("medium") {
+            Some(Self::Medium)
+        } else if trimmed.eq_ignore_ascii_case("high") {
+            Some(Self::High)
+        } else if trimmed.eq_ignore_ascii_case("unknown") {
+            Some(Self::Unknown)
+        } else {
+            None
         }
     }
 
@@ -187,13 +202,19 @@ pub enum DjScene {
 
 impl DjScene {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "focus" => Some(Self::Focus),
-            "coding" => Some(Self::Coding),
-            "relax" => Some(Self::Relax),
-            "energy" => Some(Self::Energy),
-            "pop" => Some(Self::Pop),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("focus") {
+            Some(Self::Focus)
+        } else if trimmed.eq_ignore_ascii_case("coding") {
+            Some(Self::Coding)
+        } else if trimmed.eq_ignore_ascii_case("relax") {
+            Some(Self::Relax)
+        } else if trimmed.eq_ignore_ascii_case("energy") {
+            Some(Self::Energy)
+        } else if trimmed.eq_ignore_ascii_case("pop") {
+            Some(Self::Pop)
+        } else {
+            None
         }
     }
 
@@ -235,6 +256,18 @@ pub enum TempoBucket {
     VeryFast,
 }
 
+impl TempoBucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TempoBucket::VerySlow => "Very Slow",
+            TempoBucket::Slow => "Slow",
+            TempoBucket::Moderate => "Moderate",
+            TempoBucket::Fast => "Fast",
+            TempoBucket::VeryFast => "Very Fast",
+        }
+    }
+}
+
 pub fn bpm_to_tempo_bucket(bpm: f32) -> Option<TempoBucket> {
     if !bpm.is_finite() || bpm <= 0.0 {
         return None;
@@ -272,7 +305,9 @@ fn find_case_insensitive_span_precompiled(
     if needle_lower.is_empty() {
         return None;
     }
-    if needle_ascii && haystack.is_ascii() {
+    // UTF-8 guarantees ASCII bytes (0x00..0x7F) never occur as continuation or lead bytes
+    // of multi-byte characters, so direct byte-slice matching is always valid for ASCII needles.
+    if needle_ascii {
         let nb = needle_raw.as_bytes();
         let hb = haystack.as_bytes();
         if hb.len() < nb.len() {
@@ -878,4 +913,188 @@ mod tests {
         assert_eq!(normalize_genre("Singer/Songwriter; pop; 流行"), "Folk; Pop");
         assert_eq!(normalize_genre("   "), "");
     }
+
+    #[test]
+    fn shared_probe_helpers_cover_tempo_lyrics_gain_movement_and_dedup() {
+        assert_eq!(TempoBucket::VerySlow.as_str(), "Very Slow");
+        assert_eq!(TempoBucket::Slow.as_str(), "Slow");
+        assert_eq!(TempoBucket::Moderate.as_str(), "Moderate");
+        assert_eq!(TempoBucket::Fast.as_str(), "Fast");
+        assert_eq!(TempoBucket::VeryFast.as_str(), "Very Fast");
+
+        assert_eq!(parse_gain_db("-6.25 dB"), Some(-6.25));
+        assert_eq!(parse_gain_db("+1.5db"), Some(1.5));
+        assert_eq!(parse_gain_db("NaN dB"), None);
+        assert_eq!(parse_gain_db("inf"), None);
+
+        assert_eq!(parse_movement_number("IV."), Some(4));
+        assert_eq!(parse_movement_number("1/4"), Some(1));
+        assert_eq!(parse_movement_number("03 of 4"), Some(3));
+        assert_eq!(parse_movement_number("0"), None);
+        assert_eq!(parse_movement_number("abc"), None);
+
+        assert_eq!(
+            classify_lyrics_text("[ti:Nocturne]\n[00:01.00]纯音乐，敬请欣赏"),
+            Some("instrumental")
+        );
+        assert_eq!(
+            classify_lyrics_text("[00:01.00]This is a lyrical line with enough characters to count as vocal music"),
+            Some("vocal")
+        );
+        assert_eq!(classify_lyrics_text("[ti:Only Meta]\n[ar:Artist]"), None);
+
+        let mut items = vec!["Alpha".to_string(), "alpha".to_string(), "Beta".to_string()];
+        dedup_strings_ci(&mut items);
+        assert_eq!(items, vec!["Alpha", "Beta"]);
+    }
+}
+
+pub fn classify_lyrics_text(raw: &str) -> Option<&'static str> {
+    let mut body = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
+                break;
+            };
+            let tag = after_open[..close_idx].trim();
+            let is_lrc_meta = tag.starts_with("ti:")
+                || tag.starts_with("ar:")
+                || tag.starts_with("al:")
+                || tag.starts_with("by:")
+                || tag.starts_with("offset:")
+                || tag.starts_with("re:")
+                || tag.starts_with("ve:");
+            if is_lrc_meta {
+                rest = "";
+                break;
+            }
+            let is_ts = tag
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | '-'));
+            if is_ts && !tag.is_empty() {
+                rest = after_open[close_idx + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            body.push_str(rest);
+            body.push(' ');
+        }
+    }
+
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    let non_ws_chars = lower.chars().filter(|c| !c.is_whitespace()).count();
+    let inst_markers = [
+        "纯音乐",
+        "純音樂",
+        "instrumental",
+        "off vocal",
+        "no lyrics",
+        "伴奏",
+        "敬请欣赏",
+        "请欣赏",
+        "無歌詞",
+        "无歌词",
+    ];
+    if non_ws_chars <= 64 && inst_markers.iter().any(|m| lower.contains(m)) {
+        return Some("instrumental");
+    }
+    if non_ws_chars >= 24 {
+        return Some("vocal");
+    }
+    None
+}
+
+pub fn parse_gain_db(s: &str) -> Option<f32> {
+    s.trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+/// Parses an EBU R128 Q7.8 fixed-point gain tag (`R128_TRACK_GAIN` / `R128_ALBUM_GAIN`)
+/// and shifts from `-23 LUFS` reference to ReplayGain 2.0's `-18 LUFS` scale (`+5.0 dB`).
+pub fn parse_r128_gain_db(raw: &str) -> Option<f32> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("dB")
+        .trim_end_matches("db")
+        .trim();
+    let val = trimmed.parse::<f64>().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    Some((val / 256.0 + 5.0).clamp(-24.0, 24.0) as f32)
+}
+
+/// Parses Apple Sound Check (`iTunNORM`) 10x8 hex fields into a dB gain adjustment.
+/// Field pair `[0, 1]` targets 1000 mW RMS normalization; fallback `[2, 3]` targets 2500.
+pub fn parse_itunnorm_db(raw: &str) -> Option<f32> {
+    let tokens: Vec<u32> = raw
+        .split_whitespace()
+        .take(4)
+        .filter_map(|t| u32::from_str_radix(t.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let v01 = tokens[0].max(tokens[1]);
+    let db = if v01 > 0 {
+        -10.0 * (v01 as f64 / 1000.0).log10()
+    } else if tokens.len() >= 4 {
+        let v23 = tokens[2].max(tokens[3]);
+        if v23 > 0 {
+            -10.0 * (v23 as f64 / 2500.0).log10()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    if !db.is_finite() {
+        return None;
+    }
+    Some(db.clamp(-24.0, 24.0) as f32)
+}
+
+/// Returns true if `raw` matches Apple's `iTunNORM` 10-field 8-hex-digit format.
+pub fn looks_like_itunnorm(raw: &str) -> bool {
+    let mut count = 0usize;
+    for tok in raw.split_whitespace() {
+        if tok.len() != 8 || !tok.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 10
+}
+
+pub fn parse_movement_number(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if let Some(roman) = parse_roman_numeral(trimmed.trim_end_matches('.')) {
+        return Some(roman);
+    }
+    let digits: String = trimmed
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+pub fn dedup_strings_ci(items: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    items.retain(|s| seen.insert(s.to_ascii_lowercase()));
 }

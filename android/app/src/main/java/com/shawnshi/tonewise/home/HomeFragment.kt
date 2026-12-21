@@ -96,6 +96,22 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        storagePermissionLauncher =
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                musicModel.refresh()
+            }
+
+        getContentLauncher =
+            registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                if (uri == null) {
+                    L.w("No URI returned from file picker")
+                    return@registerForActivityResult
+                }
+
+                L.d("Received playlist URI $uri")
+                musicModel.importPlaylist(uri, pendingImportTarget)
+            }
+
         if (ValueAnimator.areAnimatorsEnabled()) {
             enterTransition = MaterialSharedAxis(MaterialSharedAxis.Z, true)
             returnTransition = MaterialSharedAxis(MaterialSharedAxis.Z, false)
@@ -116,23 +132,6 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
     @SuppressLint("ClickableViewAccessibility")
     override fun onBindingCreated(binding: FragmentHomeBinding, savedInstanceState: Bundle?) {
         super.onBindingCreated(binding, savedInstanceState)
-
-        // Have to set up the permission launcher before the view is shown
-        storagePermissionLauncher =
-            registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-                musicModel.refresh()
-            }
-
-        getContentLauncher =
-            registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-                if (uri == null) {
-                    L.w("No URI returned from file picker")
-                    return@registerForActivityResult
-                }
-
-                L.d("Received playlist URI $uri")
-                musicModel.importPlaylist(uri, pendingImportTarget)
-            }
 
         // --- UI SETUP ---
 
@@ -209,8 +208,13 @@ class HomeFragment : SelectionFragment<FragmentHomeBinding>() {
 
     override fun onDestroyBinding(binding: FragmentHomeBinding) {
         super.onDestroyBinding(binding)
-        storagePermissionLauncher = null
         binding.homeNormalToolbar.setOnMenuItemClickListener(null)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        storagePermissionLauncher = null
+        getContentLauncher = null
     }
 
     override fun onMenuItemClick(item: MenuItem): Boolean {

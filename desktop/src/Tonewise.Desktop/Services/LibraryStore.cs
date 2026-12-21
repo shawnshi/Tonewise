@@ -17,6 +17,13 @@ public sealed partial class LibraryStore
     private static readonly string[] AudioExtensions =
         [".flac", ".mp3", ".wav", ".m4a", ".mp4", ".alac", ".aac", ".ogg", ".opus", ".dsf", ".dff", ".aiff", ".aif"];
 
+    internal static bool IsSupportedAudioPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string ext = Path.GetExtension(path);
+        return !string.IsNullOrEmpty(ext) && AudioExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase);
+    }
+
     public string? MusicRoot { get; private set; }
     public string? WaveformsBinPath { get; private set; }
     public string? ManifestDbPath { get; private set; }
@@ -352,7 +359,7 @@ public sealed partial class LibraryStore
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
-            byte[] blake3Bytes = (byte[])reader["audio_frame_blake3"];
+            byte[] blake3Bytes = reader.GetFieldValue<byte[]>(1);
             string hex = Convert.ToHexStringLower(blake3Bytes);
             string relPath = reader.GetString(2);
             string fullPath = Path.Combine(musicRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
@@ -1918,11 +1925,24 @@ public sealed partial class LibraryStore
     private static string? FindBookletPdf(string dir) =>
         DiscoverAlbumAssets(dir).Booklet;
 
-    private static IReadOnlyList<string> ParseStringArray(string json)
+    public static IReadOnlyList<string> ParseStringArrayFast(string json)
     {
         if (string.IsNullOrWhiteSpace(json) || json == "[]")
         {
             return [];
+        }
+        // Fast path for the ~85% common single-element JSON array without escapes: ["Value"]
+        if (json.Length >= 4
+            && json[0] == '['
+            && json[1] == '"'
+            && json[^1] == ']'
+            && json[^2] == '"')
+        {
+            ReadOnlySpan<char> inner = json.AsSpan(2, json.Length - 4);
+            if (!inner.Contains('"') && !inner.Contains('\\'))
+            {
+                return [inner.ToString()];
+            }
         }
         try
         {
@@ -1933,4 +1953,6 @@ public sealed partial class LibraryStore
             return [];
         }
     }
+
+    private static IReadOnlyList<string> ParseStringArray(string json) => ParseStringArrayFast(json);
 }

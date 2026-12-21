@@ -29,6 +29,9 @@ pub struct SymphoniaStreamDecoder {
     buf_len: usize,
     pending_sr: u32,
     pending_ch: u32,
+    start_ms: u64,
+    end_frame: Option<u64>,
+    emitted_frames: u64,
     eof: bool,
 }
 
@@ -113,6 +116,7 @@ impl SymphoniaStreamDecoder {
                     decoder.as_mut(),
                     track_id,
                     &mut sample_buf,
+                    None,
                 ) {
                     Ok(Some((sr, ch, len, _pkt_ts))) => {
                         if sample_rate == 0 {
@@ -152,8 +156,46 @@ impl SymphoniaStreamDecoder {
             buf_len,
             pending_sr: sample_rate,
             pending_ch: channels,
+            start_ms: 0,
+            end_frame: None,
+            emitted_frames: 0,
             eof,
         })
+    }
+
+    /// Opens a virtual track range (e.g., from a CUE sheet) starting at `start_ms`
+    /// and emitting clean EOF once `end_ms` is reached.
+    pub fn open_range<P: AsRef<Path>>(
+        path: P,
+        start_ms: u64,
+        end_ms: Option<u64>,
+    ) -> Result<Self, String> {
+        let mut dec = Self::open(path)?;
+        let raw_duration = dec.duration_ms;
+        dec.start_ms = start_ms;
+        if let Some(end) = end_ms {
+            let clamped_end = if raw_duration > 0 {
+                end.min(raw_duration)
+            } else {
+                end
+            };
+            if clamped_end <= start_ms {
+                dec.eof = true;
+                dec.end_frame = Some(0);
+                dec.duration_ms = 0;
+                return Ok(dec);
+            }
+            let range_ms = clamped_end - start_ms;
+            let frames = ((range_ms as u128) * (dec.sample_rate as u128) + 500) / 1000;
+            dec.end_frame = Some(frames as u64);
+            dec.duration_ms = range_ms;
+        } else if raw_duration > start_ms {
+            dec.duration_ms = raw_duration - start_ms;
+        }
+        if start_ms > 0 {
+            let _ = dec.seek_ms(0)?;
+        }
+        Ok(dec)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -173,32 +215,104 @@ impl SymphoniaStreamDecoder {
     }
 
     pub fn read_interleaved_f32(&mut self, out: &mut [f32]) -> Result<usize, String> {
-        let mut tmp = [0.0f64; 4096];
-        let mut total = 0usize;
+        if self.pending_sr != self.sample_rate || self.pending_ch != self.channels {
+            self.sample_rate = self.pending_sr;
+            self.channels = self.pending_ch;
+        }
         let ch = self.channels as usize;
         if out.is_empty() || ch == 0 {
             return Ok(0);
         }
         let aligned_out = (out.len() / ch) * ch;
-        while total < aligned_out {
-            let max_chunk = (tmp.len() / ch) * ch;
-            let want = (aligned_out - total).min(max_chunk);
-            if want == 0 {
+        if aligned_out == 0 {
+            return Ok(0);
+        }
+
+        let mut written = 0usize;
+        let mut decode_errors = 0usize;
+        while written < aligned_out {
+            if self.buf_cursor < self.buf_len {
+                if let Some(ref sb) = self.sample_buf {
+                    let mut avail = self.buf_len - self.buf_cursor;
+                    if let Some(max_frames) = self.end_frame {
+                        let rem_frames = max_frames.saturating_sub(self.emitted_frames);
+                        if rem_frames == 0 {
+                            self.eof = true;
+                            break;
+                        }
+                        avail = avail.min((rem_frames as usize).saturating_mul(ch));
+                    }
+                    let take = avail.min(aligned_out - written);
+                    if take == 0 {
+                        self.eof = true;
+                        break;
+                    }
+                    let src = &sb.samples()[self.buf_cursor..self.buf_cursor + take];
+                    let dst = &mut out[written..written + take];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s as f32;
+                    }
+                    self.buf_cursor += take;
+                    written += take;
+                    self.emitted_frames = self.emitted_frames.saturating_add((take / ch) as u64);
+                    if self.buf_cursor >= self.buf_len {
+                        self.buf_cursor = 0;
+                        self.buf_len = 0;
+                    }
+                    if let Some(max_frames) = self.end_frame
+                        && self.emitted_frames >= max_frames
+                    {
+                        self.eof = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if self.eof {
                 break;
             }
-            let n = self.read_interleaved_f64(&mut tmp[..want])?;
-            if n == 0 {
-                break;
-            }
-            for i in 0..n {
-                out[total + i] = tmp[i] as f32;
-            }
-            total += n;
-            if n < want {
-                break;
+            match Self::decode_next_packet(
+                self.format.as_mut(),
+                self.decoder.as_mut(),
+                self.track_id,
+                &mut self.sample_buf,
+                None,
+            ) {
+                Ok(Some((sr, pkt_ch, len, _pkt_ts))) => {
+                    decode_errors = 0;
+                    if sr != self.sample_rate || pkt_ch != self.channels {
+                        self.buf_cursor = 0;
+                        self.buf_len = len;
+                        self.pending_sr = sr;
+                        self.pending_ch = pkt_ch;
+                        if written > 0 {
+                            break;
+                        }
+                        self.sample_rate = sr;
+                        self.channels = pkt_ch;
+                        // Update alignment for the new channel count and continue instead of returning premature EOF.
+                        if self.channels == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    self.buf_cursor = 0;
+                    self.buf_len = len;
+                }
+                Ok(None) => {
+                    self.eof = true;
+                    break;
+                }
+                Err(PacketError::Recoverable) => {
+                    decode_errors += 1;
+                    if decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                        return Err("too many consecutive decode errors".to_string());
+                    }
+                }
+                Err(PacketError::Fatal(msg)) => return Err(msg),
             }
         }
-        Ok(total)
+        Ok(written)
     }
 
     pub fn read_interleaved_f64(&mut self, out: &mut [f64]) -> Result<usize, String> {
@@ -221,15 +335,34 @@ impl SymphoniaStreamDecoder {
         while written < aligned_cap {
             if self.buf_cursor < self.buf_len {
                 if let Some(ref sb) = self.sample_buf {
-                    let avail = self.buf_len - self.buf_cursor;
+                    let mut avail = self.buf_len - self.buf_cursor;
+                    if let Some(max_frames) = self.end_frame {
+                        let rem_frames = max_frames.saturating_sub(self.emitted_frames);
+                        if rem_frames == 0 {
+                            self.eof = true;
+                            break;
+                        }
+                        avail = avail.min((rem_frames as usize).saturating_mul(ch));
+                    }
                     let take = avail.min(aligned_cap - written);
+                    if take == 0 {
+                        self.eof = true;
+                        break;
+                    }
                     let src = &sb.samples()[self.buf_cursor..self.buf_cursor + take];
                     out[written..written + take].copy_from_slice(src);
                     self.buf_cursor += take;
                     written += take;
+                    self.emitted_frames = self.emitted_frames.saturating_add((take / ch) as u64);
                     if self.buf_cursor >= self.buf_len {
                         self.buf_cursor = 0;
                         self.buf_len = 0;
+                    }
+                    if let Some(max_frames) = self.end_frame
+                        && self.emitted_frames >= max_frames
+                    {
+                        self.eof = true;
+                        break;
                     }
                     continue;
                 }
@@ -244,6 +377,7 @@ impl SymphoniaStreamDecoder {
                 self.decoder.as_mut(),
                 self.track_id,
                 &mut self.sample_buf,
+                None,
             ) {
                 Ok(Some((sr, pkt_ch, len, _pkt_ts))) => {
                     decode_errors = 0;
@@ -257,7 +391,10 @@ impl SymphoniaStreamDecoder {
                         }
                         self.sample_rate = sr;
                         self.channels = pkt_ch;
-                        break;
+                        if self.channels == 0 {
+                            break;
+                        }
+                        continue;
                     }
                     self.buf_cursor = 0;
                     self.buf_len = len;
@@ -280,11 +417,12 @@ impl SymphoniaStreamDecoder {
     }
 
     pub fn seek_ms(&mut self, target_ms: u64) -> Result<u64, String> {
-        let clamped_ms = if self.duration_ms > 0 {
+        let rel_ms = if self.duration_ms > 0 {
             target_ms.min(self.duration_ms)
         } else {
             target_ms
         };
+        let clamped_ms = self.start_ms.saturating_add(rel_ms);
         let target_time = Time::new(clamped_ms / 1000, (clamped_ms % 1000) as f64 / 1000.0);
         let seek_to = SeekTo::Time {
             time: target_time,
@@ -321,6 +459,7 @@ impl SymphoniaStreamDecoder {
                     self.decoder.as_mut(),
                     self.track_id,
                     &mut self.sample_buf,
+                    Some(seeked.required_ts),
                 ) {
                     Ok(Some((sr, pkt_ch, len, pkt_ts))) => {
                         decode_errors = 0;
@@ -367,7 +506,10 @@ impl SymphoniaStreamDecoder {
         } else {
             clamped_ms
         };
-        Ok(actual_ms)
+        let rel_actual_ms = actual_ms.saturating_sub(self.start_ms);
+        self.emitted_frames =
+            (((rel_actual_ms as u128) * (self.sample_rate as u128) + 500) / 1000) as u64;
+        Ok(rel_actual_ms)
     }
 
     fn decode_next_packet(
@@ -375,6 +517,7 @@ impl SymphoniaStreamDecoder {
         decoder: &mut dyn Decoder,
         track_id: u32,
         sample_buf: &mut Option<SampleBuffer<f64>>,
+        discard_before_ts: Option<u64>,
     ) -> Result<Option<(u32, u32, usize, u64)>, PacketError> {
         loop {
             let packet = match format.next_packet() {
@@ -405,6 +548,11 @@ impl SymphoniaStreamDecoder {
                     }
                     let ch = spec.channels.count() as u32;
                     let total_samples = frames * (ch as usize);
+                    if let Some(req_ts) = discard_before_ts
+                        && pkt_ts.saturating_add(frames as u64) <= req_ts
+                    {
+                        return Ok(Some((spec.rate, ch, total_samples, pkt_ts)));
+                    }
                     let needs_alloc = match sample_buf {
                         Some(sb) => sb.capacity() < total_samples,
                         None => true,
@@ -509,6 +657,25 @@ mod tests {
             after_seek += n;
         }
         assert!(after_seek > 40000 * 2 && after_seek <= 46000 * 2);
+
+        // Virtual track range decode (CUE slice: 500ms..1250ms = 750ms)
+        let mut range_dec = SymphoniaStreamDecoder::open_range(&wav_path, 500, Some(1250)).unwrap();
+        assert_eq!(range_dec.duration_ms(), 750);
+        let mut range_samples = 0usize;
+        loop {
+            let n = range_dec.read_interleaved_f64(&mut [0.0f64; 1024]).unwrap();
+            if n == 0 {
+                break;
+            }
+            range_samples += n;
+        }
+        let expected_frames = 44100usize * 750 / 1000;
+        assert!(
+            (range_samples / 2).abs_diff(expected_frames) <= 2,
+            "range_frames={} expected={}",
+            range_samples / 2,
+            expected_frames
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -48,8 +48,28 @@ data class GalleryCoverCollection(
 ) : CoverComposition
 
 class GalleryComposeFetcher
-private constructor(context: Context, private val data: GalleryCoverCollection, size: Size) :
-    CoverCompositionFetcher(context, data, size) {
+private constructor(
+    context: Context,
+    private val data: GalleryCoverCollection,
+    size: Size,
+    options: Options,
+    imageLoader: ImageLoader,
+) :
+    CoverCompositionFetcher(
+        context,
+        data,
+        size,
+        options,
+        imageLoader,
+        buildDiskCacheKey(
+            "g:",
+            data.covers,
+            size,
+            data.cornerRadiusRatio,
+            data.seed,
+            data.backgroundColor,
+        ),
+    ) {
 
     override fun compose(bitmaps: List<Bitmap>, size: Int, random: Random): Bitmap {
         val sizef = size.toFloat()
@@ -200,7 +220,7 @@ private constructor(context: Context, private val data: GalleryCoverCollection, 
             data: GalleryCoverCollection,
             options: Options,
             imageLoader: ImageLoader,
-        ) = GalleryComposeFetcher(options.context, data, options.size)
+        ) = GalleryComposeFetcher(options.context, data, options.size, options, imageLoader)
     }
 
     class Keyer @Inject constructor() : CoilKeyer<GalleryCoverCollection> {

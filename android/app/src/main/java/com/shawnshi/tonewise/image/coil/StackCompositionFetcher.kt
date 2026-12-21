@@ -53,8 +53,28 @@ data class StackCoverComposition(
  * @author OxygenCobalt (Alexander Capehart)
  */
 class StackCompositionFetcher
-private constructor(context: Context, val data: StackCoverComposition, size: Size) :
-    CoverCompositionFetcher(context, data, size) {
+private constructor(
+    context: Context,
+    val data: StackCoverComposition,
+    size: Size,
+    options: Options,
+    imageLoader: ImageLoader,
+) :
+    CoverCompositionFetcher(
+        context,
+        data,
+        size,
+        options,
+        imageLoader,
+        buildDiskCacheKey(
+            "s:",
+            data.covers,
+            size,
+            data.cornerRadiusRatio,
+            data.seed,
+            data.backgroundColor,
+        ),
+    ) {
     private val gapPaint =
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = data.backgroundColor
@@ -152,7 +172,7 @@ private constructor(context: Context, val data: StackCoverComposition, size: Siz
             data: StackCoverComposition,
             options: Options,
             imageLoader: ImageLoader,
-        ) = StackCompositionFetcher(options.context, data, options.size)
+        ) = StackCompositionFetcher(options.context, data, options.size, options, imageLoader)
     }
 
     class Keyer @Inject constructor() : CoilKeyer<StackCoverComposition> {

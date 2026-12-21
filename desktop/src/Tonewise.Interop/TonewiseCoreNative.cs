@@ -107,6 +107,24 @@ internal static class TonewiseCoreNative
     );
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe IntPtr tonewise_stream_open_range(
+        IntPtr pathUtf8,
+        ulong startMs,
+        ulong endMs,
+        int hasEnd,
+        uint* outSampleRate,
+        uint* outChannels,
+        uint* outBitsPerSample,
+        ulong* outDurationMs
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_parse_cue_json(IntPtr cueUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_probe_sacd_iso_json(IntPtr pathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern unsafe nint tonewise_decoder_read_f32(
         IntPtr handle,
         float* outBuf,
@@ -177,6 +195,31 @@ internal static class TonewiseCoreNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_dsp_create(uint sampleRateHz, uint channels);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_dsp_set_iso226(
+        IntPtr handle,
+        int enabled,
+        double refSplDb,
+        double volumeAttenDb
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_dsp_load_fir_ir(
+        IntPtr handle,
+        double* leftIr,
+        nuint leftLen,
+        double* rightIr,
+        nuint rightLen,
+        uint irSampleRateHz,
+        double dryWetMix
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_dsp_clear_fir_ir(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_dsp_set_fir_mix(IntPtr handle, double dryWetMix);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void tonewise_dsp_destroy(IntPtr handle);

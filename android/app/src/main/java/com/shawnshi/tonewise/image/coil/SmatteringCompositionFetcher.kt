@@ -50,8 +50,28 @@ data class SmatteringCoverComposition(
 ) : CoverComposition
 
 class SmatteringCompositionFetcher
-private constructor(context: Context, private val data: SmatteringCoverComposition, size: Size) :
-    CoverCompositionFetcher(context, data, size) {
+private constructor(
+    context: Context,
+    private val data: SmatteringCoverComposition,
+    size: Size,
+    options: Options,
+    imageLoader: ImageLoader,
+) :
+    CoverCompositionFetcher(
+        context,
+        data,
+        size,
+        options,
+        imageLoader,
+        buildDiskCacheKey(
+            "m:",
+            data.covers,
+            size,
+            data.cornerRadiusRatio,
+            data.seed,
+            data.backgroundColor,
+        ),
+    ) {
 
     override fun compose(bitmaps: List<Bitmap>, size: Int, random: Random): Bitmap {
         val sizef = size.toFloat()
@@ -142,7 +162,7 @@ private constructor(context: Context, private val data: SmatteringCoverCompositi
             data: SmatteringCoverComposition,
             options: Options,
             imageLoader: ImageLoader,
-        ) = SmatteringCompositionFetcher(options.context, data, options.size)
+        ) = SmatteringCompositionFetcher(options.context, data, options.size, options, imageLoader)
     }
 
     class Keyer @Inject constructor() : CoilKeyer<SmatteringCoverComposition> {

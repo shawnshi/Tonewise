@@ -93,6 +93,7 @@ public sealed class TpdfDitherProcessor
             {
                 16 => 16,
                 20 => 20,
+                32 => 32,
                 _ => 24,
             };
             double scale = 1L << (depth - 1);
@@ -134,7 +135,8 @@ public sealed class TpdfDitherProcessor
             double shaped;
             if (mode == NoiseShapingMode.Lipshitz2)
             {
-                shaped = sample + LipshitzC1 * _err1[channel] + LipshitzC2 * _err2[channel];
+                (double l1, double l2) = ResolveLipshitz2Coefficients(_sampleRateHz);
+                shaped = sample + l1 * _err1[channel] + l2 * _err2[channel];
             }
             else
             {
@@ -165,12 +167,22 @@ public sealed class TpdfDitherProcessor
         return Math.Clamp(sample + dither, -1.0, 1.0 - quant.Lsb);
     }
 
+    private static (double C1, double C2) ResolveLipshitz2Coefficients(int sampleRateHz) =>
+        sampleRateHz switch
+        {
+            <= 50_000 => (LipshitzC1, LipshitzC2),
+            <= 100_000 => (1.28, -0.58),
+            _ => (0.95, -0.28),
+        };
+
+    // Wannamaker 5th-order psychoacoustic E-weighted / ATH noise shaper coefficients
+    // with sample-rate-adaptive pole pullback for 96/192 kHz stability.
     private static (double C1, double C2, double C3, double C4, double C5) ResolveAth5thCoefficients(int sampleRateHz) =>
         sampleRateHz switch
         {
-            <= 50_000 => (2.2061, -2.5313, 1.8565, -0.8404, 0.2140),
-            <= 100_000 => (1.65, -1.05, 0.38, -0.08, 0.02),
-            _ => (1.10, -0.38, 0.0, 0.0, 0.0),
+            <= 50_000 => (2.033, -2.165, 1.959, -1.590, 0.6149),
+            <= 100_000 => (1.55, -0.95, 0.32, -0.05, 0.0),
+            _ => (1.05, -0.35, 0.0, 0.0, 0.0),
         };
 
     private ulong NextUInt64()

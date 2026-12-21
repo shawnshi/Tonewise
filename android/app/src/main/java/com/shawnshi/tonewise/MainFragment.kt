@@ -307,6 +307,7 @@ class MainFragment :
     }
 
     private var preDrawSyncAttached = false
+    private var isPredictiveBackActive = false
 
     private fun scheduleSheetTransitionSync(binding: FragmentMainBinding) {
         if (!preDrawSyncAttached && binding.playbackSheet.viewTreeObserver.isAlive) {
@@ -316,7 +317,7 @@ class MainFragment :
     }
 
     private fun detachPreDrawSyncIfIdle(binding: FragmentMainBinding) {
-        if (!preDrawSyncAttached) return
+        if (!preDrawSyncAttached || isPredictiveBackActive) return
         val pbState = (binding.playbackSheet.coordinatorLayoutBehavior as? PlaybackBottomSheetBehavior)?.state
         val qState = (binding.queueSheet.coordinatorLayoutBehavior as? QueueBottomSheetBehavior)?.state
         val pbMoving = pbState == BackportBottomSheetBehavior.STATE_DRAGGING || pbState == BackportBottomSheetBehavior.STATE_SETTLING
@@ -877,11 +878,13 @@ class MainFragment :
         }
     }
 
-    private class SheetBackPressedCallback(
+    private inner class SheetBackPressedCallback(
         private val playbackSheetBehavior: PlaybackBottomSheetBehavior<*>,
         private val queueSheetBehavior: QueueBottomSheetBehavior<*>?,
     ) : OnBackPressedCallback(false) {
         override fun handleOnBackStarted(backEvent: BackEventCompat) {
+            isPredictiveBackActive = true
+            binding?.let(::scheduleSheetTransitionSync)
             if (queueSheetShown()) {
                 unlikelyToBeNull(queueSheetBehavior).startBackProgress(backEvent)
                 return
@@ -894,6 +897,7 @@ class MainFragment :
         }
 
         override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+            binding?.let(::scheduleSheetTransitionSync)
             if (queueSheetShown()) {
                 unlikelyToBeNull(queueSheetBehavior).updateBackProgress(backEvent)
                 return
@@ -906,6 +910,8 @@ class MainFragment :
         }
 
         override fun handleOnBackPressed() {
+            isPredictiveBackActive = false
+            binding?.let(::scheduleSheetTransitionSync)
             if (queueSheetShown()) {
                 unlikelyToBeNull(queueSheetBehavior).handleBackInvoked()
                 invalidateEnabled()
@@ -921,6 +927,8 @@ class MainFragment :
         }
 
         override fun handleOnBackCancelled() {
+            isPredictiveBackActive = false
+            binding?.let(::scheduleSheetTransitionSync)
             if (queueSheetShown()) {
                 unlikelyToBeNull(queueSheetBehavior).cancelBackProgress()
                 return

@@ -748,7 +748,48 @@ fn evaluate_scene_with_work_keys(
         }
     }
 
-    let mut blocks: Vec<(usize, Vec<(usize, &RuleTrack)>)> = Vec::new();
+    enum TrackBlock<'a> {
+        Single(usize, &'a RuleTrack),
+        Work(Vec<(usize, &'a RuleTrack)>),
+    }
+
+    impl<'a> TrackBlock<'a> {
+        #[inline]
+        fn len(&self) -> usize {
+            match self {
+                Self::Single(_, _) => 1,
+                Self::Work(v) => v.len(),
+            }
+        }
+
+        #[inline]
+        fn avg_energy_milli(&self) -> u64 {
+            match self {
+                Self::Single(_, t) => u64::from(energy_rank(t.dj_energy)) * 1000,
+                Self::Work(v) => block_avg_energy_milli(v),
+            }
+        }
+
+        #[inline]
+        fn max_unplayed_days(&self) -> u32 {
+            match self {
+                Self::Single(_, t) => t.unplayed_days,
+                Self::Work(v) => v.iter().map(|(_, t)| t.unplayed_days).max().unwrap_or(0),
+            }
+        }
+
+        fn push_work(&mut self, item: (usize, &'a RuleTrack)) {
+            match self {
+                Self::Single(first_idx, first_track) => {
+                    let first = (*first_idx, *first_track);
+                    *self = Self::Work(vec![first, item]);
+                }
+                Self::Work(v) => v.push(item),
+            }
+        }
+    }
+
+    let mut blocks: Vec<(usize, TrackBlock<'_>)> = Vec::new();
     let mut work_indices: HashMap<&str, usize> = HashMap::new();
 
     for (idx, track) in tracks.iter().enumerate() {
@@ -764,19 +805,21 @@ fn evaluate_scene_with_work_keys(
         }
         if let Some(work_key) = work_keys[idx].as_deref() {
             if let Some(&slot) = work_indices.get(work_key) {
-                blocks[slot].1.push((idx, track));
+                blocks[slot].1.push_work((idx, track));
             } else {
                 let slot = blocks.len();
                 work_indices.insert(work_key, slot);
-                blocks.push((idx, vec![(idx, track)]));
+                blocks.push((idx, TrackBlock::Single(idx, track)));
             }
         } else {
-            blocks.push((idx, vec![(idx, track)]));
+            blocks.push((idx, TrackBlock::Single(idx, track)));
         }
     }
 
-    for (_, items) in &mut blocks {
-        if items.len() > 1 {
+    for (_, blk) in &mut blocks {
+        if let TrackBlock::Work(items) = blk
+            && items.len() > 1
+        {
             items.sort_by_key(|(idx, track)| {
                 (
                     positive_order_key(track.disc_number),
@@ -791,26 +834,30 @@ fn evaluate_scene_with_work_keys(
     match scene.sort_arc {
         SortArc::Flat | SortArc::WorkShuffle => {}
         SortArc::EnergyAsc => {
-            blocks.sort_by_cached_key(|(first_idx, items)| (block_avg_energy_milli(items), *first_idx));
+            blocks.sort_by_cached_key(|(first_idx, blk)| (blk.avg_energy_milli(), *first_idx));
         }
         SortArc::EnergyDescSleep => {
-            blocks.sort_by_cached_key(|(first_idx, items)| {
-                (std::cmp::Reverse(block_avg_energy_milli(items)), *first_idx)
+            blocks.sort_by_cached_key(|(first_idx, blk)| {
+                (std::cmp::Reverse(blk.avg_energy_milli()), *first_idx)
             });
         }
         SortArc::Rediscovery90d => {
-            blocks.sort_by_cached_key(|(first_idx, items)| {
-                let max_unplayed = items.iter().map(|(_, t)| t.unplayed_days).max().unwrap_or(0);
-                (std::cmp::Reverse(max_unplayed), *first_idx)
+            blocks.sort_by_cached_key(|(first_idx, blk)| {
+                (std::cmp::Reverse(blk.max_unplayed_days()), *first_idx)
             });
         }
     }
 
-    let total_out: usize = blocks.iter().map(|(_, items)| items.len()).sum();
+    let total_out: usize = blocks.iter().map(|(_, blk)| blk.len()).sum();
     let mut out = Vec::with_capacity(total_out);
-    for (_, items) in blocks {
-        for (_, t) in items {
-            out.push(t.track_uid.clone());
+    for (_, blk) in blocks {
+        match blk {
+            TrackBlock::Single(_, t) => out.push(t.track_uid.clone()),
+            TrackBlock::Work(items) => {
+                for (_, t) in items {
+                    out.push(t.track_uid.clone());
+                }
+            }
         }
     }
     out

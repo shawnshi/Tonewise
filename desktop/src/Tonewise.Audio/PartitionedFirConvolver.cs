@@ -24,13 +24,25 @@ public sealed class PartitionedFirConvolver
         double[] RightHeadIr,
         Complex[][] RightTailFfts,
         int MaxTapCount,
-        string? SourceLabel);
+        string? SourceLabel,
+        int PeakDelaySamples = 0);
+
+    private sealed class ConvolverState
+    {
+        public required ChannelConvolver[] Channels { get; init; }
+        public required int PeakDelaySamples { get; init; }
+        public required double[][] DryDelayBuf { get; init; }
+        public required int[] DryDelayPos { get; init; }
+    }
 
     private static readonly ConcurrentDictionary<(string Path, DateTime WriteUtc, int? SampleRateHz, bool NormalizeEnergy), PreparedImpulseSpec> s_preparedImpulseCache = new();
     private static readonly ConcurrentDictionary<(string Path, DateTime WriteUtc, int? SampleRateHz), (double[] Left, double[] Right)> s_impulseArrayCache = new();
 
     private readonly int _channels;
-    private ChannelConvolver[]? _channelConvolvers;
+    private ConvolverState? _state;
+    private ConvolverState? _fadeOldState;
+    private int _swapFadeRemaining;
+    private const int SwapFadeTotalFrames = 720; // ~15 ms @ 48 kHz clickless IR swap
     private volatile bool _isEnabled;
     private double _dryWetMix = 1.0;
 
@@ -56,13 +68,51 @@ public sealed class PartitionedFirConvolver
 
     public void Clear()
     {
-        Volatile.Write(ref _channelConvolvers, null);
+        Volatile.Write(ref _state, null);
+        Volatile.Write(ref _fadeOldState, null);
+        Volatile.Write(ref _swapFadeRemaining, 0);
         LoadedTapCount = 0;
         LoadedImpulsePath = null;
         _isEnabled = false;
     }
 
-    public void LoadImpulse(double[] leftIr, double[] rightIr, bool normalizeEnergy = false, string? sourceLabel = null)
+    private static int EstimatePeakDelaySamples(double[] leftIr, double[] rightIr)
+    {
+        int bestIdx = 0;
+        double bestMag = 0.0;
+        int limit = Math.Min(Math.Max(leftIr.Length, rightIr.Length), 4096);
+        for (int i = 0; i < limit; i++)
+        {
+            double l = i < leftIr.Length ? Math.Abs(leftIr[i]) : 0.0;
+            double r = i < rightIr.Length ? Math.Abs(rightIr[i]) : 0.0;
+            double m = Math.Max(l, r);
+            if (m > bestMag)
+            {
+                bestMag = m;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private ConvolverState CreateState(ChannelConvolver[] convolvers, int peakDelay)
+    {
+        int delayLen = Math.Max(1, peakDelay);
+        var dryBuf = new double[_channels][];
+        for (int ch = 0; ch < _channels; ch++)
+        {
+            dryBuf[ch] = peakDelay > 0 ? new double[delayLen] : [];
+        }
+        return new ConvolverState
+        {
+            Channels = convolvers,
+            PeakDelaySamples = peakDelay,
+            DryDelayBuf = dryBuf,
+            DryDelayPos = new int[_channels],
+        };
+    }
+
+    public void LoadImpulse(double[] leftIr, double[] rightIr, bool normalizeEnergy = false, string? sourceLabel = null, bool crossfade = false)
     {
         ArgumentNullException.ThrowIfNull(leftIr);
         ArgumentNullException.ThrowIfNull(rightIr);
@@ -91,7 +141,20 @@ public sealed class PartitionedFirConvolver
             convolvers[ch] = new ChannelConvolver(ir);
         }
 
-        Volatile.Write(ref _channelConvolvers, convolvers);
+        int peakDelay = EstimatePeakDelaySamples(lTrimmed, rTrimmed);
+        var nextState = CreateState(convolvers, peakDelay);
+        var prevState = Volatile.Read(ref _state);
+        if (crossfade && prevState is not null && _isEnabled)
+        {
+            Volatile.Write(ref _fadeOldState, prevState);
+            Volatile.Write(ref _swapFadeRemaining, SwapFadeTotalFrames * _channels);
+        }
+        else
+        {
+            Volatile.Write(ref _fadeOldState, null);
+            Volatile.Write(ref _swapFadeRemaining, 0);
+        }
+        Volatile.Write(ref _state, nextState);
         LoadedTapCount = Math.Max(lTrimmed.Length, rTrimmed.Length);
         LoadedImpulsePath = sourceLabel;
         _isEnabled = true;
@@ -196,6 +259,7 @@ public sealed class PartitionedFirConvolver
                     ScaleByInverseNorm(rTrimmed, sharedNorm);
                 }
             }
+            int peakDelay = EstimatePeakDelaySamples(lTrimmed, rTrimmed);
             var (lHead, lTail) = BuildChannelSpecParts(lTrimmed);
             var (rHead, rTail) = BuildChannelSpecParts(rTrimmed);
             prepared = new PreparedImpulseSpec(
@@ -204,7 +268,8 @@ public sealed class PartitionedFirConvolver
                 rHead,
                 rTail,
                 Math.Max(lTrimmed.Length, rTrimmed.Length),
-                filePath);
+                filePath,
+                peakDelay);
             if (s_preparedImpulseCache.Count >= ImpulseCacheLimit)
             {
                 s_preparedImpulseCache.Clear();
@@ -215,7 +280,7 @@ public sealed class PartitionedFirConvolver
         return prepared;
     }
 
-    public void ApplyPreparedImpulse(PreparedImpulseSpec? prepared)
+    public void ApplyPreparedImpulse(PreparedImpulseSpec? prepared, bool crossfade = false)
     {
         if (prepared is null || prepared.MaxTapCount <= 0)
         {
@@ -230,7 +295,19 @@ public sealed class PartitionedFirConvolver
                 isLeft ? prepared.LeftHeadIr : prepared.RightHeadIr,
                 isLeft ? prepared.LeftTailFfts : prepared.RightTailFfts);
         }
-        Volatile.Write(ref _channelConvolvers, convolvers);
+        var nextState = CreateState(convolvers, prepared.PeakDelaySamples);
+        var prevState = Volatile.Read(ref _state);
+        if (crossfade && prevState is not null && _isEnabled)
+        {
+            Volatile.Write(ref _fadeOldState, prevState);
+            Volatile.Write(ref _swapFadeRemaining, SwapFadeTotalFrames * _channels);
+        }
+        else
+        {
+            Volatile.Write(ref _fadeOldState, null);
+            Volatile.Write(ref _swapFadeRemaining, 0);
+        }
+        Volatile.Write(ref _state, nextState);
         LoadedTapCount = prepared.MaxTapCount;
         LoadedImpulsePath = prepared.SourceLabel;
         _isEnabled = true;
@@ -383,29 +460,75 @@ public sealed class PartitionedFirConvolver
         {
             drySample = 0.0;
         }
-        var convs = Volatile.Read(ref _channelConvolvers);
-        if (!_isEnabled || convs is null || channel < 0 || channel >= convs.Length)
+        var state = Volatile.Read(ref _state);
+        if (!_isEnabled || state is null || channel < 0 || channel >= state.Channels.Length)
         {
             return drySample;
         }
 
-        double wet = convs[channel].ProcessSample(drySample);
+        double wet = state.Channels[channel].ProcessSample(drySample);
         if (!double.IsFinite(wet))
         {
-            return drySample;
+            wet = drySample;
         }
+        int fadeRem = Volatile.Read(ref _swapFadeRemaining);
+        var oldState = Volatile.Read(ref _fadeOldState);
+        if (fadeRem > 0 && oldState is not null && channel < oldState.Channels.Length)
+        {
+            double oldWet = oldState.Channels[channel].ProcessSample(drySample);
+            double f = fadeRem / (double)(SwapFadeTotalFrames * _channels);
+            if (double.IsFinite(oldWet))
+            {
+                wet = wet + (oldWet - wet) * f;
+            }
+            int nextFade = fadeRem - 1;
+            Volatile.Write(ref _swapFadeRemaining, nextFade);
+            if (nextFade <= 0)
+            {
+                Volatile.Write(ref _fadeOldState, null);
+            }
+        }
+
         double mix = DryWetMix;
-        return drySample * (1.0 - mix) + wet * mix;
+        if (mix >= 1.0 - 1e-9)
+        {
+            // Still feed dry alignment delay buffer when active so live dry/wet changes never glitch.
+            if (state.PeakDelaySamples > 0)
+            {
+                var dBuf = state.DryDelayBuf[channel];
+                int dPos = state.DryDelayPos[channel];
+                dBuf[dPos] = drySample;
+                state.DryDelayPos[channel] = (dPos + 1) % state.PeakDelaySamples;
+            }
+            return wet;
+        }
+        double alignedDry = drySample;
+        if (state.PeakDelaySamples > 0)
+        {
+            var dBuf = state.DryDelayBuf[channel];
+            int dPos = state.DryDelayPos[channel];
+            alignedDry = dBuf[dPos];
+            dBuf[dPos] = drySample;
+            state.DryDelayPos[channel] = (dPos + 1) % state.PeakDelaySamples;
+        }
+        return alignedDry * (1.0 - mix) + wet * mix;
     }
 
     public void Reset()
     {
-        var convs = Volatile.Read(ref _channelConvolvers);
-        if (convs is null) return;
-        foreach (var conv in convs)
+        var state = Volatile.Read(ref _state);
+        if (state is null) return;
+        foreach (var conv in state.Channels)
         {
             conv.Reset();
         }
+        for (int ch = 0; ch < state.DryDelayBuf.Length; ch++)
+        {
+            Array.Clear(state.DryDelayBuf[ch]);
+            state.DryDelayPos[ch] = 0;
+        }
+        Volatile.Write(ref _fadeOldState, null);
+        Volatile.Write(ref _swapFadeRemaining, 0);
     }
 
     public void ResetState() => Reset();
@@ -414,17 +537,29 @@ public sealed class PartitionedFirConvolver
     {
         if (ir.Length <= 1 || srcRate <= 0 || dstRate <= 0 || srcRate == dstRate) return ir;
         double ratio = dstRate / (double)srcRate;
-        int outLen = (int)Math.Clamp(Math.Round(ir.Length * ratio), 1.0, MaxTaps);
-        double[] resampled = new double[outLen];
         const int halfTaps = 32;
         const double beta = 10.0;
         double cutoff = Math.Min(1.0, ratio) * 0.94;
         double invI0 = 1.0 / BesselI0(beta);
         double gainScale = (srcRate / (double)dstRate) * cutoff;
 
+        // Detect minimum-phase IRs (peak near index 0) and shift the sinc window inside the exact
+        // resampled length so the left half of the symmetric sinc kernel is preserved without changing outLen.
+        int peakIdx = 0;
+        double peakMag = 0.0;
+        int scan = Math.Min(ir.Length, 32);
+        for (int i = 0; i < scan; i++)
+        {
+            double m = Math.Abs(ir[i]);
+            if (m > peakMag) { peakMag = m; peakIdx = i; }
+        }
+        int outLen = (int)Math.Clamp(Math.Round(ir.Length * ratio), 1.0, MaxTaps);
+        int prePad = peakIdx < 8 ? Math.Clamp((int)Math.Ceiling(16 * ratio), 0, Math.Max(0, outLen / 2)) : 0;
+        double[] resampled = new double[outLen];
+
         for (int i = 0; i < outLen; i++)
         {
-            double srcPos = i / ratio;
+            double srcPos = (i - prePad) / ratio;
             int center = (int)Math.Floor(srcPos);
             double acc = 0.0;
             for (int k = center - halfTaps + 1; k <= center + halfTaps; k++)

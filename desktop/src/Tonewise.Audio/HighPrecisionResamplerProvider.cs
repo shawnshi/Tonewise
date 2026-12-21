@@ -27,22 +27,25 @@ public enum UpsamplingMode
 /// </summary>
 public sealed class HighPrecisionResamplerProvider : ISampleProvider
 {
-    private const int Taps = 128;
-    private const int HalfTaps = Taps / 2;
+    private const int BaseTaps = 128;
+    private const int MaxTaps = 1024;
     private const int PhaseSteps = 256;
     private const double KaiserBeta = 14.5; // > 144 dB stopband attenuation
     private const int OversampleFactor = PhaseSteps; // Exact 1:1 phase alignment (zero linear-interp spurs)
     private const int CepstrumFftSize = 131072;
     private const int MaxCachedTables = 16;
 
-    private static readonly ConcurrentDictionary<(int InRate, int OutRate, ResamplerPhaseMode Mode), double[][]> TableCache = new();
+    private static readonly ConcurrentDictionary<(int InRate, int OutRate, ResamplerPhaseMode Mode, int Taps), double[][]> TableCache = new();
 
     private readonly ISampleProvider _source;
     private readonly int _channels;
     private readonly int _inRate;
     private readonly int _outRate;
+    private readonly int _taps;
+    private readonly int _halfTaps;
     private readonly double _step;
-    private readonly double[][] _phaseTable; // [PhaseSteps + 1][Taps]
+    private readonly double[][] _phaseTable; // [PhaseSteps + 1][_taps]
+    private readonly double[] _interpWeights; // hoisted per-frame kernel interpolation buffer
     private readonly int _leadingZeroFrames;
 
     private float[] _inBuf;
@@ -69,33 +72,53 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         PhaseMode = phaseMode;
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(_outRate, _channels);
 
+        _taps = ResolveTapCount(_inRate, _outRate, phaseMode);
+        _halfTaps = _taps / 2;
         _step = (double)_inRate / _outRate;
-        _phaseTable = GetOrBuildPolyphaseTable(_inRate, _outRate, phaseMode);
-        _leadingZeroFrames = ResolveLeadingZeroFrames(phaseMode);
+        _phaseTable = GetOrBuildPolyphaseTable(_inRate, _outRate, phaseMode, _taps);
+        _interpWeights = new double[_taps];
+        _leadingZeroFrames = ResolveLeadingZeroFrames(phaseMode, _taps);
 
         // Pre-allocate input history + chunk buffer once (zero steady-state heap allocations)
-        const int InitialBufferFrames = 4096 + Taps * 2;
-        _inBuf = new float[InitialBufferFrames * _channels];
+        int initialBufferFrames = 4096 + _taps * 2;
+        _inBuf = new float[initialBufferFrames * _channels];
 
         // Pre-seed leading zeros aligned to each phase mode's causal impulse peak so frame 0 is never truncated.
         _inCountFrames = _leadingZeroFrames;
-        _srcPos = HalfTaps;
-        _tailFramesRemaining = Taps;
+        _srcPos = _halfTaps;
+        _tailFramesRemaining = _taps;
+    }
+
+    private static int ResolveTapCount(int inRate, int outRate, ResamplerPhaseMode mode)
+    {
+        if (outRate >= inRate)
+        {
+            return BaseTaps;
+        }
+        // Scale tap count inversely with downsampling ratio (capped at 1024) so DXD 352.8->48 kHz
+        // and 192->48 kHz keep crisp anti-aliasing stopbands and flat passband edges.
+        double ratio = Math.Max(0.05, (double)outRate / inRate);
+        int scaled = (int)Math.Ceiling(BaseTaps / ratio);
+        if ((scaled & 1) != 0) scaled++;
+        // Cap cepstral modes at 512 so CepstrumFftSize (131072) always accommodates Taps * PhaseSteps.
+        int cap = mode is ResamplerPhaseMode.LinearPhase or ResamplerPhaseMode.Apodizing ? MaxTaps : 512;
+        return Math.Clamp(scaled, BaseTaps, cap);
     }
 
     public static void PrewarmPolyphaseTable(int inRate, int outRate, ResamplerPhaseMode mode)
     {
         if (inRate > 0 && outRate > 0 && inRate != outRate)
         {
-            _ = GetOrBuildPolyphaseTable(inRate, outRate, mode);
+            int taps = ResolveTapCount(inRate, outRate, mode);
+            _ = GetOrBuildPolyphaseTable(inRate, outRate, mode, taps);
         }
     }
 
-    private static int ResolveLeadingZeroFrames(ResamplerPhaseMode mode) => mode switch
+    private static int ResolveLeadingZeroFrames(ResamplerPhaseMode mode, int taps) => mode switch
     {
-        ResamplerPhaseMode.MinimumPhase => Taps,              // peak at tap Taps-1 (127) -> startFrame(1) + 127 = 128
-        ResamplerPhaseMode.IntermediatePhase => Taps - Taps / 4, // peak at tap 95 -> startFrame(1) + 95 = 96
-        _ => HalfTaps,                                        // symmetric peak at tap 63 -> startFrame(1) + 63 = 64
+        ResamplerPhaseMode.MinimumPhase => taps,
+        ResamplerPhaseMode.IntermediatePhase => taps - taps / 4,
+        _ => taps / 2,
     };
 
     public WaveFormat WaveFormat { get; }
@@ -174,9 +197,9 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
     {
         Array.Clear(_inBuf);
         _inCountFrames = _leadingZeroFrames;
-        _srcPos = HalfTaps;
+        _srcPos = _halfTaps;
         _sourceEof = false;
-        _tailFramesRemaining = Taps;
+        _tailFramesRemaining = _taps;
     }
 
     public int Read(float[] buffer, int offset, int count)
@@ -195,10 +218,13 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         if (requestedFrames <= 0) return 0;
 
         int outFrames = 0;
+        int taps = _taps;
+        int halfTaps = _halfTaps;
+        double[] weights = _interpWeights;
         while (outFrames < requestedFrames)
         {
             int intPos = (int)Math.Floor(_srcPos);
-            int neededFrames = intPos + HalfTaps + 1;
+            int neededFrames = intPos + halfTaps + 1;
 
             if (neededFrames > _inCountFrames)
             {
@@ -207,7 +233,7 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
                     break;
                 }
                 intPos = (int)Math.Floor(_srcPos);
-                neededFrames = intPos + HalfTaps + 1;
+                neededFrames = intPos + halfTaps + 1;
                 if (neededFrames > _inCountFrames)
                 {
                     break;
@@ -222,17 +248,23 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
 
             double[] c0 = _phaseTable[phaseIdx];
             double[] c1 = _phaseTable[phaseIdx + 1];
+            // Hoist kernel phase interpolation out of the channel loop.
+            for (int k = 0; k < taps; k++)
+            {
+                weights[k] = c0[k] + (c1[k] - c0[k]) * phaseFrac;
+            }
 
-            int startFrame = intPos - HalfTaps + 1;
+            int startFrame = intPos - halfTaps + 1;
             int outBase = offset + outFrames * _channels;
 
             for (int ch = 0; ch < _channels; ch++)
             {
                 double acc = 0.0;
-                for (int k = 0; k < Taps; k++)
+                int sampleIdx = startFrame * _channels + ch;
+                for (int k = 0; k < taps; k++)
                 {
-                    double w = c0[k] + (c1[k] - c0[k]) * phaseFrac;
-                    acc += _inBuf[(startFrame + k) * _channels + ch] * w;
+                    acc += _inBuf[sampleIdx] * weights[k];
+                    sampleIdx += _channels;
                 }
                 if (!double.IsFinite(acc)) acc = 0.0;
                 buffer[outBase + ch] = (float)acc;
@@ -247,9 +279,9 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
 
     private bool RefillInputBuffer(int neededFrames)
     {
-        // Shift consumed frames out, keeping (HalfTaps - 1) lookback frames before floor(_srcPos)
+        // Shift consumed frames out, keeping (_halfTaps - 1) lookback frames before floor(_srcPos)
         int intPos = (int)Math.Floor(_srcPos);
-        int keepFromFrame = Math.Max(0, intPos - HalfTaps + 1);
+        int keepFromFrame = Math.Max(0, intPos - _halfTaps + 1);
         if (keepFromFrame > 0)
         {
             if (keepFromFrame <= _inCountFrames)
@@ -336,9 +368,9 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         return _inCountFrames >= neededFrames;
     }
 
-    private static double[][] GetOrBuildPolyphaseTable(int inRate, int outRate, ResamplerPhaseMode mode)
+    private static double[][] GetOrBuildPolyphaseTable(int inRate, int outRate, ResamplerPhaseMode mode, int taps)
     {
-        var key = (inRate, outRate, mode);
+        var key = (inRate, outRate, mode, taps);
         if (TableCache.TryGetValue(key, out var cached))
         {
             return cached;
@@ -347,8 +379,8 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         double ratio = Math.Min(1.0, (double)outRate / inRate);
         double cutoff = mode == ResamplerPhaseMode.Apodizing ? ratio * 0.875 : ratio * 0.94;
         double[][] built = mode is ResamplerPhaseMode.LinearPhase or ResamplerPhaseMode.Apodizing
-            ? BuildLinearPolyphaseTable(cutoff)
-            : BuildCepstralPolyphaseTable(cutoff, intermediate: mode == ResamplerPhaseMode.IntermediatePhase);
+            ? BuildLinearPolyphaseTable(cutoff, taps)
+            : BuildCepstralPolyphaseTable(cutoff, taps, intermediate: mode == ResamplerPhaseMode.IntermediatePhase);
 
         if (TableCache.Count >= MaxCachedTables)
         {
@@ -358,21 +390,22 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         return built;
     }
 
-    private static double[][] BuildLinearPolyphaseTable(double cutoff)
+    private static double[][] BuildLinearPolyphaseTable(double cutoff, int taps)
     {
+        int halfTaps = taps / 2;
         double[][] table = new double[PhaseSteps + 1][];
         double i0Beta = BesselI0(KaiserBeta);
 
         for (int p = 0; p <= PhaseSteps; p++)
         {
             double frac = (double)p / PhaseSteps;
-            double[] coeffs = new double[Taps];
+            double[] coeffs = new double[taps];
             double sum = 0.0;
 
-            for (int k = 0; k < Taps; k++)
+            for (int k = 0; k < taps; k++)
             {
-                double x = (k - (HalfTaps - 1)) - frac;
-                double normPos = x / HalfTaps;
+                double x = (k - (halfTaps - 1)) - frac;
+                double normPos = x / halfTaps;
                 double w = Math.Abs(normPos) >= 1.0
                     ? 0.0
                     : BesselI0(KaiserBeta * Math.Sqrt(Math.Max(0.0, 1.0 - normPos * normPos))) / i0Beta;
@@ -389,19 +422,22 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         return table;
     }
 
-    private static double[][] BuildCepstralPolyphaseTable(double cutoff, bool intermediate)
+    private static double[][] BuildCepstralPolyphaseTable(double cutoff, int taps, bool intermediate)
     {
-        // Build 8x oversampled symmetric Kaiser-sinc prototype of odd length M = Taps * OS + 1
-        int protoLen = Taps * OversampleFactor + 1;
+        int halfTaps = taps / 2;
+        // Build oversampled symmetric Kaiser-sinc prototype of odd length M = taps * OS + 1
+        int protoLen = taps * OversampleFactor + 1;
         int center = protoLen / 2;
+        int fftSize = CepstrumFftSize;
+        while (fftSize < protoLen * 4) fftSize <<= 1;
         double i0Beta = BesselI0(KaiserBeta);
 
-        var spectrum = new Complex[CepstrumFftSize];
+        var spectrum = new Complex[fftSize];
         double protoSum = 0.0;
         for (int i = 0; i < protoLen; i++)
         {
             double x = (i - center) / (double)OversampleFactor;
-            double normPos = x / HalfTaps;
+            double normPos = x / halfTaps;
             double w = Math.Abs(normPos) >= 1.0
                 ? 0.0
                 : BesselI0(KaiserBeta * Math.Sqrt(Math.Max(0.0, 1.0 - normPos * normPos))) / i0Beta;
@@ -422,8 +458,8 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         Radix2Fft(spectrum, inverse: false);
 
         // Log-magnitude spectrum (floor at -240 dB to keep real cepstrum strictly finite & smooth)
-        var cepstrum = new Complex[CepstrumFftSize];
-        for (int k = 0; k < CepstrumFftSize; k++)
+        var cepstrum = new Complex[fftSize];
+        for (int k = 0; k < fftSize; k++)
         {
             double mag = Math.Max(spectrum[k].Magnitude, 1e-12);
             cepstrum[k] = new Complex(Math.Log(mag), 0.0);
@@ -434,39 +470,39 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
         // intermediate-phase blends 50% Hilbert phase while keeping identical magnitude response.
         double causalScale = intermediate ? 1.5 : 2.0;
         double antiCausalScale = intermediate ? 0.5 : 0.0;
-        for (int n = 1; n < CepstrumFftSize / 2; n++)
+        for (int n = 1; n < fftSize / 2; n++)
         {
             cepstrum[n] *= causalScale;
-            cepstrum[CepstrumFftSize - n] *= antiCausalScale;
+            cepstrum[fftSize - n] *= antiCausalScale;
         }
 
         Radix2Fft(cepstrum, inverse: false);
-        for (int k = 0; k < CepstrumFftSize; k++)
+        for (int k = 0; k < fftSize; k++)
         {
             cepstrum[k] = Complex.Exp(cepstrum[k]);
         }
         Radix2Fft(cepstrum, inverse: true);
 
-        // Extract causal impulse array with optional small pre-shift for IntermediatePhase so pre-ringing fits in [0..Taps-1]
-        int maxProtoOs = Taps * OversampleFactor;
+        // Extract causal impulse array with optional small pre-shift for IntermediatePhase so pre-ringing fits in [0..taps-1]
+        int maxProtoOs = taps * OversampleFactor;
         double[] hShaped = new double[maxProtoOs + OversampleFactor + 4];
-        int circularPreShift = intermediate ? (Taps / 4) * OversampleFactor : 0;
+        int circularPreShift = intermediate ? (taps / 4) * OversampleFactor : 0;
         for (int i = 0; i < hShaped.Length; i++)
         {
-            int srcIdx = (i - circularPreShift + CepstrumFftSize) % CepstrumFftSize;
+            int srcIdx = (i - circularPreShift + fftSize) % fftSize;
             hShaped[i] = cepstrum[srcIdx].Real;
         }
 
         double[][] table = new double[PhaseSteps + 1][];
         for (int p = 0; p <= PhaseSteps; p++)
         {
-            double[] coeffs = new double[Taps];
+            double[] coeffs = new double[taps];
             double sum = 0.0;
 
-            for (int k = 0; k < Taps; k++)
+            for (int k = 0; k < taps; k++)
             {
                 // Exact 1:1 phase grid since OversampleFactor == PhaseSteps; p shifts causal peak rightward cleanly.
-                int idx = (Taps - 1 - k) * OversampleFactor + p;
+                int idx = (taps - 1 - k) * OversampleFactor + p;
                 double val = (uint)idx < (uint)hShaped.Length ? hShaped[idx] : 0.0;
                 coeffs[k] = val;
                 sum += val;

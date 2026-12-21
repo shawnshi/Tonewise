@@ -223,5 +223,17 @@ class SongListFragment :
         override fun onBindViewHolder(holder: SongViewHolder, position: Int) {
             holder.bind(getItem(position), listener)
         }
+
+        override fun onBindViewHolder(
+            holder: SongViewHolder,
+            position: Int,
+            payloads: List<Any>,
+        ) {
+            if (payloads.contains(PAYLOAD_PLAY_COUNT)) {
+                holder.bindPlayCount(getItem(position))
+                return
+            }
+            super.onBindViewHolder(holder, position, payloads)
+        }
     }
 }

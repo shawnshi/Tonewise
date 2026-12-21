@@ -374,13 +374,17 @@ class ReplayGainAudioProcessorTest {
         processor.configure(AudioProcessor.AudioFormat(48000, 1, C.ENCODING_PCM_FLOAT))
         processor.flush()
 
-        val input = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN)
-        input.putFloat(0.9f) // 0.9 * ~2.0x boost = ~1.8 -> must be soft-limited <= ceiling (< 1.0)
+        val input = ByteBuffer.allocateDirect(4 * 256).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(256) { input.putFloat(0.9f) } // 0.9 * ~2.0x boost = ~1.8 -> must be limited <= ceiling (< 1.0)
         input.flip()
 
         processor.queueInput(input)
         val out = processor.output.order(ByteOrder.LITTLE_ENDIAN)
-        val limited = out.getFloat()
+        assertTrue("Expected output frames after lookahead latency", out.remaining() >= 4)
+        var limited = 0f
+        while (out.remaining() >= 4) {
+            limited = out.getFloat()
+        }
         val ceiling = 10.0.pow(-0.2 / 20.0).toFloat()
         assertTrue("Expected positive sample after boost: $limited", limited > 0.7f)
         assertTrue("Expected soft-limited below ceiling ($ceiling), got $limited", limited <= ceiling + 1e-5f)

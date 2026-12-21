@@ -386,7 +386,9 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
     }
 
     private fun updatePosition(positionDs: Long) {
-        requireBinding().playbackProgressBar.progress = positionDs.toInt()
+        val binding = requireBinding()
+        if (binding.root.alpha <= 0f) return
+        binding.playbackProgressBar.progress = positionDs.toInt()
     }
 
     private fun updateBarAction(

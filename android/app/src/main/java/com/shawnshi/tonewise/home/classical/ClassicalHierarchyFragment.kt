@@ -93,6 +93,7 @@ import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.formatDurationMs
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.disallowParentPagerIntercept
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.TonewiseDisplayFontFamily
 import com.shawnshi.tonewise.ui.UISettings
@@ -320,6 +321,7 @@ private fun ClassicalHierarchyContent(
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
+                                .disallowParentPagerIntercept()
                                 .padding(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -501,6 +503,7 @@ private fun ClassicalHierarchyContent(
                     Row(
                         modifier =
                             Modifier.fillMaxWidth()
+                                .disallowParentPagerIntercept()
                                 .horizontalScroll(rememberScrollState())
                                 .padding(horizontal = 16.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -640,6 +643,7 @@ private fun ClassicalHierarchyContent(
                                         Row(
                                             modifier =
                                                 Modifier.fillMaxWidth()
+                                                    .disallowParentPagerIntercept()
                                                     .horizontalScroll(rememberScrollState())
                                                     .padding(top = 6.dp, bottom = 4.dp),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -169,6 +169,28 @@ public sealed partial class MainViewModel
 
     public event Action? DspCurveChanged;
 
+    [ObservableProperty] private double _replayGainTargetLufs = -18.0;
+
+    partial void OnReplayGainTargetLufsChanged(double value)
+    {
+        double clamped = double.IsFinite(value) ? Math.Clamp(value, -23.0, -10.0) : -18.0;
+        if (Math.Abs(clamped - value) > 1e-4)
+        {
+            ReplayGainTargetLufs = clamped;
+            return;
+        }
+        _engine.ReplayGainTargetLufs = clamped;
+    }
+
+    [RelayCommand]
+    private void SetReplayGainTargetPreset(string? presetLufs)
+    {
+        if (double.TryParse(presetLufs, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double target))
+        {
+            ReplayGainTargetLufs = target;
+        }
+    }
+
     [RelayCommand]
     private void ResetDspParameter(string? parameterKey)
     {

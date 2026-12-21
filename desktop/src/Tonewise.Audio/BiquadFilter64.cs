@@ -527,8 +527,17 @@ public sealed class BiquadFilter64
         && Math.Abs(_tb1 - _ta1) < 1e-12
         && Math.Abs(_tb2 - _ta2) < 1e-12;
 
+    private BiquadFilter64(BiquadChannelScope scope, int channels)
+    {
+        ChannelScope = scope;
+        _channels = Math.Max(channels, 1);
+        _z1 = new double[_channels];
+        _z2 = new double[_channels];
+        _b0 = _tb0 = 1.0;
+    }
+
     public static BiquadFilter64 CreateIdentity(BiquadChannelScope scope, int channels) =>
-        new(new BiquadSpec(BiquadKind.Peaking, 1000.0, 0.0, 1.0, scope), 48000, channels);
+        new(scope, channels);
 
     public void RampToIdentity(int sampleRateHz) =>
         UpdateCoefficients(new BiquadSpec(BiquadKind.Peaking, 1000.0, 0.0, 1.0, ChannelScope), sampleRateHz);

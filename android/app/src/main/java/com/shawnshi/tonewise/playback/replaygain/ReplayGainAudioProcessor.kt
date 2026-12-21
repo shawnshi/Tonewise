@@ -27,6 +27,7 @@ import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import org.oxycblt.musikr.core.TonewiseCore
 import javax.inject.Inject
 import kotlin.math.PI
 import kotlin.math.abs
@@ -38,6 +39,7 @@ import kotlin.math.roundToLong
 import kotlin.math.tanh
 import com.shawnshi.tonewise.music.ClassicalWorkKey
 import com.shawnshi.tonewise.playback.PlaybackSettings
+import com.shawnshi.tonewise.playback.audio.OutputRouteType
 import com.shawnshi.tonewise.playback.dsp.DspChainConfig
 import com.shawnshi.tonewise.playback.dsp.DspConfigSource
 import com.shawnshi.tonewise.playback.dsp.DspTelemetrySnapshot
@@ -77,8 +79,23 @@ constructor(
     @Volatile private var lastObservedDspConfig: DspChainConfig? = null
     @Volatile private var lastObservedNonIdentityDsp: Boolean = false
     private var workBuffer = DoubleArray(0)
+    private var resamplerHandle: Long = 0L
+    private var resamplerInRate: Int = 0
+    private var resamplerOutRate: Int = 0
+    private var resamplerChannels: Int = 0
+    private var pendingResamplerHandle: Long = 0L
+    private var pendingResampleInRate: Int = 0
+    private var pendingResampleOutRate: Int = 0
+    private var pendingResampleChannels: Int = 0
+    private var resamplerInDirect: ByteBuffer? = null
+    private var resamplerOutDirect: ByteBuffer? = null
+    private var resamplerOutWork = DoubleArray(0)
+    @Volatile private var activeRouteType: OutputRouteType = OutputRouteType.UNKNOWN
+    @Volatile private var lockedMixerSampleRateHz: Int? = null
+    @Volatile private var activeOutputSampleRateHz: Int = 0
     private val pendingDspReset = AtomicBoolean(false)
     private val pendingSmoothFadeIn = AtomicBoolean(false)
+    private var pendingTailDrain: Boolean = false
     private var fadeInPosFrames: Int = 0
     private var fadeInTotalFrames: Int = 0
     private var currentFastGain: Double = 1.0
@@ -122,10 +139,148 @@ constructor(
     }
 
     /** Remove this instance from the components required for it to function correctly. */
+    val isInternalResamplerActive: Boolean
+        get() =
+            (resamplerHandle != 0L && activeOutputSampleRateHz > 0 && activeOutputSampleRateHz != inputAudioFormat.sampleRate) ||
+                (pendingResamplerHandle != 0L && pendingResampleOutRate > 0 && pendingResampleOutRate != pendingResampleInRate)
+
+    val isBluetoothLimiterGuardActive: Boolean
+        get() = activeRouteType == OutputRouteType.BLUETOOTH
+
+    fun setActiveOutputRoute(routeType: OutputRouteType, lockedMixerRateHz: Int?) {
+        activeRouteType = routeType
+        lockedMixerSampleRateHz = lockedMixerRateHz?.takeIf { it >= 8000 }
+        val ceilingOverride = if (routeType == OutputRouteType.BLUETOOTH) -1.0 else null
+        dspEngine.setLimiterCeilingOverrideDb(ceilingOverride)
+    }
+
     fun release() {
         playbackManager.removeListener(this)
         playbackSettings.unregisterListener(this)
+        releaseResampler()
         dspEngine.release()
+    }
+
+    private fun releasePendingResampler() {
+        if (pendingResamplerHandle != 0L) {
+            runCatching { TonewiseCore.resamplerDestroy(pendingResamplerHandle) }
+            pendingResamplerHandle = 0L
+        }
+        pendingResampleInRate = 0
+        pendingResampleOutRate = 0
+        pendingResampleChannels = 0
+    }
+
+    private fun releaseResampler() {
+        releasePendingResampler()
+        if (resamplerHandle != 0L) {
+            runCatching { TonewiseCore.resamplerDestroy(resamplerHandle) }
+            resamplerHandle = 0L
+            resamplerInRate = 0
+            resamplerOutRate = 0
+            resamplerChannels = 0
+        }
+    }
+
+    private fun preparePendingResampler(inRate: Int, outRate: Int, channels: Int): Boolean {
+        if (inRate <= 0 || outRate <= 0 || inRate == outRate) {
+            releasePendingResampler()
+            return false
+        }
+        if (resamplerHandle != 0L &&
+            resamplerInRate == inRate &&
+            resamplerOutRate == outRate &&
+            resamplerChannels == channels
+        ) {
+            releasePendingResampler()
+            pendingResampleInRate = inRate
+            pendingResampleOutRate = outRate
+            pendingResampleChannels = channels
+            return true
+        }
+        if (pendingResamplerHandle != 0L &&
+            pendingResampleInRate == inRate &&
+            pendingResampleOutRate == outRate &&
+            pendingResampleChannels == channels
+        ) {
+            return true
+        }
+        releasePendingResampler()
+        val created = runCatching { TonewiseCore.resamplerCreate(inRate, outRate, channels, 0) }.getOrDefault(0L)
+        if (created != 0L) {
+            pendingResamplerHandle = created
+            pendingResampleInRate = inRate
+            pendingResampleOutRate = outRate
+            pendingResampleChannels = channels
+            return true
+        }
+        return false
+    }
+
+    private fun applyPendingResamplerOnFlush() {
+        val targetIn = pendingResampleInRate
+        val targetOut = pendingResampleOutRate
+        val targetCh = pendingResampleChannels
+        if (targetIn <= 0 || targetOut <= 0 || targetIn == targetOut) {
+            releaseResampler()
+            activeOutputSampleRateHz = inputAudioFormat.sampleRate
+            return
+        }
+        if (pendingResamplerHandle != 0L) {
+            if (resamplerHandle != 0L) {
+                runCatching { TonewiseCore.resamplerDestroy(resamplerHandle) }
+            }
+            resamplerHandle = pendingResamplerHandle
+            pendingResamplerHandle = 0L
+            resamplerInRate = targetIn
+            resamplerOutRate = targetOut
+            resamplerChannels = targetCh
+            activeOutputSampleRateHz = targetOut
+            runCatching { TonewiseCore.resamplerReset(resamplerHandle) }
+            return
+        }
+        if (resamplerHandle != 0L &&
+            resamplerInRate == targetIn &&
+            resamplerOutRate == targetOut &&
+            resamplerChannels == targetCh
+        ) {
+            activeOutputSampleRateHz = targetOut
+            runCatching { TonewiseCore.resamplerReset(resamplerHandle) }
+            return
+        }
+        val created = runCatching { TonewiseCore.resamplerCreate(targetIn, targetOut, targetCh, 0) }.getOrDefault(0L)
+        if (resamplerHandle != 0L) {
+            runCatching { TonewiseCore.resamplerDestroy(resamplerHandle) }
+        }
+        if (created != 0L) {
+            resamplerHandle = created
+            resamplerInRate = targetIn
+            resamplerOutRate = targetOut
+            resamplerChannels = targetCh
+            activeOutputSampleRateHz = targetOut
+        } else {
+            resamplerHandle = 0L
+            resamplerInRate = 0
+            resamplerOutRate = 0
+            resamplerChannels = 0
+            activeOutputSampleRateHz = inputAudioFormat.sampleRate
+        }
+    }
+
+    private fun ensureResamplerBuffers(inSamples: Int, outSamples: Int): Pair<ByteBuffer, ByteBuffer> {
+        val inBytes = inSamples * 8
+        var inBuf = resamplerInDirect
+        if (inBuf == null || inBuf.capacity() < inBytes) {
+            inBuf = ByteBuffer.allocateDirect(maxOf(inBytes, 4096 * 8)).order(ByteOrder.nativeOrder())
+            resamplerInDirect = inBuf
+        }
+        val outBytes = outSamples * 8
+        var outBuf = resamplerOutDirect
+        if (outBuf == null || outBuf.capacity() < outBytes) {
+            outBuf = ByteBuffer.allocateDirect(maxOf(outBytes, 4096 * 8)).order(ByteOrder.nativeOrder())
+            resamplerOutDirect = outBuf
+        }
+        return inBuf to outBuf
     }
 
     // --- OVERRIDES ---
@@ -240,11 +395,12 @@ constructor(
                 }
             }
 
+        val targetOffsetDb = playbackSettings.replayGainTargetLufs - (-18f)
         val amplifiedAdjustment =
             if (resolvedAdjustment != null) {
-                // Successfully resolved an adjustment, apply the corresponding pre-amp
-                L.d("Applying with pre-amp")
-                resolvedAdjustment + preAmp.with
+                // Successfully resolved an adjustment, apply the corresponding pre-amp + target LUFS offset
+                L.d("Applying with pre-amp and LUFS target offset $targetOffsetDb")
+                resolvedAdjustment + preAmp.with + targetOffsetDb
             } else {
                 // No adjustment found, use the corresponding user-defined pre-amp
                 L.d("Applying without pre-amp")
@@ -285,14 +441,33 @@ constructor(
                 ditherProcessor.targetBitDepth =
                     when (inputAudioFormat.encoding) {
                         C.ENCODING_PCM_16BIT -> 16
+                        C.ENCODING_PCM_32BIT -> 32
                         else -> 24
                     }
                 ditherProcessor.sampleRateHz = inputAudioFormat.sampleRate.coerceAtLeast(8000)
-                ditherProcessor.reset()
-                hasFastGainInitialized = false
-                fadeInTotalFrames = 0
-                fadeInPosFrames = 0
-                dspEngine.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+                // Do NOT destroy active native DSP state inside onConfigure() before the old track drains;
+                // state resets happen cleanly in onFlush()/onReset().
+                pendingTailDrain = false
+                if (!hasProcessedAnyFrames) {
+                    dspEngine.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+                }
+                val lockedRate = lockedMixerSampleRateHz
+                val shouldResample =
+                    playbackSettings.internalResamplerEnabled &&
+                        !isBypassed &&
+                        lockedRate != null &&
+                        lockedRate >= 8000 &&
+                        lockedRate != inputAudioFormat.sampleRate &&
+                        inputAudioFormat.channelCount in 1..8
+                if (shouldResample && lockedRate != null) {
+                    if (preparePendingResampler(inputAudioFormat.sampleRate, lockedRate, inputAudioFormat.channelCount)) {
+                        return AudioProcessor.AudioFormat(lockedRate, inputAudioFormat.channelCount, inputAudioFormat.encoding)
+                    }
+                }
+                releasePendingResampler()
+                if (!hasProcessedAnyFrames) {
+                    activeOutputSampleRateHz = inputAudioFormat.sampleRate
+                }
                 inputAudioFormat
             }
             else -> throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
@@ -300,26 +475,36 @@ constructor(
     }
 
     override fun onFlush() {
+        dspEngine.configure(inputAudioFormat.sampleRate.coerceAtLeast(8000), inputAudioFormat.channelCount.coerceAtLeast(1))
         dspEngine.resetState()
+        applyPendingResamplerOnFlush()
         ditherProcessor.reset()
         hasFastGainInitialized = false
+        pendingTailDrain = false
         fadeInTotalFrames = 0
         fadeInPosFrames = 0
     }
 
     override fun onReset() {
         dspEngine.resetState()
+        releaseResampler()
+        activeOutputSampleRateHz = 0
         ditherProcessor.reset()
         hasFastGainInitialized = false
+        pendingTailDrain = false
         fadeInTotalFrames = 0
         fadeInPosFrames = 0
         workBuffer = DoubleArray(0)
+        resamplerOutWork = DoubleArray(0)
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val pos = inputBuffer.position()
         val limit = inputBuffer.limit()
         val size = limit - pos
+        if (size <= 0) {
+            return
+        }
         val prevOrder = inputBuffer.order()
         inputBuffer.order(ByteOrder.LITTLE_ENDIAN)
         val buffer = replaceOutputBuffer(size).order(ByteOrder.LITTLE_ENDIAN)
@@ -346,9 +531,14 @@ constructor(
             val fastGainSettling = hasFastGainInitialized && abs(currentFastGain - volume.toDouble()) > 1e-6
             val dspSettling = dspEngine.hasSettlingState()
             val fadeActive = pendingSmoothFadeIn.get() || fadeInTotalFrames > 0
+            // Route boosted RG signals with limiter ON through the full 4x lookahead true-peak limiter
+            // (instead of zero-lookahead softLimitSample fast path).
+            val needsLookaheadLimiter = volume > 1f && dspCfg.limiterEnabled
+            val needsResampler = resamplerHandle != 0L && activeOutputSampleRateHz != inputAudioFormat.sampleRate
             val canBypassDirectly =
                 isBypassed ||
                     (!nonIdentityDsp &&
+                        !needsResampler &&
                         volume == 1f &&
                         !fastGainSettling &&
                         !dspSettling &&
@@ -357,8 +547,8 @@ constructor(
                 pendingSmoothFadeIn.set(false)
                 fadeInTotalFrames = 0
                 fadeInPosFrames = 0
-                buffer.put(inputBuffer.slice())
-            } else if (!nonIdentityDsp && !dspSettling) {
+                if (buffer !== inputBuffer) buffer.put(inputBuffer)
+            } else if (!nonIdentityDsp && !needsResampler && !dspSettling && !needsLookaheadLimiter) {
                 hasProcessedAnyFrames = true
                 if (pendingSmoothFadeIn.getAndSet(false)) {
                     fadeInTotalFrames = (0.010 * sr).roundToInt().coerceAtLeast(16)
@@ -438,7 +628,7 @@ constructor(
                             sampleIdx++
                         }
                     }
-                    else -> buffer.put(inputBuffer.slice())
+                    else -> if (buffer !== inputBuffer) buffer.put(inputBuffer)
                 }
             } else {
                 hasProcessedAnyFrames = true
@@ -460,7 +650,7 @@ constructor(
                 val totalSamples = if (bytesPerSample > 0) size / bytesPerSample else 0
                 val frameCount = totalSamples / ch
                 if (frameCount <= 0) {
-                    buffer.put(inputBuffer.slice())
+                    if (buffer !== inputBuffer) buffer.put(inputBuffer)
                 } else {
                     val usedSamples = frameCount * ch
                     if (workBuffer.size < usedSamples) {
@@ -498,11 +688,7 @@ constructor(
                         }
                     }
 
-                    dspEngine.processInterleaved(
-                        samples = workBuffer,
-                        frameCount = frameCount,
-                        replayGainDb = adjustmentDb.toDouble(),
-                    )
+                    // Apply 10 ms smooth fade-in PRE-limiter so it shapes actual audio instead of limiter delay silence.
                     if (fadeInTotalFrames > 0) {
                         for (f in 0 until frameCount) {
                             val fade = nextFadeInGain(0)
@@ -511,6 +697,52 @@ constructor(
                             for (c in 0 until ch) {
                                 workBuffer[base + c] *= fade
                             }
+                        }
+                    }
+
+                    dspEngine.processInterleaved(
+                        samples = workBuffer,
+                        frameCount = frameCount,
+                        replayGainDb = adjustmentDb.toDouble(),
+                    )
+
+                    if (needsResampler && resamplerHandle != 0L) {
+                        val outRate = activeOutputSampleRateHz
+                        val maxOutFrames = ((frameCount.toLong() * outRate) / sr.coerceAtLeast(1)).toInt() + 128
+                        val maxOutSamples = maxOutFrames * ch
+                        val (inDir, outDir) = ensureResamplerBuffers(usedSamples, maxOutSamples)
+                        inDir.clear()
+                        outDir.clear()
+                        val inDv = inDir.asDoubleBuffer()
+                        inDv.clear()
+                        inDv.put(workBuffer, 0, usedSamples)
+                        val outFrames =
+                            runCatching {
+                                TonewiseCore.resamplerProcessDirect(resamplerHandle, inDir, frameCount, outDir, maxOutFrames)
+                            }.getOrDefault(-1)
+                        if (outFrames > 0) {
+                            val outSamples = outFrames * ch
+                            if (resamplerOutWork.size < outSamples) resamplerOutWork = DoubleArray(outSamples)
+                            val outDv = outDir.asDoubleBuffer()
+                            outDv.clear()
+                            outDv.get(resamplerOutWork, 0, outSamples)
+                            val resized = replaceOutputBuffer(outSamples * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
+                            encodeDoubleBufferToOutput(resamplerOutWork, outSamples, ch, inputAudioFormat.encoding, resized)
+                            inputBuffer.position(limit)
+                            resized.flip()
+                            return
+                        } else if (outFrames == 0) {
+                            val empty = replaceOutputBuffer(0).order(ByteOrder.LITTLE_ENDIAN)
+                            empty.flip()
+                            inputBuffer.position(limit)
+                            return
+                        } else {
+                            android.util.Log.w(
+                                "TonewisePlayback",
+                                "Resampler process failed ($outFrames); falling back to passthrough rate",
+                            )
+                            releaseResampler()
+                            activeOutputSampleRateHz = inputAudioFormat.sampleRate
                         }
                     }
 
@@ -527,27 +759,109 @@ constructor(
 
     override fun onQueueEndOfStream() {
         val pendingFrames = dspEngine.pendingLimiterFrames()
-        if (pendingFrames <= 0 || isBypassed) return
-        val ch = inputAudioFormat.channelCount.coerceAtLeast(1)
-        val neededSamples = pendingFrames * ch
-        if (workBuffer.size < neededSamples) {
-            workBuffer = DoubleArray(neededSamples)
+        val needsResampler = resamplerHandle != 0L && activeOutputSampleRateHz != inputAudioFormat.sampleRate
+        if ((pendingFrames <= 0 && !needsResampler) || isBypassed) {
+            pendingTailDrain = false
+            return
         }
-        val drainedFrames = dspEngine.drainLimiterTail(workBuffer)
-        if (drainedFrames <= 0) return
-        val usedSamples = drainedFrames * ch
-        val bytesPerSample =
-            when (inputAudioFormat.encoding) {
-                C.ENCODING_PCM_16BIT -> 2
-                C.ENCODING_PCM_24BIT -> 3
-                C.ENCODING_PCM_32BIT,
-                C.ENCODING_PCM_FLOAT -> 4
-                else -> 0
+        // Defer draining the limiter/resampler tail until any unconsumed output buffer has been read by Media3
+        // so we never overwrite audio samples in-flight via replaceOutputBuffer().
+        pendingTailDrain = true
+    }
+
+    override fun getOutput(): ByteBuffer {
+        val out = super.getOutput()
+        if (!out.hasRemaining() && pendingTailDrain && !isBypassed) {
+            pendingTailDrain = false
+            val ch = inputAudioFormat.channelCount.coerceAtLeast(1)
+            val sr = inputAudioFormat.sampleRate.coerceAtLeast(8000)
+            val bytesPerSample =
+                when (inputAudioFormat.encoding) {
+                    C.ENCODING_PCM_16BIT -> 2
+                    C.ENCODING_PCM_24BIT -> 3
+                    C.ENCODING_PCM_32BIT,
+                    C.ENCODING_PCM_FLOAT -> 4
+                    else -> 0
+                }
+            if (bytesPerSample > 0) {
+                val pendingFrames = dspEngine.pendingLimiterFrames()
+                var drainedFrames = 0
+                if (pendingFrames > 0) {
+                    val neededSamples = pendingFrames * ch
+                    if (workBuffer.size < neededSamples) {
+                        workBuffer = DoubleArray(neededSamples)
+                    }
+                    drainedFrames = dspEngine.drainLimiterTail(workBuffer)
+                }
+                val needsResampler = resamplerHandle != 0L && activeOutputSampleRateHz != inputAudioFormat.sampleRate
+                if (needsResampler && resamplerHandle != 0L) {
+                    val outRate = activeOutputSampleRateHz
+                    val procMaxFrames =
+                        if (drainedFrames > 0) {
+                            ((drainedFrames.toLong() * outRate) / sr.coerceAtLeast(1)).toInt() + 128
+                        } else {
+                            0
+                        }
+                    val flushMaxFrames = ((512L * outRate) / sr.coerceAtLeast(1)).toInt() + 128
+                    val maxInSamples = maxOf(drainedFrames * ch, 1)
+                    val maxOutSamples = (maxOf(procMaxFrames, flushMaxFrames)) * ch
+                    val (inDir, outDir) = ensureResamplerBuffers(maxInSamples, maxOutSamples)
+
+                    var totalOutFrames = 0
+                    var procFrames = 0
+                    if (drainedFrames > 0) {
+                        inDir.clear()
+                        outDir.clear()
+                        val inDv = inDir.asDoubleBuffer()
+                        inDv.clear()
+                        inDv.put(workBuffer, 0, drainedFrames * ch)
+                        procFrames =
+                            runCatching {
+                                TonewiseCore.resamplerProcessDirect(resamplerHandle, inDir, drainedFrames, outDir, procMaxFrames)
+                            }.getOrDefault(-1).coerceAtLeast(0)
+                        if (procFrames > 0) {
+                            val procSamples = procFrames * ch
+                            if (resamplerOutWork.size < procSamples) resamplerOutWork = DoubleArray(procSamples)
+                            val outDv = outDir.asDoubleBuffer()
+                            outDv.clear()
+                            outDv.get(resamplerOutWork, 0, procSamples)
+                            totalOutFrames += procFrames
+                        }
+                    }
+
+                    outDir.clear()
+                    val flushedFrames =
+                        runCatching {
+                            TonewiseCore.resamplerFlushDirect(resamplerHandle, outDir, flushMaxFrames)
+                        }.getOrDefault(-1).coerceAtLeast(0)
+                    if (flushedFrames > 0) {
+                        val totalSamples = (procFrames + flushedFrames) * ch
+                        if (resamplerOutWork.size < totalSamples) {
+                            resamplerOutWork = resamplerOutWork.copyOf(totalSamples)
+                        }
+                        val outDv = outDir.asDoubleBuffer()
+                        outDv.clear()
+                        outDv.get(resamplerOutWork, procFrames * ch, flushedFrames * ch)
+                        totalOutFrames += flushedFrames
+                    }
+
+                    if (totalOutFrames > 0) {
+                        val totalSamples = totalOutFrames * ch
+                        val buffer = replaceOutputBuffer(totalSamples * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
+                        encodeDoubleBufferToOutput(resamplerOutWork, totalSamples, ch, inputAudioFormat.encoding, buffer)
+                        buffer.flip()
+                        return super.getOutput()
+                    }
+                } else if (drainedFrames > 0) {
+                    val usedSamples = drainedFrames * ch
+                    val buffer = replaceOutputBuffer(usedSamples * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
+                    encodeDoubleBufferToOutput(workBuffer, usedSamples, ch, inputAudioFormat.encoding, buffer)
+                    buffer.flip()
+                    return super.getOutput()
+                }
             }
-        if (bytesPerSample <= 0) return
-        val buffer = replaceOutputBuffer(usedSamples * bytesPerSample).order(ByteOrder.LITTLE_ENDIAN)
-        encodeDoubleBufferToOutput(workBuffer, usedSamples, ch, inputAudioFormat.encoding, buffer)
-        buffer.flip()
+        }
+        return out
     }
 
     private inline fun nextFastSampleGain(frameCh: Int, targetScale: Double, gainRamp: Double): Double {

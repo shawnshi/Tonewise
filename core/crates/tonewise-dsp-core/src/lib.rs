@@ -1,6 +1,9 @@
 #[cfg(feature = "analysis")]
 pub mod analysis;
 pub mod auto_eq;
+pub mod fir_convolver;
+pub mod iso226;
+pub mod resampler;
 pub mod rt_engine;
 #[cfg(feature = "analysis")]
 pub mod stream_decoder;
@@ -16,6 +19,9 @@ pub use auto_eq::{
     STANDARD_TEN_BAND_FREQS, TrackAutoEqInput, VocalClass, classify_genre, classify_vocal,
     compose_dsp_profiles, compose_dsp_profiles_at_rate, default_auto_eq_catalog, resolve_auto_eq,
 };
+pub use fir_convolver::{MAX_FIR_TAPS, RustPartitionedFirConvolver, resample_impulse_kaiser};
+pub use iso226::{Iso226ContourProcessor, compute_iso226_gains_db, iso226_spl_at_anchor};
+pub use resampler::{ResamplerPhaseMode, RustHighPrecisionResampler};
 pub use rt_engine::{
     CrossfeedModel, DspTelemetry, RtBiquadBand, RtDspConfig, TonewiseRtDspEngine,
     compute_cascaded_peak_boost_db, compute_effective_preamp_and_rms_shift,
