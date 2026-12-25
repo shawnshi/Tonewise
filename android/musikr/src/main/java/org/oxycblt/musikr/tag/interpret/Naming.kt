@@ -51,8 +51,39 @@ data object SimpleNaming : Naming() {
     override fun name(raw: String, sort: String?): Name.Known = SimpleKnownName(raw, sort)
 }
 
-private val collator: Collator = Collator.getInstance().apply { strength = Collator.PRIMARY }
+private val collator: ThreadLocal<Collator> =
+    ThreadLocal.withInitial { Collator.getInstance().apply { strength = Collator.PRIMARY } }
 private val punctRegex by lazy { Regex("[\\p{Punct}+]") }
+private val hasAnyLatinTransliterator: Boolean by lazy {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        false
+    } else {
+        val ids = Transliterator.getAvailableIDs()
+        var found = false
+        while (ids.hasMoreElements()) {
+            if (ids.nextElement() == "Any-Latin") {
+                found = true
+                break
+            }
+        }
+        found
+    }
+}
+private val anyLatinTransliterator: ThreadLocal<Transliterator?> =
+    ThreadLocal.withInitial {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasAnyLatinTransliterator) {
+            Transliterator.getInstance("Any-Latin;")
+        } else {
+            null
+        }
+    }
+
+private fun containsNonAscii(value: String): Boolean {
+    for (i in 0 until value.length) {
+        if (value[i].code >= 0x80) return true
+    }
+    return false
+}
 
 // TODO: Consider how you want to handle whitespace and "gaps" in names.
 
@@ -68,7 +99,7 @@ private data class SimpleKnownName(override val raw: String, override val sort: 
     private fun parseToken(name: String): Token {
         // Remove excess punctuation from the string, as those usually aren't considered in sorting.
         val stripped = name.replace(punctRegex, "").trim().ifEmpty { name }
-        val collationKey = collator.getCollationKey(stripped)
+        val collationKey = collator.get()!!.getCollationKey(stripped)
         // Always use lexicographic mode since we aren't parsing any numeric components
         return Token(collationKey, Token.Type.LEXICOGRAPHIC)
     }
@@ -84,8 +115,6 @@ private data class IntelligentKnownName(override val raw: String, override val s
     override val tokens = parseTokens(sort ?: raw)
 
     private fun parseTokens(name: String): List<Token> {
-        // TODO: This routine is consuming much of the song building runtime, find a way to
-        //  optimize it
         var stripped =
             name
                 // Replace punctuation with spaces to create token boundaries, improving
@@ -103,14 +132,12 @@ private data class IntelligentKnownName(override val raw: String, override val s
                     }
                 }
 
-        // Transliterate to latin if available
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                Transliterator.getAvailableIDs().toList().contains("Any-Latin")
-        ) {
-            stripped = Transliterator.getInstance("Any-Latin;").transliterate(stripped)
+        // Transliterate to latin only when non-ASCII characters are present.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && containsNonAscii(stripped)) {
+            anyLatinTransliterator.get()?.let { stripped = it.transliterate(stripped) }
         }
 
+        val threadCollator = collator.get()!!
         // To properly compare numeric components in names, we have to split them up into
         // individual lexicographic and numeric tokens and then individually compare them
         // with special logic.
@@ -125,10 +152,10 @@ private data class IntelligentKnownName(override val raw: String, override val s
                 val digits =
                     token.trimStart { Character.getNumericValue(it) == 0 }.ifEmpty { token }
                 // Other languages have other types of digit strings, still use collation keys
-                collationKey = collator.getCollationKey(digits)
+                collationKey = threadCollator.getCollationKey(digits)
                 type = Token.Type.NUMERIC
             } else {
-                collationKey = collator.getCollationKey(token)
+                collationKey = threadCollator.getCollationKey(token)
                 type = Token.Type.LEXICOGRAPHIC
             }
             Token(collationKey, type)

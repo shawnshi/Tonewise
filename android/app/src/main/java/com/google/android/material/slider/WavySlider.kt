@@ -948,7 +948,7 @@ constructor(
             trackSidePadding.toFloat() +
                 if (isRtl) (1f - progressFraction) * trackLength else progressFraction * trackLength
         val left = (anchorX - pillW / 2f).coerceIn(2f * density, max(2f * density, width - pillW - 2f * density))
-        val top = 2f * density
+        val top = 0f
         patchRect.set(left, top, left + pillW, top + pillH)
         if (rectilinearMode) {
             canvas.drawRect(patchRect, dragTooltipBgPaint)
@@ -956,6 +956,9 @@ constructor(
             val r = pillH / 2f
             canvas.drawRoundRect(patchRect, r, r, dragTooltipBgPaint)
         }
+        // Subtle vertical hairline guide from callout pill toward the playhead so thumb never obscures target.
+        val pointerW = 1.5f * density
+        canvas.drawRect(anchorX - pointerW / 2f, top + pillH, anchorX + pointerW / 2f, top + pillH + 5f * density, dragTooltipBgPaint)
         val fm = dragTooltipTextPaint.fontMetrics
         val textY = top + (pillH - fm.ascent - fm.descent) / 2f
         canvas.drawText(label, left + pillW / 2f, textY, dragTooltipTextPaint)

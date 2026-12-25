@@ -158,9 +158,9 @@ object SceneRuleEvaluator {
                     else -> 1
                 }
             val rating = getRatingOverride(uid)?.toIntOrNull() ?: if (loved) 5 else 0
-            val workName = song.workName?.trim()?.takeIf { it.isNotEmpty() }
+            val workName = ClassicalWorkKey.effectiveWorkName(song)
             val workKey = ClassicalWorkKey.workBlockKey(song)
-            val movementOrder = song.movementNumber?.takeIf { it > 0 }
+            val movementOrder = ClassicalWorkKey.effectiveMovementNumber(song)
             val discNumber = song.disc?.number?.takeIf { it > 0 }
             val trackNumber = song.track?.takeIf { it > 0 }
             val composers = song.composers.mapNotNull { it.trim().takeIf { c -> c.isNotEmpty() } }

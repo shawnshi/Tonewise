@@ -164,7 +164,7 @@ public static class NowPlayingWorkMovementResolver
 
         var ordered = scoped
             .DistinctBy(uidSelector, StringComparer.Ordinal)
-            .OrderBy(discNumberSelector)
+            .OrderBy(item => { int d = discNumberSelector(item); return d > 0 ? d : int.MaxValue; })
             .ThenBy(item => movementNumberSelector(item) ?? int.MaxValue)
             .ThenBy(item => trackNumberSelector(item) > 0 ? trackNumberSelector(item) : int.MaxValue)
             .ThenBy(item => titleSelector(item) ?? "", StringComparer.OrdinalIgnoreCase)

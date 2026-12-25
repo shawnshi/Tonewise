@@ -20,6 +20,7 @@ package com.shawnshi.tonewise.list.sort
 
 import com.shawnshi.tonewise.IntegerTable
 import com.shawnshi.tonewise.R
+import com.shawnshi.tonewise.music.ClassicalWorkKey
 import org.oxycblt.musikr.Album
 import org.oxycblt.musikr.Artist
 import org.oxycblt.musikr.Genre
@@ -183,7 +184,7 @@ data class Sort(val mode: Mode, val direction: Direction) {
             override fun sortSongs(songs: MutableList<Song>, direction: Direction) {
                 songs.sortBy { it.name }
                 songs.sortBy { it.track?.takeIf { t -> t > 0 } ?: Int.MAX_VALUE }
-                songs.sortBy { it.movementNumber?.takeIf { m -> m > 0 } ?: Int.MAX_VALUE }
+                songs.sortBy { ClassicalWorkKey.effectiveMovementNumber(it) ?: Int.MAX_VALUE }
                 songs.sortBy { it.disc?.number?.takeIf { d -> d > 0 } ?: Int.MAX_VALUE }
                 when (direction) {
                     Direction.ASCENDING -> songs.sortBy { it.album.name }
@@ -199,7 +200,7 @@ data class Sort(val mode: Mode, val direction: Direction) {
             override fun sortSongs(songs: MutableList<Song>, direction: Direction) {
                 songs.sortBy { it.name }
                 songs.sortBy { it.track?.takeIf { t -> t > 0 } ?: Int.MAX_VALUE }
-                songs.sortBy { it.movementNumber?.takeIf { m -> m > 0 } ?: Int.MAX_VALUE }
+                songs.sortBy { ClassicalWorkKey.effectiveMovementNumber(it) ?: Int.MAX_VALUE }
                 songs.sortBy { it.disc?.number?.takeIf { d -> d > 0 } ?: Int.MAX_VALUE }
                 songs.sortBy { it.album.name }
                 songs.sortByDescending { it.album.dates }
@@ -228,7 +229,7 @@ data class Sort(val mode: Mode, val direction: Direction) {
             override fun sortSongs(songs: MutableList<Song>, direction: Direction) {
                 songs.sortBy { it.name }
                 songs.sortBy { it.track?.takeIf { t -> t > 0 } ?: Int.MAX_VALUE }
-                songs.sortBy { it.movementNumber?.takeIf { m -> m > 0 } ?: Int.MAX_VALUE }
+                songs.sortBy { ClassicalWorkKey.effectiveMovementNumber(it) ?: Int.MAX_VALUE }
                 songs.sortBy { it.disc?.number?.takeIf { d -> d > 0 } ?: Int.MAX_VALUE }
                 songs.sortByDescending { it.album.name }
                 when (direction) {

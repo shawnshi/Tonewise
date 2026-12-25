@@ -70,12 +70,16 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
         clipToPadding = true
         clipToOutline = true
         val density = resources.displayMetrics.density
+        val cfg = resources.configuration
+        val isCompactLandscape =
+            cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenHeightDp < 500
         val startPad = 0
         val endPad = (16f * density).toInt()
         val topPad = (2f * density).toInt()
-        val bottomPad = (6f * density).toInt()
-        val gap = (18f * density).toInt()
-        val minTouchHeight = (48f * density).toInt()
+        val bottomPad = ((if (isCompactLandscape) 2f else 6f) * density).toInt()
+        val gap = ((if (isCompactLandscape) 22f else 18f) * density).toInt()
+        val minTouchHeight = ((if (isCompactLandscape) 40f else 48f) * density).toInt()
+        val titleSizeSp = if (isCompactLandscape) 21f else 26f
 
         strip =
             LinearLayout(context).apply {
@@ -97,7 +101,7 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
                 TextView(context).apply {
                     text = label
                     typeface = lightTypeface
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSizeSp)
                     letterSpacing = -0.02f
                     includeFontPadding = false
                     maxLines = 1

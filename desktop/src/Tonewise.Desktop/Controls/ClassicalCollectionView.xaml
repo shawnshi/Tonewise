@@ -174,7 +174,7 @@
                                                         Click="OnOpenClassicalJumpMatrixClick"
                                                         AutomationProperties.Name="打开 Metro 首字母跳转矩阵"
                                                         VerticalAlignment="Center">
-                                                        <TextBlock x:Phase="1" Text="{x:Bind InitialLowercase}" FontSize="12" Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                                        <TextBlock x:Phase="1" Text="{x:Bind InitialLowercase}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
                                                     </Button>
                                                 </Grid>
                                             </DataTemplate>
@@ -317,6 +317,9 @@
                                                                             TextWrapping="Wrap"
                                                                             MaxLines="2"
                                                                             TextTrimming="CharacterEllipsis" />
+                                                                        <Border Padding="5,1" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" VerticalAlignment="Center" Visibility="{x:Bind HasCatalogBadge}">
+                                                                            <TextBlock Text="{x:Bind CatalogBadge}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="10.5" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                                        </Border>
                                                                     </StackPanel>
                                                                 </Button>
                                                                 <TextBlock

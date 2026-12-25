@@ -159,6 +159,11 @@
             </com.google.android.material.chip.ChipGroup>
 
         </HorizontalScrollView>
+
+        <androidx.compose.ui.platform.ComposeView
+            android:id="@+id/search_facet_strip"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
     </com.shawnshi.tonewise.ui.CoordinatorAppBarLayout>
 
     <FrameLayout

@@ -250,7 +250,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
     {
         if (width <= 0 || height <= 0 || Volatile.Read(ref _disposed) != 0) return;
 
-        var baseColor = isDarkTheme ? SKColors.Black : SKColors.White;
+        var baseColor = isDarkTheme ? new SKColor(0x08, 0x08, 0x0B) : new SKColor(0xF7, 0xF6, 0xF2);
         canvas.Clear(baseColor);
 
         var rawSeed = coverSeedRgb ?? (isDarkTheme ? ((byte)0x8A, (byte)0x6D, (byte)0x3B) : ((byte)0x3B, (byte)0x6E, (byte)0x8C));
@@ -302,26 +302,26 @@ public sealed class ZuneMosaicRenderer : IDisposable
             }
             else
             {
-                float glowWeight = isDarkTheme ? 0.28f : 0.16f;
-                float midWeight = isDarkTheme ? 0.11f : 0.065f;
+                float glowWeight = isDarkTheme ? 0.36f : 0.24f;
+                float midWeight = isDarkTheme ? 0.14f : 0.095f;
                 _cachedAmbientShader = SKShader.CreateRadialGradient(
-                    new SKPoint(width * 0.28f, height * 0.44f),
-                    Math.Max(width, height) * 0.68f,
+                    new SKPoint(width * 0.30f, height * 0.48f),
+                    Math.Max(width, height) * 0.62f,
                     [
                         BlendOverBase(baseColor, seed, glowWeight),
                         BlendOverBase(baseColor, seed, midWeight),
                         baseColor,
                     ],
-                    [0f, 0.54f, 1f],
+                    [0f, 0.52f, 1f],
                     SKShaderTileMode.Clamp);
 
                 var (hNorm, s, l) = ZuneColorMath.RgbToHsl(seed.R, seed.G, seed.B);
                 var shifted = ZuneColorMath.HslToRgb((hNorm + 28.0 / 360.0) % 1.0, Math.Clamp(s * 0.85, 0.0, 1.0), l);
-                byte secAlpha = isDarkTheme ? (byte)46 : (byte)28;
-                byte secMidAlpha = isDarkTheme ? (byte)16 : (byte)10;
+                byte secAlpha = isDarkTheme ? (byte)54 : (byte)34;
+                byte secMidAlpha = isDarkTheme ? (byte)20 : (byte)12;
                 _cachedAmbientSecondaryShader = SKShader.CreateRadialGradient(
-                    new SKPoint(width * 0.78f, height * 0.68f),
-                    Math.Max(width, height) * 0.62f,
+                    new SKPoint(width * 0.78f, height * 0.72f),
+                    Math.Max(width, height) * 0.58f,
                     [
                         new SKColor(shifted.R, shifted.G, shifted.B, secAlpha),
                         new SKColor(shifted.R, shifted.G, shifted.B, secMidAlpha),
@@ -336,14 +336,14 @@ public sealed class ZuneMosaicRenderer : IDisposable
                     || _cachedVignetteDark != isDarkTheme)
                 {
                     _cachedAmbientVignetteShader?.Dispose();
-                    // Subtle editorial readability scrim across the center-right typography column
+                    // Smooth directional editorial veil across the right typography column for frameless legibility
                     _cachedAmbientVignetteShader = SKShader.CreateLinearGradient(
-                        new SKPoint(0, 0),
-                        new SKPoint(width, height * 0.6f),
+                        new SKPoint(width * 0.38f, 0),
+                        new SKPoint(width, height * 0.25f),
                         isDarkTheme
-                            ? [new SKColor(0, 0, 0, 48), new SKColor(0, 0, 0, 88), new SKColor(0, 0, 0, 118)]
-                            : [new SKColor(255, 255, 255, 36), new SKColor(255, 255, 255, 68), new SKColor(255, 255, 255, 92)],
-                        [0f, 0.50f, 1f],
+                            ? [new SKColor(8, 8, 11, 0), new SKColor(8, 8, 11, 96), new SKColor(8, 8, 11, 156)]
+                            : [new SKColor(247, 246, 242, 0), new SKColor(247, 246, 242, 92), new SKColor(247, 246, 242, 168)],
+                        [0f, 0.45f, 1f],
                         SKShaderTileMode.Clamp);
                     _cachedVignetteWidth = width;
                     _cachedVignetteHeight = height;
@@ -391,7 +391,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
     {
         if (width <= 0 || height <= 0 || Volatile.Read(ref _disposed) != 0) return;
 
-        canvas.Clear(isDarkTheme ? SKColors.Black : SKColors.White);
+        canvas.Clear(isDarkTheme ? SKColors.Black : new SKColor(0xF7, 0xF6, 0xF2));
 
         MosaicTileSnapshot? snapshot = null;
         int baseTile = 0;
@@ -432,7 +432,7 @@ public sealed class ZuneMosaicRenderer : IDisposable
             var tiles = snapshot.Tiles;
             int tileCount = tiles.Count;
             byte baseAlpha = isDarkTheme ? (byte)124 : (byte)94;
-            _cellBorderPaint.Color = isDarkTheme ? new SKColor(255, 255, 255, 18) : new SKColor(0, 0, 0, 16);
+            _cellBorderPaint.Color = isDarkTheme ? new SKColor(255, 255, 255, 10) : new SKColor(0, 0, 0, 8);
 
             float yOrigin = driftY - baseTile * 0.25f;
             for (int pass = 0; pass < 2; pass++)
@@ -514,33 +514,33 @@ public sealed class ZuneMosaicRenderer : IDisposable
             _cachedLinearScrimShader?.Dispose();
             _cachedAccentGlowShader?.Dispose();
 
-            // Gallery-grade editorial vignette: >= 7:1 contrast across both left hero art and right-column metadata
+            // Gallery-grade editorial vignette: >= 7:1 contrast across left hero art and right-column metadata
             SKColor[] stops = isDarkTheme
                 ? [
-                    new SKColor(0, 0, 0, 228),
-                    new SKColor(0, 0, 0, 196),
-                    new SKColor(0, 0, 0, 182),
-                    new SKColor(0, 0, 0, 210),
+                    new SKColor(0, 0, 0, 236),
+                    new SKColor(0, 0, 0, 214),
+                    new SKColor(0, 0, 0, 224),
+                    new SKColor(0, 0, 0, 238),
                   ]
                 : [
-                    new SKColor(255, 255, 255, 234),
-                    new SKColor(255, 255, 255, 204),
-                    new SKColor(255, 255, 255, 190),
-                    new SKColor(255, 255, 255, 218),
+                    new SKColor(247, 246, 242, 240),
+                    new SKColor(247, 246, 242, 218),
+                    new SKColor(247, 246, 242, 228),
+                    new SKColor(247, 246, 242, 242),
                   ];
 
             _cachedLinearScrimShader = SKShader.CreateLinearGradient(
                 new SKPoint(0, 0),
                 new SKPoint(width, height * 0.5f),
                 stops,
-                [0f, 0.36f, 0.72f, 1f],
+                [0f, 0.34f, 0.68f, 1f],
                 SKShaderTileMode.Clamp);
 
             _cachedAccentGlowShader = SKShader.CreateRadialGradient(
-                new SKPoint(width * 0.18f, height * 0.42f),
+                new SKPoint(width * 0.22f, height * 0.45f),
                 Math.Max(width, height) * 0.48f,
                 [
-                    new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)28 : (byte)18),
+                    new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)26 : (byte)16),
                     new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, 0),
                 ],
                 [0f, 1f],
@@ -560,31 +560,20 @@ public sealed class ZuneMosaicRenderer : IDisposable
 
     private static void DrawMinimalGeometricGrid(SKCanvas canvas, int width, int height, bool isDarkTheme, (byte R, byte G, byte B) accentRgb)
     {
-        int step = 120;
-        var lineColor = isDarkTheme ? new SKColor(255, 255, 255, 16) : new SKColor(0, 0, 0, 16);
-        using var linePaint = new SKPaint
-        {
-            Color = lineColor,
-            StrokeWidth = 1f,
-            IsAntialias = false,
-        };
-
-        for (int x = 0; x < width; x += step)
-        {
-            canvas.DrawLine(x, 0, x, height, linePaint);
-        }
-        for (int y = 0; y < height; y += step)
-        {
-            canvas.DrawLine(0, y, width, y, linePaint);
-        }
-
-        using var accentBlock = new SKPaint
-        {
-            Color = new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)22 : (byte)16),
-            Style = SKPaintStyle.Fill,
-        };
-        canvas.DrawRect(step * 2, step, step, step, accentBlock);
-        canvas.DrawRect(width - step * 2, height - step * 2, step, step, accentBlock);
+        // Gallery-grade atmospheric fallback wash (replaces stark spreadsheet grid lines)
+        var baseColor = isDarkTheme ? new SKColor(0x08, 0x08, 0x0B) : new SKColor(0xF7, 0xF6, 0xF2);
+        using var washShader = SKShader.CreateRadialGradient(
+            new SKPoint(width * 0.30f, height * 0.48f),
+            Math.Max(width, height) * 0.62f,
+            [
+                new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)56 : (byte)32),
+                new SKColor(accentRgb.R, accentRgb.G, accentRgb.B, isDarkTheme ? (byte)18 : (byte)10),
+                baseColor,
+            ],
+            [0f, 0.52f, 1f],
+            SKShaderTileMode.Clamp);
+        using var paint = new SKPaint { Shader = washShader };
+        canvas.DrawRect(0, 0, width, height, paint);
     }
 
     internal static SKBitmap? DecodeScaledBitmap(string path, int targetSize)

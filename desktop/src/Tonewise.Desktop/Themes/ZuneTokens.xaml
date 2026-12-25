@@ -11,14 +11,15 @@
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Default">
             <SolidColorBrush x:Key="ZuneCanvasBrush" Color="#000000" />
-            <SolidColorBrush x:Key="ZuneSurfaceSubtleBrush" Color="#0E0E0E" />
-            <SolidColorBrush x:Key="ZuneSurfaceCardBrush" Color="#111111" />
-            <SolidColorBrush x:Key="ZuneSurfaceHoverBrush" Color="#1A1A1A" />
-            <SolidColorBrush x:Key="ZuneSurfaceElevatedBrush" Color="#151515" />
-            <SolidColorBrush x:Key="ZuneTransportBrush" Color="#050505" />
-            <SolidColorBrush x:Key="ZuneInkPrimaryBrush" Color="#FFFFFF" />
-            <SolidColorBrush x:Key="ZuneInkSecondaryBrush" Color="#B5B5B5" />
-            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#888888" />
+            <SolidColorBrush x:Key="ZuneStudioSlateCanvasBrush" Color="#09090B" />
+            <SolidColorBrush x:Key="ZuneSurfaceSubtleBrush" Color="#111114" />
+            <SolidColorBrush x:Key="ZuneSurfaceCardBrush" Color="#141418" />
+            <SolidColorBrush x:Key="ZuneSurfaceHoverBrush" Color="#222229" />
+            <SolidColorBrush x:Key="ZuneSurfaceElevatedBrush" Color="#18181D" />
+            <SolidColorBrush x:Key="ZuneTransportBrush" Color="#070709" />
+            <SolidColorBrush x:Key="ZuneInkPrimaryBrush" Color="#F5F5F7" />
+            <SolidColorBrush x:Key="ZuneInkSecondaryBrush" Color="#A6A6B0" />
+            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#7E7E8A" />
             <SolidColorBrush x:Key="ZuneInkOnAccentBrush" Color="#FFFFFF" />
             <SolidColorBrush x:Key="ZuneAccentBrush" Color="#E5006B" />
             <SolidColorBrush x:Key="ZuneAccentHoverBrush" Color="#F5197C" />
@@ -27,13 +28,18 @@
             <SolidColorBrush x:Key="ZuneAccentSubtleBrush" Color="#26E5006B" />
             <SolidColorBrush x:Key="ZuneRowPlayingBgBrush" Color="#1AE5006B" />
             <SolidColorBrush x:Key="ZuneScrimBottomBrush" Color="#B8000000" />
-            <SolidColorBrush x:Key="ZuneSurfaceSectionBrush" Color="#090909" />
-            <SolidColorBrush x:Key="ZuneOverlaySurfaceBrush" Color="#EB121212" />
+            <SolidColorBrush x:Key="ZuneNowPlayingTextScrimBrush" Color="#D808080A" />
+            <SolidColorBrush x:Key="ZuneSurfaceSectionBrush" Color="#0F0F12" />
+            <SolidColorBrush x:Key="ZuneOverlaySurfaceBrush" Color="#F2121216" />
             <SolidColorBrush x:Key="ZuneDangerSurfaceBrush" Color="#26B42318" />
             <SolidColorBrush x:Key="ZuneDangerInkBrush" Color="#FDA4AF" />
-            <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#292929" />
-            <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#1E1E1E" />
+            <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#26262C" />
+            <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#1C1C22" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="#737373" />
+            <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="#FF5C9E" />
+            <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="#10B981" />
+            <SolidColorBrush x:Key="ZuneSignalDspBrush" Color="#38BDF8" />
+            <SolidColorBrush x:Key="ZuneSignalSharedBrush" Color="#F59E0B" />
             <SolidColorBrush x:Key="ZuneStatusSuccessBrush" Color="#34D399" />
             <SolidColorBrush x:Key="ZuneStatusInfoBrush" Color="#60A5FA" />
             <SolidColorBrush x:Key="ZuneStatusWarnBrush" Color="#F59E0B" />
@@ -41,15 +47,16 @@
         </ResourceDictionary>
 
         <ResourceDictionary x:Key="Light">
-            <SolidColorBrush x:Key="ZuneCanvasBrush" Color="#FAFAFA" />
-            <SolidColorBrush x:Key="ZuneSurfaceSubtleBrush" Color="#F2F2F2" />
+            <SolidColorBrush x:Key="ZuneCanvasBrush" Color="#F7F6F2" />
+            <SolidColorBrush x:Key="ZuneStudioSlateCanvasBrush" Color="#F7F6F2" />
+            <SolidColorBrush x:Key="ZuneSurfaceSubtleBrush" Color="#F3F1EC" />
             <SolidColorBrush x:Key="ZuneSurfaceCardBrush" Color="#FFFFFF" />
-            <SolidColorBrush x:Key="ZuneSurfaceHoverBrush" Color="#E8E8E8" />
-            <SolidColorBrush x:Key="ZuneSurfaceElevatedBrush" Color="#EAEAEA" />
-            <SolidColorBrush x:Key="ZuneTransportBrush" Color="#F7F7F7" />
-            <SolidColorBrush x:Key="ZuneInkPrimaryBrush" Color="#000000" />
-            <SolidColorBrush x:Key="ZuneInkSecondaryBrush" Color="#525252" />
-            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#595959" />
+            <SolidColorBrush x:Key="ZuneSurfaceHoverBrush" Color="#E6E3DC" />
+            <SolidColorBrush x:Key="ZuneSurfaceElevatedBrush" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="ZuneTransportBrush" Color="#F4F2ED" />
+            <SolidColorBrush x:Key="ZuneInkPrimaryBrush" Color="#141413" />
+            <SolidColorBrush x:Key="ZuneInkSecondaryBrush" Color="#52514C" />
+            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#6E6C65" />
             <SolidColorBrush x:Key="ZuneInkOnAccentBrush" Color="#FFFFFF" />
             <SolidColorBrush x:Key="ZuneAccentBrush" Color="#C20052" />
             <SolidColorBrush x:Key="ZuneAccentHoverBrush" Color="#A80046" />
@@ -58,13 +65,18 @@
             <SolidColorBrush x:Key="ZuneAccentSubtleBrush" Color="#1CC20052" />
             <SolidColorBrush x:Key="ZuneRowPlayingBgBrush" Color="#12C20052" />
             <SolidColorBrush x:Key="ZuneScrimBottomBrush" Color="#99000000" />
-            <SolidColorBrush x:Key="ZuneSurfaceSectionBrush" Color="#F4F4F4" />
+            <SolidColorBrush x:Key="ZuneNowPlayingTextScrimBrush" Color="#E8F7F6F2" />
+            <SolidColorBrush x:Key="ZuneSurfaceSectionBrush" Color="#EFEDE8" />
             <SolidColorBrush x:Key="ZuneOverlaySurfaceBrush" Color="#F6FFFFFF" />
             <SolidColorBrush x:Key="ZuneDangerSurfaceBrush" Color="#FDECEC" />
             <SolidColorBrush x:Key="ZuneDangerInkBrush" Color="#B42318" />
-            <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#DEDEDE" />
-            <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#EBEBEB" />
+            <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#DFDDD6" />
+            <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#EAE7E0" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="#737373" />
+            <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="#C20052" />
+            <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="#047857" />
+            <SolidColorBrush x:Key="ZuneSignalDspBrush" Color="#0369A1" />
+            <SolidColorBrush x:Key="ZuneSignalSharedBrush" Color="#B45309" />
             <SolidColorBrush x:Key="ZuneStatusSuccessBrush" Color="#047857" />
             <SolidColorBrush x:Key="ZuneStatusInfoBrush" Color="#1D4ED8" />
             <SolidColorBrush x:Key="ZuneStatusWarnBrush" Color="#B45309" />
@@ -73,6 +85,7 @@
 
         <ResourceDictionary x:Key="HighContrast">
             <SolidColorBrush x:Key="ZuneCanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="ZuneStudioSlateCanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneSurfaceSubtleBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneSurfaceCardBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneSurfaceHoverBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -89,6 +102,7 @@
             <SolidColorBrush x:Key="ZuneAccentSubtleBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneRowPlayingBgBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneScrimBottomBrush" Color="{ThemeResource SystemColorWindowColor}" />
+            <SolidColorBrush x:Key="ZuneNowPlayingTextScrimBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneSurfaceSectionBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneOverlaySurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
             <SolidColorBrush x:Key="ZuneDangerSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -96,6 +110,10 @@
             <SolidColorBrush x:Key="ZuneHairlineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="ZuneSignalDspBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+            <SolidColorBrush x:Key="ZuneSignalSharedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneStatusSuccessBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneStatusInfoBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneStatusWarnBrush" Color="{ThemeResource SystemColorWindowTextColor}" />

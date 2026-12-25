@@ -28,10 +28,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.shawnshi.tonewise.list.ListSettings
 import com.shawnshi.tonewise.list.adapter.UpdateInstructions
+import com.shawnshi.tonewise.music.ClassicalWorkKey
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
 import com.shawnshi.tonewise.playback.audio.SignalPathState
 import com.shawnshi.tonewise.playback.persist.PlayCountRepository
@@ -253,9 +255,10 @@ constructor(
             if (progression.isPlaying) {
                 viewModelScope.launch(Dispatchers.Default) {
                     while (true) {
-                        if (positionDs.subscriptionCount.value > 0) {
-                            positionDs.value = progression.calculateElapsedPositionMs().msToDs()
+                        if (positionDs.subscriptionCount.value == 0) {
+                            positionDs.subscriptionCount.first { it > 0 }
                         }
+                        positionDs.value = progression.calculateElapsedPositionMs().msToDs()
                         delay(100.milliseconds)
                     }
                 }
@@ -613,7 +616,7 @@ constructor(
     fun playNext(album: Album) {
         L.d("Playing $album next")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.albumSongSort.songs(album.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.albumSongSort.songs(album.songs)) }
             playbackManager.playNext(sorted)
         }
     }
@@ -626,7 +629,7 @@ constructor(
     fun playNext(artist: Artist) {
         L.d("Playing $artist next")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.artistSongSort.songs(artist.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.artistSongSort.songs(artist.songs)) }
             playbackManager.playNext(sorted)
         }
     }
@@ -639,7 +642,7 @@ constructor(
     fun playNext(genre: Genre) {
         L.d("Playing $genre next")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.genreSongSort.songs(genre.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.genreSongSort.songs(genre.songs)) }
             playbackManager.playNext(sorted)
         }
     }
@@ -682,7 +685,7 @@ constructor(
     fun addToQueue(album: Album) {
         L.d("Adding $album to queue")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.albumSongSort.songs(album.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.albumSongSort.songs(album.songs)) }
             playbackManager.addToQueue(sorted)
         }
     }
@@ -695,7 +698,7 @@ constructor(
     fun addToQueue(artist: Artist) {
         L.d("Adding $artist to queue")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.artistSongSort.songs(artist.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.artistSongSort.songs(artist.songs)) }
             playbackManager.addToQueue(sorted)
         }
     }
@@ -708,7 +711,7 @@ constructor(
     fun addToQueue(genre: Genre) {
         L.d("Adding $genre to queue")
         viewModelScope.launch {
-            val sorted = withContext(Dispatchers.Default) { listSettings.genreSongSort.songs(genre.songs) }
+            val sorted = withContext(Dispatchers.Default) { ClassicalWorkKey.orderPreservingWorks(listSettings.genreSongSort.songs(genre.songs)) }
             playbackManager.addToQueue(sorted)
         }
     }

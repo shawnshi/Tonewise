@@ -315,7 +315,7 @@ class LanSyncForegroundService : Service() {
                 Intent(context, LanSyncForegroundService::class.java).apply {
                     action = ACTION_CANCEL_SYNC
                 }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
     }
 }

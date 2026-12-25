@@ -784,6 +784,10 @@ mod tests {
             split_artists_preserving_whitelist("AC/DC / AC/DC"),
             vec!["AC/DC"]
         );
+        assert_eq!(
+            split_artists_preserving_whitelist("K/DA / Au/Ra / HUNTR/X / The 3 1/2 / YURiCa/花たん"),
+            vec!["K/DA", "Au/Ra", "HUNTR/X", "The 3 1/2", "YURiCa/花たん"]
+        );
     }
 
     #[test]

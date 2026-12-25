@@ -19,6 +19,7 @@
 package com.shawnshi.tonewise.playback
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.drawable.LayerDrawable
 import android.util.AttributeSet
 import android.view.MotionEvent
@@ -67,8 +68,15 @@ class PlaybackBottomSheetBehavior<V : View>(context: Context, attributeSet: Attr
         isHideable = true
     }
 
-    override fun getIdealBarHeight(context: Context) =
-        context.getDimenPixels(R.dimen.size_touchable_large)
+    override fun getIdealBarHeight(context: Context): Int {
+        val cfg = context.resources.configuration
+        val isCompactLandscape =
+            cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenHeightDp < 500
+        return context.getDimenPixels(
+            if (isCompactLandscape) R.dimen.size_touchable_medium
+            else R.dimen.size_touchable_large
+        )
+    }
 
     // Hack around issue where the playback sheet will try to intercept nested scrolling events
     // before the queue sheet.

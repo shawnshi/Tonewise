@@ -20,16 +20,23 @@ package com.shawnshi.tonewise.music
 
 import android.content.Context
 import android.content.Intent
+import android.os.SystemClock
+import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import com.shawnshi.tonewise.AuxioService
@@ -221,6 +228,12 @@ interface MusicRepository {
     suspend fun rewritePlaylist(playlist: Playlist, songs: List<Song>)
 
     /**
+     * Begin hydrating the cached library from SQLite immediately during application startup so the
+     * UI renders songs without waiting for service binding or full filesystem traversal.
+     */
+    fun prehydrateIfNeeded() {}
+
+    /**
      * Request that a music loading operation is started by the current [IndexingWorker]. Does
      * nothing if one is not available.
      *
@@ -330,6 +343,10 @@ constructor(
     private val indexingListeners = mutableListOf<MusicRepository.IndexingListener>()
     @Volatile private var indexingWorker: IndexingWorker? = null
     private val pendingIndex = PendingIndexCoordinator()
+    private val prehydrateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val prehydrateLock = Any()
+    @Volatile private var prehydrateJob: Job? = null
+    private val hydratedFromColdStart = AtomicBoolean(false)
 
     @Volatile override var library: MutableLibrary? = null
     private val _libraryRevision = MutableStateFlow(0L)
@@ -527,9 +544,7 @@ constructor(
         }
     }
 
-    private suspend fun indexImpl(withCache: Boolean) {
-        L.d("Index requested, initializing")
-        // Obtain configuration information
+    private suspend fun createMusikr(withCache: Boolean, newRevision: UUID): Musikr {
         val separators = Separators.from(musicSettings.separators)
         L.d("Separators: $separators")
         val nameFactory =
@@ -539,11 +554,8 @@ constructor(
                 Naming.simple()
             }
         L.d("Names: $nameFactory")
-        val currentRevision = musicSettings.revision
-        val newRevision = currentRevision?.takeIf { withCache } ?: UUID.randomUUID()
-        L.d("Revisions: cur=$currentRevision, new=$newRevision")
-        val cache = if (withCache) cache else WriteOnlyMutableCache(cache)
-        L.d("Cache: $cache")
+        val effectiveCache = if (withCache) cache else WriteOnlyMutableCache(cache)
+        L.d("Cache: $effectiveCache")
         val covers = settingCovers.mutate(context, newRevision)
         L.d("Covers: $covers")
         val fs =
@@ -552,37 +564,107 @@ constructor(
                 LocationMode.MEDIA_STORE -> MediaStore.from(context, musicSettings.mediaStoreQuery)
             }
         L.d("FS: $fs")
-        val storage = Storage(cache, covers, storedPlaylists)
+        val storage = Storage(effectiveCache, covers, storedPlaylists)
         val interpretation = Interpretation(nameFactory, separators)
         val config = Config(fs, storage, interpretation)
-        val musikr = Musikr.new(context, config)
-        val canHydrateCache =
-            withCache &&
-                this.library == null &&
-                currentRevision != null &&
-                !(musicSettings.locationMode == LocationMode.SAF &&
-                    musicSettings.safQuery.source.isEmpty())
-        if (canHydrateCache) {
-            val hydrateStart = System.currentTimeMillis()
+        return Musikr.new(context, config)
+    }
+
+    private fun canHydrateFromCache(withCache: Boolean, currentRevision: UUID?): Boolean =
+        withCache &&
+            this.library == null &&
+            currentRevision != null &&
+            !(musicSettings.locationMode == LocationMode.SAF &&
+                musicSettings.safQuery.source.isEmpty())
+
+    override fun prehydrateIfNeeded() {
+        if (library != null || currentIndexingState != null) return
+        synchronized(prehydrateLock) {
+            if (library != null || currentIndexingState != null || prehydrateJob != null) return
+            prehydrateJob =
+                prehydrateScope.launch {
+                    val startMs = SystemClock.elapsedRealtime()
+                    try {
+                        val currentRevision = musicSettings.revision
+                        if (!canHydrateFromCache(withCache = true, currentRevision = currentRevision)) {
+                            Log.i(STARTUP_LOG_TAG, "prehydrate skipped (revision=$currentRevision, mode=${musicSettings.locationMode})")
+                            return@launch
+                        }
+                        val musikr = createMusikr(withCache = true, newRevision = currentRevision!!)
+                        val hydrateStartMs = SystemClock.elapsedRealtime()
+                        val cachedLibrary = musikr.hydrateFromCache()
+                        val hydrateMs = SystemClock.elapsedRealtime() - hydrateStartMs
+                        if (cachedLibrary != null && this@MusicRepositoryImpl.library == null) {
+                            hydratedFromColdStart.set(true)
+                            val emitStartMs = SystemClock.elapsedRealtime()
+                            emitLibrary(cachedLibrary)
+                            val emitMs = SystemClock.elapsedRealtime() - emitStartMs
+                            Log.i(
+                                STARTUP_LOG_TAG,
+                                "prehydrate songs=${cachedLibrary.songs.size} albums=${cachedLibrary.albums.size} hydrateMs=$hydrateMs emitMs=$emitMs totalMs=${SystemClock.elapsedRealtime() - startMs}",
+                            )
+                        } else {
+                            Log.i(
+                                STARTUP_LOG_TAG,
+                                "prehydrate empty or already loaded hydrateMs=$hydrateMs totalMs=${SystemClock.elapsedRealtime() - startMs}",
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(STARTUP_LOG_TAG, "prehydrate failed: ${e.message}")
+                    }
+                }
+        }
+    }
+
+    private suspend fun indexImpl(withCache: Boolean) {
+        L.d("Index requested, initializing")
+        val existingPrehydrate = prehydrateJob
+        if (!withCache) {
+            existingPrehydrate?.cancel()
+        } else {
+            existingPrehydrate?.join()
+        }
+        val currentRevision = musicSettings.revision
+        val newRevision = currentRevision?.takeIf { withCache } ?: UUID.randomUUID()
+        L.d("Revisions: cur=$currentRevision, new=$newRevision")
+        val musikr = createMusikr(withCache = withCache, newRevision = newRevision)
+        if (canHydrateFromCache(withCache, currentRevision)) {
+            val hydrateStart = SystemClock.elapsedRealtime()
             val cachedLibrary =
                 runCatching { musikr.hydrateFromCache() }
                     .onFailure {
                         L.w(it, "Cached library hydration failed, falling back to full index")
                     }
                     .getOrNull()
+            val hydrateMs = SystemClock.elapsedRealtime() - hydrateStart
             if (cachedLibrary != null) {
-                L.d(
-                    "Hydrated cached library (${cachedLibrary.songs.size} songs, ${cachedLibrary.playlists.size} playlists) in ${System.currentTimeMillis() - hydrateStart}ms"
-                )
+                hydratedFromColdStart.set(true)
+                val emitStart = SystemClock.elapsedRealtime()
                 emitLibrary(cachedLibrary)
+                val emitMs = SystemClock.elapsedRealtime() - emitStart
+                Log.i(
+                    STARTUP_LOG_TAG,
+                    "fallback hydrate songs=${cachedLibrary.songs.size} albums=${cachedLibrary.albums.size} hydrateMs=$hydrateMs emitMs=$emitMs",
+                )
             }
         }
         val isBackgroundRefresh = withCache && (this.library?.songs?.isNotEmpty() == true)
+        if (isBackgroundRefresh && hydratedFromColdStart.compareAndSet(true, false)) {
+            // Let first-frame UI sorting, Compose rendering, and cover loading settle before I/O scan.
+            delay(COLD_START_BACKGROUND_SCAN_DELAY_MS)
+        }
         L.d("Running index [background=$isBackgroundRefresh]...")
-        val start = System.currentTimeMillis()
+        val start = SystemClock.elapsedRealtime()
         val result =
             musikr.run { progress -> emitIndexingProgress(progress, isBackgroundRefresh) }
-        L.d("Index finished in ${System.currentTimeMillis() - start}ms")
+        val elapsedMs = SystemClock.elapsedRealtime() - start
+        L.d("Index finished in ${elapsedMs}ms")
+        Log.i(
+            STARTUP_LOG_TAG,
+            "backgroundIndex finished songs=${result.library.songs.size} background=$isBackgroundRefresh elapsedMs=$elapsedMs",
+        )
         val finalLibrary = autoPlaylistImporter.sync(result.library, result.discoveredPlaylists)
         // Music loading completed, update the revision right now so we re-use this work
         // later.
@@ -601,16 +683,23 @@ constructor(
         emitIndexingCompletion(null)
     }
 
+    private companion object {
+        const val STARTUP_LOG_TAG = "TonewiseStartup"
+        const val COLD_START_BACKGROUND_SCAN_DELAY_MS = 1500L
+    }
+
     private suspend fun emitIndexingProgress(
         progress: IndexingProgress,
         isBackground: Boolean = false,
     ) {
         yield()
-        synchronized(this) {
-            currentIndexingState = IndexingState.Indexing(progress, isBackground)
-            for (listener in indexingListeners) {
-                listener.onIndexingStateChanged()
+        val listeners =
+            synchronized(this) {
+                currentIndexingState = IndexingState.Indexing(progress, isBackground)
+                indexingListeners.toList()
             }
+        for (listener in listeners) {
+            listener.onIndexingStateChanged()
         }
     }
 
@@ -653,21 +742,23 @@ constructor(
 
     private suspend fun emitIndexingCompletion(error: Exception?) {
         yield()
-        synchronized(this) {
-            previousCompletedState = IndexingState.Completed(error)
-            currentIndexingState = null
-            L.d("Dispatching completion state [error=$error]")
-            for (listener in indexingListeners) {
-                listener.onIndexingStateChanged()
+        val listeners =
+            synchronized(this) {
+                previousCompletedState = IndexingState.Completed(error)
+                currentIndexingState = null
+                L.d("Dispatching completion state [error=$error]")
+                indexingListeners.toList()
             }
+        for (listener in listeners) {
+            listener.onIndexingStateChanged()
         }
     }
 
-    @Synchronized
     private fun dispatchLibraryChange(device: Boolean, user: Boolean) {
         val changes = MusicRepository.Changes(device, user)
         L.d("Dispatching library change [changes=$changes]")
-        for (listener in updateListeners) {
+        val listeners = synchronized(this) { updateListeners.toList() }
+        for (listener in listeners) {
             listener.onMusicChanges(changes)
         }
     }

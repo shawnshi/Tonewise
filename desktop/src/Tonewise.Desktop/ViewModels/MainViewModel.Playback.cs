@@ -394,15 +394,19 @@ public sealed partial class MainViewModel
         int anchorIdx = anchorTrack is null
             ? -1
             : list.FindIndex(t => string.Equals(t.TrackUid, anchorTrack.TrackUid, StringComparison.Ordinal));
-        var descriptors = list.Select(t => new ShuffleTrackDescriptor(
-            t.TrackUid,
-            t.Album,
-            t.WorkName,
-            t.MovementNumber is > 0 ? t.MovementNumber : null,
-            t.RelPath,
-            WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay),
-            t.DiscNumber,
-            t.TrackNumber)).ToList();
+        var descriptors = list.Select(t =>
+        {
+            var (effWork, effMov) = ResolveTrackWorkAndMovement(t);
+            return new ShuffleTrackDescriptor(
+                t.TrackUid,
+                t.Album,
+                effWork,
+                effMov,
+                t.RelPath,
+                ResolveTrackAlbumScope(t),
+                t.DiscNumber,
+                t.TrackNumber);
+        }).ToList();
         int[] order = WorkAwareShuffleEngine.BuildWorkAwareOrder(descriptors, anchorIdx, _shuffleRandom);
         var reordered = new List<TrackItem>(order.Length);
         foreach (int idx in order) reordered.Add(list[idx]);
@@ -881,24 +885,18 @@ public sealed partial class MainViewModel
     public void SwitchAlternateRecording(TrackItem alternate)
     {
         double ratio = PlaybackProgress;
-        string? curWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
-            alternate.WorkName,
-            alternate.Album,
-            WorkAwareShuffleEngine.BuildAlbumScope(alternate.Album, alternate.ConductorsDisplay));
+        string? curWorkKey = BuildTrackWorkKey(alternate);
 
         IReadOnlyList<TrackItem> altWorkOrdered = string.IsNullOrEmpty(curWorkKey)
             ? [alternate]
             : _allTracks
                 .Where(t => !string.IsNullOrWhiteSpace(t.FullPath)
                             && string.Equals(
-                                WorkAwareShuffleEngine.BuildWorkBlockKey(
-                                    t.WorkName,
-                                    t.Album,
-                                    WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
+                                BuildTrackWorkKey(t),
                                 curWorkKey,
                                 StringComparison.OrdinalIgnoreCase))
                 .OrderBy(t => t.DiscNumber > 0 ? t.DiscNumber : int.MaxValue)
-                .ThenBy(t => t.MovementNumber is > 0 ? t.MovementNumber.Value : int.MaxValue)
+                .ThenBy(t => ResolveTrackWorkAndMovement(t).MovementNumber is > 0 ? ResolveTrackWorkAndMovement(t).MovementNumber!.Value : int.MaxValue)
                 .ThenBy(t => t.TrackNumber > 0 ? t.TrackNumber : int.MaxValue)
                 .ThenBy(t => t.RelPath, Comparer<string>.Create(WorkAwareShuffleEngine.NaturalPathCompare))
                 .ToList();
@@ -915,8 +913,8 @@ public sealed partial class MainViewModel
                     alternate,
                     altWorkOrdered,
                     t => t.TrackUid,
-                    t => t.WorkName,
-                    t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay));
+                    t => ResolveTrackWorkAndMovement(t).WorkName,
+                    t => ResolveTrackAlbumScope(t));
                 ReplaceQueueItems(updatedQueue);
             }
             if (_unshuffledQueueSnapshot.Count > 0)
@@ -930,8 +928,8 @@ public sealed partial class MainViewModel
                         alternate,
                         altWorkOrdered,
                         t => t.TrackUid,
-                        t => t.WorkName,
-                        t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay));
+                        t => ResolveTrackWorkAndMovement(t).WorkName,
+                        t => ResolveTrackAlbumScope(t));
                     _unshuffledQueueSnapshot = updatedSnap;
                 }
             }
@@ -974,7 +972,7 @@ public sealed partial class MainViewModel
             t => t.WorkName,
             t => t.MovementName,
             t => t.MovementNumber,
-            t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)
+            t => ResolveTrackAlbumScope(t)
         );
         foreach (var alt in alts
             .OrderBy(t => t.AlternateVersionLabel, StringComparer.OrdinalIgnoreCase)
@@ -1280,15 +1278,19 @@ public sealed partial class MainViewModel
                 {
                     if (!allowReshuffle) return null;
                     var list = PlaybackQueue.ToList();
-                    var descriptors = list.Select(t => new ShuffleTrackDescriptor(
-                        t.TrackUid,
-                        t.Album,
-                        t.WorkName,
-                        t.MovementNumber is > 0 ? t.MovementNumber : null,
-                        t.RelPath,
-                        WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay),
-                        t.DiscNumber,
-                        t.TrackNumber)).ToList();
+                    var descriptors = list.Select(t =>
+                    {
+                        var (effWork, effMov) = ResolveTrackWorkAndMovement(t);
+                        return new ShuffleTrackDescriptor(
+                            t.TrackUid,
+                            t.Album,
+                            effWork,
+                            effMov,
+                            t.RelPath,
+                            ResolveTrackAlbumScope(t),
+                            t.DiscNumber,
+                            t.TrackNumber);
+                    }).ToList();
                     int[] order = WorkAwareShuffleEngine.BuildWorkAwareOrder(descriptors, -1, _shuffleRandom);
                     var reshuffled = order.Select(i => list[i]).ToList();
                     WorkAwareShuffleEngine.AvoidLeadingRepeatPreservingWorkBlock(
@@ -1296,8 +1298,8 @@ public sealed partial class MainViewModel
                         CurrentTrack?.TrackUid,
                         t => t.TrackUid,
                         t => t.Album,
-                        t => t.WorkName,
-                        t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay),
+                        t => ResolveTrackWorkAndMovement(t).WorkName,
+                        t => ResolveTrackAlbumScope(t),
                         BuildTrackWorkKey(CurrentTrack));
                     ReplaceQueueItems(reshuffled);
                     return reshuffled.FirstOrDefault(t => !string.IsNullOrEmpty(t.FullPath));
@@ -1612,17 +1614,19 @@ public sealed partial class MainViewModel
         WorkAwareShuffleEngine.ComputeWorkSafeInsertNextIndex(
             queue,
             currentIndex,
-            t => t.WorkName,
+            t => ResolveTrackWorkAndMovement(t).WorkName,
             t => t.Album,
-            t => WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay));
+            t => ResolveTrackAlbumScope(t));
 
-    private static string? BuildTrackWorkKey(TrackItem? track) =>
-        track is null
-            ? null
-            : WorkAwareShuffleEngine.BuildWorkBlockKey(
-                track.WorkName,
-                track.Album,
-                WorkAwareShuffleEngine.BuildAlbumScope(track.Album, track.ConductorsDisplay));
+    private static string? BuildTrackWorkKey(TrackItem? track)
+    {
+        if (track is null) return null;
+        var (effWork, _) = ResolveTrackWorkAndMovement(track);
+        return WorkAwareShuffleEngine.BuildWorkBlockKey(
+            effWork,
+            track.Album,
+            ResolveTrackAlbumScope(track));
+    }
 
     [RelayCommand]
     public void SetSleepTimer(string? option)
@@ -2228,15 +2232,29 @@ public sealed partial class MainViewModel
                 conductors: SplitPerformers(track.ConductorsDisplay),
                 year: track.Year);
 
+            // Genre-aware editorial credit hierarchy: eyebrow carries Composer, Hero Line1 anchors Work Title.
+            string heroWorkLine = formatted.Line1;
+            string primaryComposer = SplitComposers(track.ComposersDisplay).FirstOrDefault() ?? "";
+            if (!string.IsNullOrWhiteSpace(track.WorkName))
+            {
+                heroWorkLine = track.WorkName.Trim();
+            }
+            else if (!string.IsNullOrWhiteSpace(primaryComposer)
+                     && heroWorkLine.StartsWith(primaryComposer, StringComparison.OrdinalIgnoreCase))
+            {
+                string stripped = heroWorkLine[primaryComposer.Length..].TrimStart(' ', '·', ':', '—', '-');
+                if (!string.IsNullOrWhiteSpace(stripped)) heroWorkLine = stripped;
+            }
+
             NowPlayingIsClassical = true;
-            NowPlayingLine1 = formatted.Line1;
+            NowPlayingLine1 = heroWorkLine;
             NowPlayingLine2 = formatted.Line2;
             NowPlayingLine3 = formatted.Line3Tiers.Count > 0
                 ? SelectBestClassicalCreditTier(formatted.Line3Tiers, maxCreditWidthPx)
                 : track.Album;
-            NowPlayingLine1FontSize = 27.0;
+            NowPlayingLine1FontSize = 42.0;
             NowPlayingLine1MaxLines = 2;
-            NowPlayingLine2FontSize = 17.0;
+            NowPlayingLine2FontSize = 19.0;
             NowPlayingLine3Visible = !string.IsNullOrWhiteSpace(NowPlayingLine3);
         }
         else
@@ -2251,13 +2269,15 @@ public sealed partial class MainViewModel
             NowPlayingLine1 = line1;
             NowPlayingLine2 = line2;
             NowPlayingLine3 = line3;
-            NowPlayingLine1FontSize = 34.0;
-            NowPlayingLine1MaxLines = 1;
-            NowPlayingLine2FontSize = 18.0;
+            NowPlayingLine1FontSize = line1.Length > 28 ? 38.0 : 46.0;
+            NowPlayingLine1MaxLines = 2;
+            NowPlayingLine2FontSize = 19.0;
             NowPlayingLine3Visible = !string.IsNullOrWhiteSpace(line3);
         }
         UpdatePlaybackQueueSummary();
         RefreshNowPlayingStageTelemetry(force: true);
+        RefreshSignalPathGraph();
+        RefreshQuickplayDashboardTelemetry();
     }
 
     public void NavigateToCurrentTrackComposer()
@@ -2452,10 +2472,7 @@ public sealed partial class MainViewModel
 
     private List<TrackItem> ResolveRemainingWorkMovementsAfter(TrackItem current)
     {
-        string? curWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
-            current.WorkName,
-            current.Album,
-            WorkAwareShuffleEngine.BuildAlbumScope(current.Album, current.ConductorsDisplay));
+        string? curWorkKey = BuildTrackWorkKey(current);
         if (string.IsNullOrEmpty(curWorkKey)) return [];
 
         int qIdx = -1;
@@ -2473,10 +2490,7 @@ public sealed partial class MainViewModel
             for (int i = qIdx + 1; i < PlaybackQueue.Count; i++)
             {
                 var cand = PlaybackQueue[i];
-                string? k = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                    cand.WorkName,
-                    cand.Album,
-                    WorkAwareShuffleEngine.BuildAlbumScope(cand.Album, cand.ConductorsDisplay));
+                string? k = BuildTrackWorkKey(cand);
                 if (!string.Equals(k, curWorkKey, StringComparison.OrdinalIgnoreCase)) break;
                 if (!string.IsNullOrWhiteSpace(cand.FullPath)) queuedTail.Add(cand);
             }
@@ -2486,14 +2500,11 @@ public sealed partial class MainViewModel
         var orderedWork = _allTracks
             .Where(t => !string.IsNullOrWhiteSpace(t.FullPath)
                         && string.Equals(
-                            WorkAwareShuffleEngine.BuildWorkBlockKey(
-                                t.WorkName,
-                                t.Album,
-                                WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
+                            BuildTrackWorkKey(t),
                             curWorkKey,
                             StringComparison.OrdinalIgnoreCase))
             .OrderBy(t => t.DiscNumber > 0 ? t.DiscNumber : int.MaxValue)
-            .ThenBy(t => t.MovementNumber is > 0 ? t.MovementNumber.Value : int.MaxValue)
+            .ThenBy(t => ResolveTrackWorkAndMovement(t).MovementNumber is > 0 ? ResolveTrackWorkAndMovement(t).MovementNumber!.Value : int.MaxValue)
             .ThenBy(t => t.TrackNumber > 0 ? t.TrackNumber : int.MaxValue)
             .ThenBy(t => t.RelPath, Comparer<string>.Create(WorkAwareShuffleEngine.NaturalPathCompare))
             .ToList();
@@ -2506,15 +2517,19 @@ public sealed partial class MainViewModel
     private List<TrackItem> BuildWorkPreservingFreezeSample(List<TrackItem> rawMatches, int maxTracks)
     {
         if (rawMatches.Count <= 1) return rawMatches;
-        var descriptors = rawMatches.Select(t => new ShuffleTrackDescriptor(
-            t.TrackUid,
-            t.Album,
-            t.WorkName,
-            t.MovementNumber is > 0 ? t.MovementNumber : null,
-            t.RelPath,
-            WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay),
-            t.DiscNumber,
-            t.TrackNumber)).ToList();
+        var descriptors = rawMatches.Select(t =>
+        {
+            var (effWork, effMov) = ResolveTrackWorkAndMovement(t);
+            return new ShuffleTrackDescriptor(
+                t.TrackUid,
+                t.Album,
+                effWork,
+                effMov,
+                t.RelPath,
+                ResolveTrackAlbumScope(t),
+                t.DiscNumber,
+                t.TrackNumber);
+        }).ToList();
         int[] order = WorkAwareShuffleEngine.BuildWorkAwareOrder(descriptors, -1, _shuffleRandom);
         var picked = new List<TrackItem>(Math.Min(maxTracks, rawMatches.Count));
 
@@ -2522,20 +2537,14 @@ public sealed partial class MainViewModel
         while (pos < order.Length && picked.Count < maxTracks)
         {
             var head = rawMatches[order[pos]];
-            string? headWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                head.WorkName,
-                head.Album,
-                WorkAwareShuffleEngine.BuildAlbumScope(head.Album, head.ConductorsDisplay));
+            string? headWorkKey = BuildTrackWorkKey(head);
             int end = pos + 1;
             if (!string.IsNullOrEmpty(headWorkKey))
             {
                 while (end < order.Length)
                 {
                     var next = rawMatches[order[end]];
-                    string? nextKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                        next.WorkName,
-                        next.Album,
-                        WorkAwareShuffleEngine.BuildAlbumScope(next.Album, next.ConductorsDisplay));
+                    string? nextKey = BuildTrackWorkKey(next);
                     if (!string.Equals(nextKey, headWorkKey, StringComparison.OrdinalIgnoreCase)) break;
                     end++;
                 }

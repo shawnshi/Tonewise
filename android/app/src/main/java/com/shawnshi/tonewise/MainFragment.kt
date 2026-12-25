@@ -18,6 +18,7 @@
  
 package com.shawnshi.tonewise
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.graphics.Outline
 import android.os.Bundle
@@ -117,7 +118,11 @@ class MainFragment :
     private var lastCornerSize = Float.NaN
     private var maxScaleXDistance = 0f
     private var sheetRising: Boolean? = null
+    private var isSideQueueOpen = false
     @Inject lateinit var uiSettings: UISettings
+
+    private val isSideQueueDrawerMode: Boolean
+        get() = binding?.queueDrawerScrim != null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -228,25 +233,71 @@ class MainFragment :
                 playbackModel.openQueue()
             }
         } else {
-            // Dual-pane mode, manually style the static queue sheet.
-            L.d("Configuring dual-pane bottom sheet")
+            val sideDrawerMode = binding.queueDrawerScrim != null
+            L.d("Configuring dual-pane/side-drawer playback sheet (sideDrawer=$sideDrawerMode)")
+            val playbackCb =
+                object : BackportBottomSheetBehavior.BottomSheetCallback() {
+                    override fun onStateChanged(bottomSheet: View, newState: Int) {
+                        scheduleSheetTransitionSync(binding)
+                        if (newState == BackportBottomSheetBehavior.STATE_EXPANDED &&
+                            pendingOpenQueueAfterPlaybackExpand &&
+                            isSideQueueDrawerMode
+                        ) {
+                            pendingOpenQueueAfterPlaybackExpand = false
+                            setSideQueueOpen(open = true, animate = true)
+                        } else if (
+                            newState == BackportBottomSheetBehavior.STATE_COLLAPSED ||
+                                newState == BackportBottomSheetBehavior.STATE_HIDDEN
+                        ) {
+                            pendingOpenQueueAfterPlaybackExpand = false
+                            if (isSideQueueDrawerMode && isSideQueueOpen) {
+                                setSideQueueOpen(open = false, animate = false)
+                            }
+                        }
+                    }
+
+                    override fun onSlide(bottomSheet: View, slideOffset: Float) {
+                        scheduleSheetTransitionSync(binding)
+                    }
+                }
+            playbackSheetBehavior.addBottomSheetCallback(playbackCb)
+            playbackSheetCallback = playbackCb
             binding.queueSheet.apply {
-                // Emulate the elevated bottom sheet style while respecting Zune rectilinear mode.
                 background =
                     MaterialShapeDrawable.createWithElevationOverlay(context).apply {
                         shapeAppearanceModel =
                             if (uiSettings.roundMode) {
-                                ShapeAppearanceModel.builder(
-                                        context,
-                                        MR.style.ShapeAppearance_Material3_Corner_ExtraLarge,
-                                        MR.style.ShapeAppearanceOverlay_Material3_Corner_Top,
-                                    )
-                                    .build()
+                                if (sideDrawerMode) {
+                                    ShapeAppearanceModel.builder()
+                                        .setTopLeftCornerSize(normalCornerSize)
+                                        .setBottomLeftCornerSize(normalCornerSize)
+                                        .build()
+                                } else {
+                                    ShapeAppearanceModel.builder(
+                                            context,
+                                            MR.style.ShapeAppearance_Material3_Corner_ExtraLarge,
+                                            MR.style.ShapeAppearanceOverlay_Material3_Corner_Top,
+                                        )
+                                        .build()
+                                }
                             } else {
                                 ShapeAppearanceModel.builder().setAllCornerSizes(0f).build()
                             }
                         fillColor = context.getAttrColorCompat(MR.attr.colorSurfaceContainerHigh)
                     }
+            }
+            if (sideDrawerMode) {
+                isSideQueueOpen = false
+                binding.queueSheet.isVisible = false
+                binding.queueSheet.translationX = 0f
+                binding.queueDrawerScrim?.apply {
+                    alpha = 0f
+                    isVisible = false
+                    setOnClickListener { setSideQueueOpen(open = false, animate = true) }
+                }
+                binding.queueCloseButton?.setOnClickListener {
+                    setSideQueueOpen(open = false, animate = true)
+                }
             }
         }
 
@@ -372,6 +423,11 @@ class MainFragment :
         }
         playbackSheetCallback = null
         pendingOpenQueueAfterPlaybackExpand = false
+        binding.queueDrawerScrim?.animate()?.cancel()
+        binding.queueDrawerScrim?.setOnClickListener(null)
+        binding.queueCloseButton?.setOnClickListener(null)
+        binding.queueSheet.animate().cancel()
+        isSideQueueOpen = false
         queueSheetCallback?.let { cb ->
             (binding.queueSheet.coordinatorLayoutBehavior as? QueueBottomSheetBehavior)
                 ?.removeBottomSheetCallback(cb)
@@ -443,8 +499,8 @@ class MainFragment :
             } else {
                 binding.playbackSheet.clipToOutline = false
             }
-            if (queueSheetBehavior == null) {
-                (binding.queueSheet.background as MaterialShapeDrawable).shapeAppearanceModel =
+            if (queueSheetBehavior == null && !isSideQueueDrawerMode) {
+                (binding.queueSheet.background as? MaterialShapeDrawable)?.shapeAppearanceModel =
                     ShapeAppearanceModel.builder()
                         .setTopLeftCornerSize(normalCornerSize)
                         .setTopRightCornerSize(sheetCornerSize)
@@ -499,9 +555,15 @@ class MainFragment :
                     !queueClosed && playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED
             }
         } else {
-            // No queue sheet, fade normally based on the playback sheet
+            // No queue sheet behavior (side-drawer or static dual-pane), fade normally based on playback sheet.
             binding.playbackBarFragment.alpha = playbackOutRatio
             binding.playbackPanelFragment.alpha = playbackInRatio
+            if (isSideQueueDrawerMode) {
+                playbackSheetBehavior.isDraggable = !isSideQueueOpen
+                if (playbackRatio <= 0.05f && isSideQueueOpen) {
+                    setSideQueueOpen(open = false, animate = false)
+                }
+            }
         }
         // Fade out the playback bar as the panel expands.
         binding.playbackBarFragment.apply {
@@ -512,21 +574,23 @@ class MainFragment :
         // Prevent interactions when the playback panel fully fades out.
         binding.playbackPanelFragment.isInvisible = binding.playbackPanelFragment.alpha == 0f
 
-        val queueSheetAlpha =
-            if (queueSheetBehavior != null) {
-                queueRatio * playbackInRatio
-            } else {
-                playbackInRatio
+        if (!isSideQueueDrawerMode) {
+            val queueSheetAlpha =
+                if (queueSheetBehavior != null) {
+                    queueRatio * playbackInRatio
+                } else {
+                    playbackInRatio
+                }
+            binding.queueSheet.apply {
+                // Hide queue sheet completely when settled collapsed/hidden so it neither shows a peek bar nor steals touches,
+                // while keeping it VISIBLE while expanding so ViewDragHelper/CoordinatorLayout layout passes settle cleanly.
+                alpha = if (queueSheetAlpha.isFinite()) queueSheetAlpha else 0f
+                isInvisible = !queueExpandingOrOpen && alpha == 0f
             }
-        binding.queueSheet.apply {
-            // Hide queue sheet completely when settled collapsed/hidden so it neither shows a peek bar nor steals touches,
-            // while keeping it VISIBLE while expanding so ViewDragHelper/CoordinatorLayout layout passes settle cleanly.
-            alpha = if (queueSheetAlpha.isFinite()) queueSheetAlpha else 0f
-            isInvisible = !queueExpandingOrOpen && alpha == 0f
-        }
 
-        // Prevent interactions when the queue content fully fades out.
-        binding.queueFragment.isInvisible = binding.queueFragment.alpha == 0f
+            // Prevent interactions when the queue content fully fades out.
+            binding.queueFragment.isInvisible = binding.queueFragment.alpha == 0f
+        }
 
         if (playbackModel.song.value == null) {
             // Sometimes lingering drags can un-hide the playback sheet even when we intend to
@@ -766,6 +830,74 @@ class MainFragment :
         playbackModel.openPanel.consume()
     }
 
+    private fun setSideQueueOpen(open: Boolean, animate: Boolean) {
+        val binding = binding ?: return
+        val scrim = binding.queueDrawerScrim ?: return
+        val drawer = binding.queueSheet
+        isSideQueueOpen = open
+        val playbackSheetBehavior =
+            binding.playbackSheet.coordinatorLayoutBehavior as? PlaybackBottomSheetBehavior
+        val drawerWidth =
+            drawer.width.takeIf { it > 0 }?.toFloat() ?: (380f * resources.displayMetrics.density)
+        val dir = if (binding.root.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1f else 1f
+        val hiddenTx = dir * drawerWidth
+        val shouldAnimate =
+            animate && ValueAnimator.areAnimatorsEnabled() && binding.root.isAttachedToWindow
+
+        drawer.animate().cancel()
+        scrim.animate().cancel()
+
+        if (open) {
+            playbackSheetBehavior?.isDraggable = false
+            binding.queueFragment.alpha = 1f
+            binding.queueFragment.isVisible = true
+            drawer.alpha = 1f
+            if (!drawer.isVisible) {
+                drawer.translationX = hiddenTx
+                drawer.isVisible = true
+            }
+            scrim.isVisible = true
+            if (shouldAnimate) {
+                drawer.animate().translationX(0f).setDuration(220L).start()
+                scrim.animate().alpha(1f).setDuration(180L).start()
+            } else {
+                drawer.translationX = 0f
+                scrim.alpha = 1f
+            }
+        } else {
+            playbackSheetBehavior?.isDraggable = true
+            if (shouldAnimate) {
+                drawer
+                    .animate()
+                    .translationX(hiddenTx)
+                    .setDuration(180L)
+                    .withEndAction {
+                        if (!isSideQueueOpen && this.binding === binding) {
+                            drawer.isVisible = false
+                            drawer.translationX = 0f
+                        }
+                    }
+                    .start()
+                scrim
+                    .animate()
+                    .alpha(0f)
+                    .setDuration(160L)
+                    .withEndAction {
+                        if (!isSideQueueOpen && this.binding === binding) {
+                            scrim.isVisible = false
+                        }
+                    }
+                    .start()
+            } else {
+                drawer.isVisible = false
+                drawer.translationX = 0f
+                scrim.alpha = 0f
+                scrim.isVisible = false
+            }
+        }
+        sheetBackCallback?.invalidateEnabled()
+    }
+
     private fun tryOpenPlaybackPanel() {
         val binding = requireBinding()
         val playbackSheetBehavior =
@@ -775,6 +907,13 @@ class MainFragment :
             // Playback sheet is not expanded and not hidden, we can expand it.
             L.d("Expanding playback sheet")
             playbackSheetBehavior.state = BackportBottomSheetBehavior.STATE_EXPANDED
+            return
+        }
+
+        if (isSideQueueDrawerMode) {
+            if (isSideQueueOpen) {
+                setSideQueueOpen(open = false, animate = true)
+            }
             return
         }
 
@@ -800,6 +939,9 @@ class MainFragment :
             // Playback sheet (and possibly queue) needs to be collapsed.
             L.d("Collapsing playback and hiding queue sheets")
             pendingOpenQueueAfterPlaybackExpand = false
+            if (isSideQueueDrawerMode && isSideQueueOpen) {
+                setSideQueueOpen(open = false, animate = false)
+            }
             val queueSheetBehavior =
                 binding.queueSheet.coordinatorLayoutBehavior as QueueBottomSheetBehavior?
             playbackSheetBehavior.state = BackportBottomSheetBehavior.STATE_COLLAPSED
@@ -812,6 +954,16 @@ class MainFragment :
         val binding = requireBinding()
         val playbackSheetBehavior =
             binding.playbackSheet.coordinatorLayoutBehavior as PlaybackBottomSheetBehavior
+        if (isSideQueueDrawerMode) {
+            if (playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED) {
+                pendingOpenQueueAfterPlaybackExpand = false
+                setSideQueueOpen(open = !isSideQueueOpen, animate = true)
+            } else if (playbackSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_HIDDEN) {
+                pendingOpenQueueAfterPlaybackExpand = true
+                playbackSheetBehavior.state = BackportBottomSheetBehavior.STATE_EXPANDED
+            }
+            return
+        }
         val queueSheetBehavior =
             (binding.queueSheet.coordinatorLayoutBehavior ?: return) as QueueBottomSheetBehavior
         if (
@@ -860,6 +1012,9 @@ class MainFragment :
         val playbackSheetBehavior =
             binding.playbackSheet.coordinatorLayoutBehavior as PlaybackBottomSheetBehavior
         if (playbackSheetBehavior.targetState != BackportBottomSheetBehavior.STATE_HIDDEN) {
+            if (isSideQueueDrawerMode && isSideQueueOpen) {
+                setSideQueueOpen(open = false, animate = false)
+            }
             val queueSheetBehavior =
                 binding.queueSheet.coordinatorLayoutBehavior as QueueBottomSheetBehavior?
 
@@ -885,12 +1040,12 @@ class MainFragment :
         override fun handleOnBackStarted(backEvent: BackEventCompat) {
             isPredictiveBackActive = true
             binding?.let(::scheduleSheetTransitionSync)
-            if (queueSheetShown()) {
-                unlikelyToBeNull(queueSheetBehavior).startBackProgress(backEvent)
+            if (queueSheetBehavior != null && queueSheetShown()) {
+                queueSheetBehavior.startBackProgress(backEvent)
                 return
             }
 
-            if (playbackSheetShown()) {
+            if (!isSideQueueOpen && playbackSheetShown()) {
                 playbackSheetBehavior.startBackProgress(backEvent)
                 return
             }
@@ -898,12 +1053,12 @@ class MainFragment :
 
         override fun handleOnBackProgressed(backEvent: BackEventCompat) {
             binding?.let(::scheduleSheetTransitionSync)
-            if (queueSheetShown()) {
-                unlikelyToBeNull(queueSheetBehavior).updateBackProgress(backEvent)
+            if (queueSheetBehavior != null && queueSheetShown()) {
+                queueSheetBehavior.updateBackProgress(backEvent)
                 return
             }
 
-            if (playbackSheetShown()) {
+            if (!isSideQueueOpen && playbackSheetShown()) {
                 playbackSheetBehavior.updateBackProgress(backEvent)
                 return
             }
@@ -912,8 +1067,13 @@ class MainFragment :
         override fun handleOnBackPressed() {
             isPredictiveBackActive = false
             binding?.let(::scheduleSheetTransitionSync)
-            if (queueSheetShown()) {
-                unlikelyToBeNull(queueSheetBehavior).handleBackInvoked()
+            if (isSideQueueDrawerMode && isSideQueueOpen) {
+                setSideQueueOpen(open = false, animate = true)
+                invalidateEnabled()
+                return
+            }
+            if (queueSheetBehavior != null && queueSheetShown()) {
+                queueSheetBehavior.handleBackInvoked()
                 invalidateEnabled()
                 return
             }
@@ -929,12 +1089,12 @@ class MainFragment :
         override fun handleOnBackCancelled() {
             isPredictiveBackActive = false
             binding?.let(::scheduleSheetTransitionSync)
-            if (queueSheetShown()) {
-                unlikelyToBeNull(queueSheetBehavior).cancelBackProgress()
+            if (queueSheetBehavior != null && queueSheetShown()) {
+                queueSheetBehavior.cancelBackProgress()
                 return
             }
 
-            if (playbackSheetShown()) {
+            if (!isSideQueueOpen && playbackSheetShown()) {
                 playbackSheetBehavior.cancelBackProgress()
                 return
             }
@@ -949,10 +1109,15 @@ class MainFragment :
                 playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED
 
         private fun queueSheetShown() =
-            queueSheetBehavior != null &&
-                playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED &&
-                (queueSheetBehavior.targetState == BackportBottomSheetBehavior.STATE_EXPANDED ||
-                    queueSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED)
+            if (isSideQueueDrawerMode) {
+                isSideQueueOpen &&
+                    playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED
+            } else {
+                queueSheetBehavior != null &&
+                    playbackSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED &&
+                    (queueSheetBehavior.targetState == BackportBottomSheetBehavior.STATE_EXPANDED ||
+                        queueSheetBehavior.state == BackportBottomSheetBehavior.STATE_EXPANDED)
+            }
     }
 
     private class DetailBackPressedCallback(private val detailModel: DetailViewModel) :

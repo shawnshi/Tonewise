@@ -288,7 +288,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            OpenCommandPalette();
+            OpenCommandPalette("> ");
         }
     }
 
@@ -304,15 +304,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OpenCommandPalette()
+    private void OpenCommandPalette(string initialQuery = "")
     {
         if (CommandPaletteOverlay is null) return;
         CommandPaletteOverlay.IsActive = true;
         CommandPaletteOverlay.EnsureRealized();
         if (_commandPaletteView is null) return;
 
-        _commandPaletteView.SearchBox.Text = "";
-        RefreshCommandPaletteItems("");
+        _commandPaletteView.ApplyInitialQuery(initialQuery);
+        RefreshCommandPaletteItems(initialQuery);
         ZuneMotionHelper.PlayCrossfadeSwap(_commandPaletteView.Card, durationMs: 140);
         DispatcherQueue?.TryEnqueue(() => _commandPaletteView?.FocusSearchBox());
     }
@@ -391,10 +391,12 @@ public sealed partial class MainWindow : Window
         {
             var selected = listView.SelectedItem as CommandPaletteEntry
                 ?? (_commandPaletteItems.Count > 0 ? _commandPaletteItems[0] : null);
+            bool shiftDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                & Windows.UI.Core.CoreVirtualKeyStates.Down) == Windows.UI.Core.CoreVirtualKeyStates.Down;
             if (selected is not null)
             {
                 e.Handled = true;
-                ExecuteCommandPaletteEntry(selected);
+                ExecuteCommandPaletteEntry(selected, enqueueNext: shiftDown);
             }
         }
     }
@@ -412,8 +414,36 @@ public sealed partial class MainWindow : Window
         var listView = _commandPaletteView?.ListView;
         if (listView is null) return;
 
+        var parsed = OmniboxQueryParser.Parse(query);
         var candidates = BuildCommandPaletteEntries(query);
-        var ranked = CommandPaletteMatcher.FilterAndRank(candidates, query, maxResults: 16);
+        IReadOnlyList<CommandPaletteEntry> ranked;
+        if (parsed.IsCommandMode)
+        {
+            var commandOnly = candidates
+                .Where(c => c.Kind != "track" && c.Kind != "facet_apply")
+                .ToList();
+            ranked = CommandPaletteMatcher.FilterAndRank(commandOnly, parsed.FreeText, maxResults: 18);
+        }
+        else if (parsed.HasStructuredFacets)
+        {
+            var facetList = new List<CommandPaletteEntry>();
+            facetList.Add(new CommandPaletteEntry(
+                Id: "facet:apply",
+                Category: "结构化筛选",
+                Title: $"在曲库中筛选：{query.Trim()}",
+                Subtitle: "回车直达 collection 并应用所选条件",
+                ShortcutHint: "Enter 应用",
+                IconGlyph: "\uE71C",
+                SearchKeywords: query,
+                Kind: "facet_apply",
+                Payload: query.Trim()));
+            facetList.AddRange(candidates.Where(c => c.Kind == "track").Take(12));
+            ranked = facetList;
+        }
+        else
+        {
+            ranked = CommandPaletteMatcher.FilterAndRank(candidates, query, maxResults: 18);
+        }
 
         _commandPaletteItems.ReplaceAll(ranked);
         if (!_commandPaletteItemsBound)
@@ -447,7 +477,7 @@ public sealed partial class MainWindow : Window
             new("play.love", "播控与舞台", "切换当前曲目喜爱状态", "红心收藏并实时推送 Last.fm", "", "\uEB52", "love heart favorite lastfm 喜爱 收藏"),
             new("play.vinyl", "播控与舞台", "切换黑胶舞台 / 封面画框", "在黑胶唱盘与极简方封之间切换", "V", "\uE93E", "vinyl turntable cover 黑胶 唱盘"),
 
-            new("scene.autodj", "一键场景", "生成时段智能 AutoDJ 混音", "70% 常听 + 30% 唤醒 · 节奏平滑衔接", "", "\uE945", "autodj smart mix mixtape 智能 推荐"),
+            new("scene.autodj", "一键场景", "生成时段智能 AutoDJ 混音", "60% 常听 + 40% 唤醒 · 节奏平滑衔接", "", "\uE945", "autodj smart mix mixtape 智能 推荐"),
             new("scene.focus", "一键场景", "开启「深度专注」模式", "纯器乐 · 低能量 · 无歌词干扰", "", "\uE708", "focus instrumental calm 深度专注 器乐"),
             new("scene.coding", "一键场景", "开启「心流编程」混音", "排除人声 · 稳定节拍", "Ctrl+Shift+K", "\uE943", "coding flow instrumental 心流 编程"),
             new("scene.relax", "一键场景", "开启「午后休憩」氛围", "温暖放松 · 舒缓过渡", "", "\uE706", "relax afternoon warm 午后 休憩"),
@@ -465,8 +495,9 @@ public sealed partial class MainWindow : Window
             new("ui.shortcuts", "界面偏好", "查看全局快捷键一览", "显示全部键盘加速键清单", "F1", "\uE897", "shortcuts keyboard help 快捷键 帮助"),
         ];
 
-        string trimmed = (query ?? "").Trim();
-        var list = new List<CommandPaletteEntry>(_staticCommandPaletteEntries.Count + (trimmed.Length >= 2 ? 8 : 0));
+        var parsed = OmniboxQueryParser.Parse(query);
+        string trimmed = parsed.FreeText;
+        var list = new List<CommandPaletteEntry>(_staticCommandPaletteEntries.Count + (trimmed.Length >= 2 || parsed.HasStructuredFacets ? 12 : 0));
         foreach (var entry in _staticCommandPaletteEntries)
         {
             if (entry.Id == "play.toggle")
@@ -483,36 +514,55 @@ public sealed partial class MainWindow : Window
                 list.Add(entry);
             }
         }
-        if (trimmed.Length >= 2)
+        if (!parsed.IsCommandMode && (trimmed.Length >= 2 || parsed.HasStructuredFacets))
         {
             _commandPaletteTrackMap.Clear();
-            foreach (var track in ViewModel.SearchTracksQuick(trimmed, maxResults: 8))
+            string trackSearch = parsed.HasStructuredFacets
+                ? string.Join(' ', new[] { parsed.FreeText, parsed.ComposerFilter }.Where(s => !string.IsNullOrWhiteSpace(s)))
+                : trimmed;
+            if (trackSearch.Length >= 2)
             {
-                string entryId = "track:" + track.TrackUid;
-                _commandPaletteTrackMap[entryId] = track;
-                list.Add(new CommandPaletteEntry(
-                    Id: entryId,
-                    Category: "直达曲目",
-                    Title: string.IsNullOrWhiteSpace(track.Title) ? "(未命名曲目)" : track.Title,
-                    Subtitle: $"{track.ArtistsDisplay} · {track.Album}".Trim(' ', '·'),
-                    ShortcutHint: "Enter 播放",
-                    IconGlyph: "\uE8D6",
-                    SearchKeywords: $"{track.Title} {track.ArtistsDisplay} {track.Album}",
-                    Kind: "track",
-                    Payload: track.TrackUid));
+                foreach (var track in ViewModel.SearchTracksQuick(trackSearch, maxResults: 10))
+                {
+                    string entryId = "track:" + track.TrackUid;
+                    _commandPaletteTrackMap[entryId] = track;
+                    list.Add(new CommandPaletteEntry(
+                        Id: entryId,
+                        Category: track.IsClassical ? "古典曲目" : "直达曲目",
+                        Title: string.IsNullOrWhiteSpace(track.Title) ? "(未命名曲目)" : track.Title,
+                        Subtitle: $"{track.ArtistsDisplay} · {track.Album}".Trim(' ', '·'),
+                        ShortcutHint: "Enter 播放",
+                        IconGlyph: "\uE8D6",
+                        SearchKeywords: $"{track.Title} {track.ArtistsDisplay} {track.Album} {track.ComposersDisplay}",
+                        Kind: "track",
+                        Payload: track.TrackUid));
+                }
             }
         }
 
         return list;
     }
 
-    private void ExecuteCommandPaletteEntry(CommandPaletteEntry entry)
+    private void ExecuteCommandPaletteEntry(CommandPaletteEntry entry, bool enqueueNext = false)
     {
         CloseCommandPalette(restoreFocus: false);
 
+        if (entry.Kind == "facet_apply")
+        {
+            ApplyOmniboxFacetQuery(entry.Payload ?? "");
+            return;
+        }
+
         if (entry.Kind == "track" && _commandPaletteTrackMap.TryGetValue(entry.Id, out var matchedTrack))
         {
-            ViewModel.PlayTrack(matchedTrack);
+            if (enqueueNext)
+            {
+                ViewModel.EnqueueTrackNext(matchedTrack);
+            }
+            else
+            {
+                ViewModel.PlayTrack(matchedTrack);
+            }
             return;
         }
 

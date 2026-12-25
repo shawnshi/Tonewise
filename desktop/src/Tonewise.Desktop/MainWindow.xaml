@@ -47,6 +47,8 @@
             <KeyboardAccelerator Key="K" Modifiers="Control,Shift" Invoked="OnCodingQuickSceneShortcut" />
             <KeyboardAccelerator Key="M" Modifiers="Control" Invoked="OnToggleMultiSelectShortcut" />
             <KeyboardAccelerator Key="Back" Modifiers="Control,Shift" Invoked="OnResetAllFiltersShortcut" />
+            <KeyboardAccelerator Key="D" Modifiers="Control,Shift" Invoked="OnCycleTrackRowDensityShortcut" />
+            <KeyboardAccelerator Key="F11" Invoked="OnToggleTheaterFullscreenShortcut" />
             <KeyboardAccelerator Key="Left" Modifiers="Control" Invoked="OnPrevTrackShortcut" />
             <KeyboardAccelerator Key="Right" Modifiers="Control" Invoked="OnNextTrackShortcut" />
             <KeyboardAccelerator Key="F1" Invoked="OnOpenKeyboardShortcutsShortcut" />
@@ -81,7 +83,7 @@
             Background="{ThemeResource ZuneCanvasBrush}"
             Canvas.ZIndex="10">
 
-            <!-- TitleBar Utility Strip (38px) -->
+            <!-- TitleBar Utility Strip (38px crisp breathing room) -->
             <Grid MinHeight="38" Padding="18,0,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -125,7 +127,7 @@
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" Margin="20,0,8,0" VerticalAlignment="Center">
                     <AutoSuggestBox
                         x:Name="GlobalSearchBox"
-                        Width="300"
+                        Width="320"
                         VerticalAlignment="Center"
                         CornerRadius="0"
                         BorderThickness="0,0,0,1"
@@ -140,7 +142,7 @@
                         SuggestionChosen="OnGlobalSearchSuggestionChosen"
                         QuerySubmitted="OnGlobalSearchQuerySubmitted"
                         AutomationProperties.Name="全局搜索"
-                        PlaceholderText="搜索曲目、作品、艺人，或输入 scene:focus (Ctrl+K)" />
+                        PlaceholderText="搜索曲目 / 作品 / scene:focus (Ctrl+K)" />
                     <Button
                         x:Name="CommandPaletteButton"
                         Style="{StaticResource ZuneFlatButtonStyle}"
@@ -178,6 +180,15 @@
                     <Button
                         Style="{StaticResource ZuneIconButtonStyle}"
                         Width="34"
+                        Height="30"
+                        Click="OnToggleTheaterFullscreenClick"
+                        AutomationProperties.Name="纯净音乐厅全屏"
+                        ToolTipService.ToolTip="纯净音乐厅全屏 (F11)">
+                        <FontIcon Glyph="&#xE740;" FontSize="13" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                    </Button>
+                    <Button
+                        Style="{StaticResource ZuneIconButtonStyle}"
+                        Width="34"
                         Height="32"
                         Click="OnOpenOledWidgetClick"
                         AutomationProperties.Name="打开 OLED 副屏挂钟"
@@ -208,7 +219,7 @@
             </Grid>
 
             <!-- Zune Top Hero Typographic Pivot: quickplay · collection · now playing · studio -->
-            <Grid x:Name="PivotHeaderRow" Padding="18,4,18,6" ColumnSpacing="28">
+            <Grid x:Name="PivotHeaderRow" Padding="18,2,18,4" ColumnSpacing="28">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
@@ -303,7 +314,12 @@
                 <!-- Active context header & filter summary + draggable empty title space -->
                 <Grid Grid.Column="1" HorizontalAlignment="Stretch">
                     <Border x:Name="PivotHeaderDragSpacer" Background="Transparent" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
-                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <StackPanel
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        Visibility="{x:Bind ViewModel.IsCollectionOrStudioMainVisible, Mode=OneWay}">
                         <ItemsControl
                             ItemsSource="{x:Bind ViewModel.BreadcrumbItems, Mode=OneWay}"
                             ToolTipService.ToolTip="{x:Bind ViewModel.BreadcrumbTrail, Mode=OneWay}"
@@ -358,6 +374,28 @@
                             IsDynamicOverflowEnabled="True"
                             Visibility="{x:Bind ViewModel.IsWorkbenchCommandBarVisible, Mode=OneWay}"
                             VerticalAlignment="Center">
+                            <AppBarToggleButton
+                                x:Name="MasterIndexToggleButton"
+                                Label="侧栏"
+                                IsChecked="{x:Bind ViewModel.IsMasterIndexOpen, Mode=TwoWay}"
+                                Visibility="{x:Bind ViewModel.IsEntityBrowserVisible, Mode=OneWay}"
+                                AutomationProperties.Name="展开或收起左侧索引栏"
+                                ToolTipService.ToolTip="展开或收起左侧实体索引栏 ([)">
+                                <AppBarToggleButton.Icon>
+                                    <FontIcon Glyph="&#xE8FD;" />
+                                </AppBarToggleButton.Icon>
+                            </AppBarToggleButton>
+                            <AppBarButton
+                                x:Name="DensityToggleButton"
+                                Label="{x:Bind ViewModel.TrackRowDensityLabel, Mode=OneWay}"
+                                Click="OnCycleTrackRowDensityClick"
+                                Visibility="{x:Bind ViewModel.IsTrackTableVisible, Mode=OneWay}"
+                                AutomationProperties.Name="切换曲目表行高密度"
+                                ToolTipService.ToolTip="切换紧凑/标准/舒展行高密度 (Ctrl+Shift+D)">
+                                <AppBarButton.Icon>
+                                    <FontIcon Glyph="&#xE8A4;" />
+                                </AppBarButton.Icon>
+                            </AppBarButton>
                             <AppBarToggleButton
                                 x:Name="FilterDrawerToggleButton"
                                 Label="筛选"
@@ -520,17 +558,91 @@
             <SplitView.Content>
                 <Grid x:Name="StageContainer" Background="Transparent">
 
-                    <!-- STAGE A: QUICKPLAY HORIZONTAL PANORAMA -->
+                    <!-- STAGE A: QUICKPLAY RESPONSIVE BENTO DASHBOARD -->
                     <ScrollViewer
                         x:Name="QuickplayScrollViewer"
                         Visibility="{x:Bind ViewModel.IsQuickplayViewVisible, Mode=OneWay}"
-                        HorizontalScrollBarVisibility="Auto"
-                        VerticalScrollBarVisibility="Auto"
-                        PointerWheelChanged="OnQuickplayPointerWheelChanged">
-                        <StackPanel Orientation="Horizontal" Spacing="44" Padding="24,18,120,18">
+                        HorizontalScrollBarVisibility="Disabled"
+                        VerticalScrollBarVisibility="Auto">
+                        <StackPanel Spacing="18" Padding="24,14,24,24" MaxWidth="2200" HorizontalAlignment="Stretch">
 
-                            <!-- Column 1: PINS (2x3 Sharp Cover Tiles) -->
-                            <StackPanel Width="328" Spacing="12">
+                            <!-- TOP HERO ROW: Resume Playing + Live AutoDJ Opener Preview -->
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.25*" />
+                                    <ColumnDefinition Width="1*" />
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Resume / Now Playing Hero -->
+                                <Button
+                                    Grid.Column="0"
+                                    Style="{StaticResource ZuneFlatButtonStyle}"
+                                    HorizontalAlignment="Stretch"
+                                    HorizontalContentAlignment="Stretch"
+                                    Padding="16"
+                                    Click="OnOpenQuickplayResumeClick"
+                                    AutomationProperties.Name="继续播放当前或最近专辑">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="84" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Width="84" Height="84" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
+                                            <Grid>
+                                                <FontIcon Glyph="&#xE8D6;" FontSize="26" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <Image Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(ViewModel.QuickplayResumeCoverPath), Mode=OneWay}" Stretch="UniformToFill" />
+                                            </Grid>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="5">
+                                            <TextBlock Text="RESUME LISTENING" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="90" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                            <TextBlock Text="{x:Bind ViewModel.QuickplayResumeTitle, Mode=OneWay}" FontFamily="{StaticResource ZuneDisplayFontFamily}" FontSize="22" FontWeight="SemiLight" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{x:Bind ViewModel.QuickplayResumeSubtitle, Mode=OneWay}" FontSize="12.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                            <ProgressBar Value="{x:Bind ViewModel.PlaybackProgress, Mode=OneWay}" Maximum="1" Height="2" Margin="0,4,0,0" Foreground="{ThemeResource ZuneAccentBrush}" />
+                                        </StackPanel>
+                                        <Border Grid.Column="2" Width="40" Height="40" Background="{ThemeResource ZuneAccentBrush}" VerticalAlignment="Center">
+                                            <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="{ThemeResource ZuneInkOnAccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+                                </Button>
+
+                                <!-- Live Time-of-Day AutoDJ Opener Preview Card -->
+                                <Border Grid.Column="1" Background="{ThemeResource ZuneSurfaceCardBrush}" BorderBrush="{ThemeResource ZuneAccentInkBrush}" BorderThickness="1" Padding="16">
+                                    <Grid RowSpacing="8">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="SMART MIX · 50 TRACKS" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="90" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                            <TextBlock Text="·" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                            <TextBlock Text="{x:Bind ViewModel.AutoDjActiveSlotLabel, Mode=OneWay}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                        </StackPanel>
+                                        <TextBlock Grid.Row="1" Text="{x:Bind ViewModel.AutoDjPreviewOpenerText, Mode=OneWay}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
+                                            <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Content="起播 50 首 AutoDJ" Command="{x:Bind ViewModel.GenerateAutoDjPlaylistCommand}" Padding="14,6" />
+                                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Content="换一首开场" Command="{x:Bind ViewModel.RerollAutoDjOpenerCommand}" Padding="12,6" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </Grid>
+
+                            <!-- ADAPTIVE BENTO MATRIX (2-col <1380px / 3-col 1380..1919px / 4-col >=1920px) -->
+                            <Grid x:Name="QuickplayBentoGrid" ColumnSpacing="24" RowSpacing="24">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1*" />
+                                    <ColumnDefinition Width="1*" />
+                                    <ColumnDefinition x:Name="QuickplayBentoCol2" Width="1*" />
+                                    <ColumnDefinition x:Name="QuickplayBentoCol3" Width="0" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                            <!-- Card 1: PINS (Sharp Cover Tiles) -->
+                            <StackPanel x:Name="QuickplayPinsCard" Grid.Row="0" Grid.Column="0" Spacing="12">
                                 <TextBlock Text="pins" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                 <Border
                                     Background="{ThemeResource ZuneSurfaceSubtleBrush}"
@@ -602,30 +714,9 @@
                                 </ItemsRepeater>
                             </StackPanel>
 
-                            <!-- Column 2: SCENES & RELAY (AutoDJ Hero + 4 Instant Scenes + 5 Session Slots) -->
-                            <StackPanel Width="320" Spacing="12">
+                            <!-- Card 2: SCENES & RELAY (4 Live-Count Scenes + 5 Session Slots) -->
+                            <StackPanel x:Name="QuickplayScenesCard" Grid.Row="0" Grid.Column="1" Spacing="12">
                                 <TextBlock Text="scenes &amp; relay" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                <Button
-                                    Style="{StaticResource ZuneAccentActionButtonStyle}"
-                                    HorizontalAlignment="Stretch"
-                                    HorizontalContentAlignment="Stretch"
-                                    Padding="16"
-                                    Command="{x:Bind ViewModel.GenerateAutoDjPlaylistCommand}">
-                                    <Grid ColumnSpacing="10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0" Spacing="6">
-                                            <TextBlock Text="SMART MIX · 50 TRACKS" FontSize="12" FontWeight="SemiBold" CharacterSpacing="80" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
-                                            <TextBlock Text="时段智能 AutoDJ" FontFamily="{StaticResource ZuneDisplayFontFamily}" FontSize="22" FontWeight="SemiLight" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
-                                            <TextBlock Text="70% 常听 + 30% 沉睡唤醒 · 邻曲节奏平滑过渡" FontSize="12" Foreground="{ThemeResource ZuneInkOnAccentBrush}" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                        <Border Grid.Column="1" Width="34" Height="34" Background="#28FFFFFF" VerticalAlignment="Center">
-                                            <FontIcon Glyph="&#xE768;" FontSize="14" Foreground="{ThemeResource ZuneInkOnAccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        </Border>
-                                    </Grid>
-                                </Button>
 
                                 <Grid ColumnSpacing="8" RowSpacing="8">
                                     <Grid.ColumnDefinitions>
@@ -641,7 +732,7 @@
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusSuccessBrush}" />
                                             <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <TextBlock Text="深度专注" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusSuccessBrush}" />
+                                                <Grid><TextBlock Text="深度专注" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusSuccessBrush}" /><TextBlock Text="{x:Bind ViewModel.DeepFocusCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
                                                 <TextBlock Text="器乐 · 低能量" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                             </StackPanel>
                                         </Grid>
@@ -651,7 +742,7 @@
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusInfoBrush}" />
                                             <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <TextBlock Text="心流编程" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusInfoBrush}" />
+                                                <Grid><TextBlock Text="心流编程" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusInfoBrush}" /><TextBlock Text="{x:Bind ViewModel.CodingCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
                                                 <TextBlock Text="排除人声" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                             </StackPanel>
                                         </Grid>
@@ -661,8 +752,8 @@
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneAccentBrush}" />
                                             <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <TextBlock Text="午后休憩" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                <TextBlock Text="放松 · 含人声 · 平静温暖" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                <Grid><TextBlock Text="午后休憩" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" /><TextBlock Text="{x:Bind ViewModel.RelaxCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
+                                                <TextBlock Text="放松 · 平静温暖" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                             </StackPanel>
                                         </Grid>
                                     </Button>
@@ -671,7 +762,7 @@
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusPurpleBrush}" />
                                             <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <TextBlock Text="深夜助眠" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusPurpleBrush}" />
+                                                <Grid><TextBlock Text="深夜助眠" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusPurpleBrush}" /><TextBlock Text="{x:Bind ViewModel.SleepCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
                                                 <TextBlock Text="能量递减" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                             </StackPanel>
                                         </Grid>
@@ -706,8 +797,8 @@
                                 </ItemsControl>
                             </StackPanel>
 
-                            <!-- Column 3: HISTORY (Recently Played Albums / Classical Works) -->
-                            <StackPanel Width="328" Spacing="12">
+                            <!-- Card 3: HISTORY (Recently Played Albums / Classical Works) -->
+                            <StackPanel x:Name="QuickplayHistoryCard" Grid.Row="0" Grid.Column="2" Spacing="12">
                                 <TextBlock Text="history" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                 <Border
                                     Background="{ThemeResource ZuneSurfaceSubtleBrush}"
@@ -775,8 +866,8 @@
                                 </ItemsRepeater>
                             </StackPanel>
 
-                            <!-- Column 4: NEW & REDISCOVERY (Intentional Right Edge Bleed) -->
-                            <StackPanel Width="328" Spacing="14">
+                            <!-- Card 4: NEW & REDISCOVERY -->
+                            <StackPanel x:Name="QuickplayNewCard" Grid.Row="1" Grid.Column="0" Spacing="14">
                                 <TextBlock Text="new &amp; rediscovery" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                 <TextBlock Text="新近入库" Style="{StaticResource ZuneSectionLabelStyle}" />
                                 <ItemsRepeater
@@ -868,11 +959,121 @@
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                             </StackPanel>
+                            </Grid>
                         </StackPanel>
                     </ScrollViewer>
 
-                    <!-- STAGE B: COLLECTION / STUDIO / SETTINGS WORKBENCH -->
+                    <!-- STAGE B: COLLECTION / STUDIO / SETTINGS MASTER-DETAIL WORKBENCH -->
                     <Grid x:Name="CollectionAndStudioStage" Visibility="{x:Bind ViewModel.IsCollectionOrStudioMainVisible, Mode=OneWay}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="MasterIndexColumn" Width="0" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <!-- LEFT MASTER INDEX PANE (Entity Browser for Artists / Genres / Conductors / Folders) -->
+                        <Border
+                            x:Name="LeftMasterIndexPane"
+                            Grid.Column="0"
+                            Background="{ThemeResource ZuneSurfaceSectionBrush}"
+                            Padding="10,8"
+                            Visibility="{x:Bind ViewModel.IsLeftMasterIndexVisible, Mode=OneWay}">
+                            <Grid RowSpacing="8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="*" />
+                                </Grid.RowDefinitions>
+                                <Grid Grid.Row="0" ColumnSpacing="6" Padding="2,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock
+                                        Grid.Column="0"
+                                        Text="{x:Bind ViewModel.CurrentViewHeader, Mode=OneWay}"
+                                        Style="{StaticResource ZuneSectionLabelStyle}"
+                                        VerticalAlignment="Center"
+                                        TextTrimming="CharacterEllipsis" />
+                                    <Button
+                                        Grid.Column="1"
+                                        Style="{StaticResource ZuneIconButtonStyle}"
+                                        Width="26"
+                                        Height="26"
+                                        Click="OnToggleMasterIndexClick"
+                                        AutomationProperties.Name="收起左侧索引栏"
+                                        ToolTipService.ToolTip="收起左侧索引栏 ([)">
+                                        <FontIcon Glyph="&#xE76B;" FontSize="11" />
+                                    </Button>
+                                </Grid>
+                                <ListView
+                                    x:Name="EntityBrowserListView"
+                                    Grid.Row="1"
+                                    ItemsSource="{x:Bind ViewModel.CurrentEntityGroups, Mode=OneWay}"
+                                    SelectedItem="{x:Bind ViewModel.SelectedEntityGroup, Mode=OneWay}"
+                                    SelectionChanged="OnEntityGroupSelectionChanged"
+                                    RightTapped="OnEntityBrowserRightTapped"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                    <ListView.ContextFlyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem Text="添加到歌单..." Click="OnContextAddEntityGroupToPlaylistClick">
+                                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE710;" /></MenuFlyoutItem.Icon>
+                                            </MenuFlyoutItem>
+                                            <MenuFlyoutItem Text="固定到 quickplay" Click="OnContextPinEntityGroupToQuickplayClick">
+                                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE718;" /></MenuFlyoutItem.Icon>
+                                            </MenuFlyoutItem>
+                                            <MenuFlyoutItem Text="发送到手机" Click="OnContextSendEntityGroupToPhoneClick">
+                                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8EA;" /></MenuFlyoutItem.Icon>
+                                            </MenuFlyoutItem>
+                                        </MenuFlyout>
+                                    </ListView.ContextFlyout>
+                                    <ListView.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ItemsStackPanel />
+                                        </ItemsPanelTemplate>
+                                    </ListView.ItemsPanel>
+                                    <ListView.ItemContainerStyle>
+                                        <Style TargetType="ListViewItem">
+                                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                            <Setter Property="Padding" Value="0" />
+                                            <Setter Property="Margin" Value="0,0,0,4" />
+                                        </Style>
+                                    </ListView.ItemContainerStyle>
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate x:DataType="models:EntityGroupItem">
+                                            <Border
+                                                HorizontalAlignment="Stretch"
+                                                Padding="10,7"
+                                                Background="{ThemeResource ZuneSurfaceElevatedBrush}"
+                                                BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}"
+                                                BorderThickness="1"
+                                                AutomationProperties.Name="{x:Bind Title}">
+                                                <Grid ColumnSpacing="6">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0" Spacing="1">
+                                                        <TextBlock Text="{x:Bind Title}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{x:Bind Subtitle}" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind BadgeText}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                            </Grid>
+                        </Border>
+
+                        <!-- LEFT MASTER INDEX SPLITTER -->
+                        <controls:ResizableSplitterBar
+                            x:Name="MasterIndexSplitter"
+                            Grid.Column="1"
+                            Visibility="{x:Bind ViewModel.IsLeftMasterIndexVisible, Mode=OneWay}"
+                            DragDelta="OnMasterIndexSplitterDragDelta"
+                            ResetRequested="OnMasterIndexSplitterReset" />
+
+                        <Grid Grid.Column="2">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
@@ -984,65 +1185,6 @@
                                             </StackPanel>
                                         </Button>
                                     </Grid>
-
-                                    <!-- 1B) Other Entity Index (Artists / Composers / Conductors / Classical / Genres / Folders) -->
-                                    <ListView
-                                        x:Name="EntityBrowserListView"
-                                        ItemsSource="{x:Bind ViewModel.CurrentEntityGroups, Mode=OneWay}"
-                                        SelectedItem="{x:Bind ViewModel.SelectedEntityGroup, Mode=OneWay}"
-                                        SelectionChanged="OnEntityGroupSelectionChanged"
-                                        RightTapped="OnEntityBrowserRightTapped"
-                                        Visibility="{x:Bind VisibleWhenFirstAndNotSecond(ViewModel.IsEntityBrowserVisible, ViewModel.IsAlbumsGridMode), Mode=OneWay}"
-                                        MaxHeight="204"
-                                        ScrollViewer.HorizontalScrollBarVisibility="Disabled">
-                                        <ListView.ContextFlyout>
-                                            <MenuFlyout>
-                                                <MenuFlyoutItem Text="添加到歌单..." Click="OnContextAddEntityGroupToPlaylistClick">
-                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE710;" /></MenuFlyoutItem.Icon>
-                                                </MenuFlyoutItem>
-                                                <MenuFlyoutItem Text="固定到 quickplay" Click="OnContextPinEntityGroupToQuickplayClick">
-                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE718;" /></MenuFlyoutItem.Icon>
-                                                </MenuFlyoutItem>
-                                                <MenuFlyoutItem Text="发送到手机" Click="OnContextSendEntityGroupToPhoneClick">
-                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8EA;" /></MenuFlyoutItem.Icon>
-                                                </MenuFlyoutItem>
-                                            </MenuFlyout>
-                                        </ListView.ContextFlyout>
-                                        <ListView.ItemsPanel>
-                                            <ItemsPanelTemplate>
-                                                <ItemsWrapGrid Orientation="Horizontal" />
-                                            </ItemsPanelTemplate>
-                                        </ListView.ItemsPanel>
-                                        <ListView.ItemContainerStyle>
-                                            <Style TargetType="ListViewItem">
-                                                <Setter Property="Padding" Value="2" />
-                                                <Setter Property="Margin" Value="0,0,8,6" />
-                                            </Style>
-                                        </ListView.ItemContainerStyle>
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="models:EntityGroupItem">
-                                                <Border
-                                                    Width="228"
-                                                    Padding="10,7"
-                                                    Background="{ThemeResource ZuneSurfaceElevatedBrush}"
-                                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                                    BorderThickness="1"
-                                                    AutomationProperties.Name="{x:Bind Title}">
-                                                    <Grid ColumnSpacing="6">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="Auto" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0" Spacing="2">
-                                                            <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                            <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                        </StackPanel>
-                                                        <TextBlock Grid.Column="1" Text="{x:Bind BadgeText}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                                    </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
                                 </StackPanel>
                             </Border>
 
@@ -1258,32 +1400,36 @@
 
                                     <TextBlock Text="{x:Bind ViewModel.StagingSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
 
-                                    <ListView
-                                        ItemsSource="{x:Bind ViewModel.StagingProposalItems, Mode=OneWay}"
-                                        Visibility="{x:Bind ViewModel.HasStagingProposals, Mode=OneWay}"
-                                        MaxHeight="170">
+                                <ListView
+                                    ItemsSource="{x:Bind ViewModel.StagingProposalItems, Mode=OneWay}"
+                                    Visibility="{x:Bind ViewModel.HasStagingProposals, Mode=OneWay}"
+                                    MaxHeight="340">
                                         <ListView.ItemTemplate>
                                             <DataTemplate x:DataType="models:StagingProposalViewItem">
-                                                <Grid ColumnSpacing="8" Padding="4,3">
+                                                <Border Background="{ThemeResource ZuneSurfaceCardBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="6,5">
+                                                <Grid ColumnSpacing="10">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="220" />
-                                                        <ColumnDefinition Width="90" />
+                                                        <ColumnDefinition Width="86" />
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="120" />
                                                         <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="{x:Bind TrackDisplay}" FontSize="12" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{x:Bind FieldName}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="2" Text="{x:Bind ValueTransition}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="3" Text="{x:Bind SourceBadge}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
-                                                    <Button Grid.Column="4" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnApproveProposalClick" AutomationProperties.Name="批准此变更提案" ToolTipService.ToolTip="批准">
-                                                        <FontIcon Glyph="&#xE73E;" FontSize="12" />
+                                                    <TextBlock Grid.Column="0" Text="{x:Bind TrackDisplay}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <Border Grid.Column="1" Padding="5,2" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                                        <TextBlock Text="{x:Bind FieldName}" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                    </Border>
+                                                    <TextBlock Grid.Column="2" Text="{x:Bind ValueTransition}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="3" Text="{x:Bind SourceBadge}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
+                                                    <Button Grid.Column="4" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnApproveProposalClick" AutomationProperties.Name="批准此变更提案" ToolTipService.ToolTip="批准 (Y)">
+                                                        <FontIcon Glyph="&#xE73E;" FontSize="12" Foreground="{ThemeResource ZuneSignalBitPerfectBrush}" />
                                                     </Button>
-                                                    <Button Grid.Column="5" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnRejectProposalClick" AutomationProperties.Name="驳回此变更提案" ToolTipService.ToolTip="驳回">
+                                                    <Button Grid.Column="5" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnRejectProposalClick" AutomationProperties.Name="驳回此变更提案" ToolTipService.ToolTip="驳回 (N)">
                                                         <FontIcon Glyph="&#xE711;" FontSize="12" />
                                                     </Button>
                                                 </Grid>
+                                                </Border>
                                             </DataTemplate>
                                         </ListView.ItemTemplate>
                                     </ListView>
@@ -1402,14 +1548,60 @@
                             <!-- A0) Two-Stage Classical Collection Hierarchy (Composer -> Work -> Recording -> Movement) -->
                             <controls:LazyPanelHost x:Name="ClassicalCollectionHost" IsActive="{x:Bind ViewModel.IsClassicalComposerViewVisible, Mode=OneWay}" />
 
-                            <!-- A) Frameless 8-Column Track Table -->
+                            <!-- A) Frameless 8-Column Track Table + Inline Album Editorial Header -->
                             <Grid Visibility="{x:Bind ViewModel.IsTrackTableVisible, Mode=OneWay}">
                                 <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
                                     <RowDefinition Height="34" />
                                     <RowDefinition Height="*" />
                                 </Grid.RowDefinitions>
 
-                                <Border x:Name="TrackTableHeaderBorder" Grid.Row="0" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="0,0,0,1" Padding="18,0">
+                                <!-- Inline Album Editorial Hero Banner (shown when browsing inside a single Album) -->
+                                <Border
+                                    x:Name="AlbumEditorialBanner"
+                                    Grid.Row="0"
+                                    Margin="0,0,0,8"
+                                    Padding="14,12"
+                                    Background="{ThemeResource ZuneSurfaceCardBrush}"
+                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
+                                    BorderThickness="1"
+                                    Visibility="{x:Bind ViewModel.IsAlbumEditorialBannerVisible, Mode=OneWay}">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="96" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Border Grid.Column="0" Width="96" Height="96" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
+                                            <Grid>
+                                                <FontIcon Glyph="&#xE8D6;" FontSize="28" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                <Image Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(ViewModel.AlbumEditorialCoverPath), Mode=OneWay}" Stretch="UniformToFill" />
+                                            </Grid>
+                                        </Border>
+                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4">
+                                            <TextBlock Text="ALBUM" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="90" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                            <TextBlock Text="{x:Bind ViewModel.AlbumEditorialTitle, Mode=OneWay}" FontFamily="{StaticResource ZuneDisplayFontFamily}" FontSize="24" FontWeight="SemiLight" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{x:Bind ViewModel.AlbumEditorialSubtitle, Mode=OneWay}" FontSize="13.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                            <TextBlock Text="{x:Bind ViewModel.AlbumEditorialMetaLine, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                            <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Content="播放整张" Click="OnPlaySelectedAlbumBannerClick" Padding="14,7" />
+                                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Content="数字册页" Click="OnOpenBookletTheaterClick" Visibility="{x:Bind ViewModel.AlbumEditorialHasBooklet, Mode=OneWay}" Padding="10,7" />
+                                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Content="发送到手机" Click="OnSendSelectedEntityGroupToPhoneClick" Padding="10,7" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+
+                                <Border x:Name="TrackTableHeaderBorder" Grid.Row="1" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="0,0,0,1" Padding="18,0">
+                                    <Border.ContextFlyout>
+                                        <MenuFlyout>
+                                            <MenuFlyoutItem Text="列预设：均衡工作台" Tag="balanced" Click="OnColumnPresetMenuClick" />
+                                            <MenuFlyoutItem Text="列预设：古典目录优先" Tag="classical" Click="OnColumnPresetMenuClick" />
+                                            <MenuFlyoutItem Text="列预设：声学工程视角" Tag="engineering" Click="OnColumnPresetMenuClick" />
+                                            <MenuFlyoutSeparator />
+                                            <MenuFlyoutItem Text="切换行高密度 (Ctrl+Shift+D)" Click="OnCycleTrackRowDensityClick" />
+                                        </MenuFlyout>
+                                    </Border.ContextFlyout>
                                     <Grid ColumnSpacing="10" VerticalAlignment="Center">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="2.7*" />
@@ -1434,10 +1626,12 @@
 
                                 <ListView
                                     x:Name="TrackListView"
-                                    Grid.Row="1"
+                                    Grid.Row="2"
                                     ItemsSource="{x:Bind ViewModel.FilteredTracks, Mode=OneWay}"
                                     SelectionMode="Extended"
                                     IsDoubleTapEnabled="True"
+                                    CanDragItems="True"
+                                    DragItemsStarting="OnTrackListDragItemsStarting"
                                     CanReorderItems="{x:Bind ViewModel.IsViewingPlaylist, Mode=OneWay}"
                                     AllowDrop="{x:Bind ViewModel.IsViewingPlaylist, Mode=OneWay}"
                                     ContainerContentChanging="OnTrackListContainerContentChanging"
@@ -1476,7 +1670,7 @@
                                                 BorderThickness="0,0,0,1"
                                                 PointerEntered="OnTrackRowPointerEntered"
                                                 PointerExited="OnTrackRowPointerExited">
-                                                <Grid ColumnSpacing="10" Padding="6,7" AutomationProperties.Name="{x:Bind AccessibilitySummary}">
+                                                <Grid x:Name="RowContentGrid" ColumnSpacing="10" Padding="6,6" AutomationProperties.Name="{x:Bind AccessibilitySummary}">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="2.7*" />
                                                         <ColumnDefinition Width="1.3*" />
@@ -1490,14 +1684,15 @@
                                                     <Grid Grid.Column="0" ColumnSpacing="8" VerticalAlignment="Center">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="Auto" />
-                                                            <ColumnDefinition Width="40" />
+                                                            <ColumnDefinition Width="Auto" />
                                                             <ColumnDefinition Width="*" />
                                                         </Grid.ColumnDefinitions>
                                                         <Border x:Name="RowPlayingBar" Grid.Column="0" Width="3" Height="28" Background="{ThemeResource ZuneAccentBrush}" Visibility="Collapsed" VerticalAlignment="Center" />
                                                         <Border
+                                                            x:Name="RowCoverBorder"
                                                             Grid.Column="1"
-                                                            Width="40"
-                                                            Height="40"
+                                                            Width="36"
+                                                            Height="36"
                                                             Background="{ThemeResource ZuneSurfaceElevatedBrush}"
                                                             BorderBrush="{ThemeResource ZuneHairlineBrush}"
                                                             BorderThickness="1">
@@ -1599,6 +1794,7 @@
 
                             <!-- C) Settings Full Page -->
                             <controls:LazyPanelHost x:Name="SettingsPanelHost" IsActive="{x:Bind ViewModel.IsSettingsViewVisible, Mode=OneWay}" />
+                        </Grid>
                         </Grid>
                     </Grid>
 
@@ -1741,15 +1937,34 @@
                                         PaintSurface="OnPaintNowPlayingVinyl" />
                                 </Border>
 
-                                <!-- Center-Right Concert Hall Typography, Movement Strip, Telemetry & Stage Scrubber -->
-                                <StackPanel
+                                <!-- Center-Stage Digital Booklet Reader (toggled via B when PDF exists) -->
+                                <Border
+                                    x:Name="NowPlayingStageBookletHost"
+                                    Grid.Column="0"
+                                    Width="480"
+                                    Height="480"
+                                    VerticalAlignment="Center"
+                                    Background="{ThemeResource ZuneSurfaceCardBrush}"
+                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
+                                    BorderThickness="1"
+                                    Visibility="{x:Bind ViewModel.IsNowPlayingBookletStageMode, Mode=OneWay}">
+                                    <ScrollViewer ZoomMode="Enabled" MinZoomFactor="1" MaxZoomFactor="4" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+                                        <Image x:Name="NowPlayingStageBookletImage" Stretch="Uniform" />
+                                    </ScrollViewer>
+                                </Border>
+
+                                <!-- Center-Right Concert Hall Typography, Movement Strip, Telemetry & Stage Scrubber (optical scrim backdrop) -->
+                                <Border
+                                    x:Name="NowPlayingCreditsHost"
                                     Grid.Column="1"
                                     VerticalAlignment="Center"
-                                    Spacing="12"
+                                    Width="540"
                                     MinWidth="300"
-                                    MaxWidth="560">
+                                    MaxWidth="600">
+                                <StackPanel
+                                    Spacing="18">
 
-                                    <!-- 1) Eyebrow + Inline Love + Play Count -->
+                                    <!-- 1) Refined Eyebrow + Frameless Play Count + Inline Love -->
                                     <Grid ColumnSpacing="8">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
@@ -1758,31 +1973,27 @@
                                         <TextBlock
                                             Grid.Column="0"
                                             Text="{x:Bind ViewModel.NowPlayingEyebrow, Mode=OneWay}"
-                                            FontSize="11.5"
+                                            FontSize="12"
                                             FontWeight="SemiBold"
-                                            CharacterSpacing="75"
+                                            CharacterSpacing="120"
                                             Foreground="{ThemeResource ZuneAccentInkBrush}"
                                             TextTrimming="CharacterEllipsis"
                                             VerticalAlignment="Center" />
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Visibility="{x:Bind ViewModel.HasCurrentTrack, Mode=OneWay}">
-                                            <Border
-                                                Padding="6,2"
-                                                Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                                BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                                BorderThickness="1"
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center" Visibility="{x:Bind ViewModel.HasCurrentTrack, Mode=OneWay}">
+                                            <TextBlock
+                                                Text="{x:Bind ViewModel.NowPlayingPlayCountBadge, Mode=OneWay}"
                                                 Visibility="{x:Bind ViewModel.HasNowPlayingPlayCountBadge, Mode=OneWay}"
-                                                VerticalAlignment="Center">
-                                                <TextBlock
-                                                    Text="{x:Bind ViewModel.NowPlayingPlayCountBadge, Mode=OneWay}"
-                                                    Style="{StaticResource ZuneMonoMetricStyle}"
-                                                    FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                            </Border>
+                                                Style="{StaticResource ZuneMonoMetricStyle}"
+                                                FontSize="11.5"
+                                                Opacity="0.62"
+                                                Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                                VerticalAlignment="Center" />
                                             <Button
                                                 x:Name="NowPlayingLoveButton"
                                                 Style="{StaticResource ZuneIconButtonStyle}"
                                                 Width="28"
                                                 Height="28"
+                                                Opacity="0.86"
                                                 Command="{x:Bind ViewModel.ToggleCurrentTrackLovedCommand}"
                                                 Click="OnNowPlayingLoveClick"
                                                 AutomationProperties.Name="{x:Bind HeartAutomationName(ViewModel.CurrentTrackLoved), Mode=OneWay}"
@@ -1790,19 +2001,20 @@
                                                 <FontIcon
                                                     x:Name="NowPlayingLoveIcon"
                                                     Glyph="{x:Bind HeartGlyph(ViewModel.CurrentTrackLoved), Mode=OneWay}"
-                                                    FontSize="14"
+                                                    FontSize="14.5"
                                                     Foreground="{x:Bind HeartForeground(ViewModel.CurrentTrackLoved), Mode=OneWay}" />
                                             </Button>
                                         </StackPanel>
                                     </Grid>
 
-                                    <!-- 2) Editorial Title / Movement / Credits -->
-                                    <StackPanel Spacing="6">
+                                    <!-- 2) Monumental Editorial Title / Movement / Credits -->
+                                    <StackPanel Spacing="10">
                                         <TextBlock
                                             Text="{x:Bind ViewModel.NowPlayingLine1, Mode=OneWay}"
                                             FontFamily="{StaticResource ZuneDisplayFontFamily}"
                                             FontSize="{x:Bind ViewModel.NowPlayingLine1FontSize, Mode=OneWay}"
-                                            FontWeight="SemiLight"
+                                            FontWeight="Light"
+                                            CharacterSpacing="-18"
                                             Foreground="{ThemeResource ZuneInkPrimaryBrush}"
                                             TextWrapping="Wrap"
                                             TextTrimming="CharacterEllipsis"
@@ -1810,7 +2022,8 @@
                                         <TextBlock
                                             Text="{x:Bind ViewModel.NowPlayingLine2, Mode=OneWay}"
                                             FontSize="{x:Bind ViewModel.NowPlayingLine2FontSize, Mode=OneWay}"
-                                            FontWeight="Medium"
+                                            FontWeight="Normal"
+                                            Opacity="0.86"
                                             Foreground="{ThemeResource ZuneInkPrimaryBrush}"
                                             TextTrimming="CharacterEllipsis"
                                             MaxLines="2"
@@ -1818,41 +2031,42 @@
                                         <TextBlock
                                             Text="{x:Bind ViewModel.NowPlayingLine3, Mode=OneWay}"
                                             Visibility="{x:Bind ViewModel.NowPlayingLine3Visible, Mode=OneWay}"
-                                            FontSize="13.5"
+                                            FontSize="14"
+                                            Opacity="0.78"
                                             Foreground="{ThemeResource ZuneInkSecondaryBrush}"
                                             TextTrimming="CharacterEllipsis"
                                             MaxLines="1" />
                                     </StackPanel>
 
-                                    <!-- 3) Acoustic 5D / Label Micro-Tags -->
+                                    <!-- 3) Frameless Minimalist 5D Micro-Tags -->
                                     <ItemsRepeater
                                         ItemsSource="{x:Bind ViewModel.NowPlayingMicroTags, Mode=OneWay}"
                                         Visibility="{x:Bind ViewModel.HasNowPlayingMicroTags, Mode=OneWay}">
                                         <ItemsRepeater.Layout>
-                                            <StackLayout Orientation="Horizontal" Spacing="6" />
+                                            <StackLayout Orientation="Horizontal" Spacing="14" />
                                         </ItemsRepeater.Layout>
                                         <ItemsRepeater.ItemTemplate>
                                             <DataTemplate x:DataType="models:NowPlayingMicroTagItem">
                                                 <Button
-                                                    Padding="7,3"
+                                                    Padding="0,2"
                                                     MinHeight="24"
-                                                    Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                                    BorderThickness="1"
+                                                    Background="Transparent"
+                                                    BorderBrush="Transparent"
+                                                    BorderThickness="0"
                                                     CornerRadius="0"
                                                     Tag="{x:Bind}"
                                                     Click="OnNowPlayingMicroTagClick"
                                                     AutomationProperties.Name="{x:Bind Label}">
-                                                    <TextBlock Text="{x:Bind Label}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    <TextBlock Text="{x:Bind Label}" FontSize="11.5" Opacity="0.72" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                                 </Button>
                                             </DataTemplate>
                                         </ItemsRepeater.ItemTemplate>
                                     </ItemsRepeater>
 
-                                    <!-- 4) Classical Work Movement Navigation Strip (only when >= 2 movements) -->
+                                    <!-- 4) Minimalist Classical Movement Ruler (only when >= 2 movements) -->
                                     <StackPanel
                                         x:Name="NowPlayingMovementStripContainer"
-                                        Spacing="6"
+                                        Spacing="8"
                                         Visibility="{x:Bind ViewModel.HasCurrentWorkMovements, Mode=OneWay}">
                                         <Grid>
                                             <Grid.ColumnDefinitions>
@@ -1864,12 +2078,14 @@
                                                 Text="{x:Bind ViewModel.CurrentWorkMovementsSummary, Mode=OneWay}"
                                                 Style="{StaticResource ZuneMonoMetricStyle}"
                                                 FontSize="11"
+                                                Opacity="0.65"
                                                 Foreground="{ThemeResource ZuneInkTertiaryBrush}"
                                                 VerticalAlignment="Center" />
                                             <TextBlock
                                                 Grid.Column="1"
                                                 Text="[ / ] 切换乐章"
                                                 FontSize="11"
+                                                Opacity="0.55"
                                                 Foreground="{ThemeResource ZuneInkTertiaryBrush}"
                                                 VerticalAlignment="Center" />
                                         </Grid>
@@ -1880,26 +2096,25 @@
                                                 x:Name="NowPlayingMovementStrip"
                                                 ItemsSource="{x:Bind ViewModel.CurrentWorkMovements, Mode=OneWay}">
                                                 <ItemsRepeater.Layout>
-                                                    <StackLayout Orientation="Horizontal" Spacing="6" />
+                                                    <StackLayout Orientation="Horizontal" Spacing="12" />
                                                 </ItemsRepeater.Layout>
                                                 <ItemsRepeater.ItemTemplate>
                                                     <DataTemplate x:DataType="models:NowPlayingMovementItem">
                                                         <Button
                                                             Padding="0"
-                                                            MinWidth="44"
-                                                            MinHeight="34"
-                                                            Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                                            BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                                            BorderThickness="1"
+                                                            MinWidth="40"
+                                                            MinHeight="30"
+                                                            Background="Transparent"
+                                                            BorderBrush="Transparent"
+                                                            BorderThickness="0"
                                                             CornerRadius="0"
                                                             Tag="{x:Bind}"
                                                             Click="OnNowPlayingMovementChipClick"
                                                             ToolTipService.ToolTip="{x:Bind TooltipSummary}"
                                                             AutomationProperties.Name="{x:Bind TooltipSummary}">
-                                                            <Grid MinWidth="44" MinHeight="32">
-                                                                <Border Background="{ThemeResource ZuneAccentSubtleBrush}" Visibility="{x:Bind IsCurrent}" />
-                                                                <StackPanel Orientation="Horizontal" Spacing="5" Padding="9,5" VerticalAlignment="Center" Opacity="{x:Bind LabelOpacity}">
-                                                                    <TextBlock Text="{x:Bind RomanLabel}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                            <Grid MinWidth="40" MinHeight="28">
+                                                                <StackPanel Orientation="Horizontal" Spacing="5" Padding="2,4,2,6" VerticalAlignment="Center" Opacity="{x:Bind LabelOpacity}">
+                                                                    <TextBlock Text="{x:Bind RomanLabel}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                                     <TextBlock Text="{x:Bind DurationDisplay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
                                                                 </StackPanel>
                                                                 <Rectangle Height="2" VerticalAlignment="Bottom" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind IsCurrent}" />
@@ -1911,57 +2126,63 @@
                                         </ScrollViewer>
                                     </StackPanel>
 
-                                    <!-- 5) Signal Chain & Live Telemetry Strip -->
+                                    <!-- 5) Zero-Jitter Engraved Audiophile Spec Signature (static engine line + fixed-width monospace telemetry slots) -->
                                     <Button
                                         x:Name="NowPlayingSignalTelemetryButton"
                                         Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                        Padding="10,7"
+                                        Padding="0,4"
                                         HorizontalAlignment="Stretch"
-                                        HorizontalContentAlignment="Stretch"
-                                        Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                        BorderBrush="{ThemeResource ZuneHairlineBrush}"
+                                        HorizontalContentAlignment="Left"
+                                        Background="Transparent"
+                                        BorderBrush="Transparent"
+                                        BorderThickness="0"
                                         Click="OnNowPlayingSignalPathClick"
                                         AutomationProperties.Name="打开信号链路与声学机架"
-                                        ToolTipService.ToolTip="点击调整输出设备与 64-bit DSP 信号链路">
-                                        <StackPanel Spacing="4">
-                                            <StackPanel Orientation="Horizontal" Spacing="7">
+                                        ToolTipService.ToolTip="点击查看信号链路拓扑与 64-bit DSP">
+                                        <StackPanel Spacing="3">
+                                            <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                                                 <Ellipse
                                                     x:Name="NowPlayingStagePurityDot"
-                                                    Width="7"
-                                                    Height="7"
+                                                    Width="6.5"
+                                                    Height="6.5"
                                                     Fill="{ThemeResource ZuneStatusSuccessBrush}"
                                                     VerticalAlignment="Center" />
                                                 <TextBlock
                                                     Text="{x:Bind ViewModel.SignalPathBadge, Mode=OneWay}"
-                                                    FontSize="12"
+                                                    FontSize="11.5"
                                                     FontFamily="Cascadia Mono, Consolas, Segoe UI"
                                                     Foreground="{ThemeResource ZuneStatusSuccessBrush}"
-                                                    TextTrimming="CharacterEllipsis" />
+                                                    Opacity="0.92"
+                                                    TextTrimming="CharacterEllipsis"
+                                                    VerticalAlignment="Center" />
                                             </StackPanel>
-                                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="13,0,0,0">
                                                 <TextBlock
                                                     Text="{x:Bind ViewModel.NowPlayingSignalPeakText, Mode=OneWay}"
+                                                    Width="82"
                                                     Style="{StaticResource ZuneMonoMetricStyle}"
                                                     FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                <TextBlock
-                                                    Text="·"
-                                                    FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                                    Opacity="0.68"
+                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                                    VerticalAlignment="Center" />
+                                                <TextBlock Text="·" FontSize="11" Opacity="0.45" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" />
                                                 <TextBlock
                                                     Text="{x:Bind ViewModel.NowPlayingSignalRgText, Mode=OneWay}"
+                                                    Width="78"
                                                     Style="{StaticResource ZuneMonoMetricStyle}"
                                                     FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                <TextBlock
-                                                    Text="·"
-                                                    FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                                    Opacity="0.68"
+                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                                    VerticalAlignment="Center" />
+                                                <TextBlock Text="·" FontSize="11" Opacity="0.45" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" />
                                                 <TextBlock
                                                     Text="{x:Bind ViewModel.NowPlayingSignalBufferText, Mode=OneWay}"
+                                                    Width="68"
                                                     Style="{StaticResource ZuneMonoMetricStyle}"
                                                     FontSize="11"
-                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    Opacity="0.68"
+                                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                                    VerticalAlignment="Center" />
                                                 <Border
                                                     Padding="5,1"
                                                     Background="{ThemeResource ZuneDangerSurfaceBrush}"
@@ -1971,105 +2192,44 @@
                                                     <TextBlock
                                                         Text="{x:Bind ViewModel.NowPlayingSignalAlertText, Mode=OneWay}"
                                                         Style="{StaticResource ZuneMonoMetricStyle}"
-                                                        FontSize="10.5"
+                                                        FontSize="10"
                                                         Foreground="{ThemeResource ZuneStatusWarnBrush}" />
                                                 </Border>
                                             </StackPanel>
                                         </StackPanel>
                                     </Button>
 
-                                    <!-- 6) Non-Overflowing Dual-Row Editorial & Stage Controls -->
+                                    <!-- 6) Whisper-Quiet Frameless Stage & Editorial Links Dock -->
                                     <Border
                                         BorderBrush="{ThemeResource ZuneHairlineBrush}"
                                         BorderThickness="0,1,0,0"
-                                        Padding="0,10,0,0">
-                                        <StackPanel Spacing="8">
+                                        Padding="0,12,0,0"
+                                        Opacity="0.62"
+                                        PointerEntered="OnNowPlayingWhisperDockPointerEntered"
+                                        PointerExited="OnNowPlayingWhisperDockPointerExited">
+                                        <StackPanel Spacing="6">
                                             <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
-                                                <StackPanel Orientation="Horizontal" Spacing="2">
-                                                    <Button
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Click="OnTransportArtistClick"
-                                                        AutomationProperties.Name="查看艺人"
-                                                        ToolTipService.ToolTip="在馆藏中查看艺人">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE77B;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                            <TextBlock Text="查看艺人" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                    <Button
-                                                        x:Name="NowPlayingComposerButton"
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Click="OnTransportComposerClick"
-                                                        Visibility="{x:Bind ViewModel.ShowNowPlayingComposerAction, Mode=OneWay}"
-                                                        AutomationProperties.Name="查看作曲"
-                                                        ToolTipService.ToolTip="{x:Bind ViewModel.NowPlayingComposerTooltip, Mode=OneWay}">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE8D6;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                            <TextBlock Text="查看作曲" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                    <Button
-                                                        x:Name="NowPlayingConductorButton"
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Click="OnTransportConductorClick"
-                                                        Visibility="{x:Bind ViewModel.ShowNowPlayingConductorAction, Mode=OneWay}"
-                                                        AutomationProperties.Name="查看指挥"
-                                                        ToolTipService.ToolTip="{x:Bind ViewModel.NowPlayingConductorTooltip, Mode=OneWay}">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE7F6;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                            <TextBlock Text="查看指挥" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                    <Rectangle Width="1" Height="16" Margin="5,0" Fill="{ThemeResource ZuneHairlineBrush}" VerticalAlignment="Center" />
-                                                    <Button
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Click="OnTransportTrackInfoClick"
-                                                        AutomationProperties.Name="编辑属性"
-                                                        ToolTipService.ToolTip="检视与编辑属性 (Ctrl+I)">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE70F;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock Text="编辑属性" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                    <Button
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Command="{x:Bind ViewModel.PinCurrentTrackAlbumToQuickplayCommand}"
-                                                        AutomationProperties.Name="固定到 quickplay"
-                                                        ToolTipService.ToolTip="固定到 quickplay">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE718;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock Text="固定" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                    <Button
-                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
-                                                        Click="OnOpenBookletTheaterClick"
-                                                        Visibility="{x:Bind ViewModel.HasBookletPdf, Mode=OneWay}"
-                                                        AutomationProperties.Name="剧场数字册页"
-                                                        ToolTipService.ToolTip="剧场数字册页 (B)">
-                                                        <StackPanel Orientation="Horizontal" Spacing="5">
-                                                            <FontIcon Glyph="&#xE82D;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock Text="数字册页" />
-                                                        </StackPanel>
-                                                    </Button>
-                                                </StackPanel>
-                                            </ScrollViewer>
-                                            <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
-                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                <StackPanel Orientation="Horizontal" Spacing="4">
                                                     <Button
                                                         x:Name="NowPlayingStageModeButton"
-                                                        Style="{StaticResource ZuneFlatButtonStyle}"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="0,4,10,4"
                                                         Command="{x:Bind ViewModel.ToggleNowPlayingStageModeCommand}"
                                                         AutomationProperties.Name="切换唱片与封套舞台"
                                                         ToolTipService.ToolTip="切换唱片与封套舞台 (V · Shift+V 换材质)">
-                                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                                            <FontIcon Glyph="&#xE958;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                            <TextBlock Text="{x:Bind ViewModel.NowPlayingStageToggleLabel, Mode=OneWay}" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                            <FontIcon Glyph="&#xE958;" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.NowPlayingStageToggleLabel, Mode=OneWay}" FontSize="12" />
                                                         </StackPanel>
                                                     </Button>
                                                     <Button
                                                         x:Name="NowPlayingVinylFinishButton"
-                                                        Style="{StaticResource ZuneFlatButtonStyle}"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="4,4,10,4"
                                                         Visibility="{x:Bind ViewModel.IsNowPlayingVinylMode, Mode=OneWay}"
                                                         AutomationProperties.Name="选择黑胶唱盘材质"
                                                         ToolTipService.ToolTip="切换黑胶唱盘材质与氛围背景 (Shift+V)">
@@ -2099,41 +2259,127 @@
                                                                     IsChecked="{x:Bind ViewModel.VinylUseAmbientBackdrop, Mode=TwoWay}" />
                                                             </MenuFlyout>
                                                         </Button.Flyout>
-                                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                                            <TextBlock Text="{x:Bind ViewModel.VinylFinishButtonLabel, Mode=OneWay}" />
-                                                            <FontIcon Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                                            <TextBlock Text="{x:Bind ViewModel.VinylFinishButtonLabel, Mode=OneWay}" FontSize="12" />
+                                                            <FontIcon Glyph="&#xE70D;" FontSize="9.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
                                                         </StackPanel>
                                                     </Button>
                                                     <Button
                                                         x:Name="NowPlayingBackdropModeButton"
-                                                        Style="{StaticResource ZuneFlatButtonStyle}"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="4,4,10,4"
                                                         Command="{x:Bind ViewModel.CycleNowPlayingBackdropModeCommand}"
                                                         AutomationProperties.Name="切换播放页背景模式"
                                                         ToolTipService.ToolTip="循环切换背景模式：光晕 / 拼贴 / 纯色 (M)">
-                                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                                            <FontIcon Glyph="&#xE771;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock Text="{x:Bind ViewModel.NowPlayingBackdropModeLabel, Mode=OneWay}" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                            <FontIcon Glyph="&#xE771;" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                            <TextBlock Text="{x:Bind ViewModel.NowPlayingBackdropModeLabel, Mode=OneWay}" FontSize="12" />
                                                         </StackPanel>
                                                     </Button>
                                                     <Button
                                                         x:Name="NowPlayingOledClockButton"
-                                                        Style="{StaticResource ZuneFlatButtonStyle}"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="4,4,6,4"
                                                         Click="OnOpenOledWidgetClick"
                                                         AutomationProperties.Name="打开 OLED 黑胶壁挂钟"
                                                         ToolTipService.ToolTip="打开 OLED 黑胶壁挂钟 (F11 全屏)">
-                                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                                            <FontIcon Glyph="&#xE917;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                                            <TextBlock Text="壁挂钟" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                                            <FontIcon Glyph="&#xE917;" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                            <TextBlock Text="壁挂钟" FontSize="12" />
                                                         </StackPanel>
+                                                    </Button>
+                                                </StackPanel>
+                                            </ScrollViewer>
+                                            <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                                                <StackPanel Orientation="Horizontal" Spacing="2">
+                                                    <Button
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="0,3,10,3"
+                                                        Click="OnTransportArtistClick"
+                                                        AutomationProperties.Name="查看艺人"
+                                                        ToolTipService.ToolTip="在馆藏中查看艺人">
+                                                        <TextBlock Text="查看艺人" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="NowPlayingComposerButton"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="2,3,10,3"
+                                                        Click="OnTransportComposerClick"
+                                                        Visibility="{x:Bind ViewModel.ShowNowPlayingComposerAction, Mode=OneWay}"
+                                                        AutomationProperties.Name="查看作曲"
+                                                        ToolTipService.ToolTip="{x:Bind ViewModel.NowPlayingComposerTooltip, Mode=OneWay}">
+                                                        <TextBlock Text="查看作曲" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="NowPlayingConductorButton"
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="2,3,10,3"
+                                                        Click="OnTransportConductorClick"
+                                                        Visibility="{x:Bind ViewModel.ShowNowPlayingConductorAction, Mode=OneWay}"
+                                                        AutomationProperties.Name="查看指挥"
+                                                        ToolTipService.ToolTip="{x:Bind ViewModel.NowPlayingConductorTooltip, Mode=OneWay}">
+                                                        <TextBlock Text="查看指挥" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </Button>
+                                                    <Rectangle Width="1" Height="11" Margin="2,0,10,0" Fill="{ThemeResource ZuneHairlineBrush}" VerticalAlignment="Center" />
+                                                    <Button
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="2,3,10,3"
+                                                        Click="OnTransportTrackInfoClick"
+                                                        AutomationProperties.Name="编辑属性"
+                                                        ToolTipService.ToolTip="检视与编辑属性 (Ctrl+I)">
+                                                        <TextBlock Text="编辑属性" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="2,3,10,3"
+                                                        Command="{x:Bind ViewModel.PinCurrentTrackAlbumToQuickplayCommand}"
+                                                        AutomationProperties.Name="固定到 quickplay"
+                                                        ToolTipService.ToolTip="固定到 quickplay">
+                                                        <TextBlock Text="固定" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                    </Button>
+                                                    <Button
+                                                        Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        Padding="2,3,6,3"
+                                                        Click="OnOpenBookletTheaterClick"
+                                                        Visibility="{x:Bind ViewModel.HasBookletPdf, Mode=OneWay}"
+                                                        AutomationProperties.Name="剧场数字册页"
+                                                        ToolTipService.ToolTip="剧场数字册页 (B)">
+                                                        <TextBlock Text="数字册页" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                                     </Button>
                                                 </StackPanel>
                                             </ScrollViewer>
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
+                                </Border>
                             </Grid>
 
-                            <!-- Right Translucent Gallery Panel: Up Next / Booklet / Recordings / Notes (Collapsible) -->
+                            <!-- Right Translucent Gallery Panel: Up Next / Booklet / Recordings / Notes (Collapsible & Resizable) -->
+                            <Grid Grid.Column="1" Visibility="{x:Bind ViewModel.IsNowPlayingQueueOpen, Mode=OneWay}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <controls:ResizableSplitterBar
+                                    Grid.Column="0"
+                                    DragDelta="OnNowPlayingQueueSplitterDragDelta"
+                                    ResetRequested="OnNowPlayingQueueSplitterReset" />
                             <Border
                                 x:Name="NowPlayingQueuePanel"
                                 Grid.Column="1"
@@ -2143,8 +2389,7 @@
                                 BorderThickness="1"
                                 Padding="16"
                                 PointerEntered="OnNowPlayingDrawerPointerEntered"
-                                PointerExited="OnNowPlayingDrawerPointerExited"
-                                Visibility="{x:Bind ViewModel.IsNowPlayingQueueOpen, Mode=OneWay}">
+                                PointerExited="OnNowPlayingDrawerPointerExited">
                                 <Grid RowSpacing="10">
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="Auto" />
@@ -2448,6 +2693,7 @@
                                     </ScrollViewer>
                                 </Grid>
                             </Border>
+                            </Grid>
                         </Grid>
 
                         <!-- Floating Queue / Booklet / Recordings / Notes Expand Pills when Collapsed -->
@@ -2459,8 +2705,10 @@
                             Spacing="8"
                             Visibility="{x:Bind NegateToVisibility(ViewModel.IsNowPlayingQueueOpen), Mode=OneWay}">
                             <Button
-                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                Background="{ThemeResource ZuneOverlaySurfaceBrush}"
+                                Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Opacity="0.72"
                                 Tag="booklet"
                                 Click="OnOpenNowPlayingPanelDirectTabClick"
                                 Visibility="{x:Bind ViewModel.HasBookletPdf, Mode=OneWay}"
@@ -2468,8 +2716,10 @@
                                 <TextBlock Text="booklet" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                             </Button>
                             <Button
-                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                Background="{ThemeResource ZuneOverlaySurfaceBrush}"
+                                Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Opacity="0.72"
                                 Tag="alternates"
                                 Click="OnOpenNowPlayingPanelDirectTabClick"
                                 Visibility="{x:Bind ViewModel.HasAlternateRecordings, Mode=OneWay}"
@@ -2477,8 +2727,10 @@
                                 <TextBlock Text="recordings" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                             </Button>
                             <Button
-                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                Background="{ThemeResource ZuneOverlaySurfaceBrush}"
+                                Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Opacity="0.72"
                                 Tag="notes"
                                 Click="OnOpenNowPlayingPanelDirectTabClick"
                                 AutomationProperties.Name="展开作品注记与声学档案">
@@ -2486,15 +2738,17 @@
                             </Button>
                             <Button
                                 x:Name="NowPlayingQueueExpandButton"
-                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                Background="{ThemeResource ZuneOverlaySurfaceBrush}"
+                                Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                Background="Transparent"
+                                BorderThickness="0"
+                                Opacity="0.80"
                                 Command="{x:Bind ViewModel.ToggleNowPlayingQueueCommand}"
                                 AutomationProperties.Name="展开播放列表"
                                 ToolTipService.ToolTip="展开右侧面板 (Q)">
                                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                    <FontIcon Glyph="&#xE76B;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                    <FontIcon Glyph="&#xE76B;" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" />
                                     <TextBlock Text="up next" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                    <TextBlock Text="{x:Bind ViewModel.PlaybackQueueSummary, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                    <TextBlock Text="{x:Bind ViewModel.PlaybackQueueSummary, Mode=OneWay}" FontSize="11.5" Opacity="0.75" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                 </StackPanel>
                             </Button>
                         </StackPanel>
@@ -2502,9 +2756,18 @@
                 </Grid>
             </SplitView.Content>
 
-            <!-- SPLITVIEW RIGHT PANE: GLOBAL SELECTION-BOUND PROPERTY INSPECTOR + STICKY FOOTER -->
+            <!-- SPLITVIEW RIGHT PANE: GLOBAL SELECTION-BOUND PROPERTY INSPECTOR + DRAGGABLE SPLITTER -->
             <SplitView.Pane>
-                <Border BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1,0,0,0">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <controls:ResizableSplitterBar
+                        Grid.Column="0"
+                        DragDelta="OnInspectorSplitterDragDelta"
+                        ResetRequested="OnInspectorSplitterReset" />
+                <Border Grid.Column="1" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="0,0,0,0">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
@@ -2845,6 +3108,7 @@
                     </Border>
                     </Grid>
                 </Border>
+                </Grid>
             </SplitView.Pane>
         </SplitView>
 
@@ -2919,6 +3183,7 @@
 
         <!-- ROW 2: COMPRESSED ZUNE RECTILINEAR TRANSPORT BAR (68px) -->
         <Border
+            x:Name="TransportBarBorder"
             Grid.Row="2"
             Background="{ThemeResource ZuneTransportBrush}"
             BorderBrush="{ThemeResource ZuneHairlineBrush}"
@@ -3256,15 +3521,16 @@
                         VerticalAlignment="Center"
                         AutomationProperties.Name="打开声学信号链路与 DSP 机架面板">
                         <FlyoutBase.AttachedFlyout>
-                            <Flyout x:Name="AcousticRackFlyout">
-                                <ScrollViewer MaxHeight="520" VerticalScrollBarVisibility="Auto">
-                                    <StackPanel Spacing="10" Width="360">
+                            <Flyout x:Name="AcousticRackFlyout" Opened="OnSignalPathPopoverOpened">
+                                <ScrollViewer MaxHeight="560" VerticalScrollBarVisibility="Auto">
+                                    <StackPanel Spacing="10" Width="380">
+                                        <controls:SignalPathPopoverView x:Name="SignalPathTopologyView" />
                                         <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="Auto" />
                                             </Grid.ColumnDefinitions>
-                                            <TextBlock Grid.Column="0" Text="信号链路与快速声学机架" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="14" VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="0" Text="快速声学机架" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="14" VerticalAlignment="Center" />
                                             <Button Grid.Column="1" Style="{StaticResource ZuneFlatButtonStyle}" Content="完整 DSP 设置 →" Padding="8,4" FontSize="11.5" Click="OnOpenFullDspSettingsClick" />
                                         </Grid>
                                         <ToggleSwitch Header="锁定 DAC 硬件设置" IsOn="{x:Bind ViewModel.IsDacHardwareLocked, Mode=TwoWay}" />
@@ -3398,15 +3664,25 @@
                         IsEnabled="{x:Bind ViewModel.IsSoftwareVolumeControlEnabled, Mode=OneWay}"
                         AutomationProperties.Name="音量（百分比）"
                         ToolTipService.ToolTip="{x:Bind ViewModel.VolumeToolTip, Mode=OneWay}" />
-                    <TextBlock
-                        x:Name="TransportVolumePercentText"
-                        Text="{x:Bind VolumePercentLabel(ViewModel.IsMuted, ViewModel.VolumePercent), Mode=OneWay}"
-                        Style="{StaticResource ZuneMonoMetricStyle}"
-                        FontSize="11"
-                        MinWidth="34"
-                        TextAlignment="Right"
-                        Foreground="{ThemeResource ZuneInkSecondaryBrush}"
-                        VerticalAlignment="Center" />
+                    <Button
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="2,2"
+                        MinWidth="44"
+                        Click="OnToggleVolumeDisplayUnitClick"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="切换音量显示单位：百分比或 dB"
+                        ToolTipService.ToolTip="点击切换 % / dB 音量读数">
+                        <TextBlock
+                            x:Name="TransportVolumePercentText"
+                            Text="{x:Bind ViewModel.VolumeUnitReadoutLabel, Mode=OneWay}"
+                            Style="{StaticResource ZuneMonoMetricStyle}"
+                            FontSize="11"
+                            MinWidth="40"
+                            TextAlignment="Right"
+                            Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                            VerticalAlignment="Center" />
+                    </Button>
                 </StackPanel>
             </Grid>
         </Border>

@@ -5,14 +5,18 @@
 
 package com.shawnshi.tonewise.home.autodj
 
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,11 +24,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -52,6 +61,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -193,282 +203,103 @@ class AutoDjHubFragment : Fragment() {
                     val context = LocalContext.current
                     val haptics = LocalHapticFeedback.current
                     val accentInk = LocalTonewiseAccentInk.current
-                    Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
-                        LazyColumn(
-                            modifier =
-                                Modifier.fillMaxSize()
-                                    .nestedScroll(nestedScroll)
-                                    .navigationBarsPadding(),
-                            contentPadding =
-                                PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                    val configuration = LocalConfiguration.current
+                    val isLandscapeWide =
+                        configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+                            configuration.screenWidthDp >= 600
+                    val orderedMatches by
+                        produceState(
+                            initialValue = focusMatchedSongs,
+                            focusMatchedSongs,
+                            focusSpec.sortArc,
                         ) {
-                            item(key = "hero") {
-                                Column(
+                            value =
+                                if (focusSpec.sortArc == "work_shuffle" && focusMatchedSongs.isNotEmpty()) {
+                                    withContext(Dispatchers.Default) {
+                                        lanSyncRepository.orderSongsWorkShuffle(focusMatchedSongs)
+                                    }
+                                } else {
+                                    focusMatchedSongs
+                                }
+                        }
+
+                    Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
+                        if (isLandscapeWide) {
+                            Row(
+                                modifier =
+                                    Modifier.fillMaxSize()
+                                        .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                            ) {
+                                LazyColumn(
                                     modifier =
-                                        Modifier.fillMaxWidth()
-                                            .clip(MaterialTheme.shapes.small)
-                                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .padding(16.dp)
+                                        Modifier.weight(0.44f)
+                                            .fillMaxHeight()
+                                            .nestedScroll(nestedScroll),
+                                    contentPadding =
+                                        PaddingValues(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 76.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Text(
-                                        text = timeProfile.periodLabel.lowercase(),
-                                        fontFamily = TonewiseDisplayFontFamily,
-                                        fontSize = 26.sp,
-                                        fontWeight = FontWeight.Light,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = summaryText ?: timeProfile.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Button(
-                                        onClick = {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            launchMix(null)
-                                        },
-                                        enabled = generatingKey == null,
-                                        shape = MaterialTheme.shapes.small,
-                                        colors =
-                                            ButtonDefaults.buttonColors(
-                                                containerColor = MaterialTheme.colorScheme.primary,
-                                                contentColor = MaterialTheme.colorScheme.onPrimary,
-                                            ),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        if (generatingKey == "__hero__") {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(18.dp),
-                                                strokeWidth = 2.dp,
-                                                color = MaterialTheme.colorScheme.onPrimary,
-                                            )
-                                        } else {
-                                            Text(text = stringResource(R.string.lbl_autodj_action))
-                                        }
+                                    item(key = "hero") {
+                                        AutoDjHeroCard(
+                                            periodLabel = timeProfile.periodLabel.lowercase(),
+                                            subtitle = summaryText ?: timeProfile.description,
+                                            isGenerating = generatingKey == "__hero__",
+                                            isBusy = generatingKey != null,
+                                            compact = true,
+                                            onLaunch = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                launchMix(null)
+                                            },
+                                        )
+                                    }
+                                    item(key = "presets_grid") {
+                                        AutoDjScenesGrid(
+                                            scenes = scenes,
+                                            sceneCounts = sceneCounts,
+                                            activeSceneLabel = activeSceneLabel,
+                                            accentInk = accentInk,
+                                            isBusy = generatingKey != null,
+                                            compact = true,
+                                            onSelectScene = { scene ->
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                launchMix(scene)
+                                            },
+                                        )
                                     }
                                 }
-                            }
-
-                            item(key = "presets_grid") {
-                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        Box(
-                                            modifier =
-                                                Modifier.width(2.5.dp)
-                                                    .height(14.dp)
-                                                    .background(accentInk)
-                                        )
-                                        Text(
-                                            text = "scenes",
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            letterSpacing = 0.6.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    val rows = scenes.chunked(2)
-                                    for (pair in rows) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            for (scene in pair) {
-                                                val isActive = activeSceneLabel == scene.title
-                                                val count = sceneCounts[scene.id] ?: 0
-                                                Box(
-                                                    modifier =
-                                                        Modifier.weight(1f)
-                                                            .heightIn(min = 88.dp)
-                                                            .clip(MaterialTheme.shapes.small)
-                                                            .background(
-                                                                if (isActive) {
-                                                                    MaterialTheme.colorScheme.primary
-                                                                } else {
-                                                                    MaterialTheme.colorScheme.surfaceContainerLow
-                                                                }
-                                                            )
-                                                            .then(
-                                                                if (isActive) {
-                                                                    Modifier.border(
-                                                                        1.dp,
-                                                                        MaterialTheme.colorScheme.primary,
-                                                                        shape = MaterialTheme.shapes.small,
-                                                                    )
-                                                                } else {
-                                                                    Modifier.border(
-                                                                        1.dp,
-                                                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                                                        shape = MaterialTheme.shapes.small,
-                                                                    )
-                                                                }
-                                                            )
-                                                            .clickable(enabled = generatingKey == null) {
-                                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                launchMix(scene)
-                                                            }
-                                                            .padding(10.dp)
-                                                ) {
-                                                    Column(
-                                                        modifier = Modifier.align(Alignment.BottomStart)
-                                                    ) {
-                                                        Text(
-                                                            text = scene.title,
-                                                            style = MaterialTheme.typography.titleSmall,
-                                                            color =
-                                                                if (isActive) {
-                                                                    MaterialTheme.colorScheme.onPrimary
-                                                                } else {
-                                                                    MaterialTheme.colorScheme.onSurface
-                                                                },
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                        Text(
-                                                            text =
-                                                                context.resources.getQuantityString(
-                                                                    R.plurals.fmt_song_count,
-                                                                    count,
-                                                                    count,
-                                                                ),
-                                                            style =
-                                                                MaterialTheme.typography.labelSmall.copy(
-                                                                    fontFeatureSettings = "tnum"
-                                                                ),
-                                                            color =
-                                                                if (isActive) {
-                                                                    MaterialTheme.colorScheme.onPrimary
-                                                                        .copy(alpha = 0.85f)
-                                                                } else {
-                                                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                                                },
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            if (pair.size == 1) {
-                                                Spacer(modifier = Modifier.weight(1f))
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Option B: Inline 5D Focus Funnel + Live Matched Preview Queue
-                            item(key = "inline_focus_funnel") {
-                                val accentInk = LocalTonewiseAccentInk.current
-                                val orderedMatches by
-                                    produceState(
-                                        initialValue = focusMatchedSongs,
-                                        focusMatchedSongs,
-                                        focusSpec.sortArc,
-                                    ) {
-                                        value =
-                                            if (focusSpec.sortArc == "work_shuffle" && focusMatchedSongs.isNotEmpty()) {
-                                                withContext(Dispatchers.Default) {
-                                                    lanSyncRepository.orderSongsWorkShuffle(focusMatchedSongs)
-                                                }
-                                            } else {
-                                                focusMatchedSongs
-                                            }
-                                    }
-                                Column(
+                                Box(
                                     modifier =
-                                        Modifier.fillMaxWidth()
-                                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .padding(14.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        Modifier.width(1.dp)
+                                            .fillMaxHeight()
+                                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                                )
+                                LazyColumn(
+                                    modifier =
+                                        Modifier.weight(0.56f)
+                                            .fillMaxHeight()
+                                            .nestedScroll(nestedScroll),
+                                    contentPadding =
+                                        PaddingValues(start = 12.dp, end = 16.dp, top = 6.dp, bottom = 76.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.lbl_focus_inline_funnel),
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = accentInk,
-                                        )
-                                        TextButton(
-                                            onClick = { homeModel.resetFocusFilterSpec() },
-                                            enabled = !focusSpec.isEmpty || focusSpec.sortArc != "flat",
-                                        ) {
-                                            Text(stringResource(R.string.lbl_focus_reset))
-                                        }
-                                    }
-
-                                    Text(
-                                        text = stringResource(R.string.lbl_focus_hint),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-
-                                    FocusTriStateMatrix(
-                                        spec = focusSpec,
-                                        onSpecChange = { homeModel.updateFocusFilterSpec(it) },
-                                    )
-
-                                    HorizontalDivider()
-
-                                    Text(
-                                        text = stringResource(R.string.lbl_focus_preview_queue, orderedMatches.size),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-
-                                    for (song in orderedMatches.take(6)) {
-                                        Row(
-                                            modifier =
-                                                Modifier.fillMaxWidth()
-                                                    .defaultMinSize(minHeight = 48.dp)
-                                                    .clickable {
-                                                        val label = context.getString(R.string.lbl_focus_filter)
-                                                        sessionSlotStore.setActiveScene(label)
-                                                        playbackModel.play(listOf(song) + orderedMatches.filter { it.uid != song.uid })
-                                                    }
-                                                    .padding(vertical = 6.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                                Text(
-                                                    text = song.name.resolve(context),
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = MaterialTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
+                                    item(key = "inline_focus_funnel") {
+                                        AutoDjInlineFocusPanel(
+                                            focusSpec = focusSpec,
+                                            orderedMatches = orderedMatches,
+                                            accentInk = accentInk,
+                                            onReset = { homeModel.resetFocusFilterSpec() },
+                                            onSpecChange = { homeModel.updateFocusFilterSpec(it) },
+                                            onPlaySong = { song ->
+                                                val label = context.getString(R.string.lbl_focus_filter)
+                                                sessionSlotStore.setActiveScene(label)
+                                                val startIdx = orderedMatches.indexOfFirst { it.uid == song.uid }.coerceAtLeast(0)
+                                                playbackModel.restoreSessionQueue(
+                                                    songs = orderedMatches,
+                                                    index = startIdx,
+                                                    positionMs = 0L,
                                                 )
-                                                Text(
-                                                    text = song.artists.resolveNames(context),
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                            Text(
-                                                text = song.durationMs.formatDurationMs(true),
-                                                style =
-                                                    MaterialTheme.typography.labelSmall.copy(
-                                                        fontFeatureSettings = "tnum"
-                                                    ),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        OutlinedButton(
-                                            onClick = {
+                                            },
+                                            onQueueMatches = {
                                                 if (orderedMatches.isEmpty()) {
                                                     requireContext().showToast(R.string.lbl_scene_no_matches)
                                                 } else {
@@ -476,14 +307,7 @@ class AutoDjHubFragment : Fragment() {
                                                     requireContext().showToast(R.string.lng_queue_added)
                                                 }
                                             },
-                                            enabled = orderedMatches.isNotEmpty(),
-                                            shape = MaterialTheme.shapes.small,
-                                            modifier = Modifier.weight(1f),
-                                        ) {
-                                            Text(stringResource(R.string.lbl_focus_queue_add, orderedMatches.size))
-                                        }
-                                        Button(
-                                            onClick = {
+                                            onPlayMatches = {
                                                 if (orderedMatches.isEmpty()) {
                                                     requireContext().showToast(R.string.lbl_scene_no_matches)
                                                 } else {
@@ -493,11 +317,128 @@ class AutoDjHubFragment : Fragment() {
                                                     playbackModel.play(orderedMatches)
                                                 }
                                             },
-                                            enabled = orderedMatches.isNotEmpty(),
-                                            shape = MaterialTheme.shapes.small,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                LazyColumn(
+                                    modifier =
+                                        Modifier.fillMaxSize()
+                                            .nestedScroll(nestedScroll)
+                                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                                    contentPadding =
+                                        PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 156.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                                ) {
+                                    item(key = "hero") {
+                                        AutoDjHeroCard(
+                                            periodLabel = timeProfile.periodLabel.lowercase(),
+                                            subtitle = summaryText ?: timeProfile.description,
+                                            isGenerating = generatingKey == "__hero__",
+                                            isBusy = generatingKey != null,
+                                            compact = false,
+                                            onLaunch = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                launchMix(null)
+                                            },
+                                        )
+                                    }
+
+                                    item(key = "presets_grid") {
+                                        AutoDjScenesGrid(
+                                            scenes = scenes,
+                                            sceneCounts = sceneCounts,
+                                            activeSceneLabel = activeSceneLabel,
+                                            accentInk = accentInk,
+                                            isBusy = generatingKey != null,
+                                            compact = false,
+                                            onSelectScene = { scene ->
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                launchMix(scene)
+                                            },
+                                        )
+                                    }
+
+                                    // Option B: Inline 5D Focus Funnel + Live Matched Preview Queue
+                                    item(key = "inline_focus_funnel") {
+                                        AutoDjInlineFocusPanel(
+                                            focusSpec = focusSpec,
+                                            orderedMatches = orderedMatches,
+                                            accentInk = accentInk,
+                                            onReset = { homeModel.resetFocusFilterSpec() },
+                                            onSpecChange = { homeModel.updateFocusFilterSpec(it) },
+                                            onPlaySong = { song ->
+                                                val label = context.getString(R.string.lbl_focus_filter)
+                                                sessionSlotStore.setActiveScene(label)
+                                                val startIdx = orderedMatches.indexOfFirst { it.uid == song.uid }.coerceAtLeast(0)
+                                                playbackModel.restoreSessionQueue(
+                                                    songs = orderedMatches,
+                                                    index = startIdx,
+                                                    positionMs = 0L,
+                                                )
+                                            },
+                                            onQueueMatches = {
+                                                if (orderedMatches.isEmpty()) {
+                                                    requireContext().showToast(R.string.lbl_scene_no_matches)
+                                                } else {
+                                                    playbackModel.addToQueue(orderedMatches)
+                                                    requireContext().showToast(R.string.lng_queue_added)
+                                                }
+                                            },
+                                            onPlayMatches = {
+                                                if (orderedMatches.isEmpty()) {
+                                                    requireContext().showToast(R.string.lbl_scene_no_matches)
+                                                } else {
+                                                    val label = context.getString(R.string.lbl_focus_filter)
+                                                    sessionSlotStore.setActiveScene(label)
+                                                    lanSyncRepository.scheduleM3u8WriteBack(label, orderedMatches)
+                                                    playbackModel.play(orderedMatches)
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                                if (orderedMatches.isNotEmpty() && (!focusSpec.isEmpty || focusSpec.sortArc != "flat")) {
+                                    val totalDurMs = remember(orderedMatches) { orderedMatches.sumOf { it.durationMs.coerceAtLeast(0L) } }
+                                    val durLabel =
+                                        remember(totalDurMs) {
+                                            com.shawnshi.tonewise.ui.MobileUiExperienceLogic.formatCompactRemainingDuration(totalDurMs)
+                                        }
+                                    Row(
+                                        modifier =
+                                            Modifier.align(Alignment.BottomCenter)
+                                                .fillMaxWidth()
+                                                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
+                                                .padding(start = 12.dp, end = 12.dp, bottom = 78.dp)
+                                                .clip(MaterialTheme.shapes.small)
+                                                .border(1.dp, accentInk.copy(alpha = 0.6f), MaterialTheme.shapes.small)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.96f))
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.fmt_autodj_sticky_summary, orderedMatches.size, durLabel),
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurface,
                                             modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Button(
+                                            onClick = {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                val label = context.getString(R.string.lbl_focus_filter)
+                                                sessionSlotStore.setActiveScene(label)
+                                                lanSyncRepository.scheduleM3u8WriteBack(label, orderedMatches)
+                                                playbackModel.play(orderedMatches)
+                                            },
+                                            shape = MaterialTheme.shapes.small,
+                                            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
                                         ) {
-                                            Text(stringResource(R.string.fmt_dj_play_matches, orderedMatches.size))
+                                            Text(text = stringResource(R.string.lbl_quickplay_start_radio))
                                         }
                                     }
                                 }
@@ -507,4 +448,321 @@ class AutoDjHubFragment : Fragment() {
                 }
             }
         }
+}
+
+@Composable
+private fun AutoDjHeroCard(
+    periodLabel: String,
+    subtitle: String,
+    isGenerating: Boolean,
+    isBusy: Boolean,
+    compact: Boolean,
+    onLaunch: () -> Unit,
+) {
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(MaterialTheme.shapes.small)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .padding(if (compact) 12.dp else 16.dp)
+    ) {
+        Text(
+            text = periodLabel,
+            fontFamily = TonewiseDisplayFontFamily,
+            fontSize = if (compact) 21.sp else 26.sp,
+            fontWeight = FontWeight.Light,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Spacer(modifier = Modifier.height(if (compact) 2.dp else 4.dp))
+        Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = if (compact) 2 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(modifier = Modifier.height(if (compact) 10.dp else 14.dp))
+        Button(
+            onClick = onLaunch,
+            enabled = !isBusy,
+            shape = MaterialTheme.shapes.small,
+            colors =
+                ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+            modifier =
+                Modifier.fillMaxWidth()
+                    .then(if (compact) Modifier.defaultMinSize(minHeight = 40.dp) else Modifier),
+        ) {
+            if (isGenerating) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+            } else {
+                Text(text = stringResource(R.string.lbl_autodj_action))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoDjScenesGrid(
+    scenes: List<SceneBanner>,
+    sceneCounts: Map<String, Int>,
+    activeSceneLabel: String,
+    accentInk: Color,
+    isBusy: Boolean,
+    compact: Boolean,
+    onSelectScene: (SceneBanner) -> Unit,
+) {
+    val context = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier =
+                    Modifier.width(2.5.dp)
+                        .height(14.dp)
+                        .background(accentInk)
+            )
+            Text(
+                text = "scenes",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        val rows = scenes.chunked(2)
+        for (pair in rows) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                for (scene in pair) {
+                    val isActive = activeSceneLabel == scene.title
+                    val count = sceneCounts[scene.id] ?: 0
+                    Box(
+                        modifier =
+                            Modifier.weight(1f)
+                                .heightIn(min = if (compact) 66.dp else 88.dp)
+                                .clip(MaterialTheme.shapes.small)
+                                .background(
+                                    if (isActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isActive) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                    shape = MaterialTheme.shapes.small,
+                                )
+                                .clickable(enabled = !isBusy) { onSelectScene(scene) }
+                                .padding(if (compact) 8.dp else 10.dp)
+                    ) {
+                        Column(modifier = Modifier.align(Alignment.BottomStart)) {
+                            Text(
+                                text = scene.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color =
+                                    if (isActive) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text =
+                                    context.resources.getQuantityString(
+                                        R.plurals.fmt_song_count,
+                                        count,
+                                        count,
+                                    ),
+                                style =
+                                    MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                color =
+                                    if (isActive) {
+                                        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.85f)
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                            )
+                        }
+                    }
+                }
+                if (pair.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoDjInlineFocusPanel(
+    focusSpec: FocusFilterSpec,
+    orderedMatches: List<Song>,
+    accentInk: Color,
+    onReset: () -> Unit,
+    onSpecChange: (FocusFilterSpec) -> Unit,
+    onPlaySong: (Song) -> Unit,
+    onQueueMatches: () -> Unit,
+    onPlayMatches: () -> Unit,
+) {
+    val context = LocalContext.current
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .clip(MaterialTheme.shapes.small)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.lbl_focus_inline_funnel),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accentInk,
+            )
+            TextButton(
+                onClick = onReset,
+                enabled = !focusSpec.isEmpty || focusSpec.sortArc != "flat",
+            ) {
+                Text(stringResource(R.string.lbl_focus_reset))
+            }
+        }
+
+        Text(
+            text = stringResource(R.string.lbl_focus_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        FocusTriStateMatrix(
+            spec = focusSpec,
+            onSpecChange = onSpecChange,
+        )
+
+        HorizontalDivider()
+
+        Text(
+            text = stringResource(R.string.lbl_focus_preview_queue, orderedMatches.size),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+
+        if (orderedMatches.isNotEmpty()) {
+            val sample = remember(orderedMatches) { orderedMatches.take(24) }
+            val mutedBarColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = stringResource(R.string.lbl_autodj_energy_arc),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Canvas(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .height(28.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .padding(horizontal = 4.dp, vertical = 3.dp)
+                ) {
+                    val count = sample.size
+                    if (count > 0) {
+                        val gap = 2.dp.toPx()
+                        val barW = ((size.width - gap * (count - 1)) / count).coerceAtLeast(2f)
+                        sample.forEachIndexed { idx, song ->
+                            val energyNorm =
+                                when (song.djEnergy?.lowercase()) {
+                                    "high" -> 0.95f
+                                    "medium" -> 0.62f
+                                    "low" -> 0.34f
+                                    else -> ((song.durationMs.coerceIn(60_000L, 480_000L) - 60_000L) / 420_000f * 0.5f + 0.35f)
+                                }
+                            val barH = (size.height * energyNorm).coerceAtLeast(4f)
+                            val x = idx * (barW + gap)
+                            drawRect(
+                                color = if (idx == 0) accentInk else if (idx < 6) accentInk.copy(alpha = 0.55f) else mutedBarColor,
+                                topLeft = Offset(x, size.height - barH),
+                                size = Size(barW, barH),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        for (song in orderedMatches.take(6)) {
+            Row(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .defaultMinSize(minHeight = 44.dp)
+                        .clickable { onPlaySong(song) }
+                        .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = song.name.resolve(context),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = song.artists.resolveNames(context),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = song.durationMs.formatDurationMs(true),
+                    style =
+                        MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onQueueMatches,
+                enabled = orderedMatches.isNotEmpty(),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(stringResource(R.string.lbl_focus_queue_add, orderedMatches.size))
+            }
+            Button(
+                onClick = onPlayMatches,
+                enabled = orderedMatches.isNotEmpty(),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(stringResource(R.string.fmt_dj_play_matches, orderedMatches.size))
+            }
+        }
+    }
 }

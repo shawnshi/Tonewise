@@ -23,6 +23,7 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -286,6 +287,14 @@ class PlaybackPanelFragment :
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             playbackModel.openQueue()
         }
+        binding.playbackQuickTag?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            val song = playbackModel.song.value ?: return@setOnClickListener
+            if (parentFragmentManager.findFragmentByTag(com.shawnshi.tonewise.sync.QuickTagDialog.TAG) == null) {
+                com.shawnshi.tonewise.sync.QuickTagDialog.newInstance(song.uid.toString())
+                    .show(parentFragmentManager, com.shawnshi.tonewise.sync.QuickTagDialog.TAG)
+            }
+        }
 
         binding.playbackSeekBar?.apply {
             listener = this@PlaybackPanelFragment
@@ -480,6 +489,7 @@ class PlaybackPanelFragment :
         b.playbackActionBooklet?.setBackgroundResource(bgRes)
         b.playbackActionDsp?.setBackgroundResource(bgRes)
         b.playbackActionQueue?.setBackgroundResource(bgRes)
+        b.playbackQuickTag?.setBackgroundResource(bgRes)
         if (currentMovementChips.isNotEmpty()) {
             renderMovementChips(currentMovementChips)
         }
@@ -621,7 +631,7 @@ class PlaybackPanelFragment :
                 textSize = 14f
                 setTextColor(binding.playbackSong.textColors)
                 isSingleLine = false
-                maxLines = if (isMovementTitleExpanded) 3 else 1
+                maxLines = if (isMovementTitleExpanded) 3 else 2
                 ellipsize = TextUtils.TruncateAt.END
                 isSelected = false
                 text = formatted.line2
@@ -651,9 +661,9 @@ class PlaybackPanelFragment :
 
             binding.playbackSong.apply {
                 typeface = interSemiboldTypeface
-                textSize = 19f
-                isSingleLine = true
-                maxLines = 1
+                textSize = 21f
+                isSingleLine = false
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
                 isSelected = false
                 text = rawTitle
@@ -761,8 +771,11 @@ class PlaybackPanelFragment :
                 if (ctx.isNight) Color.LTGRAY else Color.DKGRAY,
             )
 
+        val cfg = resources.configuration
+        val isCompactLandscape =
+            cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenHeightDp < 500
         val structSig = buildString {
-            append(uiSettings.roundMode).append('|')
+            append(uiSettings.roundMode).append('|').append(isCompactLandscape).append('|')
             for (c in chips) {
                 append(c.romanLabel).append(':').append(c.title).append(':').append(c.durationLabel).append(';')
             }
@@ -798,7 +811,7 @@ class PlaybackPanelFragment :
         val horizPad = (10f * density).toInt()
         val gapPx = (6f * density).toInt()
         val minWidthPx = (44f * density).toInt()
-        val minHeightPx = (48f * density).toInt()
+        val minHeightPx = ((if (isCompactLandscape) 36f else 48f) * density).toInt()
         var activeView: View? = null
 
         chips.forEachIndexed { i, chip ->

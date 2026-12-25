@@ -2163,7 +2163,7 @@ constructor(
         val sceneJson = buildFocusFilterSceneJson(spec)
         val matched =
             if (sceneJson == null) {
-                songs.toList()
+                com.shawnshi.tonewise.music.ClassicalWorkKey.orderPreservingWorks(songs.toList())
             } else {
                 val matchedUids =
                     runCatching { TonewiseCore.evaluateScene(sceneJson, getOrBuildTracksJson(songs)) }
@@ -2174,11 +2174,28 @@ constructor(
                 val byUid = songs.associateBy { it.uid.toString() }
                 matchedUids.mapNotNull { byUid[it] }
             }
-        return if (scopedSongUids == null) {
-            matched
-        } else {
-            matched.filter { it.uid.toString() in scopedSongUids }
+        if (scopedSongUids == null) {
+            return matched
         }
+        val scopedMatches = matched.filter { it.uid.toString() in scopedSongUids }
+        if (scopedMatches.isEmpty()) return emptyList()
+        val matchedWorkKeys =
+            scopedMatches
+                .mapNotNull { com.shawnshi.tonewise.music.ClassicalWorkKey.workBlockKey(it) }
+                .toSet()
+        if (matchedWorkKeys.isEmpty()) return scopedMatches
+        val scopedUids = scopedMatches.mapTo(HashSet()) { it.uid.toString() }
+        val expanded = ArrayList<Song>(scopedMatches.size + matchedWorkKeys.size * 3)
+        expanded.addAll(scopedMatches)
+        for (song in songs) {
+            val uid = song.uid.toString()
+            if (uid in scopedUids) continue
+            val wk = com.shawnshi.tonewise.music.ClassicalWorkKey.workBlockKey(song)
+            if (wk != null && wk in matchedWorkKeys) {
+                expanded.add(song)
+            }
+        }
+        return com.shawnshi.tonewise.music.ClassicalWorkKey.orderPreservingWorks(expanded)
     }
 
     fun matchSongsByDjFilter(
@@ -2203,7 +2220,7 @@ constructor(
             ) ?: return if (sortArc.equals("work_shuffle", ignoreCase = true)) {
                 orderSongsWorkShuffle(songs.toList())
             } else {
-                songs.toList()
+                com.shawnshi.tonewise.music.ClassicalWorkKey.orderPreservingWorks(songs.toList())
             }
         val matchedUids =
             runCatching { TonewiseCore.evaluateScene(sceneJson, getOrBuildTracksJson(songs)) }
@@ -2212,7 +2229,12 @@ constructor(
                     return emptyList()
                 }
         val byUid = songs.associateBy { it.uid.toString() }
-        return matchedUids.mapNotNull { byUid[it] }
+        val matched = matchedUids.mapNotNull { byUid[it] }
+        return if (sortArc.equals("work_shuffle", ignoreCase = true)) {
+            orderSongsWorkShuffle(matched)
+        } else {
+            matched
+        }
     }
 
     fun orderSongsWorkShuffle(
@@ -2273,6 +2295,43 @@ constructor(
             }
         }
 
+    private val openerPrefs by lazy {
+        context.getSharedPreferences("tonewise_autodj_openers", Context.MODE_PRIVATE)
+    }
+    private val openerHistoryLock = Any()
+
+    private fun getRecentOpenerUids(scopeKey: String): Set<String> =
+        synchronized(openerHistoryLock) {
+            val out = LinkedHashSet<String>()
+            for (prefKey in listOf("scope_$scopeKey", "global")) {
+                val raw = openerPrefs.getString(prefKey, "").orEmpty()
+                if (raw.isNotEmpty()) {
+                    for (uid in raw.split(',')) {
+                        if (uid.isNotBlank()) out.add(uid)
+                    }
+                }
+            }
+            out
+        }
+
+    private fun recordRecentOpener(scopeKey: String, trackUid: String) {
+        if (trackUid.isBlank()) return
+        synchronized(openerHistoryLock) {
+            val editor = openerPrefs.edit()
+            for (prefKey in listOf("scope_$scopeKey", "global")) {
+                val existing =
+                    openerPrefs
+                        .getString(prefKey, "")
+                        .orEmpty()
+                        .split(',')
+                        .filter { it.isNotBlank() && it != trackUid }
+                val updated = (listOf(trackUid) + existing).take(8)
+                editor.putString(prefKey, updated.joinToString(","))
+            }
+            editor.apply()
+        }
+    }
+
     fun generateAutoDjPlaylist(
         scene: SceneBanner? = null,
         targetCount: Int = AutoDjEngine.DEFAULT_TARGET_COUNT,
@@ -2283,6 +2342,8 @@ constructor(
             val emptyRes = AutoDjEngine.generate(emptyList(), hourOfDay = hourOfDay, targetCount = targetCount)
             return emptyRes to emptyList()
         }
+        val scopeKey = scene?.id?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: "time_auto"
+        val recentOpeners = getRecentOpenerUids(scopeKey)
         val matchedUids =
             if (scene != null) {
                 matchSongsForScene(scene).map { it.uid.toString() }.toSet()
@@ -2325,7 +2386,7 @@ constructor(
                     moods = getEffectiveMoods(song),
                     lastPlayedTsMs = snap.lastPlayedMs,
                     workKey = workKey,
-                    movementNumber = song.movementNumber?.takeIf { it > 0 },
+                    movementNumber = com.shawnshi.tonewise.music.ClassicalWorkKey.effectiveMovementNumber(song),
                     discNumber = song.disc?.number ?: 0,
                     trackNumber = song.track ?: 0,
                     relPath = song.path.components.components.joinToString("/"),
@@ -2337,7 +2398,9 @@ constructor(
                 hourOfDay = hourOfDay,
                 targetCount = targetCount,
                 sceneContext = sceneCtx,
+                recentOpenerUids = recentOpeners,
             )
+        result.orderedTrackUids.firstOrNull()?.let { recordRecentOpener(scopeKey, it) }
         val byUid = songs.associateBy { it.uid.toString() }
         val ordered = result.orderedTrackUids.mapNotNull { byUid[it] }
         return result to ordered

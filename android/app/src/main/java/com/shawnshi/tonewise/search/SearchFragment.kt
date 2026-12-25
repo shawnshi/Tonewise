@@ -30,6 +30,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,6 +54,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.ItemTouchHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +99,7 @@ import com.shawnshi.tonewise.list.ListViewModel
 import com.shawnshi.tonewise.list.PlainDivider
 import com.shawnshi.tonewise.list.PlainHeader
 import com.shawnshi.tonewise.list.menu.Menu
+import com.shawnshi.tonewise.list.recycler.TonewiseTrackSwipeCallback
 import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.MusicType
 import com.shawnshi.tonewise.music.MusicViewModel
@@ -101,11 +108,18 @@ import com.shawnshi.tonewise.music.PlaylistMessage
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackDecision
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.playback.dsp.DspControlDialog
+import com.shawnshi.tonewise.playback.ui.clock.DeskClockDialog
+import com.shawnshi.tonewise.sync.AutoDjEngine
 import com.shawnshi.tonewise.sync.LanSyncRepository
+import com.shawnshi.tonewise.sync.QuickTagDialog
+import com.shawnshi.tonewise.sync.ScenesAndSyncDialog
+import com.shawnshi.tonewise.sync.SessionSlotStore
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.FadingToolbarOffsetListener
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
 import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
+import com.shawnshi.tonewise.ui.OmniboxFacet
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.collect
@@ -137,6 +151,7 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var musicRepository: MusicRepository
     @Inject lateinit var lanSyncRepository: LanSyncRepository
+    @Inject lateinit var sessionSlotStore: SessionSlotStore
     @Inject lateinit var dynamicAccentController: DynamicAccentController
     private val searchModel: SearchViewModel by viewModels()
     private val detailModel: DetailViewModel by activityViewModels()
@@ -203,6 +218,31 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             showKeyboard(binding.searchEditText)
         }
 
+        binding.searchFacetStrip.apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                val activeFacets by searchModel.activeFacets.collectAsStateWithLifecycle()
+                val matchedSongs by searchModel.matchedSongs.collectAsStateWithLifecycle()
+                val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
+                TonewiseComposeTheme(
+                    roundMode = uiSettings.roundMode,
+                    dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
+                ) {
+                    SearchOmniboxFacetStrip(
+                        activeFacets = activeFacets,
+                        matchedCount = matchedSongs.size,
+                        onToggleFacet = { facet -> searchModel.toggleFacet(facet) },
+                        onPlayMatched = {
+                            if (matchedSongs.isNotEmpty()) {
+                                hideKeyboard()
+                                playbackModel.play(matchedSongs)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
         binding.searchDiscoveryPanel.apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent {
@@ -246,6 +286,43 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
                             hideKeyboard()
                         },
                         onClearHistory = { clearRecentQueries(ctx) },
+                        onLaunchAutoDj = {
+                            hideKeyboard()
+                            viewLifecycleOwner.lifecycleScope.launch {
+                                val (result, ordered) =
+                                    withContext(Dispatchers.Default) {
+                                        lanSyncRepository.generateAutoDjPlaylist(
+                                            scene = null,
+                                            targetCount = AutoDjEngine.DEFAULT_TARGET_COUNT,
+                                        )
+                                    }
+                                if (!isAdded) return@launch
+                                if (ordered.isNotEmpty()) {
+                                    sessionSlotStore.setActiveScene("Auto DJ · ${result.profile.periodLabel}")
+                                    playbackModel.play(ordered)
+                                } else {
+                                    requireContext().showToast(R.string.lbl_scene_no_matches)
+                                }
+                            }
+                        },
+                        onOpenSync = {
+                            hideKeyboard()
+                            if (parentFragmentManager.findFragmentByTag(ScenesAndSyncDialog.TAG) == null) {
+                                ScenesAndSyncDialog().show(parentFragmentManager, ScenesAndSyncDialog.TAG)
+                            }
+                        },
+                        onOpenDsp = {
+                            hideKeyboard()
+                            if (parentFragmentManager.findFragmentByTag(DspControlDialog.TAG) == null) {
+                                DspControlDialog.newInstance().show(parentFragmentManager, DspControlDialog.TAG)
+                            }
+                        },
+                        onOpenClock = {
+                            hideKeyboard()
+                            if (parentFragmentManager.findFragmentByTag(DeskClockDialog.TAG) == null) {
+                                DeskClockDialog().show(parentFragmentManager, DeskClockDialog.TAG)
+                            }
+                        },
                     )
                 }
             }
@@ -255,7 +332,8 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             addTextChangedListener { text ->
                 val trimmed = text?.toString()?.trim()
                 binding.searchClearBtn.isVisible = !trimmed.isNullOrEmpty()
-                binding.searchDiscoveryPanel.isVisible = trimmed.isNullOrEmpty()
+                binding.searchDiscoveryPanel.isVisible =
+                    trimmed.isNullOrEmpty() && searchModel.activeFacets.value.isEmpty()
                 // Run the search with the updated text as the query
                 searchModel.search(trimmed)
             }
@@ -296,6 +374,7 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
             cornerRadius =
                 if (uiSettings.roundMode) (6f * resources.displayMetrics.density).toInt() else 0
             setOnClickListener {
+                searchModel.clearFacets()
                 binding.searchEditText.setText("")
                 showKeyboard(binding.searchEditText)
             }
@@ -338,11 +417,50 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
                     }
                 item is PlainDivider || item is PlainHeader
             }
+            ItemTouchHelper(
+                    TonewiseTrackSwipeCallback(
+                        context = requireContext(),
+                        resolveSong = { pos -> searchAdapter.currentList.getOrNull(pos) as? Song },
+                        isSelectionActive = { listModel.selected.value.isNotEmpty() },
+                        isLoved = { song -> lanSyncRepository.isLoved(song) },
+                        isSwipeable = { vh ->
+                            val pos = vh.bindingAdapterPosition
+                            pos != androidx.recyclerview.widget.RecyclerView.NO_POSITION &&
+                                searchAdapter.currentList.getOrNull(pos) is Song
+                        },
+                        onPlayNext = { song ->
+                            playbackModel.playNext(song)
+                            requireContext().showToast(R.string.lng_queue_added)
+                        },
+                        onAddToQueue = { song ->
+                            playbackModel.addToQueue(song)
+                            requireContext().showToast(R.string.lng_queue_added)
+                        },
+                        onToggleLove = { song ->
+                            val nextLoved = !lanSyncRepository.isLoved(song)
+                            lanSyncRepository.enqueueTagMutation(song, "rating", if (nextLoved) "5" else "0")
+                            requireContext().showToast(
+                                if (nextLoved) R.string.lbl_swipe_love else R.string.lbl_swipe_unlove
+                            )
+                        },
+                        onQuickTag = { song ->
+                            if (parentFragmentManager.findFragmentByTag(QuickTagDialog.TAG) == null) {
+                                QuickTagDialog.newInstance(song.uid.toString())
+                                    .show(parentFragmentManager, QuickTagDialog.TAG)
+                            }
+                        },
+                    )
+                )
+                .attachToRecyclerView(this)
         }
 
         // --- VIEWMODEL SETUP ---
 
         collectImmediately(searchModel.searchResults, ::updateSearchResults)
+        collectImmediately(searchModel.activeFacets) { facets ->
+            val currentText = binding.searchEditText.text?.toString()?.trim()
+            binding.searchDiscoveryPanel.isVisible = currentText.isNullOrEmpty() && facets.isEmpty()
+        }
         collectImmediately(listModel.selected, ::updateSelection)
         collect(listModel.menu.flow, ::handleMenu)
         collect(musicModel.playlistDecision.flow, ::handlePlaylistDecision)
@@ -390,9 +508,10 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     private fun updateSearchResults(results: List<Item>) {
         val binding = requireBinding()
         val currentQuery = binding.searchEditText.text?.toString()?.trim()
+        val hasFacets = searchModel.activeFacets.value.isNotEmpty()
         val showEmpty =
             results.isEmpty() &&
-                !currentQuery.isNullOrEmpty() &&
+                (!currentQuery.isNullOrEmpty() || hasFacets) &&
                 searchModel.lastCompletedQuery.value == currentQuery
         // Don't show the RecyclerView (and it's stray overscroll effects) when there
         // are no results.
@@ -613,6 +732,90 @@ class SearchFragment : ListFragment<Music, FragmentSearchBinding>() {
     }
 }
 
+@Composable
+private fun SearchOmniboxFacetStrip(
+    activeFacets: Set<OmniboxFacet>,
+    matchedCount: Int,
+    onToggleFacet: (OmniboxFacet) -> Unit,
+    onPlayMatched: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
+    val facetItems =
+        listOf(
+            OmniboxFacet.INSTRUMENTAL to R.string.lbl_omnibox_facet_instrumental,
+            OmniboxFacet.DEEP_FOCUS to R.string.lbl_omnibox_facet_focus,
+            OmniboxFacet.LATE_NIGHT to R.string.lbl_omnibox_facet_relax,
+            OmniboxFacet.HI_RES to R.string.lbl_omnibox_facet_hires,
+            OmniboxFacet.LOVED to R.string.lbl_omnibox_facet_loved,
+            OmniboxFacet.REDISCOVERY_90D to R.string.lbl_omnibox_facet_90d,
+            OmniboxFacet.CLASSICAL to R.string.lbl_omnibox_facet_classical,
+        )
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (activeFacets.isNotEmpty() && matchedCount > 0) {
+            Box(
+                modifier =
+                    Modifier.defaultMinSize(minHeight = 36.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.primary)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPlayMatched()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(R.string.lbl_omnibox_play_all, matchedCount),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    maxLines = 1,
+                )
+            }
+        }
+        for ((facet, labelRes) in facetItems) {
+            val selected = facet in activeFacets
+            Box(
+                modifier =
+                    Modifier.defaultMinSize(minHeight = 36.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .border(
+                            width = 1.dp,
+                            color =
+                                if (selected) accentInk
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
+                            shape = MaterialTheme.shapes.small,
+                        )
+                        .background(
+                            if (selected) accentInk.copy(alpha = 0.14f)
+                            else MaterialTheme.colorScheme.surfaceContainerLow
+                        )
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onToggleFacet(facet)
+                        }
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = stringResource(labelRes),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SearchDiscoveryContent(
@@ -620,6 +823,10 @@ private fun SearchDiscoveryContent(
     quickSuggestions: List<String>,
     onSelectQuery: (String) -> Unit,
     onClearHistory: () -> Unit,
+    onLaunchAutoDj: () -> Unit,
+    onOpenSync: () -> Unit,
+    onOpenDsp: () -> Unit,
+    onOpenClock: () -> Unit,
 ) {
     val nestedScroll = rememberNestedScrollInteropConnection()
     val haptic = LocalHapticFeedback.current
@@ -635,6 +842,52 @@ private fun SearchDiscoveryContent(
                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SearchDiscoveryHeader(stringResource(R.string.lbl_omnibox_actions), accentInk)
+                val actions =
+                    listOf(
+                        stringResource(R.string.lbl_omnibox_act_autodj) to onLaunchAutoDj,
+                        stringResource(R.string.lbl_omnibox_act_sync) to onOpenSync,
+                        stringResource(R.string.lbl_omnibox_act_dsp) to onOpenDsp,
+                        stringResource(R.string.lbl_omnibox_act_clock) to onOpenClock,
+                    )
+                for (pair in actions.chunked(2)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for ((label, action) in pair) {
+                            Box(
+                                modifier =
+                                    Modifier.weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .border(
+                                            1.dp,
+                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                            MaterialTheme.shapes.small,
+                                        )
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                        .clickable {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            action()
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (recentQueries.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(

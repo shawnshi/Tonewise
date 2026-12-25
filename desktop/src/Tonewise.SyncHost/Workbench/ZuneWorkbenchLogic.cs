@@ -27,7 +27,8 @@ public sealed record QuickplayTrackSeed(
     int DiscNumber = 0,
     int? MovementNumber = null,
     int TrackNumber = 0,
-    string RelPath = ""
+    string RelPath = "",
+    string AlbumArtist = ""
 );
 
 public sealed record QuickplayCardSeed(
@@ -376,7 +377,7 @@ public static class QuickplayAggregator
             string? workKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
                 t.WorkName,
                 t.Album,
-                WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay));
+                WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay, t.AlbumArtist));
 
             bool isWork = !string.IsNullOrEmpty(workKey);
             string groupKey = isWork
@@ -513,7 +514,8 @@ public static class QuickplayPinMatcher
         string composersDisplay,
         string conductorsDisplay,
         string albumDirectory,
-        string relPath)
+        string relPath,
+        string? albumArtist = null)
     {
         if (string.IsNullOrWhiteSpace(pin.TargetKey))
         {
@@ -551,7 +553,7 @@ public static class QuickplayPinMatcher
             string? trackWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
                 workName,
                 album,
-                WorkAwareShuffleEngine.BuildAlbumScope(album, conductorsDisplay));
+                WorkAwareShuffleEngine.BuildAlbumScope(album, conductorsDisplay, albumArtist));
             if (targetWork.Contains("::", StringComparison.Ordinal))
             {
                 return !string.IsNullOrEmpty(trackWorkKey)
@@ -598,7 +600,8 @@ public sealed class QuickplayLookupIndex<TTrack>
         Func<TTrack, string> getComposers,
         Func<TTrack, string> getConductors,
         Func<TTrack, string> getAlbumDirectory,
-        Func<TTrack, string> getRelPath)
+        Func<TTrack, string> getRelPath,
+        Func<TTrack, string>? getAlbumArtist = null)
     {
         _all = tracks as List<TTrack> ?? [.. tracks];
         _getArtists = getArtists;
@@ -648,7 +651,7 @@ public sealed class QuickplayLookupIndex<TTrack>
             string? workBlock = WorkAwareShuffleEngine.BuildWorkBlockKey(
                 workName,
                 album,
-                WorkAwareShuffleEngine.BuildAlbumScope(album, conductors));
+                WorkAwareShuffleEngine.BuildAlbumScope(album, conductors, getAlbumArtist?.Invoke(tr)));
             if (!string.IsNullOrEmpty(workBlock))
             {
                 AddToBucket(_byWorkBlock, workBlock, tr);

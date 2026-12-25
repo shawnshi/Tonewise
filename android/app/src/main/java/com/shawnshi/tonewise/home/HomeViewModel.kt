@@ -83,6 +83,7 @@ constructor(
     private val quickplayPinStore: QuickplayPinStore,
     homeGeneratorFactory: HomeGenerator.Factory,
 ) : ViewModel(), HomeGenerator.Invalidator {
+    private val sortJobs = EnumMap<MusicType, Job>(MusicType::class.java)
     private var quickplayJob: Job? = null
     @Volatile private var hasComputedFromLibrary = false
     private var lastComputedLibraryRevision = 0L
@@ -377,10 +378,12 @@ constructor(
     }
 
     override fun onCleared() {
+        quickplayJob?.cancel()
+        quickplayJob = null
+        sortJobs.values.forEach { it.cancel() }
+        sortJobs.clear()
         homeGenerator.release()
     }
-
-    private val sortJobs = EnumMap<MusicType, Job>(MusicType::class.java)
 
     override fun invalidateEmpty() {
         empty.value = homeGenerator.empty()

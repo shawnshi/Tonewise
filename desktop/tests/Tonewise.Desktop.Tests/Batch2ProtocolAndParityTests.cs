@@ -344,13 +344,13 @@ public sealed class Batch2ProtocolAndParityTests
         Assert.Equal(30.0, AutoDjPlaylistGenerator.Generate([Cand("a", "Moderate"), Cand("b", "Fast")], noon, targetCount: 2, randomSeed: 1).MaxAdjacentBpmDelta);
         Assert.Equal(25.0, AutoDjPlaylistGenerator.Generate([Cand("a", "Fast"), Cand("b", "Very Fast")], noon, targetCount: 2, randomSeed: 1).MaxAdjacentBpmDelta);
 
-        // 2. All 20 whitelisted artists from protocol/dictionaries/artist_whitelist.json preserved intact
+        // 2. All 25 whitelisted artists from protocol/dictionaries/artist_whitelist.json preserved intact
         string wlPath = Path.Combine(FindRepoRoot(), "protocol", "dictionaries", "artist_whitelist.json");
         using var wlDoc = JsonDocument.Parse(File.ReadAllText(wlPath, Encoding.UTF8));
         var expectedNames = wlDoc.RootElement.GetProperty("protected_names").EnumerateArray()
             .Select(e => e.GetString()!)
             .ToList();
-        Assert.Equal(20, expectedNames.Count);
+        Assert.Equal(25, expectedNames.Count);
         foreach (string name in expectedNames)
         {
             Assert.Equal([name], ArtistEntitySplitter.SplitPerformers(name));

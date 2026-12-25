@@ -7,6 +7,7 @@ package com.shawnshi.tonewise.home.collection
 
 import android.annotation.SuppressLint
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -89,6 +90,21 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             homeModel.openSortForCurrentPivot()
         }
+        if (isCompactLandscape()) {
+            val density = resources.displayMetrics.density
+            val compactH = (40f * density).toInt()
+            val padV = (8f * density).toInt()
+            val padH = (12f * density).toInt()
+            (binding.collectionPivotScroll.parent as? View)?.minimumHeight = compactH
+            binding.collectionSortButton.apply {
+                layoutParams =
+                    layoutParams.apply {
+                        width = (48f * density).toInt()
+                        height = compactH
+                    }
+                setPadding(padH, padV, padH, padV)
+            }
+        }
 
         collectImmediately(homeModel.visibleCollectionPivots) { pivots ->
             buildPivotStrip(binding, pivots)
@@ -106,13 +122,21 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
         renderedPivot = null
     }
 
+    private fun isCompactLandscape(): Boolean {
+        val cfg = resources.configuration
+        return cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenHeightDp < 500
+    }
+
     private fun buildPivotStrip(
         binding: FragmentCollectionHubBinding,
         pivots: List<CollectionPivot>,
     ) {
         val context = requireContext()
         val density = resources.displayMetrics.density
-        val padH = (10f * density).toInt()
+        val compact = isCompactLandscape()
+        val padH = ((if (compact) 12f else 10f) * density).toInt()
+        val textSp = if (compact) 14f else 15f
+        val minH = ((if (compact) 40f else 48f) * density).toInt()
         val mediumFace = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
         binding.collectionPivotStrip.removeAllViews()
@@ -123,9 +147,9 @@ class CollectionHubFragment : ViewBindingFragment<FragmentCollectionHubBinding>(
                 TextView(context).apply {
                     text = pivot.label
                     typeface = mediumFace
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
                     gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = (48f * density).toInt()
+                    minimumHeight = minH
                     setPadding(padH, 0, padH, 0)
                     layoutParams =
                         LinearLayout.LayoutParams(

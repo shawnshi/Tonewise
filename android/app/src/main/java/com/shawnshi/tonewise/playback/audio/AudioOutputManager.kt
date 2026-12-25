@@ -272,6 +272,9 @@ constructor(
 
     fun stop() {
         routeListener = null
+        routeDetailListener = null
+        pipelineTargetListener = null
+        clipResetCallback = null
         mainHandler.removeCallbacksAndMessages(null)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

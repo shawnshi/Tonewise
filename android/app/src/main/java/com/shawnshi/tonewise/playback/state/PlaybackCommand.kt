@@ -229,7 +229,7 @@ constructor(
         shuffle: ShuffleMode,
     ): PlaybackCommand? {
         val sorted = sort.songs(parent.songs)
-        val songs = if (parent is PersonArtist) ClassicalWorkKey.orderPreservingWorks(sorted) else sorted
+        val songs = ClassicalWorkKey.orderPreservingWorks(sorted)
         return newCommand(song, parent, songs, shuffle)
     }
 
@@ -243,7 +243,7 @@ constructor(
         if (queue.isEmpty() || (song != null && song !in queue)) {
             return null
         }
-        return newCommand(song, parent, sort.songs(queue), shuffle)
+        return newCommand(song, parent, ClassicalWorkKey.orderPreservingWorks(sort.songs(queue)), shuffle)
     }
 
     private fun newCommand(

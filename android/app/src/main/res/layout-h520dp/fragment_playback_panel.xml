@@ -14,6 +14,17 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
+    <View
+        android:id="@+id/playback_optical_scrim"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@drawable/bg_playback_optical_scrim"
+        android:importantForAccessibility="no"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
     <com.shawnshi.tonewise.ui.AuxioToolbar
         android:id="@+id/playback_toolbar"
         android:layout_width="match_parent"
@@ -93,8 +104,8 @@
             android:background="?attr/selectableItemBackground"
             android:ellipsize="end"
             android:fontFamily="sans-serif"
-            android:maxLines="1"
-            android:textSize="19sp"
+            android:maxLines="2"
+            android:textSize="21sp"
             tools:text="Song Name" />
 
         <TextView
@@ -105,7 +116,7 @@
             android:background="?attr/selectableItemBackground"
             android:ellipsize="end"
             android:fontFamily="sans-serif"
-            android:maxLines="1"
+            android:maxLines="2"
             android:textSize="13.5sp"
             tools:text="Artist" />
 
@@ -331,18 +342,36 @@
             style="@style/Widget.Auxio.Button.Playback.More"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:minWidth="48dp"
+            android:minWidth="40dp"
             android:minHeight="48dp"
             android:contentDescription="@string/lbl_love_track"
             app:icon="@drawable/ic_heart_outline_24"
             app:materialSizeOverlay="@style/SizeOverlay.Material3Expressive.Button.IconButton.Small" />
 
         <TextView
+            android:id="@+id/playback_quick_tag"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="1dp"
+            android:background="@drawable/bg_signal_pill"
+            android:clickable="true"
+            android:focusable="true"
+            android:fontFamily="monospace"
+            android:gravity="center"
+            android:minWidth="34dp"
+            android:minHeight="48dp"
+            android:paddingHorizontal="4dp"
+            android:text="5D"
+            android:textColor="?attr/colorOnSurfaceVariant"
+            android:textSize="11sp"
+            android:contentDescription="@string/lbl_swipe_quick_tag" />
+
+        <TextView
             android:id="@+id/playback_action_booklet"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginHorizontal="3dp"
+            android:layout_weight="0.95"
+            android:layout_marginHorizontal="2dp"
             android:background="@drawable/bg_signal_pill"
             android:clickable="true"
             android:ellipsize="end"
@@ -350,20 +379,20 @@
             android:gravity="center"
             android:maxLines="1"
             android:minHeight="48dp"
-            android:paddingHorizontal="4dp"
+            android:paddingHorizontal="3dp"
             android:text="@string/lbl_now_playing_booklet"
             android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="12sp"
             app:autoSizeMaxTextSize="13sp"
-            app:autoSizeMinTextSize="10sp"
+            app:autoSizeMinTextSize="9sp"
             app:autoSizeTextType="uniform" />
 
         <TextView
             android:id="@+id/playback_action_dsp"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginHorizontal="3dp"
+            android:layout_weight="0.80"
+            android:layout_marginHorizontal="2dp"
             android:background="@drawable/bg_signal_pill"
             android:clickable="true"
             android:ellipsize="end"
@@ -371,20 +400,20 @@
             android:gravity="center"
             android:maxLines="1"
             android:minHeight="48dp"
-            android:paddingHorizontal="4dp"
+            android:paddingHorizontal="3dp"
             android:text="@string/lbl_now_playing_dsp"
             android:textColor="?attr/colorPrimary"
             android:textSize="12sp"
             app:autoSizeMaxTextSize="13sp"
-            app:autoSizeMinTextSize="10sp"
+            app:autoSizeMinTextSize="9sp"
             app:autoSizeTextType="uniform" />
 
         <TextView
             android:id="@+id/playback_action_queue"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:layout_marginHorizontal="3dp"
+            android:layout_weight="1.25"
+            android:layout_marginHorizontal="2dp"
             android:background="@drawable/bg_signal_pill"
             android:clickable="true"
             android:ellipsize="end"
@@ -392,11 +421,11 @@
             android:gravity="center"
             android:maxLines="1"
             android:minHeight="48dp"
-            android:paddingHorizontal="4dp"
+            android:paddingHorizontal="3dp"
             android:textColor="?attr/colorOnSurfaceVariant"
             android:textSize="12sp"
             app:autoSizeMaxTextSize="13sp"
-            app:autoSizeMinTextSize="10sp"
+            app:autoSizeMinTextSize="9sp"
             app:autoSizeTextType="uniform"
             tools:text="Queue (12)" />
 
@@ -405,7 +434,7 @@
             style="@style/Widget.Auxio.Button.Playback.More"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:minWidth="48dp"
+            android:minWidth="40dp"
             android:minHeight="48dp"
             android:contentDescription="@string/desc_toggle_vinyl_mode"
             app:icon="@drawable/ic_album_24"

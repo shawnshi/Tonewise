@@ -48,6 +48,8 @@ import com.shawnshi.tonewise.music.ClassicalMetadataEngine
 import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
+import com.shawnshi.tonewise.playback.audio.SignalPathState
+import com.shawnshi.tonewise.playback.audio.SignalQualityTier
 import com.shawnshi.tonewise.playback.state.RepeatMode
 import com.shawnshi.tonewise.sync.LanSyncRepository
 import com.shawnshi.tonewise.sync.SessionSlotStore
@@ -79,7 +81,9 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
     private val detailModel: DetailViewModel by activityViewModels()
     private var latestSong: Song? = null
     private var latestScenePrefix: String? = null
+    private var latestPurityLabel: String? = null
     private var lastBarSongUid: String? = null
+    private var lastSkipDirection = 0
 
     override fun onCreateBinding(inflater: LayoutInflater) =
         FragmentPlaybackBarBinding.inflate(inflater)
@@ -133,7 +137,19 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                             suppressNextClick = true
                             binding.root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             setSwipeVisualOffset(0f, animate = true)
-                            if (dx < 0f) playbackModel.next() else playbackModel.prev()
+                            if (dx < 0f) {
+                                lastSkipDirection = -1
+                                playbackModel.next()
+                            } else {
+                                lastSkipDirection = 1
+                                playbackModel.prev()
+                            }
+                            return true
+                        }
+                        if (dy < -swipeThresholdPx && abs(dy) > abs(dx) * 1.35f && abs(velocityY) > swipeVelocityPx) {
+                            suppressNextClick = true
+                            binding.root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            playbackModel.openPlayback()
                             return true
                         }
                         return false
@@ -184,7 +200,13 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
                             val totalDx = event.x - downX
                             if (!handledFling && event.actionMasked == MotionEvent.ACTION_UP && abs(totalDx) >= commitDragDistancePx) {
                                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                if (totalDx < 0f) playbackModel.next() else playbackModel.prev()
+                                if (totalDx < 0f) {
+                                    lastSkipDirection = -1
+                                    playbackModel.next()
+                                } else {
+                                    lastSkipDirection = 1
+                                    playbackModel.prev()
+                                }
                             }
                             val cancelEvent = MotionEvent.obtain(event).apply {
                                 action = MotionEvent.ACTION_CANCEL
@@ -207,6 +229,10 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         binding.root.doOnLayout { (binding.root.parent as? View)?.requestApplyInsets() }
 
         // Set up actions
+        binding.playbackPrevAction?.setOnClickListener { v ->
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            playbackModel.prev()
+        }
         binding.playbackPlayPause.setOnClickListener { v ->
             v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             playbackModel.togglePlaying()
@@ -246,6 +272,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
             playbackModel.isShuffled,
             ::updateBarAction,
         )
+        collectImmediately(playbackModel.signalPath, ::updateSignalPurity)
         collectImmediately(dynamicAccentController.activeAccentArgb) { activeArgb ->
             val tint =
                 if (uiSettings.enableDynamicCoverAccent && activeArgb != null) {
@@ -290,6 +317,7 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         binding.root.setOnTouchListener(null)
         binding.root.setOnClickListener(null)
         binding.root.setOnLongClickListener(null)
+        binding.playbackPrevAction?.setOnClickListener(null)
         binding.playbackPlayPause.setOnClickListener(null)
         binding.playbackAppbarMore.setOnClickListener(null)
         binding.playbackAppbarMore.setOnLongClickListener(null)
@@ -314,13 +342,27 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         refreshInfoLine()
     }
 
+    private fun updateSignalPurity(state: SignalPathState) {
+        val next =
+            when {
+                state.uac2DirectActive || state.qualityTier == SignalQualityTier.BIT_PERFECT -> "UAC2"
+                state.sourceSampleRateHz >= 88_200 -> "${state.sourceSampleRateHz / 1000}k"
+                !state.dspBypassed && state.floatPipelineEnabled -> "64-BIT"
+                else -> null
+            }
+        if (next != latestPurityLabel) {
+            latestPurityLabel = next
+            refreshInfoLine()
+        }
+    }
+
     private fun refreshInfoLine() {
         val b = binding ?: return
         val song = latestSong ?: return
         val baseArtist = song.artists.resolveNames(requireContext())
-        val prefix = latestScenePrefix
+        val extras = listOfNotNull(latestPurityLabel, latestScenePrefix).filter { it.isNotBlank() }
         b.playbackInfo.text =
-            if (!prefix.isNullOrBlank()) "$baseArtist · $prefix" else baseArtist
+            if (extras.isNotEmpty()) "$baseArtist · ${extras.joinToString(" · ")}" else baseArtist
     }
 
     private fun updateSong(song: Song?) {
@@ -371,10 +413,18 @@ class PlaybackBarFragment : ViewBindingFragment<FragmentPlaybackBarBinding>() {
         refreshInfoLine()
         binding.playbackProgressBar.max = song.durationMs.msToDs().toInt()
         if (trackChanged && binding.root.isShown && ValueAnimator.areAnimatorsEnabled()) {
+            val offsetPx =
+                when {
+                    lastSkipDirection < 0 -> 20f * resources.displayMetrics.density
+                    lastSkipDirection > 0 -> -20f * resources.displayMetrics.density
+                    else -> 0f
+                }
+            lastSkipDirection = 0
             for (v in arrayOf(binding.playbackSong, binding.playbackInfo)) {
                 v.animate().cancel()
-                v.alpha = 0.55f
-                v.animate().alpha(1f).setDuration(140L).start()
+                v.alpha = 0.4f
+                v.translationX = offsetPx
+                v.animate().alpha(1f).translationX(0f).setDuration(140L).start()
             }
         }
     }

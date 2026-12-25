@@ -58,7 +58,7 @@ object WorkShuffleOrder {
                     indices.sortedWith(
                         compareBy(
                             { songs[it].disc?.number?.takeIf { d -> d > 0 } ?: Int.MAX_VALUE },
-                            { songs[it].movementNumber?.takeIf { m -> m > 0 } ?: Int.MAX_VALUE },
+                            { ClassicalWorkKey.effectiveMovementNumber(songs[it]) ?: Int.MAX_VALUE },
                             { songs[it].track?.takeIf { t -> t > 0 } ?: Int.MAX_VALUE },
                             { it },
                         )

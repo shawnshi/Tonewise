@@ -24,4 +24,6 @@ public sealed partial class SyncScrobblePanelView : UserControl
     private void OnSaveSessionSlotClick(object sender, RoutedEventArgs e) => _host.OnSaveSessionSlotClick(sender, e);
     private void OnUnpairLanDeviceClick(object sender, RoutedEventArgs e) => _host.OnUnpairLanDeviceClick(sender, e);
     private void OnMirrorPruneSwitchToggled(object sender, RoutedEventArgs e) => _host.OnMirrorPruneSwitchToggled(sender, e);
+    private void OnSyncOutboxDragOver(object sender, DragEventArgs e) => _host.OnSyncOutboxDragOver(sender, e);
+    private void OnSyncOutboxDrop(object sender, DragEventArgs e) => _host.OnSyncOutboxDrop(sender, e);
 }

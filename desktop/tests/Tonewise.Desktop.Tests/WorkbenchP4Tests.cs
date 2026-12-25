@@ -803,7 +803,7 @@ public sealed class WorkbenchP4Tests
     }
 
     [Fact]
-    public void AutoDjPlaylistGenerator_Builds50Tracks_With70PercentFrequent_30PercentDiscovery_AndSmoothTransitions()
+    public void AutoDjPlaylistGenerator_Builds50Tracks_With60PercentFrequent_40PercentDiscovery_AndSmoothTransitions()
     {
         var candidates = new List<AutoDjTrackCandidate>(120);
         string[] calmMoods = ["Warm", "Calm", "Chill", "Mellow", "Dreamy"];
@@ -856,8 +856,8 @@ public sealed class WorkbenchP4Tests
         Assert.Equal("evening", res.Profile.PeriodId);
         Assert.Equal(50, res.OrderedTrackUids.Count);
         Assert.Equal(50, res.OrderedTrackUids.Distinct(StringComparer.Ordinal).Count());
-        Assert.Equal(35, res.FrequentCount);
-        Assert.Equal(15, res.DiscoveryCount);
+        Assert.Equal(30, res.FrequentCount);
+        Assert.Equal(20, res.DiscoveryCount);
 
         var byUid = candidates.ToDictionary(c => c.TrackUid, StringComparer.Ordinal);
         double totalBpmStep = 0;
@@ -872,6 +872,49 @@ public sealed class WorkbenchP4Tests
         }
         double avgBpmStep = totalBpmStep / (res.OrderedTrackUids.Count - 1);
         Assert.True(avgBpmStep <= 8.0, $"Expected smooth BPM transitions (avg step <= 8), got {avgBpmStep:0.00}");
+    }
+
+    [Fact]
+    public void AutoDjPlaylistGenerator_DiversifiesOpeners_RespectsCooldown_AndAppliesRecencyDecay()
+    {
+        long nowMs = new DateTimeOffset(2026, 11, 18, 10, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+        var candidates = Enumerable.Range(1, 80)
+            .Select(i => new AutoDjTrackCandidate(
+                TrackUid: $"trk_{i:D2}",
+                Title: $"Song {i}",
+                Artist: $"Artist {i}",
+                EffectivePlayCount: i <= 45 ? 6 : 0,
+                Rating: 4,
+                TempoBpm: 96.0 + (i % 12),
+                TempoBucket: "Moderate",
+                DjEnergy: "medium",
+                DjVocals: "vocal",
+                DjScene: [],
+                Moods: ["warm"],
+                LastPlayedTsMs: nowMs - 30L * 86_400_000L))
+            .ToList();
+
+        var localNow = new DateTime(2026, 11, 18, 10, 0, 0);
+        var openers = Enumerable.Range(1, 10)
+            .Select(seed => AutoDjPlaylistGenerator.Generate(candidates, localNow, targetCount: 30, randomSeed: seed, nowMs: nowMs).OrderedTrackUids[0])
+            .ToList();
+        Assert.True(openers.Distinct(StringComparer.Ordinal).Count() >= 5,
+            $"Expected >= 5 distinct openers across 10 seeds, got: {string.Join(", ", openers)}");
+
+        var blocked = new HashSet<string>(StringComparer.Ordinal) { openers[0], openers[1] };
+        var cooled = AutoDjPlaylistGenerator.Generate(candidates, localNow, targetCount: 30, randomSeed: 1, recentOpenerUids: blocked, nowMs: nowMs);
+        Assert.DoesNotContain(cooled.OrderedTrackUids[0], blocked);
+
+        var recent = Enumerable.Range(1, 30)
+            .Select(i => new AutoDjTrackCandidate($"rec_{i}", $"Recent {i}", $"R {i}", 10, 4, 102.0, "Moderate", "medium", "vocal", [], [], nowMs - 2L * 3_600_000L))
+            .ToList();
+        var older = Enumerable.Range(1, 30)
+            .Select(i => new AutoDjTrackCandidate($"old_{i}", $"Older {i}", $"O {i}", 10, 4, 102.0, "Moderate", "medium", "vocal", [], [], nowMs - 30L * 86_400_000L))
+            .ToList();
+        var recencyRes = AutoDjPlaylistGenerator.Generate([.. recent, .. older], localNow, targetCount: 20, randomSeed: 99, nowMs: nowMs);
+        Assert.True(
+            recencyRes.OrderedTrackUids.Count(u => u.StartsWith("old_", StringComparison.Ordinal)) >
+            recencyRes.OrderedTrackUids.Count(u => u.StartsWith("rec_", StringComparison.Ordinal)));
     }
 
     [Fact]

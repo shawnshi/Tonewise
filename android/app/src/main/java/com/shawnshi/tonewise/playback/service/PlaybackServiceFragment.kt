@@ -22,13 +22,7 @@ import android.content.Context
 import android.content.Intent
 import android.support.v4.media.session.MediaSessionCompat
 import javax.inject.Inject
-import kotlin.time.Duration.Companion.milliseconds
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import com.shawnshi.tonewise.AuxioService.Companion.INTENT_KEY_START_ID
 import com.shawnshi.tonewise.ForegroundListener
 import com.shawnshi.tonewise.ForegroundServiceNotification
@@ -77,8 +71,6 @@ private constructor(
     }
 
     private val waitJob = SupervisorJob()
-    private val scope = CoroutineScope(Dispatchers.Main + waitJob)
-    private var autoStopJob: Job? = null
     private val exoHolder = exoHolderFactory.create()
     private val sessionHolder = sessionHolderFactory.create(context, foregroundListener)
     private val widgetComponent = widgetComponentFactory.create(context)
@@ -89,28 +81,6 @@ private constructor(
             onExitRequested = { playbackManager.endSession() },
         )
 
-    private fun scheduleAutoStop() {
-        autoStopJob?.cancel()
-        autoStopJob = scope.launch {
-            delay(AUTO_STOP_DELAY_MS.milliseconds)
-            L.d("Auto-stop timer expired after ${AUTO_STOP_DELAY_MS / 60000} minutes of inactivity")
-            playbackManager.endSession()
-        }
-    }
-
-    private fun cancelAutoStop() {
-        autoStopJob?.cancel()
-        autoStopJob = null
-    }
-
-    private fun updateAutoStopTimer(isPlaying: Boolean) {
-        if (isPlaying) {
-            cancelAutoStop()
-        } else if (exoHolder.sessionOngoing) {
-            scheduleAutoStop()
-        }
-    }
-
     // --- MEDIASESSION CALLBACKS ---
 
     fun attach(): MediaSessionCompat.Token {
@@ -119,7 +89,6 @@ private constructor(
         widgetComponent.attach()
         systemReceiver.attach()
         playbackManager.addListener(this)
-        updateAutoStopTimer(playbackManager.progression.isPlaying)
         return sessionHolder.token
     }
 
@@ -181,7 +150,6 @@ private constructor(
         get() = sessionHolder.notification
 
     fun release() {
-        autoStopJob?.cancel()
         waitJob.cancel()
         playbackManager.removeListener(this)
         systemReceiver.release()
@@ -196,23 +164,14 @@ private constructor(
         index: Int,
         isShuffled: Boolean,
     ) {
-        cancelAutoStop()
         foregroundListener.updateForeground(ForegroundListener.Change.MEDIA_SESSION)
     }
 
     override fun onProgressionChanged(progression: Progression) {
-        // Update timer whenever play/pause state changes
-        updateAutoStopTimer(progression.isPlaying)
-        if (progression.isPlaying) {
-            foregroundListener.updateForeground(ForegroundListener.Change.MEDIA_SESSION)
-        }
+        foregroundListener.updateForeground(ForegroundListener.Change.MEDIA_SESSION)
     }
 
     override fun onSessionEnded() {
         foregroundListener.updateForeground(ForegroundListener.Change.MEDIA_SESSION)
-    }
-
-    private companion object {
-        private const val AUTO_STOP_DELAY_MS = 30L * 60L * 1000L
     }
 }

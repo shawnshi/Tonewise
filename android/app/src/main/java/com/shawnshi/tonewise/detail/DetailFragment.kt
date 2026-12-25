@@ -19,6 +19,7 @@
 package com.shawnshi.tonewise.detail
 
 import android.animation.ValueAnimator
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -108,9 +109,18 @@ abstract class DetailFragment<P : MusicParent, C : Music> :
             // prevents duplicate titles
             // not needed for buttons since they are not in the dual-pane layout
             binding.detailNormalToolbar.titleContainer.alpha = 0f
+            val cfg = resources.configuration
+            val isCompactLandscape =
+                cfg.orientation == Configuration.ORIENTATION_LANDSCAPE && cfg.screenHeightDp < 500
+            val barClearance =
+                requireContext()
+                    .getDimenPixels(
+                        if (isCompactLandscape) R.dimen.size_touchable_medium
+                        else R.dimen.size_touchable_large
+                    )
             pane.setOnApplyWindowInsetsListener { view, insets ->
-                // todo: rtl awareness
-                view.updatePadding(bottom = insets.systemBarInsetsCompat.bottom)
+                // Clear collapsed mini playback bar so Play/Shuffle remain unobstructed in 2-pane mode.
+                view.updatePadding(bottom = insets.systemBarInsetsCompat.bottom + barClearance)
                 insets
             }
         }

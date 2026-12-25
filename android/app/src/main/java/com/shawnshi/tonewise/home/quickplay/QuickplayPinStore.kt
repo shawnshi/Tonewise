@@ -117,6 +117,7 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
             .asCoroutineDispatcher()
     private val ioScope = CoroutineScope(SupervisorJob() + dbDispatcher)
     private val stateLock = Any()
+    private val pendingMutations = mutableListOf<Pair<QuickplayPinKind, QuickplayPinRecord?>>()
     @Volatile private var dbLoaded = false
     @Volatile private var dirty = false
 
@@ -160,8 +161,6 @@ class QuickplayPinStore @Inject constructor(@ApplicationContext private val cont
     /**
      * Toggles [record] pin state and returns true if now pinned, false if removed.
      */
-    private val pendingMutations = mutableListOf<Pair<QuickplayPinKind, QuickplayPinRecord?>>()
-
     fun togglePin(
         kind: QuickplayPinKind,
         id: String,

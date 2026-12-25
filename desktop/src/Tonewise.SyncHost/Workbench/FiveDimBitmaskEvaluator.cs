@@ -177,7 +177,11 @@ public static class FiveDimBitmaskEvaluator
         Func<TTrack, int> getDiscNumber,
         Func<TTrack, int?> getMovementNumber,
         Func<TTrack, int> getTrackNumber,
-        Func<TTrack, long> getLastPlayedTsMs)
+        Func<TTrack, long> getLastPlayedTsMs,
+        Func<TTrack, string?>? getAlbumArtist = null,
+        Func<TTrack, string?>? getTitle = null,
+        Func<TTrack, string?>? getMovementName = null,
+        Func<TTrack, string?>? getComposersDisplay = null)
     {
         var entries = new FiveDimTrackEntry<TTrack>[tracks.Count];
         List<List<int>>? workGroupsByGid = null;
@@ -188,10 +192,27 @@ public static class FiveDimBitmaskEvaluator
         {
             var t = tracks[i];
             string album = getAlbum(t);
+            string? conductor = getConductorsDisplay(t);
+            string? genre = getGenre(t);
+            string? explicitWork = getWorkName(t);
+            int? explicitMov = getMovementNumber(t);
+            string? effectiveWork = explicitWork;
+            int? mov = explicitMov;
+            if (getTitle is not null)
+            {
+                (effectiveWork, mov) = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement(
+                    getTitle(t),
+                    explicitWork,
+                    getMovementName?.Invoke(t),
+                    explicitMov,
+                    genre,
+                    getComposersDisplay?.Invoke(t),
+                    conductor);
+            }
             string? workKeyRaw = WorkAwareShuffleEngine.BuildWorkBlockKey(
-                getWorkName(t),
+                effectiveWork,
                 album,
-                WorkAwareShuffleEngine.BuildAlbumScope(album, getConductorsDisplay(t)));
+                WorkAwareShuffleEngine.BuildAlbumScope(album, conductor, getAlbumArtist?.Invoke(t)));
             string? normWorkKey = string.IsNullOrWhiteSpace(workKeyRaw)
                 ? null
                 : workKeyRaw.Trim().ToLowerInvariant();
@@ -228,7 +249,6 @@ public static class FiveDimBitmaskEvaluator
             }
 
             byte energyBit = EnergyBitAndRank(getDjEnergy(t), out byte energyRank);
-            int? mov = getMovementNumber(t);
             entries[i] = new FiveDimTrackEntry<TTrack>
             {
                 Track = t,
@@ -241,7 +261,7 @@ public static class FiveDimBitmaskEvaluator
                 EnergyRank = energyRank,
                 TempoBit = TempoBit(getTempoBucket(t)),
                 MoodMask = MoodMask(getMoods(t)),
-                GenreTokensLower = SplitGenreTokensLower(getGenre(t)),
+                GenreTokensLower = SplitGenreTokensLower(genre),
                 DiscNumber = getDiscNumber(t),
                 MovementOrder = mov is > 0 ? mov : null,
                 TrackNumber = getTrackNumber(t),

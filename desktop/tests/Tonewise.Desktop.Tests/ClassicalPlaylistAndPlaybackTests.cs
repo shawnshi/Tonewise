@@ -470,4 +470,204 @@ public sealed class ClassicalPlaylistAndPlaybackTests
             x => WorkAwareShuffleEngine.BuildAlbumScope(x.Album, x.Cond));
         Assert.Equal(3, insertIdx);
     }
+
+    private sealed record ScopeTestTrack(
+        string Uid,
+        string Title,
+        string Album,
+        string AlbumArtist,
+        string Conductor,
+        string? WorkName,
+        int? MovementNumber,
+        int DiscNumber,
+        int TrackNumber,
+        string Genre = "Classical");
+
+    [Fact]
+    public void BuildAlbumScope_WithAlbumArtist_SeparatesIdenticalTitleSoloRecordings()
+    {
+        var tracks = new List<ScopeTestTrack>
+        {
+            new("g2", "Var. II", "Goldberg Variations", "Glenn Gould", "", "Goldberg Variations, BWV 988", 2, 1, 2),
+            new("p1", "Var. I", "Goldberg Variations", "Murray Perahia", "", "Goldberg Variations, BWV 988", 1, 1, 1),
+            new("g1", "Var. I", "Goldberg Variations", "Glenn Gould", "", "Goldberg Variations, BWV 988", 1, 1, 1),
+            new("p2", "Var. II", "Goldberg Variations", "Murray Perahia", "", "Goldberg Variations, BWV 988", 2, 1, 2),
+        };
+
+        var scopeGould = WorkAwareShuffleEngine.BuildAlbumScope("Goldberg Variations", "", "Glenn Gould");
+        var scopePerahia = WorkAwareShuffleEngine.BuildAlbumScope("Goldberg Variations", "", "Murray Perahia");
+        Assert.NotEqual(scopeGould, scopePerahia);
+
+        // WorkAwareShuffle keeps both recordings contiguous and un-interleaved in movement order
+        var descriptors = tracks.Select(t => new ShuffleTrackDescriptor(
+            t.Uid,
+            t.Album,
+            t.WorkName ?? "",
+            t.MovementNumber,
+            $"{t.Uid}.flac",
+            WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.Conductor, t.AlbumArtist),
+            t.DiscNumber,
+            t.TrackNumber)).ToList();
+        var shuffled = WorkAwareShuffleEngine.BuildWorkAwareOrder(descriptors, -1, new Random(13))
+            .Select(i => tracks[i].Uid)
+            .ToList();
+        int g1Idx = shuffled.IndexOf("g1");
+        int p1Idx = shuffled.IndexOf("p1");
+        Assert.Equal("g2", shuffled[g1Idx + 1]);
+        Assert.Equal("p2", shuffled[p1Idx + 1]);
+
+        // AutoDjPlaylistGenerator keeps each recording separate and ordered
+        var candidates = tracks.Select(t => new AutoDjTrackCandidate(
+            TrackUid: t.Uid,
+            Title: t.Title,
+            Artist: t.AlbumArtist,
+            EffectivePlayCount: 3,
+            Rating: 5,
+            TempoBpm: 90,
+            TempoBucket: "Moderate",
+            DjEnergy: "low",
+            DjVocals: "instrumental",
+            DjScene: ["focus"],
+            Moods: ["calm"],
+            WorkKey: WorkAwareShuffleEngine.BuildWorkBlockKey(
+                t.WorkName,
+                t.Album,
+                WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.Conductor, t.AlbumArtist)),
+            MovementNumber: t.MovementNumber,
+            DiscNumber: t.DiscNumber,
+            TrackNumber: t.TrackNumber)).ToList();
+        var djRes = AutoDjPlaylistGenerator.Generate(candidates, new DateTime(2026, 11, 18, 10, 0, 0), targetCount: 4, randomSeed: 13);
+        int dg1 = djRes.OrderedTrackUids.ToList().IndexOf("g1");
+        int dp1 = djRes.OrderedTrackUids.ToList().IndexOf("p1");
+        Assert.Equal("g2", djRes.OrderedTrackUids[dg1 + 1]);
+        Assert.Equal("p2", djRes.OrderedTrackUids[dp1 + 1]);
+
+        // FiveDimBitmaskEvaluator keeps Gould and Perahia separate when AlbumArtist selector is provided
+        var idx = FiveDimBitmaskEvaluator.BuildIndex(
+            tracks,
+            t => t.Uid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.Conductor,
+            _ => ["focus"],
+            _ => "instrumental",
+            _ => "low",
+            _ => "Moderate",
+            _ => ["calm"],
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            _ => 0L,
+            getAlbumArtist: t => t.AlbumArtist,
+            getTitle: t => t.Title);
+        var evaluated = FiveDimBitmaskEvaluator.Evaluate(idx, new FiveDimFilterQuery(SortArc: "flat"), 10_000L, expandWholeWorks: true)
+            .Select(t => t.Uid)
+            .ToList();
+        int eg1 = evaluated.IndexOf("g1");
+        int ep1 = evaluated.IndexOf("p1");
+        Assert.Equal("g2", evaluated[eg1 + 1]);
+        Assert.Equal("p2", evaluated[ep1 + 1]);
+    }
+
+    [Fact]
+    public void ResolveEffectiveWorkAndMovement_FallsBackToRomanNumeralsInTitle()
+    {
+        var tracks = new List<ScopeTestTrack>
+        {
+            new("m4", "IV. Finale", "Sonatas", "Argerich", "", "", null, 1, 0),
+            new("m2", "II. Adagio", "Sonatas", "Argerich", "", "Piano Sonata No. 1", null, 1, 0),
+            new("m3", "III. Scherzo", "Sonatas", "Argerich", "", "Piano Sonata No. 1", null, 1, 0),
+            new("m1", "I. Allegro", "Sonatas", "Argerich", "", "Piano Sonata No. 1", null, 1, 0),
+        };
+
+        var r1 = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement("I. Allegro", "Piano Sonata No. 1", null, null, "Classical");
+        var r2 = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement("II. Adagio", "Piano Sonata No. 1", null, null, "Classical");
+        var r3 = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement("III. Scherzo", "Piano Sonata No. 1", null, null, "Classical");
+        var r4 = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement("IV. Finale", "Piano Sonata No. 1", null, null, "Classical");
+        Assert.Equal(1, r1.MovementNumber);
+        Assert.Equal(2, r2.MovementNumber);
+        Assert.Equal(3, r3.MovementNumber);
+        Assert.Equal(4, r4.MovementNumber);
+
+        // Derived work + movement when WorkName is completely empty
+        var derived = WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement(
+            "Symphony No. 5: IV. Finale", "", null, null, "Classical", "Beethoven", "Karajan");
+        Assert.False(string.IsNullOrWhiteSpace(derived.WorkName));
+        Assert.Equal(4, derived.MovementNumber);
+
+        var idx = FiveDimBitmaskEvaluator.BuildIndex(
+            tracks.Take(4).Select((t, i) => i == 0 ? t with { WorkName = "Piano Sonata No. 1" } : t).ToList(),
+            t => t.Uid,
+            t => t.WorkName,
+            t => t.Album,
+            t => t.Conductor,
+            _ => ["focus"],
+            _ => "instrumental",
+            _ => "low",
+            _ => "Moderate",
+            _ => ["calm"],
+            t => t.Genre,
+            t => t.DiscNumber,
+            t => t.MovementNumber,
+            t => t.TrackNumber,
+            _ => 0L,
+            getAlbumArtist: t => t.AlbumArtist,
+            getTitle: t => t.Title);
+        var evaluated = FiveDimBitmaskEvaluator.Evaluate(idx, new FiveDimFilterQuery(SortArc: "flat"), 10_000L, expandWholeWorks: true)
+            .Select(t => t.Uid)
+            .ToList();
+        Assert.Equal(["m1", "m2", "m3", "m4"], evaluated);
+    }
+
+    [Fact]
+    public void AvoidLeadingRepeatPreservingWorkBlock_SingleWorkQueue_PreservesMovementOrder()
+    {
+        var singleWork = new List<ShuffleTrackDescriptor>
+        {
+            new("m1", "Beethoven 5", "Symphony No. 5", 1, "01.flac"),
+            new("m2", "Beethoven 5", "Symphony No. 5", 2, "02.flac"),
+            new("m3", "Beethoven 5", "Symphony No. 5", 3, "03.flac"),
+            new("m4", "Beethoven 5", "Symphony No. 5", 4, "04.flac"),
+        };
+        string? prevKey = WorkAwareShuffleEngine.BuildWorkBlockKey("Symphony No. 5", "Beethoven 5");
+
+        WorkAwareShuffleEngine.AvoidLeadingRepeatPreservingWorkBlock(
+            singleWork,
+            previousTrackUid: "m4",
+            x => x.TrackUid,
+            x => x.Album,
+            x => x.WorkName,
+            previousWorkKey: prevKey);
+
+        Assert.Equal(["m1", "m2", "m3", "m4"], singleWork.Select(x => x.TrackUid).ToList());
+    }
+
+    [Fact]
+    public void NowPlayingWorkMovementResolver_SortsMissingDiscZeroAfterDiscOne()
+    {
+        var items = new[]
+        {
+            (Uid: "unknown_disc", Work: "Suite", Alb: "Alb", Cond: "", Artist: "", Disc: 0, Mov: (int?)3, Track: 3, Title: "III"),
+            (Uid: "disc1_m1", Work: "Suite", Alb: "Alb", Cond: "", Artist: "", Disc: 1, Mov: (int?)1, Track: 1, Title: "I"),
+            (Uid: "disc1_m2", Work: "Suite", Alb: "Alb", Cond: "", Artist: "", Disc: 1, Mov: (int?)2, Track: 2, Title: "II"),
+        };
+        var resolved = NowPlayingWorkMovementResolver.ResolveMovements(
+            items[1],
+            items,
+            isClassical: true,
+            uidSelector: x => x.Uid,
+            workNameSelector: x => x.Work,
+            albumSelector: x => x.Alb,
+            conductorSelector: x => x.Cond,
+            albumArtistSelector: x => x.Artist,
+            discNumberSelector: x => x.Disc,
+            movementNumberSelector: x => x.Mov,
+            trackNumberSelector: x => x.Track,
+            movementNameSelector: x => x.Title,
+            titleSelector: x => x.Title,
+            durationMsSelector: _ => 180_000);
+
+        Assert.Equal(["disc1_m1", "disc1_m2", "unknown_disc"], resolved.Select(x => x.Track.Uid).ToList());
+    }
 }

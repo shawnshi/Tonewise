@@ -463,14 +463,17 @@
                                             </Border>
                                             <ComboBox
                                                 x:Name="AppThemeCombo"
-                                                Header="应用画布主题（纯黑 #000000 / 纯白 #FFFFFF）"
+                                                Header="应用画布主题（OLED 纯黑 / 典藏暖纸）"
                                                 MinWidth="260"
                                                 SelectedValuePath="Tag"
                                                 SelectedValue="{x:Bind ViewModel.AppTheme, Mode=TwoWay}">
                                                 <ComboBoxItem Content="纯黑 Zune（默认）" Tag="dark" />
-                                                <ComboBoxItem Content="纯白纸感" Tag="light" />
+                                                <ComboBoxItem Content="典藏暖纸（浅色）" Tag="light" />
                                                 <ComboBoxItem Content="跟随系统" Tag="system" />
                                             </ComboBox>
+                                            <ToggleSwitch
+                                                Header="暗场使用柔黑工作室底色 (#09090B，降低高对比屏视觉疲劳)"
+                                                IsOn="{x:Bind ViewModel.UseStudioSlateDark, Mode=TwoWay}" />
                                             <ToggleSwitch
                                                 Header="随当前专辑封面动态提取主题强调色（默认洋红 #E5006B，开启后自动按 WCAG AA 校准亮度）"
                                                 IsOn="{x:Bind ViewModel.EnableDynamicCoverAccent, Mode=TwoWay}" />

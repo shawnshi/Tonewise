@@ -79,7 +79,11 @@ import com.shawnshi.tonewise.playback.dsp.DspControlDialog
 import com.shawnshi.tonewise.playback.dsp.DspRepository
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
+import com.shawnshi.tonewise.ui.SignalPathNodeModel
+import com.shawnshi.tonewise.ui.SignalPathPurityTier
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseSignalPurityColors
 import com.shawnshi.tonewise.ui.UISettings
 
 @AndroidEntryPoint
@@ -132,6 +136,7 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
                     }
                 }
                 val pathState by structuralFlow.collectAsStateWithLifecycle(initialValue = playbackModel.signalPath.value)
+                val dspConfig by dspRepository.config.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
                 TonewiseComposeTheme(
                     roundMode = uiSettings.roundMode,
@@ -140,6 +145,21 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
                     SignalPathSheet(
                         state = pathState,
                         signalPathFlow = playbackModel.signalPath,
+                        dspEnabled = dspConfig.enabled,
+                        crossfeedEnabled = dspConfig.crossfeedEnabled,
+                        limiterEnabled = dspConfig.limiterEnabled,
+                        onToggleDsp = {
+                            dspRepository.updateConfig { it.copy(enabled = !it.enabled) }
+                            audioOutputManager.refreshRoute()
+                        },
+                        onToggleCrossfeed = {
+                            dspRepository.updateConfig { it.copy(crossfeedEnabled = !it.crossfeedEnabled) }
+                            audioOutputManager.refreshRoute()
+                        },
+                        onToggleLimiter = {
+                            dspRepository.updateConfig { it.copy(limiterEnabled = !it.limiterEnabled) }
+                            audioOutputManager.refreshRoute()
+                        },
                         onOpenDsp = {
                             dismiss()
                             DspControlDialog.newInstance()
@@ -169,10 +189,43 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
 private fun SignalPathSheet(
     state: SignalPathState,
     signalPathFlow: kotlinx.coroutines.flow.StateFlow<SignalPathState>,
+    dspEnabled: Boolean,
+    crossfeedEnabled: Boolean,
+    limiterEnabled: Boolean,
+    onToggleDsp: () -> Unit,
+    onToggleCrossfeed: () -> Unit,
+    onToggleLimiter: () -> Unit,
     onOpenDsp: () -> Unit,
     onConfirmUsbVolume: () -> Unit,
     onResetClipCount: () -> Unit,
 ) {
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val isDark =
+        (0.2126f * surfaceColor.red + 0.7152f * surfaceColor.green + 0.0722f * surfaceColor.blue) < 0.5f
+    val routeStr = routeLabel(state.outputRouteType)
+    val nodes =
+        remember(state, routeStr) {
+            MobileUiExperienceLogic.buildSignalPathNodes(
+                sourceCodec = state.sourceCodec,
+                sourceSampleRateHz = state.sourceSampleRateHz,
+                sourceBitrateKbps = state.sourceBitrateKbps,
+                decoderName = state.decoderName,
+                pcmLabel = formatPcmEncoding(state.pcmEncoding, state.floatPipelineEnabled),
+                dspBypassed = state.dspBypassed,
+                dspSummaryLabel = state.dspSummaryLabel,
+                replayGainDb = state.replayGainDb,
+                uac2DirectActive = state.uac2DirectActive,
+                mixerBehaviorLabel = state.mixerBehaviorLabel,
+                outputDeviceName = state.outputDeviceName,
+                outputRouteLabel = routeStr,
+                outputSampleRateHz = state.outputSampleRateHz,
+                trackChannelCount = state.trackChannelCount,
+                activeProfileName = state.activeProfileName,
+                isBitPerfect = state.qualityTier == SignalQualityTier.BIT_PERFECT,
+                isFloatPipeline = state.floatPipelineEnabled,
+                internalResamplerActive = state.internalResamplerActive,
+            )
+        }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surface,
@@ -184,7 +237,7 @@ private fun SignalPathSheet(
                     Modifier.fillMaxWidth()
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
             Box(
                 modifier =
@@ -203,80 +256,56 @@ private fun SignalPathSheet(
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
-                QualityBadge(tier = state.qualityTier)
+                QualityBadge(tier = state.qualityTier, isDark = isDark)
             }
 
-            SignalStageCard(
-                step = "1",
-                title = stringResource(R.string.lbl_signal_stage_source),
-                headline = state.sourceCodec ?: "--",
-                detail =
-                    buildString {
-                        if (state.sourceSampleRateHz > 0) {
-                            append(formatSampleRate(state.sourceSampleRateHz))
-                        } else {
-                            append("--")
-                        }
-                        if (state.sourceBitrateKbps > 0) {
-                            append(" · ")
-                            append("${state.sourceBitrateKbps} kbps")
-                        }
-                    },
-            )
+            Column(modifier = Modifier.fillMaxWidth()) {
+                nodes.forEachIndexed { idx, node ->
+                    SignalTopologyNodeRow(
+                        node = node,
+                        isDark = isDark,
+                        isLast = idx == nodes.lastIndex,
+                    )
+                }
+            }
 
-            SignalStageCard(
-                step = "2",
-                title = stringResource(R.string.lbl_signal_stage_dsp),
-                headline =
-                    buildString {
-                        append(state.decoderName ?: "Media3 AudioDecoder")
-                        append(" → ")
-                        append(formatPcmEncoding(state.pcmEncoding, state.floatPipelineEnabled))
-                    },
-                detail =
-                    if (state.dspBypassed) {
-                        stringResource(R.string.lbl_signal_dsp_bypassed)
-                    } else {
-                        String.format(
-                            Locale.US,
-                            "%s · ReplayGain %+.1f dB",
-                            state.dspSummaryLabel,
-                            state.replayGainDb,
-                        )
-                    },
-            )
-
-            SignalStageCard(
-                step = "3",
-                title = stringResource(R.string.lbl_signal_stage_mixer),
-                headline = state.mixerBehaviorLabel,
-                detail =
-                    if (state.qualityTier == SignalQualityTier.BIT_PERFECT) {
-                        stringResource(R.string.lbl_signal_mixer_direct)
-                    } else {
-                        stringResource(R.string.lbl_signal_mixer_system)
-                    },
-            )
-
-            SignalStageCard(
-                step = "4",
-                title = stringResource(R.string.lbl_signal_stage_output),
-                headline = state.outputDeviceName,
-                detail =
-                    buildString {
-                        append(routeLabel(state.outputRouteType))
-                        state.outputSampleRateHz?.let { hz ->
-                            append(" · ")
-                            append(formatSampleRate(hz))
-                        }
-                        if (state.trackChannelCount > 0) {
-                            append(" · ${state.trackChannelCount}ch")
-                        }
-                        append(" · ")
-                        append(state.activeProfileName)
-                    },
-                isLastStep = true,
-            )
+            // Inline Quick Controls Matrix (zero modal jumping)
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.lbl_signal_quick_toggles),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    InlineSignalToggleChip(
+                        modifier = Modifier.weight(1f),
+                        label = stringResource(R.string.lbl_signal_toggle_dsp),
+                        active = dspEnabled,
+                        onClick = onToggleDsp,
+                    )
+                    InlineSignalToggleChip(
+                        modifier = Modifier.weight(1f),
+                        label = stringResource(R.string.lbl_signal_toggle_crossfeed),
+                        active = crossfeedEnabled,
+                        onClick = onToggleCrossfeed,
+                    )
+                    InlineSignalToggleChip(
+                        modifier = Modifier.weight(1f),
+                        label = stringResource(R.string.lbl_signal_toggle_limiter),
+                        active = limiterEnabled,
+                        onClick = onToggleLimiter,
+                    )
+                }
+            }
 
             AudioHealthAuditCard(signalPathFlow = signalPathFlow, onResetClipCount = onResetClipCount)
 
@@ -338,26 +367,25 @@ private fun SignalPathSheet(
 }
 
 @Composable
-private fun QualityBadge(tier: SignalQualityTier) {
-    val (label, containerColor, contentColor) =
+private fun QualityBadge(tier: SignalQualityTier, isDark: Boolean) {
+    val (labelRes, color) =
         when (tier) {
             SignalQualityTier.BIT_PERFECT ->
-                Triple("BIT-PERFECT", Color(0xFF006B45), Color(0xFFFFFFFF))
+                R.string.lbl_signal_verdict_bitperfect to TonewiseSignalPurityColors.bitPerfect(isDark)
             SignalQualityTier.HIGH_RES_FLOAT ->
-                Triple("32-BIT FLOAT", Color(0xFF005EB8), Color(0xFFFFFFFF))
+                R.string.lbl_signal_verdict_lossless to TonewiseSignalPurityColors.lossless(isDark)
             SignalQualityTier.SYSTEM_MIXER ->
-                Triple("SYSTEM MIXER", Color(0xFF805500), Color(0xFFFFFFFF))
+                R.string.lbl_signal_verdict_mixer to TonewiseSignalPurityColors.osMixer(isDark)
         }
     Box(
         modifier =
-            Modifier.clip(MaterialTheme.shapes.small)
-                .background(containerColor)
-                .padding(horizontal = 12.dp, vertical = 5.dp)
+            Modifier.background(color.copy(alpha = 0.16f))
+                .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
         Text(
-            text = label,
-            color = contentColor,
-            style = MaterialTheme.typography.labelMedium,
+            text = stringResource(labelRes),
+            color = color,
+            style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
         )
@@ -365,71 +393,121 @@ private fun QualityBadge(tier: SignalQualityTier) {
 }
 
 @Composable
-private fun SignalStageCard(
-    step: String,
-    title: String,
-    headline: String,
-    detail: String,
-    isLastStep: Boolean = false,
+private fun SignalTopologyNodeRow(
+    node: SignalPathNodeModel,
+    isDark: Boolean,
+    isLast: Boolean,
 ) {
-    Surface(
+    val nodeColor =
+        when (node.tier) {
+            SignalPathPurityTier.BIT_PERFECT -> TonewiseSignalPurityColors.bitPerfect(isDark)
+            SignalPathPurityTier.LOSSLESS -> TonewiseSignalPurityColors.lossless(isDark)
+            SignalPathPurityTier.DSP_ENHANCED -> TonewiseSignalPurityColors.dspEnhanced(isDark)
+            SignalPathPurityTier.OS_MIXER -> TonewiseSignalPurityColors.osMixer(isDark)
+        }
+    val shapeGlyph =
+        when (node.tier) {
+            SignalPathPurityTier.BIT_PERFECT -> "◆"
+            SignalPathPurityTier.LOSSLESS -> "●"
+            SignalPathPurityTier.DSP_ENHANCED -> "⬢"
+            SignalPathPurityTier.OS_MIXER -> "▲"
+        }
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        verticalAlignment = Alignment.Top,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.width(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
+            Box(
+                modifier =
+                    Modifier.size(24.dp)
+                        .background(nodeColor.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center,
             ) {
+                Text(
+                    text = shapeGlyph,
+                    color = nodeColor,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (!isLast) {
                 Box(
                     modifier =
-                        Modifier.size(28.dp)
-                            .clip(MaterialTheme.shapes.small)
-                            .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = step,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                if (!isLastStep) {
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Box(
-                        modifier =
-                            Modifier.width(2.dp)
-                                .height(10.dp)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.42f))
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Modifier.width(2.dp)
+                            .height(34.dp)
+                            .background(nodeColor.copy(alpha = 0.45f))
                 )
+            }
+        }
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(
+            modifier =
+                Modifier.weight(1f)
+                    .padding(bottom = if (isLast) 0.dp else 8.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    text = headline,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
+                    text = "${node.stepNumber}. ${node.stageTitle}",
+                    style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                )
-                Text(
-                    text = detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = nodeColor,
                 )
             }
+            Text(
+                text = node.headline,
+                style = MaterialTheme.typography.bodyMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = node.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineSignalToggleChip(
+    modifier: Modifier = Modifier,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val accent = LocalTonewiseAccentInk.current
+    Surface(
+        modifier = modifier.clickable(onClick = onClick),
+        shape = MaterialTheme.shapes.small,
+        color = if (active) accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceContainer,
+        border =
+            BorderStroke(
+                1.dp,
+                if (active) accent else MaterialTheme.colorScheme.outlineVariant,
+            ),
+    ) {
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (active) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
         }
     }
 }

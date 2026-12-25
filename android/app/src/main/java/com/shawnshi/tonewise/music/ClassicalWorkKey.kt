@@ -20,6 +20,51 @@ object ClassicalWorkKey {
         return if (conductor.isNotEmpty()) "$albumUid|$conductor" else albumUid
     }
 
+    private fun resolvePrimaryGenre(song: Song): String? {
+        val genreNames = song.genres.mapNotNull { (it.name as? Name.Known)?.raw }
+        return genreNames.firstOrNull { ClassicalMetadataEngine.isClassicalGenre(it) }
+            ?: genreNames.firstOrNull { ClassicalMetadataEngine.isExplicitNonClassicalGenre(it) }
+            ?: genreNames.firstOrNull()
+    }
+
+    fun effectiveMovementNumber(song: Song): Int? {
+        song.movementNumber?.takeIf { it > 0 }?.let { return it }
+        return ClassicalMetadataEngine.splitWorkAndMovement(
+            rawTitle = song.name.raw,
+            explicitWork = song.workName,
+            explicitMovement = song.movementName,
+            explicitMovementNumber = null,
+        ).movementNumber?.takeIf { it > 0 }
+    }
+
+    fun effectiveWorkName(song: Song): String? {
+        val explicitWork = song.workName?.trim()?.takeIf { it.isNotEmpty() }
+        if (explicitWork != null) return explicitWork
+        val rawTitle = song.name.raw
+        if (!ClassicalMetadataEngine.isClassicalTrack(
+                genre = resolvePrimaryGenre(song),
+                work = null,
+                composer = song.composers.firstOrNull(),
+                conductor = song.conductors.firstOrNull(),
+                title = rawTitle,
+            )
+        ) {
+            return null
+        }
+        val parsed =
+            ClassicalMetadataEngine.splitWorkAndMovement(
+                rawTitle = rawTitle,
+                explicitWork = null,
+                explicitMovement = song.movementName,
+                explicitMovementNumber = song.movementNumber,
+            )
+        val derivedWork = parsed.work.trim()
+        if (derivedWork.isEmpty() || (parsed.movement.isBlank() && parsed.movementNumber == null)) {
+            return null
+        }
+        return derivedWork
+    }
+
     fun workBlockKey(song: Song): String? {
         val explicitWork = song.workName?.trim()?.takeIf { it.isNotEmpty() }
         if (explicitWork != null) {
@@ -36,7 +81,7 @@ object ClassicalWorkKey {
 
         val rawTitle = song.name.raw
         if (!ClassicalMetadataEngine.isClassicalTrack(
-                genre = (song.genres.firstOrNull()?.name as? Name.Known)?.raw,
+                genre = resolvePrimaryGenre(song),
                 work = null,
                 composer = song.composers.firstOrNull(),
                 conductor = song.conductors.firstOrNull(),
@@ -63,7 +108,7 @@ object ClassicalWorkKey {
     fun movementComparator(): Comparator<Song> =
         compareBy(
             { it.disc?.number?.takeIf { d -> d > 0 } ?: Int.MAX_VALUE },
-            { it.movementNumber?.takeIf { m -> m > 0 } ?: Int.MAX_VALUE },
+            { effectiveMovementNumber(it) ?: Int.MAX_VALUE },
             { it.track?.takeIf { t -> t > 0 } ?: Int.MAX_VALUE },
             { it.name.raw },
         )

@@ -78,12 +78,14 @@ constructor(
     private val defaultDspConfig = DspChainConfig()
     @Volatile private var lastObservedDspConfig: DspChainConfig? = null
     @Volatile private var lastObservedNonIdentityDsp: Boolean = false
+    private val resamplerLock = Any()
+    @Volatile private var isReleased = false
     private var workBuffer = DoubleArray(0)
-    private var resamplerHandle: Long = 0L
+    @Volatile private var resamplerHandle: Long = 0L
     private var resamplerInRate: Int = 0
     private var resamplerOutRate: Int = 0
     private var resamplerChannels: Int = 0
-    private var pendingResamplerHandle: Long = 0L
+    @Volatile private var pendingResamplerHandle: Long = 0L
     private var pendingResampleInRate: Int = 0
     private var pendingResampleOutRate: Int = 0
     private var pendingResampleChannels: Int = 0
@@ -155,13 +157,14 @@ constructor(
     }
 
     fun release() {
+        isReleased = true
         playbackManager.removeListener(this)
         playbackSettings.unregisterListener(this)
         releaseResampler()
         dspEngine.release()
     }
 
-    private fun releasePendingResampler() {
+    private fun releasePendingResampler() = synchronized(resamplerLock) {
         if (pendingResamplerHandle != 0L) {
             runCatching { TonewiseCore.resamplerDestroy(pendingResamplerHandle) }
             pendingResamplerHandle = 0L
@@ -171,7 +174,7 @@ constructor(
         pendingResampleChannels = 0
     }
 
-    private fun releaseResampler() {
+    private fun releaseResampler() = synchronized(resamplerLock) {
         releasePendingResampler()
         if (resamplerHandle != 0L) {
             runCatching { TonewiseCore.resamplerDestroy(resamplerHandle) }
@@ -182,10 +185,10 @@ constructor(
         }
     }
 
-    private fun preparePendingResampler(inRate: Int, outRate: Int, channels: Int): Boolean {
-        if (inRate <= 0 || outRate <= 0 || inRate == outRate) {
+    private fun preparePendingResampler(inRate: Int, outRate: Int, channels: Int): Boolean = synchronized(resamplerLock) {
+        if (isReleased || inRate <= 0 || outRate <= 0 || inRate == outRate) {
             releasePendingResampler()
-            return false
+            return@synchronized false
         }
         if (resamplerHandle != 0L &&
             resamplerInRate == inRate &&
@@ -196,14 +199,14 @@ constructor(
             pendingResampleInRate = inRate
             pendingResampleOutRate = outRate
             pendingResampleChannels = channels
-            return true
+            return@synchronized true
         }
         if (pendingResamplerHandle != 0L &&
             pendingResampleInRate == inRate &&
             pendingResampleOutRate == outRate &&
             pendingResampleChannels == channels
         ) {
-            return true
+            return@synchronized true
         }
         releasePendingResampler()
         val created = runCatching { TonewiseCore.resamplerCreate(inRate, outRate, channels, 0) }.getOrDefault(0L)
@@ -212,19 +215,24 @@ constructor(
             pendingResampleInRate = inRate
             pendingResampleOutRate = outRate
             pendingResampleChannels = channels
-            return true
+            return@synchronized true
         }
-        return false
+        false
     }
 
-    private fun applyPendingResamplerOnFlush() {
+    private fun applyPendingResamplerOnFlush() = synchronized(resamplerLock) {
+        if (isReleased) {
+            releaseResampler()
+            activeOutputSampleRateHz = inputAudioFormat.sampleRate
+            return@synchronized
+        }
         val targetIn = pendingResampleInRate
         val targetOut = pendingResampleOutRate
         val targetCh = pendingResampleChannels
         if (targetIn <= 0 || targetOut <= 0 || targetIn == targetOut) {
             releaseResampler()
             activeOutputSampleRateHz = inputAudioFormat.sampleRate
-            return
+            return@synchronized
         }
         if (pendingResamplerHandle != 0L) {
             if (resamplerHandle != 0L) {
@@ -237,7 +245,7 @@ constructor(
             resamplerChannels = targetCh
             activeOutputSampleRateHz = targetOut
             runCatching { TonewiseCore.resamplerReset(resamplerHandle) }
-            return
+            return@synchronized
         }
         if (resamplerHandle != 0L &&
             resamplerInRate == targetIn &&
@@ -246,7 +254,7 @@ constructor(
         ) {
             activeOutputSampleRateHz = targetOut
             runCatching { TonewiseCore.resamplerReset(resamplerHandle) }
-            return
+            return@synchronized
         }
         val created = runCatching { TonewiseCore.resamplerCreate(targetIn, targetOut, targetCh, 0) }.getOrDefault(0L)
         if (resamplerHandle != 0L) {
@@ -453,7 +461,8 @@ constructor(
                 }
                 val lockedRate = lockedMixerSampleRateHz
                 val shouldResample =
-                    playbackSettings.internalResamplerEnabled &&
+                    !isReleased &&
+                        playbackSettings.internalResamplerEnabled &&
                         !isBypassed &&
                         lockedRate != null &&
                         lockedRate >= 8000 &&
@@ -502,7 +511,7 @@ constructor(
         val pos = inputBuffer.position()
         val limit = inputBuffer.limit()
         val size = limit - pos
-        if (size <= 0) {
+        if (size <= 0 || isReleased) {
             return
         }
         val prevOrder = inputBuffer.order()
@@ -706,7 +715,7 @@ constructor(
                         replayGainDb = adjustmentDb.toDouble(),
                     )
 
-                    if (needsResampler && resamplerHandle != 0L) {
+                    if (needsResampler && resamplerHandle != 0L && !isReleased) {
                         val outRate = activeOutputSampleRateHz
                         val maxOutFrames = ((frameCount.toLong() * outRate) / sr.coerceAtLeast(1)).toInt() + 128
                         val maxOutSamples = maxOutFrames * ch
@@ -717,9 +726,16 @@ constructor(
                         inDv.clear()
                         inDv.put(workBuffer, 0, usedSamples)
                         val outFrames =
-                            runCatching {
-                                TonewiseCore.resamplerProcessDirect(resamplerHandle, inDir, frameCount, outDir, maxOutFrames)
-                            }.getOrDefault(-1)
+                            synchronized(resamplerLock) {
+                                val h = resamplerHandle
+                                if (isReleased || h == 0L) {
+                                    -1
+                                } else {
+                                    runCatching {
+                                        TonewiseCore.resamplerProcessDirect(h, inDir, frameCount, outDir, maxOutFrames)
+                                    }.getOrDefault(-1)
+                                }
+                            }
                         if (outFrames > 0) {
                             val outSamples = outFrames * ch
                             if (resamplerOutWork.size < outSamples) resamplerOutWork = DoubleArray(outSamples)
@@ -816,9 +832,16 @@ constructor(
                         inDv.clear()
                         inDv.put(workBuffer, 0, drainedFrames * ch)
                         procFrames =
-                            runCatching {
-                                TonewiseCore.resamplerProcessDirect(resamplerHandle, inDir, drainedFrames, outDir, procMaxFrames)
-                            }.getOrDefault(-1).coerceAtLeast(0)
+                            synchronized(resamplerLock) {
+                                val h = resamplerHandle
+                                if (isReleased || h == 0L) {
+                                    0
+                                } else {
+                                    runCatching {
+                                        TonewiseCore.resamplerProcessDirect(h, inDir, drainedFrames, outDir, procMaxFrames)
+                                    }.getOrDefault(-1).coerceAtLeast(0)
+                                }
+                            }
                         if (procFrames > 0) {
                             val procSamples = procFrames * ch
                             if (resamplerOutWork.size < procSamples) resamplerOutWork = DoubleArray(procSamples)
@@ -831,9 +854,16 @@ constructor(
 
                     outDir.clear()
                     val flushedFrames =
-                        runCatching {
-                            TonewiseCore.resamplerFlushDirect(resamplerHandle, outDir, flushMaxFrames)
-                        }.getOrDefault(-1).coerceAtLeast(0)
+                        synchronized(resamplerLock) {
+                            val h = resamplerHandle
+                            if (isReleased || h == 0L) {
+                                0
+                            } else {
+                                runCatching {
+                                    TonewiseCore.resamplerFlushDirect(h, outDir, flushMaxFrames)
+                                }.getOrDefault(-1).coerceAtLeast(0)
+                            }
+                        }
                     if (flushedFrames > 0) {
                         val totalSamples = (procFrames + flushedFrames) * ch
                         if (resamplerOutWork.size < totalSamples) {

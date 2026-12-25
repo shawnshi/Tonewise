@@ -25,6 +25,7 @@ import android.view.ViewGroup
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.fragment.app.activityViewModels
+import androidx.recyclerview.widget.ItemTouchHelper
 import dagger.hilt.android.AndroidEntryPoint
 import java.util.Calendar
 import javax.inject.Inject
@@ -37,13 +38,18 @@ import com.shawnshi.tonewise.list.SelectableListListener
 import com.shawnshi.tonewise.list.adapter.SelectionIndicatorAdapter
 import com.shawnshi.tonewise.list.recycler.FastScrollRecyclerView
 import com.shawnshi.tonewise.list.recycler.SongViewHolder
+import com.shawnshi.tonewise.list.recycler.TonewiseTrackSwipeCallback
 import com.shawnshi.tonewise.list.sort.Sort
 import com.shawnshi.tonewise.music.IndexingState
 import com.shawnshi.tonewise.music.MusicViewModel
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.formatDurationMsPopup
 import com.shawnshi.tonewise.playback.persist.PlayCountRepository
+import com.shawnshi.tonewise.sync.LanSyncRepository
+import com.shawnshi.tonewise.sync.QuickTagDialog
+import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.collectImmediately
+import com.shawnshi.tonewise.util.showToast
 import org.oxycblt.musikr.Music
 import org.oxycblt.musikr.MusicParent
 import org.oxycblt.musikr.Song
@@ -63,7 +69,10 @@ class SongListFragment :
     override val musicModel: MusicViewModel by activityViewModels()
     override val playbackModel: PlaybackViewModel by activityViewModels()
     @Inject lateinit var playCountRepository: PlayCountRepository
+    @Inject lateinit var lanSyncRepository: LanSyncRepository
+    @Inject lateinit var uiSettings: UISettings
     private val songAdapter = SongAdapter(this)
+    private var lastAppliedCompactDensity: Boolean = false
 
     override fun onCreateBinding(inflater: LayoutInflater) =
         FragmentHomeListBinding.inflate(inflater)
@@ -71,11 +80,44 @@ class SongListFragment :
     override fun onBindingCreated(binding: FragmentHomeListBinding, savedInstanceState: Bundle?) {
         super.onBindingCreated(binding, savedInstanceState)
 
+        lastAppliedCompactDensity = uiSettings.compactListDensity
+        songAdapter.compactDensity = lastAppliedCompactDensity
+
         binding.homeRecycler.apply {
             id = R.id.home_song_recycler
             adapter = songAdapter
             popupProvider = this@SongListFragment
             listener = this@SongListFragment
+            ItemTouchHelper(
+                    TonewiseTrackSwipeCallback(
+                        context = requireContext(),
+                        resolveSong = { pos -> songAdapter.currentList.getOrNull(pos) },
+                        isSelectionActive = { listModel.selected.value.isNotEmpty() },
+                        isLoved = { song -> lanSyncRepository.isLoved(song) },
+                        onPlayNext = { song ->
+                            playbackModel.playNext(song)
+                            requireContext().showToast(R.string.lng_queue_added)
+                        },
+                        onAddToQueue = { song ->
+                            playbackModel.addToQueue(song)
+                            requireContext().showToast(R.string.lng_queue_added)
+                        },
+                        onToggleLove = { song ->
+                            val nextLoved = !lanSyncRepository.isLoved(song)
+                            lanSyncRepository.enqueueTagMutation(song, "rating", if (nextLoved) "5" else "0")
+                            requireContext().showToast(
+                                if (nextLoved) R.string.lbl_swipe_love else R.string.lbl_swipe_unlove
+                            )
+                        },
+                        onQuickTag = { song ->
+                            if (parentFragmentManager.findFragmentByTag(QuickTagDialog.TAG) == null) {
+                                QuickTagDialog.newInstance(song.uid.toString())
+                                    .show(parentFragmentManager, QuickTagDialog.TAG)
+                            }
+                        },
+                    )
+                )
+                .attachToRecyclerView(this)
         }
 
         binding.homeNoMusicPlaceholder.apply {
@@ -119,6 +161,18 @@ class SongListFragment :
 
     private companion object {
         const val PAYLOAD_PLAY_COUNT = "play_count"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val desired = uiSettings.compactListDensity
+        if (desired != lastAppliedCompactDensity) {
+            lastAppliedCompactDensity = desired
+            songAdapter.compactDensity = desired
+            if (songAdapter.itemCount > 0) {
+                songAdapter.notifyItemRangeChanged(0, songAdapter.itemCount)
+            }
+        }
     }
 
     override fun onDestroyBinding(binding: FragmentHomeListBinding) {
@@ -216,12 +270,13 @@ class SongListFragment :
      */
     private class SongAdapter(private val listener: SelectableListListener<Song>) :
         SelectionIndicatorAdapter<Song, SongViewHolder>(SongViewHolder.DIFF_CALLBACK) {
+        var compactDensity: Boolean = false
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
             SongViewHolder.from(parent)
 
         override fun onBindViewHolder(holder: SongViewHolder, position: Int) {
-            holder.bind(getItem(position), listener)
+            holder.bind(getItem(position), listener, compact = compactDensity)
         }
 
         override fun onBindViewHolder(

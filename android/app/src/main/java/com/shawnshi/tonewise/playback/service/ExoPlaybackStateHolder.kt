@@ -53,8 +53,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -120,6 +122,7 @@ class ExoPlaybackStateHolder(
     PlaybackSettings.Listener,
     ImageSettings.Listener {
     private val saveJob = SupervisorJob()
+    private val SYNC_WORK_SHUFFLE_THRESHOLD = 2048
     private val saveScope = CoroutineScope(Dispatchers.IO + saveJob)
     private val restoreScope = CoroutineScope(Dispatchers.IO + saveJob)
     private val mainScope = CoroutineScope(Dispatchers.Main.immediate + saveJob)
@@ -127,6 +130,7 @@ class ExoPlaybackStateHolder(
     private var shuffleBuildJob: Job? = null
     private val shuffleGen = AtomicLong(0L)
     private val audioUnderrunCount = AtomicLong(0L)
+    private val telemetryPlayingFlow = MutableStateFlow(false)
     @Volatile private var released = false
     private var openAudioEffectSession = false
     private var activePlaySong: Song? = null
@@ -285,6 +289,10 @@ class ExoPlaybackStateHolder(
         }
         mainScope.launch {
             while (!released) {
+                if (!player.isPlaying) {
+                    telemetryPlayingFlow.first { it || released }
+                    if (released) break
+                }
                 delay(900L)
                 if (!released && player.isPlaying) {
                     val fSnap = ffmpegReplayGainProcessor.readAndResetTelemetry()
@@ -307,6 +315,7 @@ class ExoPlaybackStateHolder(
 
     fun release() {
         released = true
+        telemetryPlayingFlow.value = false
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
         flushActivePlayTime()
@@ -326,12 +335,12 @@ class ExoPlaybackStateHolder(
         musicRepository.removeUpdateListener(this)
         player.removeListener(this)
         player.removeAnalyticsListener(analyticsListener)
+        player.release()
         audioOutputManager.stop()
         ffmpegReplayGainProcessor.release()
         mediaCodecReplayGainProcessor.release()
         imageSettings.unregisterListener(this)
         playbackSettings.unregisterListener(this)
-        player.release()
     }
 
     override var parent: MusicParent? = null
@@ -532,19 +541,35 @@ class ExoPlaybackStateHolder(
     private fun applyShuffleOrderForSongs(songs: List<Song>, anchorIndex: Int) {
         shuffleBuildJob?.cancel()
         val gen = shuffleGen.incrementAndGet()
-        if (songs.size <= 128) {
+        if (songs.size <= SYNC_WORK_SHUFFLE_THRESHOLD) {
             player.setShuffleOrder(WorkShuffleOrder.fromSongs(songs, anchorIndex))
             return
         }
-        // Apply fast O(N) order immediately so UI/timeline transitions stay lock-free, then upgrade
-        // to classical work-grouped order off Main thread.
-        player.setShuffleOrder(BetterShuffleOrder(songs.size, anchorIndex))
+        // For very large queues, ensure the initial anchor starts on movement 1 of its work block
+        // before upgrading asynchronously to the full work-grouped ShuffleOrder.
+        val effectiveAnchor =
+            if (anchorIndex in songs.indices) {
+                anchorIndex
+            } else {
+                val seedIdx = kotlin.random.Random.nextInt(songs.size)
+                val seedWorkKey = ClassicalWorkKey.workBlockKey(songs[seedIdx])
+                if (seedWorkKey != null) {
+                    val cmp = ClassicalWorkKey.movementComparator()
+                    songs.indices
+                        .filter { ClassicalWorkKey.workBlockKey(songs[it]) == seedWorkKey }
+                        .minWithOrNull { a, b -> cmp.compare(songs[a], songs[b]) }
+                        ?: seedIdx
+                } else {
+                    seedIdx
+                }
+            }
+        player.setShuffleOrder(BetterShuffleOrder(songs.size, effectiveAnchor))
         val snapshot = songs.toList()
         shuffleBuildJob =
             mainScope.launch {
                 val order =
                     withContext(Dispatchers.Default) {
-                        WorkShuffleOrder.fromSongs(snapshot, anchorIndex)
+                        WorkShuffleOrder.fromSongs(snapshot, effectiveAnchor)
                     }
                 if (gen == shuffleGen.get() &&
                     player.shuffleModeEnabled &&
@@ -555,6 +580,14 @@ class ExoPlaybackStateHolder(
                     deferSave()
                 }
             }
+    }
+
+    private fun reschedulePendingWorkShuffleIfNeeded(wasPending: Boolean) {
+        if (!wasPending || !player.shuffleModeEnabled || player.mediaItemCount <= 1) return
+        val queueSongs = (0 until player.mediaItemCount).mapNotNull { player.getMediaItemAt(it).song }
+        if (queueSongs.size == player.mediaItemCount) {
+            applyShuffleOrderForSongs(queueSongs, player.currentMediaItemIndex)
+        }
     }
 
     override fun shuffled(shuffled: Boolean) {
@@ -582,6 +615,7 @@ class ExoPlaybackStateHolder(
     }
 
     override fun next() {
+        val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
         if (player.isPlaying) {
@@ -608,6 +642,7 @@ class ExoPlaybackStateHolder(
             }
         }
         playbackManager.ack(this, StateAck.IndexMoved)
+        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
         deferSave()
     }
 
@@ -635,6 +670,7 @@ class ExoPlaybackStateHolder(
         if (index !in indices.indices) {
             return
         }
+        val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
 
@@ -649,10 +685,12 @@ class ExoPlaybackStateHolder(
             player.play()
         }
         playbackManager.ack(this, StateAck.IndexMoved)
+        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
         deferSave()
     }
 
     override fun playNext(songs: List<Song>, ack: StateAck.PlayNext) {
+        val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
         val (insertAt, skippedWorkMovements) = computeWorkSafeInsertIndex()
@@ -663,6 +701,7 @@ class ExoPlaybackStateHolder(
         }
         updatePauseAtEndOfMediaItems()
         playbackManager.ack(this, StateAck.PlayNext(ack.at + skippedWorkMovements, ack.size))
+        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
         deferSave()
     }
 
@@ -708,6 +747,7 @@ class ExoPlaybackStateHolder(
         if (from !in indices.indices || to !in indices.indices) {
             return
         }
+        val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
         if (from == to) {
@@ -724,6 +764,9 @@ class ExoPlaybackStateHolder(
         }
         playbackManager.ack(this, ack)
         updatePauseAtEndOfMediaItems()
+        if (!player.shuffleModeEnabled) {
+            reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
+        }
         deferSave()
     }
 
@@ -732,6 +775,7 @@ class ExoPlaybackStateHolder(
         if (at !in indices.indices) {
             return
         }
+        val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
 
@@ -743,6 +787,7 @@ class ExoPlaybackStateHolder(
         }
         updatePauseAtEndOfMediaItems()
         playbackManager.ack(this, ack)
+        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
         deferSave()
     }
 
@@ -903,6 +948,7 @@ class ExoPlaybackStateHolder(
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         super.onIsPlayingChanged(isPlaying)
+        telemetryPlayingFlow.value = isPlaying
         if (isPlaying) {
             consecutiveErrorCount = 0
             val song = player.currentMediaItem?.song

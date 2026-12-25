@@ -22,6 +22,7 @@ import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -93,24 +94,32 @@ private class FSCoverStorage(private val dir: File) : CoverStorage {
     private val fileMutexes = mutableMapOf<String, Mutex>()
     private val mapMutex = Mutex()
     private val canonicalDir: File by lazy { dir.canonicalFile }
+    private val coverCache = ConcurrentHashMap<String, FSStoredCover>()
     @Volatile private var cachedNames: MutableSet<String>? = null
 
     private suspend fun ensureNameSnapshotLocked(): MutableSet<String> {
         cachedNames?.let { return it }
-        val listed = withContext(Dispatchers.IO) { dir.list()?.toHashSet() ?: hashSetOf() }
+        val listed =
+            withContext(Dispatchers.IO) {
+                val set = ConcurrentHashMap.newKeySet<String>()
+                dir.list()?.let { set.addAll(it) }
+                set
+            }
         cachedNames = listed
         return listed
     }
 
-    private fun resolveSafeFile(name: String): File? {
-        if (name.isBlank() ||
+    private fun isSafeFilename(name: String): Boolean =
+        !(name.isBlank() ||
             name == "." ||
             name == ".." ||
             name.contains('/') ||
             name.contains('\\') ||
             name.contains('\u0000') ||
-            name.contains("..")
-        ) {
+            name.contains(".."))
+
+    private fun resolveSafeFile(name: String): File? {
+        if (!isSafeFilename(name)) {
             return null
         }
         return try {
@@ -126,15 +135,10 @@ private class FSCoverStorage(private val dir: File) : CoverStorage {
     }
 
     override suspend fun find(name: String): FDCover? {
-        val known = mapMutex.withLock { ensureNameSnapshotLocked().contains(name) }
-        if (!known) return null
-        return withContext(Dispatchers.IO) {
-            try {
-                resolveSafeFile(name)?.takeIf { it.exists() }?.let { FSStoredCover(it) }
-            } catch (e: IOException) {
-                null
-            }
-        }
+        if (!isSafeFilename(name)) return null
+        val names = cachedNames ?: mapMutex.withLock { ensureNameSnapshotLocked() }
+        if (!names.contains(name)) return null
+        return coverCache.computeIfAbsent(name) { FSStoredCover(File(canonicalDir, it)) }
     }
 
     override suspend fun write(name: String, block: suspend (OutputStream) -> Unit): FDCover {
@@ -152,28 +156,30 @@ private class FSCoverStorage(private val dir: File) : CoverStorage {
                     try {
                         tempFile.outputStream().use { block(it) }
                         tempFile.renameTo(targetFile)
-                        mapMutex.withLock { cachedNames?.add(name) }
-                        FSStoredCover(targetFile)
+                        cachedNames?.add(name)
+                        FSStoredCover(targetFile).also { coverCache[name] = it }
                     } catch (e: IOException) {
                         tempFile.delete()
                         throw e
                     }
                 }
             } else {
-                mapMutex.withLock { cachedNames?.add(name) }
-                FSStoredCover(targetFile)
+                cachedNames?.add(name)
+                FSStoredCover(targetFile).also { coverCache[name] = it }
             }
         }
     }
 
-    override suspend fun ls(exclude: Set<String>): List<String> =
-        mapMutex.withLock {
-            ensureNameSnapshotLocked().filter { !exclude.contains(it) }
-        }
+    override suspend fun ls(exclude: Set<String>): List<String> {
+        val names = cachedNames ?: mapMutex.withLock { ensureNameSnapshotLocked() }
+        return names.filter { !exclude.contains(it) }
+    }
 
     override suspend fun rm(name: String) {
+        if (!isSafeFilename(name)) return
         withContext(Dispatchers.IO) { resolveSafeFile(name)?.deleteRecursively() }
-        mapMutex.withLock { cachedNames?.remove(name) }
+        cachedNames?.remove(name)
+        coverCache.remove(name)
     }
 }
 

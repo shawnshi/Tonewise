@@ -702,7 +702,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _hasNowPlayingPlayCountBadge;
 
     [ObservableProperty]
-    private string _nowPlayingBackdropMode = NowPlayingBackdropModeCodec.ModeAuto;
+    private string _nowPlayingBackdropMode = NowPlayingBackdropModeCodec.ModeAmbient;
 
     [ObservableProperty]
     private string _nowPlayingSignalPeakText = "-- dBTP";
@@ -1089,7 +1089,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private bool _isScenesAutoDjSubTab;
 
     [ObservableProperty]
-    private string _autoDjSummaryText = "基于当前时段自动生成 50 首平滑混音歌单（70% 经常播放 + 30% 未播放/少播放，严控邻曲节奏与情绪过渡）";
+    private string _autoDjSummaryText = "基于当前时段自动生成 50 首平滑混音歌单（60% 经常播放 + 40% 未播放/少播放，严控邻曲节奏与情绪过渡）";
 
     [ObservableProperty]
     private bool _isScenesStudioSubTab;
@@ -1394,6 +1394,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             IsSidebarExpanded = saved.IsSidebarExpanded;
             IsInspectorOpen = saved.IsInspectorOpen;
             AppTheme = saved.AppTheme is "light" or "system" ? saved.AppTheme : "dark";
+            RestoreProWorkbenchSettings(saved);
             EnableDynamicCoverAccent = saved.EnableDynamicCoverAccent;
             NowPlayingStageMode = DesktopVinylStyleCodec.NormalizeStageMode(saved.NowPlayingStageMode);
             VinylFinishStyle = DesktopVinylStyleCodec.ToWireKey(DesktopVinylStyleCodec.ParseStyle(saved.VinylFinishStyle));
@@ -1614,7 +1615,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NoiseShapingMode: NoiseShapingMode,
             SampleRateResyncDelayMs: SampleRateResyncDelayMs,
             UseHardwareEndpointVolume: UseHardwareEndpointVolume,
-            IncludeLfeInDownmix: IncludeLfeInDownmix);
+            IncludeLfeInDownmix: IncludeLfeInDownmix,
+            MasterIndexPaneWidth: MasterIndexPaneWidth,
+            IsMasterIndexOpen: IsMasterIndexOpen,
+            InspectorPaneWidth: InspectorPaneWidth,
+            NowPlayingQueueWidth: NowPlayingQueueWidth,
+            TrackRowDensity: TrackRowDensity,
+            UseStudioSlateDark: UseStudioSlateDark,
+            VolumeDisplayUnit: VolumeDisplayUnit);
 
         lock (_settingsSaveLock)
         {
@@ -2096,6 +2104,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
         PushAcousticPipeline();
         SyncVolumePercentFromDb(value);
+        OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
         SaveUserSettings();
     }
 
@@ -2105,6 +2114,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (IsVolumeLockedByBitPerfect)
         {
             SyncVolumePercentFromDb(0.0);
+            OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
             return;
         }
         double pct = Math.Clamp(value, 0.0, 100.0);
@@ -2118,6 +2128,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             _syncingVolume = false;
         }
+        OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
         UpdateVolumeToolTip();
     }
 
@@ -2129,6 +2140,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             return;
         }
         _engine.IsMuted = value;
+        OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
         UpdateVolumeToolTip();
     }
 

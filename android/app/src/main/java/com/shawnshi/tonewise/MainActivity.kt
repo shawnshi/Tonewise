@@ -28,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -50,6 +51,7 @@ import com.shawnshi.tonewise.sync.LastFmAuthCallbackParser
 import com.shawnshi.tonewise.sync.LastFmRepository
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.isNight
+import com.shawnshi.tonewise.util.safeHorizontalInsetsCompat
 import com.shawnshi.tonewise.util.showToast
 import com.shawnshi.tonewise.util.systemBarInsetsCompat
 import timber.log.Timber as L
@@ -202,12 +204,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupEdgeToEdge(contentView: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes =
+                window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
         contentView.setOnApplyWindowInsetsListener { view, insets ->
-            // Automatically inset the view to the left/right, as component support for
-            // these insets are highly lacking.
-            val bars = insets.systemBarInsetsCompat
-            view.updatePadding(left = bars.left, right = bars.right)
+            // Inset left/right for both system bars and landscape display cutouts (hole-punch).
+            val safe = insets.safeHorizontalInsetsCompat
+            view.updatePadding(left = safe.left, right = safe.right)
             insets
         }
     }

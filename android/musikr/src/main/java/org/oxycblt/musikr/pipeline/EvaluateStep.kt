@@ -19,14 +19,24 @@
 package org.oxycblt.musikr.pipeline
 
 import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import org.oxycblt.musikr.BuildConfig
 import org.oxycblt.musikr.Config
 import org.oxycblt.musikr.DiscoveredPlaylist
 import org.oxycblt.musikr.Interpretation
 import org.oxycblt.musikr.MutableLibrary
+import org.oxycblt.musikr.cache.CachedFile
+import org.oxycblt.musikr.covers.Cover
+import org.oxycblt.musikr.covers.CoverResult
+import org.oxycblt.musikr.covers.Covers
 import org.oxycblt.musikr.graph.MusicGraph
 import org.oxycblt.musikr.model.LibraryFactory
+import org.oxycblt.musikr.playlist.PlaylistFile
 import org.oxycblt.musikr.playlist.db.StoredPlaylists
 import org.oxycblt.musikr.playlist.interpret.PlaylistInterpreter
 import org.oxycblt.musikr.tag.interpret.TagInterpreter
@@ -38,6 +48,12 @@ internal data class EvaluatedLibrary(
 
 internal interface EvaluateStep {
     suspend fun evaluate(extractedMusic: Channel<Extracted>): EvaluatedLibrary
+
+    suspend fun evaluateHydrated(
+        cachedFiles: List<CachedFile>,
+        playlists: List<PlaylistFile>,
+        covers: Covers<out Cover>,
+    ): MutableLibrary
 
     companion object {
         fun new(context: Context, config: Config, interpretation: Interpretation): EvaluateStep =
@@ -89,6 +105,78 @@ private class EvaluateStepImpl(
             libraryFactory.create(graph, storedPlaylists, playlistInterpreter),
             discoveredPlaylists,
         )
+    }
+
+    override suspend fun evaluateHydrated(
+        cachedFiles: List<CachedFile>,
+        playlists: List<PlaylistFile>,
+        covers: Covers<out Cover>,
+    ): MutableLibrary = coroutineScope {
+        val coverCache = ConcurrentHashMap<String, Cover>()
+        val missingCoverSentinel = Any()
+        val coverMisses = ConcurrentHashMap<String, Any>()
+        val workerCount =
+            if (cachedFiles.size < 256) {
+                1
+            } else {
+                Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+            }
+        val chunkSize = (cachedFiles.size + workerCount - 1) / workerCount
+        val songChunks =
+            (0 until cachedFiles.size step chunkSize).map { start ->
+                val end = minOf(start + chunkSize, cachedFiles.size)
+                async(Dispatchers.Default) {
+                    val preSongs = ArrayList<org.oxycblt.musikr.tag.interpret.PreSong>(end - start)
+                    for (i in start until end) {
+                        val cf = cachedFiles[i]
+                        val audio = cf.audio ?: continue
+                        val cover =
+                            audio.coverId?.let { id ->
+                                coverCache[id]
+                                    ?: if (coverMisses.containsKey(id)) {
+                                        null
+                                    } else {
+                                        when (val res = covers.obtain(id)) {
+                                            is CoverResult.Hit -> {
+                                                coverCache.putIfAbsent(id, res.cover) ?: res.cover
+                                            }
+                                            is CoverResult.Miss -> {
+                                                coverMisses.putIfAbsent(id, missingCoverSentinel)
+                                                null
+                                            }
+                                        }
+                                    }
+                            }
+                        preSongs.add(
+                            tagInterpreter.interpret(
+                                RawSong(
+                                    file = cf.file,
+                                    properties = audio.properties,
+                                    tags = audio.tags,
+                                    cover = cover,
+                                    addedMs = cf.addedMs,
+                                )
+                            )
+                        )
+                    }
+                    preSongs
+                }
+            }
+        val interpretedPlaylists =
+            playlists.map { playlist -> playlistInterpreter.interpret(playlist) }
+        val preSongLists = songChunks.awaitAll()
+
+        val builder = MusicGraph.builder()
+        for (list in preSongLists) {
+            for (preSong in list) {
+                builder.add(preSong)
+            }
+        }
+        for (prePlaylist in interpretedPlaylists) {
+            builder.add(prePlaylist)
+        }
+        val graph = builder.build()
+        libraryFactory.create(graph, storedPlaylists, playlistInterpreter)
     }
 
     private companion object {

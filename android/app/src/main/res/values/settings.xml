@@ -13,6 +13,7 @@
     <string name="set_key_playback_vinyl_mode" translatable="false">tonewise_playback_vinyl_mode</string>
     <string name="set_key_playback_vinyl_style" translatable="false">tonewise_playback_vinyl_style</string>
     <string name="set_key_playback_ambient_backdrop" translatable="false">tonewise_playback_ambient_backdrop</string>
+    <string name="set_key_compact_list_density" translatable="false">tonewise_compact_list_density</string>
 
     <string name="set_key_reindex" translatable="false">auxio_reindex</string>
     <string name="set_key_rescan" translatable="false">auxio_rescan</string>

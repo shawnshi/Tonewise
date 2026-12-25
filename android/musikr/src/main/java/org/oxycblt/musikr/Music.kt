@@ -130,6 +130,9 @@ sealed interface Music {
         }
 
         companion object {
+            private val sha256Digest =
+                ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
             /**
              * Creates an Auxio-style [UID] of random composition. Used if there is no
              * non-subjective, unlikely-to-change metadata of the music.
@@ -152,7 +155,8 @@ sealed interface Music {
              */
             internal fun auxio(item: Item, updates: MessageDigest.() -> Unit): UID {
                 val digest =
-                    MessageDigest.getInstance("SHA-256").run {
+                    sha256Digest.get()!!.run {
+                        reset()
                         updates()
                         digest()
                     }

@@ -18,11 +18,16 @@
                             <ScrollViewer x:Name="SyncScrobbleScrollViewer">
                                 <StackPanel Spacing="16" Padding="0,8,0,24">
 
-                                    <!-- Sub-Tab: LAN & USB Devices & Persistent Session Slots -->
-                                    <Border Style="{StaticResource StudioCardStyle}" Padding="16" Visibility="{x:Bind ViewModel.IsSyncLanSubTab, Mode=OneWay}">
+                                    <!-- Sub-Tab: LAN & USB Devices & Persistent Session Slots (Symmetric 2-Column Topology) -->
+                                    <Grid ColumnSpacing="16" RowSpacing="16" Visibility="{x:Bind ViewModel.IsSyncLanSubTab, Mode=OneWay}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.05*" />
+                                            <ColumnDefinition Width="1*" />
+                                        </Grid.ColumnDefinitions>
+                                    <Border Grid.Column="0" Style="{StaticResource StudioCardStyle}" Padding="16">
                                         <StackPanel Spacing="14">
                                             <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
-                                                <TextBlock Text="局域网与 USB 手机双向同步" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
+                                                <TextBlock Text="局域网与 USB 双向同步链路" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
                                             </Border>
                                             <StackPanel Orientation="Horizontal" Spacing="10">
                                                 <Button Style="{StaticResource GoldActionButtonStyle}" Content="开启 / 关闭局域网同步服务" Command="{x:Bind ViewModel.ToggleLanSyncHostCommand}" />
@@ -93,6 +98,14 @@
                                                         <TextBlock Text="{x:Bind ViewModel.LanPairingCode, Mode=OneWay}" FontSize="24" FontWeight="Bold" FontFamily="Cascadia Mono, Consolas, Segoe UI" Typography.NumeralAlignment="Tabular" CharacterSpacing="120" Foreground="{ThemeResource ZuneAccentInkBrush}" IsTextSelectionEnabled="True" />
                                                     </StackPanel>
                                                 </Grid>
+                                            </Border>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Column="1" Style="{StaticResource StudioCardStyle}" Padding="16" AllowDrop="True" DragOver="OnSyncOutboxDragOver" Drop="OnSyncOutboxDrop">
+                                        <StackPanel Spacing="14">
+                                            <Border BorderBrush="{ThemeResource ZuneAccentBrush}" BorderThickness="3,0,0,0" Padding="10,0,0,0">
+                                                <TextBlock Text="待推送队列与跨端接力槽" Style="{StaticResource ZuneEditorialHeadingStyle}" FontSize="16" />
                                             </Border>
 
                                             <StackPanel Spacing="6">
@@ -187,6 +200,7 @@
                                             </ItemsControl>
                                         </StackPanel>
                                     </Border>
+                                    </Grid>
 
                                     <!-- Sub-Tab: Last.fm Ledger -->
                                     <Border Style="{StaticResource StudioCardStyle}" Padding="16" Visibility="{x:Bind ViewModel.IsSyncLastFmSubTab, Mode=OneWay}">

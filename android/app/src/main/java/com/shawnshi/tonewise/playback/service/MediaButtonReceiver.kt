@@ -53,7 +53,11 @@ class MediaButtonReceiver : BroadcastReceiver() {
             L.d("Delivering media button intent $intent")
             intent.component = ComponentName(context, AuxioService::class.java)
             intent.putExtra(AuxioService.INTENT_KEY_START_ID, IntegerTable.START_ID_MEDIA_BUTTON)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure {
+                    L.w(it, "Unable to start AuxioService from media button")
+                    runCatching { context.startService(intent) }
+                }
         }
     }
 }

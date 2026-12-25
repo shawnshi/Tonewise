@@ -228,6 +228,40 @@ val WindowInsets.systemBarInsetsCompat: Insets
         }
 
 /**
+ * Get safe horizontal [Insets] combining system bars and display cutout (hole-punch / notch) so
+ * landscape layouts never clip under camera cutouts while preserving top/bottom bar insets.
+ */
+val WindowInsets.safeHorizontalInsetsCompat: Insets
+    get() {
+        val bars = systemBarInsetsCompat
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                val cutout = getCompatInsets(WindowInsets.Type.displayCutout())
+                Insets.of(
+                    maxOf(bars.left, cutout.left),
+                    bars.top,
+                    maxOf(bars.right, cutout.right),
+                    bars.bottom,
+                )
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                val cutout = displayCutout
+                if (cutout != null) {
+                    Insets.of(
+                        maxOf(bars.left, cutout.safeInsetLeft),
+                        bars.top,
+                        maxOf(bars.right, cutout.safeInsetRight),
+                        bars.bottom,
+                    )
+                } else {
+                    bars
+                }
+            }
+            else -> bars
+        }
+    }
+
+/**
  * Get the "System Gesture" [Insets] in this [WindowInsets] instance in a version-compatible manner
  * This can be used to prevent [View] elements from intersecting with the navigation bars and their
  * extended gesture hit-boxes. Note that "System Bar" insets will be used if the system does not

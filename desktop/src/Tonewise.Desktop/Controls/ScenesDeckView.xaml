@@ -95,7 +95,7 @@
                                     <StackPanel Spacing="8" Visibility="{x:Bind ViewModel.IsScenesAutoDjSubTab, Mode=OneWay}">
                                         <Border Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" Padding="12,10">
                                             <StackPanel Spacing="4">
-                                                <TextBlock Text="编排策略：70% 经常播放 (35首) + 30% 未播放或较少播放 (15首) · 按当前时段匹配能量、情绪与邻曲平滑过渡" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
+                                                <TextBlock Text="编排策略：60% 经常播放 (30首) + 40% 未播放或较少播放 (20首) · 按当前时段匹配能量、情绪与邻曲平滑过渡" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" />
                                                 <TextBlock Text="{x:Bind ViewModel.AutoDjSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneStatusSuccessBrush}" TextWrapping="Wrap" />
                                             </StackPanel>
                                         </Border>

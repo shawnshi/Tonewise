@@ -457,6 +457,11 @@ public sealed partial class MainWindow : Window
 
     private void RootWorkbench_KeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (TryHandleProWorkbenchKeyDown(e))
+        {
+            e.Handled = true;
+            return;
+        }
         if ((int)e.Key == 188 &&
             (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down)
         {
@@ -606,6 +611,7 @@ public sealed partial class MainWindow : Window
     private void OnRootWorkbenchSizeChanged(object sender, SizeChangedEventArgs e)
     {
         UpdateTransportAndCaptionForWidth(e.NewSize.Width);
+        ApplyQuickplayBentoBreakpoint(e.NewSize.Width);
         if (InspectorSplitView is null) return;
         var mode = e.NewSize.Width >= 1160 ? SplitViewDisplayMode.Inline : SplitViewDisplayMode.Overlay;
         if (InspectorSplitView.DisplayMode != mode)
@@ -962,6 +968,7 @@ public sealed partial class MainWindow : Window
         if (args.Phase == 0)
         {
             ResetTrackRowHoverInstant(root);
+            ApplyTrackRowDensityToRoot(root);
             if (args.ItemContainer is ListViewItem container)
             {
                 ApplyTrackRowPlayingHighlight(container, args.Item as TrackItem);
@@ -1386,7 +1393,7 @@ public sealed partial class MainWindow : Window
 
     private void OnFocusGlobalSearchShortcut(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
-        GlobalSearchBox.Focus(FocusState.Programmatic);
+        OpenCommandPalette("");
         args.Handled = true;
     }
 

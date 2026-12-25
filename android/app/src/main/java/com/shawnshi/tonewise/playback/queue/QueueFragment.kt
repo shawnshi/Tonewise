@@ -18,6 +18,7 @@
  
 package com.shawnshi.tonewise.playback.queue
 
+import android.content.res.Configuration
 import android.os.Bundle
 import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.res.stringResource
@@ -164,6 +166,19 @@ class QueueFragment : ViewBindingFragment<FragmentQueueBinding>(), EditClickList
                         },
                         onSaveCurrent = {
                             saveCurrentQueueToSlot(activeSlotIndex, activeSceneLabel)
+                        },
+                        onSavePlaylist = {
+                            val songs = playbackModel.pagerQueue.value.queue.toList()
+                            if (songs.isEmpty()) {
+                                requireContext().showToast(R.string.lbl_slot_empty_queue)
+                            } else {
+                                val title =
+                                    activeSceneLabel
+                                        .takeUnless { it.equals("Default", ignoreCase = true) || it.isBlank() }
+                                        ?: getString(R.string.fmt_queue_slot, activeSlotIndex)
+                                lanSyncRepository.scheduleM3u8WriteBack(title, songs)
+                                requireContext().showToast(R.string.lbl_queue_save_playlist)
+                            }
                         },
                         onClearUpcoming = {
                             val cleared = queueModel.clearUpcoming()
@@ -427,10 +442,19 @@ private fun QueuePersistentSlotBar(
     onLocatePlaying: () -> Unit,
     onSelectSlot: (Int, SessionSlotItem?, SceneBanner?) -> Unit,
     onSaveCurrent: () -> Unit,
+    onSavePlaylist: () -> Unit,
     onClearUpcoming: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val accentInk = LocalTonewiseAccentInk.current
+    val configuration = LocalConfiguration.current
+    val isCompactLandscape =
+        configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+            configuration.screenHeightDp < 500
+    val headerTopPad = if (isCompactLandscape) 4.dp else 8.dp
+    val headerBottomPad = if (isCompactLandscape) 0.dp else 2.dp
+    val chipRowPadV = if (isCompactLandscape) 2.dp else 6.dp
+    val locateMinH = if (isCompactLandscape) 32.dp else 36.dp
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = androidx.compose.ui.graphics.Color.Transparent,
@@ -445,7 +469,7 @@ private fun QueuePersistentSlotBar(
                 Row(
                     modifier =
                         Modifier.fillMaxWidth()
-                            .padding(start = 14.dp, end = 12.dp, top = 8.dp, bottom = 2.dp),
+                            .padding(start = 14.dp, end = 12.dp, top = headerTopPad, bottom = headerBottomPad),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -467,7 +491,7 @@ private fun QueuePersistentSlotBar(
                     }
                     Box(
                         modifier =
-                            Modifier.defaultMinSize(minHeight = 36.dp)
+                            Modifier.defaultMinSize(minHeight = locateMinH)
                                 .clip(MaterialTheme.shapes.small)
                                 .border(
                                     1.dp,
@@ -478,7 +502,7 @@ private fun QueuePersistentSlotBar(
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onLocatePlaying()
                                 }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = if (isCompactLandscape) 4.dp else 6.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -494,7 +518,7 @@ private fun QueuePersistentSlotBar(
                 modifier =
                     Modifier.fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = chipRowPadV),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 for (idx in 0 until 5) {
@@ -539,6 +563,15 @@ private fun QueuePersistentSlotBar(
                     },
                     label = { Text(stringResource(R.string.lbl_save_current_slot)) },
                 )
+                if (queueTelemetry.totalCount > 0) {
+                    AssistChip(
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onSavePlaylist()
+                        },
+                        label = { Text(stringResource(R.string.lbl_queue_save_playlist)) },
+                    )
+                }
                 if (hasUpcoming) {
                     AssistChip(
                         onClick = {

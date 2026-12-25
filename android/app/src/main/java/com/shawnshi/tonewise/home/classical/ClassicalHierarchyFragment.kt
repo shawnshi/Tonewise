@@ -5,6 +5,7 @@
 
 package com.shawnshi.tonewise.home.classical
 
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -21,15 +22,21 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -62,6 +69,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.ViewCompositionStrategy
@@ -72,6 +80,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -80,6 +89,7 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.shawnshi.tonewise.R
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
 import com.shawnshi.tonewise.detail.WorkRecordingsDialog
 import com.shawnshi.tonewise.home.quickplay.QuickplayPinKind
 import com.shawnshi.tonewise.home.quickplay.QuickplayPinStore
@@ -269,15 +279,16 @@ private fun ClassicalHierarchyContent(
     onTogglePinWork: (ClassicalWork) -> Unit,
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscapeWide =
+        configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+            configuration.screenWidthDp >= 600
     val stage1ListState = rememberLazyListState()
     val stage2ListState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val nestedScroll = rememberNestedScrollInteropConnection()
 
     var selectedEraFilter by remember { mutableStateOf<String?>(null) }
-    var selectedFormFilter by remember(selectedComposerKey) { mutableStateOf("all") }
-    val expandedWorkKeys = remember(selectedComposerKey) { mutableStateMapOf<String, Boolean>() }
-    val selectedRecordingIdx = remember(selectedComposerKey) { mutableStateMapOf<String, Int>() }
 
     val filteredGroups =
         remember(groups, selectedEraFilter) {
@@ -292,6 +303,13 @@ private fun ClassicalHierarchyContent(
                 groups.firstOrNull { it.composerName.equals(key, ignoreCase = true) }
             }
         }
+    val effectiveSelectedGroup =
+        if (isLandscapeWide) selectedGroup ?: filteredGroups.firstOrNull()
+        else selectedGroup
+
+    var selectedFormFilter by remember(effectiveSelectedGroup?.composerName) { mutableStateOf("all") }
+    val expandedWorkKeys = remember(effectiveSelectedGroup?.composerName) { mutableStateMapOf<String, Boolean>() }
+    val selectedRecordingIdx = remember(effectiveSelectedGroup?.composerName) { mutableStateMapOf<String, Int>() }
 
     val jumpHint = stringResource(R.string.desc_classical_jump_hint)
     val pinActionLabel = stringResource(R.string.desc_classical_pin_action)
@@ -315,7 +333,422 @@ private fun ClassicalHierarchyContent(
         }
 
         Box(modifier = Modifier.fillMaxSize()) {
-            if (selectedGroup == null) {
+            if (isLandscapeWide) {
+                // Master-Detail Split View for Landscape Wide Screens
+                Row(modifier = Modifier.fillMaxSize()) {
+                    // Left Master (0.36f): Era filter + a-z + compact lowercase composers
+                    Column(modifier = Modifier.weight(0.36f).fillMaxHeight()) {
+                        Row(
+                            modifier =
+                                Modifier.fillMaxWidth()
+                                    .disallowParentPagerIntercept()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.lbl_classical_all_eras),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selectedEraFilter == null) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier =
+                                        Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 38.dp)
+                                            .clickable { selectedEraFilter = null }
+                                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                                )
+                                for (era in ClassicalHierarchyLogic.ERA_KEYS) {
+                                    Text(
+                                        text = eraDisplayLabel(era),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (selectedEraFilter == era) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier =
+                                            Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 38.dp)
+                                                .clickable {
+                                                    selectedEraFilter = if (selectedEraFilter == era) null else era
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier =
+                                    Modifier.defaultMinSize(minWidth = 40.dp, minHeight = 38.dp)
+                                        .semantics { contentDescription = jumpHint }
+                                        .clickable(onClickLabel = jumpHint) { onShowJumpMatrixChange(true) }
+                                        .padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                Text(
+                                    text = "a–z",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = accentInk,
+                                )
+                            }
+                        }
+
+                        LazyColumn(
+                            state = stage1ListState,
+                            modifier =
+                                Modifier.fillMaxSize()
+                                    .nestedScroll(nestedScroll)
+                                    .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 76.dp),
+                        ) {
+                            itemsIndexed(
+                                items = filteredGroups,
+                                key = { idx, g -> "composer_m_${g.composerName}_$idx" },
+                            ) { _, group ->
+                                val isActive = effectiveSelectedGroup?.composerName == group.composerName
+                                Row(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .height(IntrinsicSize.Min)
+                                            .defaultMinSize(minHeight = 46.dp)
+                                            .background(if (isActive) accentInk.copy(alpha = 0.10f) else Color.Transparent)
+                                            .clickable { onSelectComposer(group.composerName) },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        modifier =
+                                            Modifier.width(3.dp)
+                                                .fillMaxHeight()
+                                                .background(if (isActive) accentInk else Color.Transparent)
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = group.displayLowercase,
+                                            fontFamily = TonewiseDisplayFontFamily,
+                                            fontSize = 18.sp,
+                                            fontWeight = if (isActive) FontWeight.Normal else FontWeight.Light,
+                                            color = if (isActive) accentInk else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = ClassicalHierarchyLogic.formatComposerStatsLine(group),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = group.initial.lowercase(Locale.ROOT),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                        modifier = Modifier.padding(end = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier =
+                            Modifier.width(1.dp)
+                                .fillMaxHeight()
+                                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    )
+
+                    // Right Detail (0.64f): Selected composer header + form pills + works/movements
+                    Box(modifier = Modifier.weight(0.64f).fillMaxHeight()) {
+                        if (effectiveSelectedGroup != null) {
+                            val visibleWorks =
+                                remember(effectiveSelectedGroup.works, selectedFormFilter) {
+                                    ClassicalHierarchyLogic.filterWorksByForm(
+                                        effectiveSelectedGroup.works,
+                                        selectedFormFilter,
+                                    )
+                                }
+                            val autoExpandAll = visibleWorks.size <= 3
+                            val precomputedMovements =
+                                remember(visibleWorks, selectedRecordingIdx.toMap(), context) {
+                                    buildMap<String, List<Pair<String, String>>>(visibleWorks.size) {
+                                        for (work in visibleWorks) {
+                                            val recIndex =
+                                                (selectedRecordingIdx[work.key] ?: 0).coerceIn(
+                                                    0,
+                                                    maxOf(0, work.recordings.lastIndex),
+                                                )
+                                            val rec = work.recordings.getOrNull(recIndex) ?: continue
+                                            put(
+                                                "${work.key}:${rec.scopeKey}",
+                                                rec.movements.mapIndexed { moveIdx, song ->
+                                                    ClassicalHierarchyLogic.formatMovementDisplay(
+                                                        rawTitle = song.name.resolve(context),
+                                                        explicitWork = song.workName,
+                                                        explicitMovement = song.movementName,
+                                                        explicitMovementNumber = song.movementNumber,
+                                                        index = moveIdx,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Text(
+                                        text = effectiveSelectedGroup.displayLowercase,
+                                        fontFamily = TonewiseDisplayFontFamily,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Light,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Text(
+                                        text = ClassicalHierarchyLogic.formatComposerStatsLine(effectiveSelectedGroup),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Row(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .disallowParentPagerIntercept()
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 14.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    for (formKey in ClassicalHierarchyLogic.FORM_FILTERS) {
+                                        val active = selectedFormFilter == formKey
+                                        Text(
+                                            text = formDisplayLabel(formKey),
+                                            fontSize = 13.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (active) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier =
+                                                Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
+                                                    .clickable { selectedFormFilter = formKey }
+                                                    .padding(vertical = 8.dp),
+                                        )
+                                    }
+                                }
+                                LazyColumn(
+                                    state = stage2ListState,
+                                    modifier =
+                                        Modifier.fillMaxSize()
+                                            .nestedScroll(nestedScroll)
+                                            .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 76.dp),
+                                ) {
+                                    for (work in visibleWorks) {
+                                        val isExpanded = expandedWorkKeys[work.key] ?: autoExpandAll
+                                        val recIndex = (selectedRecordingIdx[work.key] ?: 0).coerceIn(0, maxOf(0, work.recordings.lastIndex))
+                                        val selectedRec = work.recordings.getOrNull(recIndex)
+
+                                        item(key = "work_d_${work.key}") {
+                                            val versionLabel =
+                                                if (work.recordings.size > 1) {
+                                                    stringResource(R.string.fmt_classical_version_count, work.recordings.size)
+                                                } else {
+                                                    stringResource(R.string.fmt_classical_single_version)
+                                                }
+                                            val recBrowseDesc = stringResource(R.string.desc_open_work_recordings, work.recordings.size)
+                                            Column(
+                                                modifier =
+                                                    Modifier.fillMaxWidth()
+                                                        .defaultMinSize(minHeight = 42.dp)
+                                                        .semantics {
+                                                            stateDescription = if (isExpanded) "Expanded" else "Collapsed"
+                                                        }
+                                                        .combinedClickable(
+                                                            onClick = { expandedWorkKeys[work.key] = !isExpanded },
+                                                            onLongClickLabel = pinActionLabel,
+                                                            onLongClick = { onTogglePinWork(work) },
+                                                        ),
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    val catalogNumber =
+                                                        remember(work.workTitle) {
+                                                            MobileUiExperienceLogic.extractClassicalCatalogNumber(work.workTitle)
+                                                        }
+                                                    Row(
+                                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        if (catalogNumber != null) {
+                                                            Text(
+                                                                text = catalogNumber,
+                                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    fontFeatureSettings = "tnum",
+                                                                ),
+                                                                color = accentInk,
+                                                                maxLines = 1,
+                                                                modifier =
+                                                                    Modifier.border(1.dp, accentInk.copy(alpha = 0.55f))
+                                                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = work.workTitle,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f),
+                                                        )
+                                                    }
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Box(
+                                                            modifier =
+                                                                Modifier.defaultMinSize(minWidth = 42.dp, minHeight = 40.dp)
+                                                                    .semantics { contentDescription = recBrowseDesc }
+                                                                    .clickable(onClickLabel = recBrowseDesc) {
+                                                                        if (work.recordings.size > 1) {
+                                                                            onOpenRecordingsAb(work)
+                                                                        } else {
+                                                                            expandedWorkKeys[work.key] = !isExpanded
+                                                                        }
+                                                                    },
+                                                            contentAlignment = Alignment.CenterEnd,
+                                                        ) {
+                                                            Text(
+                                                                text = versionLabel,
+                                                                style = MaterialTheme.typography.labelMedium,
+                                                                color = accentInk,
+                                                            )
+                                                        }
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Box(
+                                                            modifier =
+                                                                Modifier.defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                                                                    .clickable {
+                                                                        selectedRec?.let { onPlayRecording(it, 0) }
+                                                                    },
+                                                            contentAlignment = Alignment.Center,
+                                                        ) {
+                                                            Icon(
+                                                                painter = painterResource(R.drawable.ic_play_24),
+                                                                contentDescription = stringResource(R.string.desc_classical_play_whole_work),
+                                                                tint = accentInk,
+                                                                modifier = Modifier.size(18.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (isExpanded && work.recordings.isNotEmpty()) {
+                                                    Row(
+                                                        modifier =
+                                                            Modifier.fillMaxWidth()
+                                                                .disallowParentPagerIntercept()
+                                                                .horizontalScroll(rememberScrollState())
+                                                                .padding(top = 4.dp, bottom = 2.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    ) {
+                                                        work.recordings.forEachIndexed { idx, rec ->
+                                                            val recActive = idx == recIndex
+                                                            val badgeText =
+                                                                ClassicalHierarchyLogic.formatRecordingBadge(rec)
+                                                                    .ifEmpty { rec.album.name.resolve(context).lowercase(Locale.ROOT) }
+                                                            Box(
+                                                                modifier =
+                                                                    Modifier.defaultMinSize(minHeight = 34.dp)
+                                                                        .border(
+                                                                            width = 1.dp,
+                                                                            color = if (recActive) accentInk else MaterialTheme.colorScheme.outlineVariant,
+                                                                        )
+                                                                        .background(
+                                                                            if (recActive) accentInk.copy(alpha = 0.14f) else Color.Transparent
+                                                                        )
+                                                                        .clickable { selectedRecordingIdx[work.key] = idx }
+                                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                                contentAlignment = Alignment.Center,
+                                                            ) {
+                                                                Text(
+                                                                    text = badgeText,
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    color = if (recActive) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                    maxLines = 1,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (isExpanded && selectedRec != null) {
+                                            val cachedMovements =
+                                                precomputedMovements["${work.key}:${selectedRec.scopeKey}"]
+                                            selectedRec.movements.forEachIndexed { moveIdx, song ->
+                                                val isPlayingMvt = activeSongUid == song.uid.toString()
+                                                val (roman, moveTitle) =
+                                                    cachedMovements?.getOrNull(moveIdx)
+                                                        ?: ClassicalHierarchyLogic.formatMovementDisplay(
+                                                            rawTitle = song.name.resolve(context),
+                                                            explicitWork = song.workName,
+                                                            explicitMovement = song.movementName,
+                                                            explicitMovementNumber = song.movementNumber,
+                                                            index = moveIdx,
+                                                        )
+                                                item(key = "mov_d_${work.key}_${selectedRec.scopeKey}_${song.uid}_$moveIdx") {
+                                                    Row(
+                                                        modifier =
+                                                            Modifier.fillMaxWidth()
+                                                                .defaultMinSize(minHeight = 40.dp)
+                                                                .clickable { onPlayRecording(selectedRec, moveIdx) }
+                                                                .padding(start = 12.dp, top = 4.dp, bottom = 4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                    ) {
+                                                        Text(
+                                                            text = roman,
+                                                            style =
+                                                                MaterialTheme.typography.bodySmall.merge(
+                                                                    TextStyle(fontFeatureSettings = "tnum")
+                                                                ),
+                                                            color = if (isPlayingMvt) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.width(30.dp),
+                                                        )
+                                                        Text(
+                                                            text = moveTitle,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = if (isPlayingMvt) accentInk else MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                                        )
+                                                        Text(
+                                                            text = song.durationMs.formatDurationMs(true),
+                                                            style =
+                                                                MaterialTheme.typography.labelSmall.merge(
+                                                                    TextStyle(fontFeatureSettings = "tnum")
+                                                                ),
+                                                            color = if (isPlayingMvt) accentInk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (selectedGroup == null) {
                 // Stage 1: All-lowercase composer index
                 Column(modifier = Modifier.fillMaxSize()) {
                     Row(
@@ -377,7 +810,7 @@ private fun ClassicalHierarchyContent(
                         modifier =
                             Modifier.fillMaxSize()
                                 .nestedScroll(nestedScroll)
-                                .navigationBarsPadding(),
+                                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
                     ) {
@@ -554,7 +987,7 @@ private fun ClassicalHierarchyContent(
                         modifier =
                             Modifier.fillMaxSize()
                                 .nestedScroll(nestedScroll)
-                                .navigationBarsPadding(),
+                                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
                     ) {
@@ -590,14 +1023,38 @@ private fun ClassicalHierarchyContent(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            text = work.workTitle,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
+                                        val catalogNumber =
+                                            remember(work.workTitle) {
+                                                MobileUiExperienceLogic.extractClassicalCatalogNumber(work.workTitle)
+                                            }
+                                        Row(
                                             modifier = Modifier.weight(1f).padding(end = 10.dp),
-                                        )
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (catalogNumber != null) {
+                                                Text(
+                                                    text = catalogNumber,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontFeatureSettings = "tnum",
+                                                    ),
+                                                    color = accentInk,
+                                                    maxLines = 1,
+                                                    modifier =
+                                                        Modifier.border(1.dp, accentInk.copy(alpha = 0.55f))
+                                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                            Text(
+                                                text = work.workTitle,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
 
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Box(
@@ -747,54 +1204,107 @@ private fun ClassicalHierarchyContent(
                         Modifier.fillMaxSize()
                             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.96f))
                             .clickable { onShowJumpMatrixChange(false) }
-                            .padding(24.dp),
-                    contentAlignment = Alignment.Center,
+                            .then(
+                                if (isLandscapeWide) {
+                                    Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 62.dp)
+                                } else {
+                                    Modifier.padding(24.dp)
+                                }
+                            ),
+                    contentAlignment = if (isLandscapeWide) Alignment.TopCenter else Alignment.Center,
                 ) {
-                    val rows = ClassicalHierarchyLogic.JUMP_MATRIX_KEYS.chunked(5)
+                    val matrixCols = if (isLandscapeWide) 9 else 5
+                    val rows = ClassicalHierarchyLogic.JUMP_MATRIX_KEYS.chunked(matrixCols)
+                    val jumpHaptic = LocalHapticFeedback.current
                     Column(
                         modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isLandscapeWide) 4.dp else 6.dp),
                     ) {
-                        Text(
-                            text = stringResource(R.string.lbl_composers_az),
-                            fontFamily = TonewiseDisplayFontFamily,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Light,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(bottom = 8.dp),
-                        )
+                        if (isLandscapeWide) {
+                            // Single compact row combining title and Era filters to fit all 3 letter rows above mini dock
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.lbl_composers_az),
+                                    fontFamily = TonewiseDisplayFontFamily,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Light,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(end = 10.dp),
+                                )
+                                for (era in ClassicalHierarchyLogic.ERA_KEYS) {
+                                    val eraActive = selectedEraFilter == era
+                                    Box(
+                                        modifier =
+                                            Modifier.weight(1f)
+                                                .height(32.dp)
+                                                .background(if (eraActive) accentFill else MaterialTheme.colorScheme.surfaceContainerLow)
+                                                .then(
+                                                    if (eraActive) Modifier.border(1.dp, accentFill)
+                                                    else Modifier
+                                                )
+                                                .clickable {
+                                                    jumpHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    selectedEraFilter = if (selectedEraFilter == era) null else era
+                                                    onSelectComposer(null)
+                                                    onShowJumpMatrixChange(false)
+                                                },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = eraDisplayLabel(era),
+                                            fontSize = 12.sp,
+                                            color = if (eraActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = stringResource(R.string.lbl_composers_az),
+                                fontFamily = TonewiseDisplayFontFamily,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Light,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(bottom = 8.dp),
+                            )
 
-                        val jumpHaptic = LocalHapticFeedback.current
-                        // Era tiles
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (era in ClassicalHierarchyLogic.ERA_KEYS) {
-                                val eraActive = selectedEraFilter == era
-                                Box(
-                                    modifier =
-                                        Modifier.weight(1f)
-                                            .defaultMinSize(minHeight = 48.dp)
-                                            .background(if (eraActive) accentFill else MaterialTheme.colorScheme.surfaceContainerLow)
-                                            .then(
-                                                if (eraActive) Modifier.border(1.dp, accentFill)
-                                                else Modifier
-                                            )
-                                            .clickable {
-                                                jumpHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                selectedEraFilter = if (selectedEraFilter == era) null else era
-                                                onSelectComposer(null)
-                                                onShowJumpMatrixChange(false)
-                                            },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text(
-                                        text = eraDisplayLabel(era),
-                                        fontSize = 12.sp,
-                                        color = if (eraActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                    )
+                            // Era tiles
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                for (era in ClassicalHierarchyLogic.ERA_KEYS) {
+                                    val eraActive = selectedEraFilter == era
+                                    Box(
+                                        modifier =
+                                            Modifier.weight(1f)
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .background(if (eraActive) accentFill else MaterialTheme.colorScheme.surfaceContainerLow)
+                                                .then(
+                                                    if (eraActive) Modifier.border(1.dp, accentFill)
+                                                    else Modifier
+                                                )
+                                                .clickable {
+                                                    jumpHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    selectedEraFilter = if (selectedEraFilter == era) null else era
+                                                    onSelectComposer(null)
+                                                    onShowJumpMatrixChange(false)
+                                                },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = eraDisplayLabel(era),
+                                            fontSize = 12.sp,
+                                            color = if (eraActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -803,14 +1313,17 @@ private fun ClassicalHierarchyContent(
                         for (row in rows) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(if (isLandscapeWide) 4.dp else 6.dp),
                             ) {
                                 for (key in row) {
                                     val available = key in availableInitials
                                     Box(
                                         modifier =
                                             Modifier.weight(1f)
-                                                .aspectRatio(1f)
+                                                .then(
+                                                    if (isLandscapeWide) Modifier.height(34.dp)
+                                                    else Modifier.aspectRatio(1f)
+                                                )
                                                 .background(
                                                     if (available) accentFill else MaterialTheme.colorScheme.surfaceContainerLow
                                                 )
@@ -835,7 +1348,7 @@ private fun ClassicalHierarchyContent(
                                         Text(
                                             text = key.lowercase(Locale.ROOT),
                                             fontFamily = TonewiseDisplayFontFamily,
-                                            fontSize = 18.sp,
+                                            fontSize = if (isLandscapeWide) 15.sp else 18.sp,
                                             fontWeight = FontWeight.Light,
                                             color =
                                                 if (available) {
@@ -846,7 +1359,7 @@ private fun ClassicalHierarchyContent(
                                         )
                                     }
                                 }
-                                repeat(5 - row.size) { Spacer(modifier = Modifier.weight(1f)) }
+                                repeat(matrixCols - row.size) { Spacer(modifier = Modifier.weight(1f)) }
                             }
                         }
                     }

@@ -1183,7 +1183,14 @@ public sealed record DesktopUserSettings(
     int SampleRateResyncDelayMs = 0,
     bool UseHardwareEndpointVolume = false,
     bool IncludeLfeInDownmix = false,
-    string NowPlayingBackdropMode = "auto"
+    string NowPlayingBackdropMode = "auto",
+    double MasterIndexPaneWidth = 252.0,
+    bool IsMasterIndexOpen = true,
+    double InspectorPaneWidth = 360.0,
+    double NowPlayingQueueWidth = 380.0,
+    string TrackRowDensity = "standard",
+    bool UseStudioSlateDark = false,
+    string VolumeDisplayUnit = "percent"
 );
 
 public static class DesktopSettingsStore
@@ -1325,10 +1332,11 @@ public sealed record AutoDjGenerationResult(
 
 /// <summary>
 /// Generates a cohesive 50-track AutoDJ mix keyed to local time-of-day acoustic mood/tempo targets:
-/// 70% frequently played tracks + 30% unplayed/rarely played tracks, sequenced to avoid jarring tempo or mood jumps.
+/// 60% frequently played tracks + 40% unplayed/rarely played tracks, sequenced to avoid jarring tempo or mood jumps.
 /// </summary>
 public static class AutoDjPlaylistGenerator
 {
+    public const double DefaultFrequentRatio = 0.60;
     public static AutoDjTimeProfile ResolveTimeProfile(DateTime localNow)
     {
         int hour = localNow.Hour;
@@ -1391,7 +1399,9 @@ public static class AutoDjPlaylistGenerator
         IReadOnlyList<AutoDjTrackCandidate> candidates,
         DateTime localNow,
         int targetCount = 50,
-        int? randomSeed = null)
+        int? randomSeed = null,
+        IReadOnlySet<string>? recentOpenerUids = null,
+        long? nowMs = null)
     {
         var profile = ResolveTimeProfile(localNow);
         if (candidates.Count == 0 || targetCount <= 0)
@@ -1405,8 +1415,9 @@ public static class AutoDjPlaylistGenerator
                 $"{profile.PeriodLabel} AutoDJ：当前曲库无可编排的本地曲目。");
         }
 
+        long effectiveNowMs = nowMs ?? new DateTimeOffset(localNow).ToUnixTimeMilliseconds();
         int total = Math.Min(targetCount, candidates.Count);
-        int targetFrequent = (int)Math.Round(total * 0.70);
+        int targetFrequent = (int)Math.Round(total * DefaultFrequentRatio);
         int targetDiscovery = total - targetFrequent;
 
         var rng = randomSeed.HasValue ? new Random(randomSeed.Value) : new Random();
@@ -1427,10 +1438,10 @@ public static class AutoDjPlaylistGenerator
         }
 
         total = Math.Min(total, features.Count);
-        targetFrequent = (int)Math.Round(total * 0.70);
+        targetFrequent = (int)Math.Round(total * DefaultFrequentRatio);
         targetDiscovery = total - targetFrequent;
 
-        var units = BuildAtomicUnits(features);
+        var units = BuildAtomicUnits(features, effectiveNowMs);
 
         // Partition atomic units (solo tracks or complete classical works) so multi-movement works stay together.
         List<UnitNode> freqPool;
@@ -1478,7 +1489,8 @@ public static class AutoDjPlaylistGenerator
             u.PoolWeight = u.AverageCompatibilityScore
                            + Math.Log10(1.0 + Math.Max(0, u.EffectivePlayCount)) * 1.15
                            + u.AverageRating * 0.12
-                           + u.Jitter * 0.40;
+                           + u.RecencyPenalty
+                           + u.GumbelNoise * 1.15;
             u.IsFrequent = true;
             foreach (var n in u.Nodes)
             {
@@ -1493,7 +1505,8 @@ public static class AutoDjPlaylistGenerator
             u.PoolWeight = u.AverageCompatibilityScore
                            + rarityBonus
                            + (u.AverageRating >= 4.5 ? 0.25 : 0.0)
-                           + u.Jitter * 0.45;
+                           + u.RecencyPenalty
+                           + u.GumbelNoise * 1.30;
             u.IsFrequent = false;
             foreach (var n in u.Nodes)
             {
@@ -1517,8 +1530,11 @@ public static class AutoDjPlaylistGenerator
         {
             var remainingPool = units
                 .Where(u => !usedUnitKeys.Contains(u.UnitKey))
-                .OrderByDescending(u => u.AverageCompatibilityScore + u.Jitter * 0.35)
                 .ToList();
+            foreach (var u in remainingPool)
+            {
+                u.PoolWeight = u.AverageCompatibilityScore + u.RecencyPenalty + u.GumbelNoise * 1.10;
+            }
             selectedTracks += PickCohesiveUnitSubset(
                 remainingPool, total - selectedTracks, maxTotalTracks: total - selectedTracks,
                 selectedUnits, usedUnitKeys, artistCounts, maxPerArtist: 4);
@@ -1530,7 +1546,7 @@ public static class AutoDjPlaylistGenerator
         }
 
         // Sequence atomic work blocks / solo tracks smoothly without splitting classical movements.
-        var sequencedUnits = SequenceUnitsSmoothly(selectedUnits, profile, ratioTarget: 0.70);
+        var sequencedUnits = SequenceUnitsSmoothly(selectedUnits, profile, ratioTarget: DefaultFrequentRatio, recentOpenerUids, rng);
         ApplyLocalUnitSmoothingSwaps(sequencedUnits);
 
         var sequenced = sequencedUnits.SelectMany(u => u.Nodes).ToList();
@@ -1561,10 +1577,12 @@ public static class AutoDjPlaylistGenerator
         public required AutoDjTrackCandidate Candidate { get; init; }
         public int OriginalIndex { get; init; }
         public double Bpm { get; init; }
+        public bool HasMeasuredBpm { get; init; }
         public double Arousal { get; init; }
         public double Valence { get; init; }
         public double BaseCompatibilityScore { get; init; }
         public double Jitter { get; init; }
+        public double GumbelNoise { get; init; }
         public double PoolWeight { get; set; }
         public bool IsFrequent { get; set; }
         public string PrimaryArtist { get; init; } = "";
@@ -1580,12 +1598,34 @@ public static class AutoDjPlaylistGenerator
         public double AverageRating { get; init; }
         public double AverageCompatibilityScore { get; init; }
         public double Jitter { get; init; }
+        public double GumbelNoise { get; init; }
+        public double RecencyPenalty { get; init; }
         public double PoolWeight { get; set; }
         public bool IsFrequent { get; set; }
         public string PrimaryArtist { get; init; } = "";
     }
 
-    private static List<UnitNode> BuildAtomicUnits(List<FeatureNode> features)
+    private static double SampleGumbel(Random rng)
+    {
+        double u = Math.Clamp(rng.NextDouble(), 1e-6, 1.0 - 1e-6);
+        return Math.Clamp(-Math.Log(-Math.Log(u)), -2.5, 3.0);
+    }
+
+    private static double ComputeRecencyPenalty(long lastPlayedTsMs, long nowMs)
+    {
+        if (lastPlayedTsMs <= 0 || nowMs <= lastPlayedTsMs) return 0.0;
+        double elapsedHours = (nowMs - lastPlayedTsMs) / 3_600_000.0;
+        return elapsedHours switch
+        {
+            < 6.0 => -3.2,
+            < 24.0 => -2.0,
+            < 168.0 => -0.9,
+            < 336.0 => -0.35,
+            _ => 0.0,
+        };
+    }
+
+    private static List<UnitNode> BuildAtomicUnits(List<FeatureNode> features, long nowMs)
     {
         var blocksByKey = new Dictionary<string, List<FeatureNode>>(StringComparer.Ordinal);
         var order = new List<string>(features.Count);
@@ -1629,6 +1669,7 @@ public static class AutoDjPlaylistGenerator
                 });
             }
 
+            long maxLastPlayed = list.Max(n => n.Candidate.LastPlayedTsMs);
             result.Add(new UnitNode
             {
                 UnitKey = key,
@@ -1637,6 +1678,8 @@ public static class AutoDjPlaylistGenerator
                 AverageRating = list.Average(n => (double)n.Candidate.Rating),
                 AverageCompatibilityScore = list.Average(n => n.BaseCompatibilityScore),
                 Jitter = list[0].Jitter,
+                GumbelNoise = list[0].GumbelNoise,
+                RecencyPenalty = ComputeRecencyPenalty(maxLastPlayed, nowMs),
                 PrimaryArtist = list[0].PrimaryArtist,
             });
         }
@@ -1645,6 +1688,7 @@ public static class AutoDjPlaylistGenerator
 
     private static FeatureNode BuildFeatureNode(AutoDjTrackCandidate c, AutoDjTimeProfile profile, Random rng, int index)
     {
+        bool hasMeasuredBpm = (c.TempoBpm is >= 30 and <= 240) || !string.IsNullOrWhiteSpace(c.TempoBucket);
         double bpm = EstimateBpm(c, profile);
         double arousal = EstimateArousal(c, bpm);
         double valence = EstimateValence(c);
@@ -1657,6 +1701,11 @@ public static class AutoDjPlaylistGenerator
                         - 4.0 * Math.Abs(arousal - profile.TargetArousal)
                         - 3.5 * Math.Abs(valence - profile.TargetValence);
 
+        if (!hasMeasuredBpm)
+        {
+            compat -= 0.6;
+        }
+
         string primaryArtist = string.IsNullOrWhiteSpace(c.Artist)
             ? ""
             : ArtistEntitySplitter.SplitPerformers(c.Artist).FirstOrDefault() ?? c.Artist.Trim();
@@ -1666,10 +1715,12 @@ public static class AutoDjPlaylistGenerator
             Candidate = c,
             OriginalIndex = index,
             Bpm = bpm,
+            HasMeasuredBpm = hasMeasuredBpm,
             Arousal = arousal,
             Valence = valence,
             BaseCompatibilityScore = compat,
             Jitter = rng.NextDouble(),
+            GumbelNoise = SampleGumbel(rng),
             PrimaryArtist = primaryArtist,
         };
     }
@@ -1792,20 +1843,110 @@ public static class AutoDjPlaylistGenerator
         return pickedTracks;
     }
 
+    private static double ComputeOpenerScore(
+        UnitNode unit,
+        AutoDjTimeProfile profile,
+        IReadOnlySet<string>? recentOpenerUids)
+    {
+        var entry = unit.EntryNode;
+        double score =
+            -(Math.Abs(entry.Bpm - profile.TargetBpmCenter) / 10.0)
+            - 3.5 * Math.Abs(entry.Arousal - profile.TargetArousal)
+            - 2.5 * Math.Abs(entry.Valence - profile.TargetValence);
+
+        if (unit.IsFrequent) score += 1.1;
+        if (!entry.HasMeasuredBpm) score -= 1.4;
+
+        string vocals = (entry.Candidate.DjVocals ?? "").Trim().ToLowerInvariant();
+        if (profile.TargetArousal >= 0.65)
+        {
+            score += (entry.Arousal - 0.45) * 2.0 + (entry.Valence - 0.5) * 1.2;
+        }
+        else if (profile.TargetArousal <= 0.30)
+        {
+            score += -(entry.Arousal * 2.5) + (entry.Valence - 0.4) * 1.0;
+        }
+
+        switch (profile.PeriodId)
+        {
+            case "morning":
+                score += (entry.Valence - 0.5) * 1.8;
+                break;
+            case "late_night":
+                score -= entry.Arousal * 2.2;
+                if (entry.Bpm > 96.0) score -= 1.0;
+                break;
+            case "day_focus":
+                if (vocals == "instrumental") score += 0.6;
+                break;
+        }
+
+        score += unit.RecencyPenalty * 0.8;
+        if (recentOpenerUids is { Count: > 0 } && unit.Nodes.Any(n => recentOpenerUids.Contains(n.Candidate.TrackUid)))
+        {
+            score -= 8.0;
+        }
+        return score;
+    }
+
+    private static UnitNode PickSoftmaxOpener(
+        List<UnitNode> pool,
+        Func<UnitNode, double> scoreFn,
+        Random rng,
+        IReadOnlySet<string>? recentOpenerUids,
+        int topK = 10,
+        double temperature = 0.85)
+    {
+        if (pool.Count == 1) return pool[0];
+        var nonCooldown = recentOpenerUids is { Count: > 0 }
+            ? pool.Where(u => u.Nodes.All(n => !recentOpenerUids.Contains(n.Candidate.TrackUid))).ToList()
+            : [];
+        var activePool = nonCooldown.Count > 0 ? nonCooldown : pool;
+        var scored = activePool
+            .Select(u => (Unit: u, Score: scoreFn(u)))
+            .OrderByDescending(x => x.Score)
+            .Take(Math.Max(1, topK))
+            .ToList();
+        if (scored.Count == 1) return scored[0].Unit;
+
+        double maxScore = scored[0].Score;
+        double[] weights = new double[scored.Count];
+        double totalW = 0.0;
+        for (int i = 0; i < scored.Count; i++)
+        {
+            weights[i] = Math.Exp((scored[i].Score - maxScore) / temperature);
+            totalW += weights[i];
+        }
+        if (!double.IsFinite(totalW) || totalW <= 0.0)
+        {
+            return scored[rng.Next(scored.Count)].Unit;
+        }
+        double pick = rng.NextDouble() * totalW;
+        for (int i = 0; i < scored.Count; i++)
+        {
+            pick -= weights[i];
+            if (pick <= 0.0) return scored[i].Unit;
+        }
+        return scored[^1].Unit;
+    }
+
     private static List<UnitNode> SequenceUnitsSmoothly(
         List<UnitNode> selected,
         AutoDjTimeProfile profile,
-        double ratioTarget)
+        double ratioTarget,
+        IReadOnlySet<string>? recentOpenerUids,
+        Random rng)
     {
         if (selected.Count <= 2) return [.. selected];
 
         var remaining = new List<UnitNode>(selected);
         var result = new List<UnitNode>(selected.Count);
 
-        var first = remaining
-            .OrderBy(u => u.IsFrequent ? 0 : 1)
-            .ThenBy(u => Math.Abs(u.EntryNode.Bpm - profile.TargetBpmCenter) + 12.0 * Math.Abs(u.EntryNode.Arousal - profile.TargetArousal))
-            .First();
+        var first = PickSoftmaxOpener(
+            remaining,
+            u => ComputeOpenerScore(u, profile, recentOpenerUids),
+            rng,
+            recentOpenerUids);
         remaining.Remove(first);
         result.Add(first);
         int tracksSoFar = first.Nodes.Count;
@@ -1814,26 +1955,70 @@ public static class AutoDjPlaylistGenerator
         while (remaining.Count > 0)
         {
             var prev = result[^1];
-            UnitNode? best = null;
             double bestCost = double.MaxValue;
+            double bestBpmDiff = double.MaxValue;
+            var scored = new List<(UnitNode Unit, double Cost, double BpmDiff)>(remaining.Count);
 
             foreach (var cand in remaining)
             {
                 int projTotal = tracksSoFar + cand.Nodes.Count;
                 int projFreq = freqSoFar + (cand.IsFrequent ? cand.Nodes.Count : 0);
                 double cadencePenalty = Math.Abs(projFreq - (ratioTarget * projTotal)) * 0.45;
+                double bpmDiff = Math.Abs(prev.ExitNode.Bpm - cand.EntryNode.Bpm);
                 double cost = ComputeTransitionCost(prev.ExitNode, cand.EntryNode) + cadencePenalty;
+                scored.Add((cand, cost, bpmDiff));
                 if (cost < bestCost)
                 {
                     bestCost = cost;
-                    best = cand;
+                    bestBpmDiff = bpmDiff;
                 }
             }
 
-            result.Add(best!);
-            remaining.Remove(best!);
-            tracksSoFar += best!.Nodes.Count;
-            if (best.IsFrequent) freqSoFar += best.Nodes.Count;
+            double maxAllowedBpm = Math.Max(16.0, bestBpmDiff + 4.0);
+            var topPool = scored
+                .Where(x => x.Cost <= bestCost + 1.2 && x.BpmDiff <= maxAllowedBpm)
+                .OrderBy(x => x.Cost)
+                .Take(3)
+                .ToList();
+
+            UnitNode chosen;
+            if (topPool.Count <= 1)
+            {
+                chosen = topPool.Count == 1 ? topPool[0].Unit : remaining[0];
+            }
+            else
+            {
+                double[] weights = new double[topPool.Count];
+                double totalW = 0.0;
+                for (int i = 0; i < topPool.Count; i++)
+                {
+                    weights[i] = Math.Exp(-(topPool[i].Cost - bestCost) / 0.65);
+                    totalW += weights[i];
+                }
+                if (!double.IsFinite(totalW) || totalW <= 0.0)
+                {
+                    chosen = topPool[0].Unit;
+                }
+                else
+                {
+                    double pick = rng.NextDouble() * totalW;
+                    chosen = topPool[^1].Unit;
+                    for (int i = 0; i < topPool.Count; i++)
+                    {
+                        pick -= weights[i];
+                        if (pick <= 0.0)
+                        {
+                            chosen = topPool[i].Unit;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            result.Add(chosen);
+            remaining.Remove(chosen);
+            tracksSoFar += chosen.Nodes.Count;
+            if (chosen.IsFrequent) freqSoFar += chosen.Nodes.Count;
         }
 
         return result;
@@ -2073,6 +2258,50 @@ public static class WorkAwareShuffleEngine
         return string.IsNullOrEmpty(normAlbum) ? discriminator : $"{normAlbum}|{discriminator}";
     }
 
+    public static (string? WorkName, int? MovementNumber) ResolveEffectiveWorkAndMovement(
+        string? title,
+        string? explicitWorkName,
+        string? explicitMovementName,
+        int? explicitMovementNumber,
+        string? genre = null,
+        string? composer = null,
+        string? conductor = null)
+    {
+        string trimmedWork = (explicitWorkName ?? "").Trim();
+        int? validExplicitMov = explicitMovementNumber is > 0 ? explicitMovementNumber : null;
+        if (!string.IsNullOrEmpty(trimmedWork))
+        {
+            if (validExplicitMov.HasValue)
+            {
+                return (trimmedWork, validExplicitMov);
+            }
+            var parsedWithWork = ClassicalMetadataEngine.SplitWorkAndMovement(
+                title ?? "",
+                trimmedWork,
+                explicitMovementName,
+                null);
+            return (trimmedWork, parsedWithWork.MovementNumber is > 0 ? parsedWithWork.MovementNumber : null);
+        }
+
+        if (!ClassicalMetadataEngine.IsClassicalTrack(genre, null, composer, conductor, title))
+        {
+            return (null, validExplicitMov);
+        }
+
+        var parsed = ClassicalMetadataEngine.SplitWorkAndMovement(
+            title ?? "",
+            null,
+            explicitMovementName,
+            validExplicitMov);
+        string derivedWork = (parsed.Work ?? "").Trim();
+        int? derivedMov = parsed.MovementNumber is > 0 ? parsed.MovementNumber : validExplicitMov;
+        if (string.IsNullOrEmpty(derivedWork) || (string.IsNullOrWhiteSpace(parsed.Movement) && !derivedMov.HasValue))
+        {
+            return (null, validExplicitMov);
+        }
+        return (derivedWork, derivedMov);
+    }
+
     public static string? BuildWorkBlockKey(string? workName, string? album, string? albumScope = null)
     {
         string work = (workName ?? "").Trim().ToLowerInvariant();
@@ -2157,10 +2386,7 @@ public static class WorkAwareShuffleEngine
 
         if (blockLen >= ordered.Count)
         {
-            // Entire queue is one single multi-movement work; move only the lead item if unavoidable
-            var single = ordered[0];
-            ordered.RemoveAt(0);
-            ordered.Add(single);
+            // Entire queue is one single multi-movement work; keep movement order intact instead of rotating M1 to the end.
             return;
         }
 
@@ -2393,5 +2619,311 @@ public static class WindowTitleFormatter
         return isPlaying
             ? $"{trackLabel} · Tonewise"
             : $"{trackLabel} (已暂停) · Tonewise";
+    }
+}
+
+/// <summary>
+/// Parsed query emitted by the unified Ctrl+K Omnibox supporting > command mode
+/// and structured inline filter facets (scene:, composer:, bpm:min..max, format:, missing:).
+/// </summary>
+public sealed record ParsedOmniboxQuery(
+    bool IsCommandMode,
+    string FreeText,
+    string? SceneFilter,
+    string? ComposerFilter,
+    int? BpmMin,
+    int? BpmMax,
+    string? FormatFilter,
+    string? MissingFacet)
+{
+    public bool HasStructuredFacets =>
+        !string.IsNullOrEmpty(SceneFilter)
+        || !string.IsNullOrEmpty(ComposerFilter)
+        || BpmMin.HasValue
+        || BpmMax.HasValue
+        || !string.IsNullOrEmpty(FormatFilter)
+        || !string.IsNullOrEmpty(MissingFacet);
+}
+
+public static class OmniboxQueryParser
+{
+    public static ParsedOmniboxQuery Parse(string? rawInput)
+    {
+        string input = (rawInput ?? "").Trim();
+        if (input.StartsWith('>'))
+        {
+            return new ParsedOmniboxQuery(
+                IsCommandMode: true,
+                FreeText: input[1..].Trim(),
+                SceneFilter: null,
+                ComposerFilter: null,
+                BpmMin: null,
+                BpmMax: null,
+                FormatFilter: null,
+                MissingFacet: null);
+        }
+
+        if (input.Length == 0)
+        {
+            return new ParsedOmniboxQuery(false, "", null, null, null, null, null, null);
+        }
+
+        string? scene = null;
+        string? composer = null;
+        int? bpmMin = null;
+        int? bpmMax = null;
+        string? format = null;
+        string? missing = null;
+        var freeTokens = new List<string>();
+
+        foreach (string token in input.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int colon = token.IndexOf(':');
+            if (colon <= 0 || colon == token.Length - 1)
+            {
+                freeTokens.Add(token);
+                continue;
+            }
+
+            string key = token[..colon].ToLowerInvariant();
+            string value = token[(colon + 1)..].Trim();
+            switch (key)
+            {
+                case "scene":
+                    scene = value.ToLowerInvariant();
+                    break;
+                case "composer":
+                    composer = value.Replace('_', ' ');
+                    break;
+                case "format":
+                case "codec":
+                    format = value.ToLowerInvariant();
+                    break;
+                case "missing":
+                    missing = value.ToLowerInvariant();
+                    break;
+                case "bpm":
+                    ParseBpmRange(value, out int? minVal, out int? maxVal);
+                    if (minVal.HasValue || maxVal.HasValue)
+                    {
+                        bpmMin = minVal;
+                        bpmMax = maxVal;
+                    }
+                    else
+                    {
+                        freeTokens.Add(token);
+                    }
+                    break;
+                default:
+                    freeTokens.Add(token);
+                    break;
+            }
+        }
+
+        return new ParsedOmniboxQuery(
+            IsCommandMode: false,
+            FreeText: string.Join(' ', freeTokens),
+            SceneFilter: scene,
+            ComposerFilter: composer,
+            BpmMin: bpmMin,
+            BpmMax: bpmMax,
+            FormatFilter: format,
+            MissingFacet: missing);
+    }
+
+    private static void ParseBpmRange(string raw, out int? minVal, out int? maxVal)
+    {
+        minVal = null;
+        maxVal = null;
+        int sepIdx = raw.IndexOf("..", StringComparison.Ordinal);
+        int sepLen = 2;
+        if (sepIdx < 0)
+        {
+            sepIdx = raw.IndexOf('-');
+            sepLen = 1;
+        }
+
+        if (sepIdx >= 0)
+        {
+            string left = raw[..sepIdx].Trim();
+            string right = raw[(sepIdx + sepLen)..].Trim();
+            if (int.TryParse(left, out int lo) && lo is >= 20 and <= 320) minVal = lo;
+            if (int.TryParse(right, out int hi) && hi is >= 20 and <= 320) maxVal = hi;
+            if (minVal.HasValue && maxVal.HasValue && minVal > maxVal)
+            {
+                (minVal, maxVal) = (maxVal, minVal);
+            }
+            return;
+        }
+
+        if (int.TryParse(raw, out int exact) && exact is >= 20 and <= 320)
+        {
+            minVal = exact;
+            maxVal = exact;
+        }
+    }
+}
+
+public enum SignalPurityTier
+{
+    Idle,
+    BitPerfect,
+    LosslessDsp,
+    SharedMixer,
+}
+
+public sealed record SignalPathNodeItem(
+    string Stage,
+    string Title,
+    string Detail,
+    SignalPurityTier Tier,
+    bool IsBypassed);
+
+public sealed record SignalPathGraph(
+    SignalPurityTier OverallTier,
+    string TierLabel,
+    string TierSummary,
+    IReadOnlyList<SignalPathNodeItem> Nodes);
+
+public static class SignalPathNodeBuilder
+{
+    public static SignalPathGraph Build(
+        bool hasTrack,
+        string? codecLabel,
+        int sampleRateHz,
+        int bitDepth,
+        bool isExclusive,
+        bool isDspEnabled,
+        bool isGainMatchedBypass,
+        bool hasEqOrAutoEq,
+        bool isCrossfeedEnabled,
+        bool hasFirImpulse,
+        string? replayGainMode,
+        double? replayGainDb,
+        double headroomDb,
+        string? upsamplingMode,
+        bool isTpdfDitherEnabled,
+        bool isVolumeLockedAtZeroDb,
+        string? endpointName,
+        string? activePresetName)
+    {
+        if (!hasTrack)
+        {
+            return new SignalPathGraph(
+                SignalPurityTier.Idle,
+                "待机 (Idle)",
+                "未加载音频流",
+                [
+                    new SignalPathNodeItem("端点", string.IsNullOrWhiteSpace(endpointName) ? "默认输出设备" : endpointName!, isExclusive ? "WASAPI Exclusive 就绪" : "WASAPI Shared 就绪", SignalPurityTier.Idle, false),
+                ]);
+        }
+
+        string safeCodec = string.IsNullOrWhiteSpace(codecLabel) ? "PCM" : codecLabel!.Trim().ToUpperInvariant();
+        string rateText = sampleRateHz > 0 ? $"{sampleRateHz / 1000.0:0.#} kHz" : "未知采样率";
+        string depthText = bitDepth > 0 ? $"{bitDepth}-bit" : "浮点";
+        var nodes = new List<SignalPathNodeItem>(5)
+        {
+            new("音源", $"{safeCodec} · {rateText} / {depthText}", "原生解码 · 64-bit Float 内部管线", SignalPurityTier.BitPerfect, false),
+        };
+
+        string rgMode = (replayGainMode ?? "off").Trim().ToLowerInvariant();
+        bool rgActive = rgMode != "off" && replayGainDb.HasValue && Math.Abs(replayGainDb.Value) > 0.05;
+        bool headroomActive = Math.Abs(headroomDb) > 0.05;
+        if (rgActive || headroomActive)
+        {
+            string rgText = rgActive ? $"ReplayGain ({rgMode}) {replayGainDb:+0.0;-0.0;0.0} dB" : "ReplayGain 0.0 dB";
+            string hrText = headroomActive ? $" · Headroom {headroomDb:+0.0;-0.0;0.0} dB" : "";
+            nodes.Add(new("响度", "无损增益保护", $"{rgText}{hrText}", SignalPurityTier.LosslessDsp, false));
+        }
+        else
+        {
+            nodes.Add(new("响度", "增益旁路", "0.0 dB 直通（未衰减）", SignalPurityTier.BitPerfect, true));
+        }
+
+        bool dspActuallyProcessing = isDspEnabled && !isGainMatchedBypass && (hasEqOrAutoEq || isCrossfeedEnabled || hasFirImpulse);
+        if (dspActuallyProcessing)
+        {
+            var stages = new List<string>();
+            if (hasEqOrAutoEq) stages.Add(string.IsNullOrWhiteSpace(activePresetName) ? "10-Band PEQ" : $"PEQ ({activePresetName})");
+            if (isCrossfeedEnabled) stages.Add("Crossfeed");
+            if (hasFirImpulse) stages.Add("FIR 卷积");
+            nodes.Add(new("DSP", "64-bit 浮点处理", string.Join(" + ", stages), SignalPurityTier.LosslessDsp, false));
+        }
+        else
+        {
+            string reason = isGainMatchedBypass ? "等响度 A/B 旁路已开启" : (isDspEnabled ? "平直无修正" : "已关闭 (Bypass)");
+            nodes.Add(new("DSP", "DSP 旁路", reason, SignalPurityTier.BitPerfect, true));
+        }
+
+        string upsample = (upsamplingMode ?? "Off").Trim();
+        bool upsamplingActive = isExclusive && !string.Equals(upsample, "Off", StringComparison.OrdinalIgnoreCase);
+        if (upsamplingActive)
+        {
+            nodes.Add(new("输出处理", $"整数倍频重采样 ({upsample})", isTpdfDitherEnabled ? "128-Tap  sinc · TPDF 抖动" : "128-Tap sinc 升频", SignalPurityTier.LosslessDsp, false));
+        }
+        else if (!isExclusive)
+        {
+            nodes.Add(new("系统混音", "WASAPI Shared 共享引擎", "经过 Windows 混音器，可能触发重采样", SignalPurityTier.SharedMixer, false));
+        }
+        else
+        {
+            nodes.Add(new("输出处理", "原生采样率直通", isTpdfDitherEnabled && !isVolumeLockedAtZeroDb ? "TPDF 量化抖动已就绪" : "零重采样 · 逐比特传输", SignalPurityTier.BitPerfect, !isTpdfDitherEnabled || isVolumeLockedAtZeroDb));
+        }
+
+        string endpointDisplay = string.IsNullOrWhiteSpace(endpointName) ? "默认输出设备" : endpointName!;
+        SignalPurityTier endpointTier = isExclusive
+            ? (dspActuallyProcessing || rgActive || headroomActive || upsamplingActive || !isVolumeLockedAtZeroDb
+                ? SignalPurityTier.LosslessDsp
+                : SignalPurityTier.BitPerfect)
+            : SignalPurityTier.SharedMixer;
+
+        string endpointDetail = isExclusive
+            ? (isVolumeLockedAtZeroDb ? "WASAPI Exclusive · 0.0 dB 硬件直通锁" : "WASAPI Exclusive · 软件衰减")
+            : "WASAPI Shared · 系统音量通道";
+        nodes.Add(new("硬件端点", endpointDisplay, endpointDetail, endpointTier, false));
+
+        var overall = !isExclusive
+            ? SignalPurityTier.SharedMixer
+            : (nodes.Any(n => !n.IsBypassed && n.Tier == SignalPurityTier.LosslessDsp)
+                ? SignalPurityTier.LosslessDsp
+                : SignalPurityTier.BitPerfect);
+
+        string tierLabel = overall switch
+        {
+            SignalPurityTier.BitPerfect => "Bit-Perfect 直通",
+            SignalPurityTier.LosslessDsp => "64-bit 无损 DSP",
+            SignalPurityTier.SharedMixer => "共享混音输出",
+            _ => "待机",
+        };
+        string tierSummary = overall switch
+        {
+            SignalPurityTier.BitPerfect => "音源至 DAC 硬件逐比特零损耗直通",
+            SignalPurityTier.LosslessDsp => "全程 64-bit 浮点精度，独占直达 DAC",
+            SignalPurityTier.SharedMixer => "经由系统共享混音器输出（开启独占可提升纯度）",
+            _ => "待机",
+        };
+
+        return new SignalPathGraph(overall, tierLabel, tierSummary, nodes);
+    }
+}
+
+public static class ClassicalCatalogNumberExtractor
+{
+    private static readonly Regex CatalogRegex = new(
+        @"\b((?:BWV|Op\.|Op|K\.|KV|Hob\.|RV|HWV|TWV|WoO|Anh\.|S\.|L\.|D\.|Sz\.|WWV|B\.|F\.|Z\.)\s*[IVXLC]*\s*:?\s*\d+(?:\s*/\s*\d+[a-z]?|[a-z])?)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public static string ExtractBadge(string? workTitle, string? fallbackTitle = null)
+    {
+        foreach (string? candidate in new[] { workTitle, fallbackTitle })
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) continue;
+            var match = CatalogRegex.Match(candidate);
+            if (match.Success)
+            {
+                return Regex.Replace(match.Groups[1].Value.Trim(), @"\s+", " ");
+            }
+        }
+        return "";
     }
 }

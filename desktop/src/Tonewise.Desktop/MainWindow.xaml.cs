@@ -280,6 +280,14 @@ public sealed partial class MainWindow : Window
         ViewModel.PreloadInitialAppTheme(App.InitialAppTheme);
         InitializeComponent();
         InitializeLazyPanelHosts();
+        InitializeProWorkbenchChrome();
+        ViewModel.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName is nameof(MainViewModel.IsNowPlayingViewVisible) or nameof(MainViewModel.NowPlayingBackdropMode))
+            {
+                DispatcherQueue?.TryEnqueue(SyncNowPlayingTextScrimBrush);
+            }
+        };
 
         TrySetObsidianBackdrop();
         ExtendsContentIntoTitleBar = true;

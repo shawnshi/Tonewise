@@ -1092,10 +1092,14 @@ public sealed partial class MainWindow : Window
             {
                 NowPlayingHeroGrid.ColumnSpacing = 28;
             }
+            if (NowPlayingCreditsHost is not null)
+            {
+                NowPlayingCreditsHost.Width = Math.Clamp(leftW - vinylW - 44.0, 290.0, 440.0);
+            }
         }
         else
         {
-            double vinylSide = Math.Clamp(Math.Min(stageH * 0.74, stageW * 0.44), 340.0, 560.0);
+            double vinylSide = Math.Clamp(Math.Min(stageH * 0.78, stageW * 0.44), 380.0, 620.0);
             if (NowPlayingVinylHost is not null)
             {
                 NowPlayingVinylHost.Width = vinylSide;
@@ -1103,13 +1107,17 @@ public sealed partial class MainWindow : Window
             }
             if (NowPlayingCoverHost is not null)
             {
-                double coverSide = Math.Clamp(Math.Min(stageH * 0.62, stageW * 0.34), 280.0, 420.0);
+                double coverSide = Math.Clamp(Math.Min(stageH * 0.66, stageW * 0.36), 320.0, 480.0);
                 NowPlayingCoverHost.Width = coverSide;
                 NowPlayingCoverHost.Height = coverSide;
             }
             if (NowPlayingHeroGrid is not null)
             {
-                NowPlayingHeroGrid.ColumnSpacing = stageW >= 1200.0 ? 56 : 36;
+                NowPlayingHeroGrid.ColumnSpacing = stageW >= 1400.0 ? 76 : (stageW >= 1100.0 ? 52 : 36);
+            }
+            if (NowPlayingCreditsHost is not null)
+            {
+                NowPlayingCreditsHost.Width = Math.Clamp(stageW - vinylSide - 160.0, 380.0, 560.0);
             }
         }
 
@@ -1229,6 +1237,7 @@ public sealed partial class MainWindow : Window
 
     private void OnNowPlayingStagePointerMoved(object sender, PointerRoutedEventArgs e)
     {
+        NotifyZenPointerActivity();
         if (!ViewModel.IsNowPlayingVinylMode || !ZuneMotionHelper.IsMotionEnabled() || _accessibilitySettings.HighContrast)
         {
             return;

@@ -15,7 +15,8 @@ public sealed record ClassicalTrackSeed<TTrack>(
     int TrackNumber,
     int? Year,
     string? Genre,
-    long DurationMs
+    long DurationMs,
+    string AlbumArtist = ""
 );
 
 public sealed record ClassicalMovementNode<TTrack>(
@@ -204,7 +205,8 @@ public static class ClassicalHierarchyBuilder
         Func<string?, IReadOnlyList<string>> splitComposers,
         Func<string?, IReadOnlyList<string>> splitPerformers,
         Func<string, string, string> buildRecordingScope,
-        IEnumerable<string>? portraitDirectories = null)
+        IEnumerable<string>? portraitDirectories = null,
+        Func<string, string, string, string>? buildRecordingScopeWithArtist = null)
     {
         var composerSplitCache = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         IReadOnlyList<string> SplitComposersCached(string? raw)
@@ -295,7 +297,7 @@ public static class ClassicalHierarchyBuilder
         foreach (var kv in byWorkKey)
         {
             var (workTitle, composer, genre, items) = kv.Value;
-            var recordings = BuildRecordings(items, buildRecordingScope, SplitPerformersCached);
+            var recordings = BuildRecordings(items, buildRecordingScope, SplitPerformersCached, buildRecordingScopeWithArtist);
             string form = ClassicalMetadataEngine.ClassifyWorkForm(workTitle, genre);
             string versionLabel = recordings.Count > 1 ? $"{recordings.Count} versions" : "1 version";
             var workNode = new ClassicalWorkNode<TTrack>(
@@ -349,7 +351,8 @@ public static class ClassicalHierarchyBuilder
         Func<string?, IReadOnlyList<string>> splitComposers,
         Func<string?, IReadOnlyList<string>> splitPerformers,
         Func<string, string, string> buildRecordingScope,
-        IEnumerable<string>? portraitDirectories = null)
+        IEnumerable<string>? portraitDirectories = null,
+        Func<string, string, string, string>? buildRecordingScopeWithArtist = null)
     {
         var composerSplitCache = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         IReadOnlyList<string> SplitComposersCached(string? raw)
@@ -494,7 +497,7 @@ public static class ClassicalHierarchyBuilder
         foreach (var kv in byEnsembleWorkKey)
         {
             var (ensemble, workKey, workTitle, composer, genre, items) = kv.Value;
-            var recordings = BuildRecordings(items, buildRecordingScope, SplitPerformersCached);
+            var recordings = BuildRecordings(items, buildRecordingScope, SplitPerformersCached, buildRecordingScopeWithArtist);
             string form = ClassicalMetadataEngine.ClassifyWorkForm(workTitle, genre);
             string versionLabel = recordings.Count > 1 ? $"{recordings.Count} versions" : "1 version";
 
@@ -563,12 +566,15 @@ public static class ClassicalHierarchyBuilder
     private static List<ClassicalRecordingNode<TTrack>> BuildRecordings<TTrack>(
         List<(ClassicalTrackSeed<TTrack> Seed, ParsedWorkMovement Parsed)> items,
         Func<string, string, string> buildRecordingScope,
-        Func<string?, IReadOnlyList<string>> splitPerformersCached)
+        Func<string?, IReadOnlyList<string>> splitPerformersCached,
+        Func<string, string, string, string>? buildRecordingScopeWithArtist = null)
     {
         var recMap = new Dictionary<string, List<(ClassicalTrackSeed<TTrack> Seed, ParsedWorkMovement Parsed)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in items)
         {
-            string scope = buildRecordingScope(item.Seed.Album, item.Seed.ConductorsDisplay);
+            string scope = buildRecordingScopeWithArtist is not null
+                ? buildRecordingScopeWithArtist(item.Seed.Album, item.Seed.ConductorsDisplay, item.Seed.AlbumArtist)
+                : buildRecordingScope(item.Seed.Album, item.Seed.ConductorsDisplay);
             if (!recMap.TryGetValue(scope, out var list))
             {
                 list = [];

@@ -10,21 +10,22 @@
 
     <Grid
         x:Name="PaletteBackdrop"
-        Background="#88000000"
+        Background="#99000000"
         PointerPressed="OnBackdropPressed">
         <Border
             x:Name="CommandPaletteCard"
-            Width="620"
-            MaxWidth="640"
-            MaxHeight="520"
+            Width="680"
+            MaxWidth="720"
+            MaxHeight="560"
             HorizontalAlignment="Center"
             VerticalAlignment="Top"
-            Margin="24,68,24,24"
+            Margin="24,62,24,24"
             Background="{ThemeResource ZuneOverlaySurfaceBrush}"
             BorderBrush="{ThemeResource ZuneAccentInkBrush}"
             BorderThickness="1">
             <Grid>
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
@@ -37,26 +38,41 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <FontIcon Grid.Column="0" Glyph="&#xE756;" FontSize="15" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                        <FontIcon Grid.Column="0" Glyph="&#xE721;" FontSize="15" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
                         <TextBox
                             x:Name="CommandPaletteSearchBox"
                             Grid.Column="1"
                             BorderThickness="0"
                             Background="Transparent"
                             FontSize="15"
-                            PlaceholderText="输入命令、场景、视图、工具或直接搜歌播放…"
+                            PlaceholderText="搜曲目、作品、专辑，输入 > 执行命令，或 scene:focus / bpm:60..90…"
                             TextChanged="OnSearchTextChanged"
                             PreviewKeyDown="OnSearchKeyDown"
-                            AutomationProperties.Name="快速命令输入框" />
+                            AutomationProperties.Name="统一指挥官 Omnibox 输入框" />
                         <Border Grid.Column="2" Padding="6,2" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" VerticalAlignment="Center">
                             <TextBlock Text="ESC" FontSize="11" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                         </Border>
                     </Grid>
                 </Border>
 
+                <!-- Quick Facet & Command Mode Pills -->
+                <Border Grid.Row="1" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="12,6">
+                    <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="> " Click="OnQuickFacetChipClick" Content="> 全部命令" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="scene:focus " Click="OnQuickFacetChipClick" Content="scene:focus" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="scene:coding " Click="OnQuickFacetChipClick" Content="scene:coding" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="composer:" Click="OnQuickFacetChipClick" Content="composer:" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="bpm:60..90 " Click="OnQuickFacetChipClick" Content="bpm:60..90" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="format:flac " Click="OnQuickFacetChipClick" Content="format:flac" />
+                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Padding="8,3" FontSize="11.5" Tag="missing:cover " Click="OnQuickFacetChipClick" Content="missing:cover" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </Border>
+
                 <ListView
                     x:Name="CommandPaletteListView"
-                    Grid.Row="1"
+                    Grid.Row="2"
                     MaxHeight="400"
                     SelectionMode="Single"
                     IsItemClickEnabled="True"
@@ -86,12 +102,13 @@
                     </ListView.ItemTemplate>
                 </ListView>
 
-                <Border Grid.Row="2" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="0,1,0,0" Padding="14,6">
-                    <StackPanel Orientation="Horizontal" Spacing="16">
+                <Border Grid.Row="3" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="0,1,0,0" Padding="14,6">
+                    <StackPanel Orientation="Horizontal" Spacing="14">
                         <TextBlock Text="↑/↓ 选择" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                        <TextBlock Text="Enter 执行" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                        <TextBlock Text="Esc 关闭" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                        <TextBlock Text="支持多词模糊与歌名/艺人直达" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                        <TextBlock Text="Enter 执行/播放" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                        <TextBlock Text="Shift+Enter 下一首" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                        <TextBlock Text="/ 页内快筛" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                        <TextBlock Text="> 命令前缀 · 结构化筛选胶囊" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" />
                     </StackPanel>
                 </Border>
             </Grid>

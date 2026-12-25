@@ -145,29 +145,43 @@ private val TonewiseComposeTypography =
             ),
     )
 
+object TonewiseSignalPurityColors {
+    fun bitPerfect(isDark: Boolean): Color =
+        if (isDark) Color(0xFFC084FC) else Color(0xFF6D28D9)
+
+    fun lossless(isDark: Boolean): Color =
+        if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+
+    fun dspEnhanced(isDark: Boolean): Color =
+        if (isDark) Color(0xFF34D399) else Color(0xFF047857)
+
+    fun osMixer(isDark: Boolean): Color =
+        if (isDark) Color(0xFFFBBF24) else Color(0xFFB45309)
+}
+
 private val FallbackLightColorScheme =
     lightColorScheme(
         primary = Color(0xFFC20052),
         onPrimary = Color(0xFFFFFFFF),
         primaryContainer = Color(0xFFFFD9E3),
         onPrimaryContainer = Color(0xFF3E001A),
-        secondary = Color(0xFF444444),
+        secondary = Color(0xFF575550),
         onSecondary = Color(0xFFFFFFFF),
-        secondaryContainer = Color(0xFFEAEAEA),
-        onSecondaryContainer = Color(0xFF111111),
-        background = Color(0xFFFFFFFF),
-        onBackground = Color(0xFF0A0A0A),
-        surface = Color(0xFFFFFFFF),
-        onSurface = Color(0xFF0A0A0A),
-        surfaceVariant = Color(0xFFF2F2F2),
-        onSurfaceVariant = Color(0xFF525252),
+        secondaryContainer = Color(0xFFEFEDE7),
+        onSecondaryContainer = Color(0xFF141413),
+        background = Color(0xFFF7F6F2),
+        onBackground = Color(0xFF141413),
+        surface = Color(0xFFF7F6F2),
+        onSurface = Color(0xFF141413),
+        surfaceVariant = Color(0xFFEFEDE7),
+        onSurfaceVariant = Color(0xFF575550),
         surfaceContainerLowest = Color(0xFFFFFFFF),
-        surfaceContainerLow = Color(0xFFF7F7F7),
-        surfaceContainer = Color(0xFFF0F0F0),
-        surfaceContainerHigh = Color(0xFFE6E6E6),
-        surfaceContainerHighest = Color(0xFFDCDCDC),
-        outline = Color(0xFFD4D4D4),
-        outlineVariant = Color(0xFFE5E5E5),
+        surfaceContainerLow = Color(0xFFFFFFFF),
+        surfaceContainer = Color(0xFFEFEDE7),
+        surfaceContainerHigh = Color(0xFFE8E5DC),
+        surfaceContainerHighest = Color(0xFFDFDBD0),
+        outline = Color(0xFF8C887E),
+        outlineVariant = Color(0xFFE3E0D8),
     )
 
 private val FallbackDarkColorScheme =
@@ -181,18 +195,18 @@ private val FallbackDarkColorScheme =
         secondaryContainer = Color(0xFF2D0E1D),
         onSecondaryContainer = Color(0xFFFFD9E3),
         background = Color(0xFF000000),
-        onBackground = Color(0xFFFFFFFF),
+        onBackground = Color(0xFFF4F4F6),
         surface = Color(0xFF000000),
-        onSurface = Color(0xFFFFFFFF),
-        surfaceVariant = Color(0xFF242424),
-        onSurfaceVariant = Color(0xFFA6A6A6),
+        onSurface = Color(0xFFF4F4F6),
+        surfaceVariant = Color(0xFF222227),
+        onSurfaceVariant = Color(0xFFA1A1AA),
         surfaceContainerLowest = Color(0xFF000000),
-        surfaceContainerLow = Color(0xFF0A0A0A),
-        surfaceContainer = Color(0xFF141414),
-        surfaceContainerHigh = Color(0xFF1C1C1C),
-        surfaceContainerHighest = Color(0xFF242424),
-        outline = Color(0xFF333333),
-        outlineVariant = Color(0xFF222222),
+        surfaceContainerLow = Color(0xFF111114),
+        surfaceContainer = Color(0xFF18181C),
+        surfaceContainerHigh = Color(0xFF222227),
+        surfaceContainerHighest = Color(0xFF2C2C32),
+        outline = Color(0xFF52525B),
+        outlineVariant = Color(0xFF242429),
     )
 
 private fun resolveAttrColor(

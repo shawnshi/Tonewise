@@ -75,7 +75,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="@dimen/spacing_medium"
                         android:ellipsize="end"
-                        android:maxLines="1"
+                        android:maxLines="3"
                         app:layout_constraintBottom_toTopOf="@+id/detail_subhead"
                         app:layout_constraintEnd_toEndOf="parent"
                         app:layout_constraintHorizontal_bias="0.5"
@@ -110,6 +110,61 @@
                         app:layout_constraintStart_toEndOf="@+id/detail_cover"
                         app:layout_constraintTop_toBottomOf="@+id/detail_subhead"
                         tools:text="Info B" />
+
+                    <HorizontalScrollView
+                        android:id="@+id/detail_quick_pills_scroll"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/spacing_small"
+                        android:layout_marginBottom="@dimen/spacing_small"
+                        android:scrollbars="none"
+                        android:visibility="gone"
+                        app:layout_constraintBottom_toBottomOf="parent"
+                        app:layout_constraintEnd_toEndOf="parent"
+                        app:layout_constraintStart_toStartOf="parent"
+                        app:layout_constraintTop_toBottomOf="@+id/detail_cover"
+                        tools:visibility="visible">
+
+                        <LinearLayout
+                            android:id="@+id/detail_quick_pills"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:id="@+id/detail_pill_spec"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginEnd="6dp"
+                                android:background="@drawable/bg_status_badge_rect"
+                                android:fontFamily="monospace"
+                                android:fontFeatureSettings="tnum"
+                                android:paddingHorizontal="8dp"
+                                android:paddingVertical="5dp"
+                                android:textColor="?attr/colorOnSurfaceVariant"
+                                android:textSize="11sp"
+                                android:visibility="gone"
+                                tools:text="FLAC · 96k"
+                                tools:visibility="visible" />
+
+                            <TextView
+                                android:id="@+id/detail_pill_pin"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:background="@drawable/bg_signal_pill"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:gravity="center"
+                                android:minHeight="34dp"
+                                android:paddingHorizontal="10dp"
+                                android:text="@string/lbl_detail_pin"
+                                android:textColor="?attr/colorPrimary"
+                                android:textSize="11.5sp" />
+
+                        </LinearLayout>
+
+                    </HorizontalScrollView>
 
                 </androidx.constraintlayout.widget.ConstraintLayout>
 

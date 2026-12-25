@@ -353,6 +353,80 @@ private fun SyncHubSheet(
                 fontWeight = FontWeight.SemiBold,
             )
 
+            // Symmetric Cross-Device Sync Topology Header Card
+            val isPaired = pairedHost != null
+            val accent = LocalTonewiseAccentInk.current
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (isPaired) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
+                ),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.lbl_sync_topology_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.lbl_sync_topology_phone),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (hasWritableMusicSafGrant) "SAF RW" else "Local",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier.padding(horizontal = 8.dp)
+                                .height(2.dp)
+                                .width(36.dp)
+                                .background(if (isPaired) accent else MaterialTheme.colorScheme.outlineVariant)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            Text(
+                                text = pairedHost?.hostName?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(R.string.lbl_sync_topology_pc),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isPaired) R.string.lbl_sync_topology_paired
+                                    else R.string.lbl_sync_topology_unpaired
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isPaired) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (syncProgress.isRunning) {
+                        val frac = if (syncProgress.totalTracks > 0) (syncProgress.completedTracks.toFloat() / syncProgress.totalTracks.toFloat()).coerceIn(0f, 1f) else 0f
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth().height(3.dp),
+                        )
+                    }
+                }
+            }
+
             // 1. Last.fm Scrobble & Local Play History Sync (1-tap Browser Auth + PC Sync + collapsed Advanced)
             Row(
                 modifier = Modifier.fillMaxWidth(),

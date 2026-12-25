@@ -209,6 +209,7 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
         bool isMultiSelectVisible = false)
     {
         Node = node;
+        CatalogBadge = ClassicalCatalogNumberExtractor.ExtractBadge(node.WorkTitle);
         _isExpanded = isExpanded;
         _isMultiSelectVisible = isMultiSelectVisible;
         _lastActiveTrackUid = activeTrackUid;
@@ -226,6 +227,8 @@ public sealed partial class ClassicalWorkViewItem : ObservableObject
     public ClassicalWorkNode<TrackItem> Node { get; }
     public string Key => Node.Key;
     public string WorkTitle => Node.WorkTitle;
+    public string CatalogBadge { get; }
+    public bool HasCatalogBadge => !string.IsNullOrEmpty(CatalogBadge);
     public string ComposerName => Node.ComposerName;
     public string VersionCountLabel => Node.VersionCountLabel;
     public BulkObservableCollection<ClassicalRecordingViewItem> Recordings { get; } = [];

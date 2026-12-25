@@ -157,7 +157,8 @@ public sealed partial class MainViewModel
             TrackNumber: t.TrackNumber,
             Year: t.Year,
             Genre: t.Genre,
-            DurationMs: t.DurationMs)).ToList();
+            DurationMs: t.DurationMs,
+            AlbumArtist: t.AlbumArtist)).ToList();
 
         // Build only the active classical hierarchy mode on demand using PortraitDirectorySnapshot.
         if (ShowClassicalEnsembles)
@@ -167,7 +168,8 @@ public sealed partial class MainViewModel
                 SplitComposers,
                 SplitPerformers,
                 (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
-                portraitDirs);
+                portraitDirs,
+                (album, cond, albumArtist) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond, albumArtist));
             _allClassicalEnsembleItems = _allClassicalEnsembleNodes.Select(n => new ClassicalComposerViewItem(n)).ToList();
         }
         else
@@ -177,7 +179,8 @@ public sealed partial class MainViewModel
                 SplitComposers,
                 SplitPerformers,
                 (album, cond) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond),
-                portraitDirs);
+                portraitDirs,
+                (album, cond, albumArtist) => WorkAwareShuffleEngine.BuildAlbumScope(album, cond, albumArtist));
             var allItems = new List<ClassicalComposerViewItem>(_allClassicalComposerNodes.Count);
             var eraBuckets = new Dictionary<string, List<ClassicalComposerViewItem>>(StringComparer.OrdinalIgnoreCase);
             foreach (string eraKey in ClassicalHierarchyBuilder.EraKeys)

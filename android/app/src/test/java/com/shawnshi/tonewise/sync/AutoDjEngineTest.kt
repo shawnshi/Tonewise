@@ -44,7 +44,7 @@ class AutoDjEngineTest {
     }
 
     @Test
-    fun `pure Auto DJ generates 50 songs with 70-30 split and atomic classical works`() {
+    fun `pure Auto DJ generates 50 songs with 60-40 split and atomic classical works`() {
         val candidates = ArrayList<AutoDjTrackCandidate>()
         // 3-movement classical work
         candidates.add(makeCandidate(1, playCount = 5, bpm = 92.0, workKey = "beethoven-5", movementNumber = 3, artist = "Berlin Phil"))
@@ -60,8 +60,9 @@ class AutoDjEngineTest {
         val result = AutoDjEngine.generate(candidates, hourOfDay = 10, targetCount = 50, randomSeed = 42)
         assertEquals(50, result.orderedTrackUids.size)
         assertEquals(50, result.orderedTrackUids.distinct().size)
-        assertTrue("Expected frequent >= 30, got ${result.frequentCount}", result.frequentCount >= 30)
-        assertTrue("Expected discovery >= 10, got ${result.discoveryCount}", result.discoveryCount >= 10)
+        assertEquals(50, result.frequentCount + result.discoveryCount)
+        assertTrue("Expected frequent in 27..33, got ${result.frequentCount}", result.frequentCount in 27..33)
+        assertTrue("Expected discovery in 17..23, got ${result.discoveryCount}", result.discoveryCount in 17..23)
 
         // If any movement of beethoven-5 was selected, all 3 must appear contiguously in order 1,2,3 (uid-2, uid-3, uid-1)
         val idx1 = result.orderedTrackUids.indexOf("uid-2")
@@ -69,6 +70,15 @@ class AutoDjEngineTest {
             assertEquals("uid-3", result.orderedTrackUids[idx1 + 1])
             assertEquals("uid-1", result.orderedTrackUids[idx1 + 2])
         }
+
+        // Pure solo library must hit exact 30 frequent : 20 discovery (6:4)
+        val soloCandidates =
+            (1..60).map { i -> makeCandidate(i, playCount = 4, bpm = 90.0 + (i % 15)) } +
+                (61..120).map { i -> makeCandidate(i, playCount = 0, bpm = 88.0 + (i % 16)) }
+        val soloResult = AutoDjEngine.generate(soloCandidates, hourOfDay = 10, targetCount = 50, randomSeed = 42)
+        assertEquals(50, soloResult.orderedTrackUids.size)
+        assertEquals(30, soloResult.frequentCount)
+        assertEquals(20, soloResult.discoveryCount)
     }
 
     @Test
@@ -198,5 +208,249 @@ class AutoDjEngineTest {
             }
         val res = AutoDjEngine.generate(candidates, hourOfDay = 10, targetCount = 4, randomSeed = 1)
         assertEquals(listOf("uid-1", "uid-2", "uid-3", "uid-4", "uid-5", "uid-6"), res.orderedTrackUids)
+    }
+
+    @Test
+    fun `opener diversity and cooldown prevent repeating same first track`() {
+        val candidates =
+            (1..80).map { i ->
+                makeCandidate(
+                    idx = i,
+                    playCount = if (i <= 45) 5 else 0,
+                    bpm = 96.0 + (i % 12),
+                    energy = "medium",
+                    artist = "Artist $i",
+                )
+            }
+        val openers =
+            (1..10).map { seed ->
+                AutoDjEngine.generate(candidates, hourOfDay = 10, targetCount = 30, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+            }
+        val distinctCount = openers.toSet().size
+        assertTrue("Expected >= 5 distinct openers across 10 seeds, got $distinctCount ($openers)", distinctCount >= 5)
+
+        val blocked = setOf(openers.first(), openers[1])
+        val afterCooldown =
+            AutoDjEngine.generate(
+                candidates,
+                hourOfDay = 10,
+                targetCount = 30,
+                randomSeed = 1,
+                recentOpenerUids = blocked,
+            )
+        assertTrue(
+            "Expected opener ${afterCooldown.orderedTrackUids.first()} not in cooldown set $blocked",
+            afterCooldown.orderedTrackUids.first() !in blocked,
+        )
+    }
+
+    @Test
+    fun `untagged BPM tracks do not monopolize opener over measured BPM tracks`() {
+        val measured =
+            (1..30).map { i ->
+                makeCandidate(
+                    idx = i,
+                    playCount = 4,
+                    bpm = 100.0 + (i % 5),
+                    energy = "medium",
+                    artist = "Measured $i",
+                    trackUid = "meas-$i",
+                )
+            }
+        val untagged =
+            (31..60).map { i ->
+                makeCandidate(
+                    idx = i,
+                    playCount = 4,
+                    bpm = null,
+                    energy = "medium",
+                    artist = "Untagged $i",
+                    trackUid = "untag-$i",
+                )
+            }
+        val candidates = untagged + measured
+        var measuredOpenerCount = 0
+        for (seed in 1..20) {
+            val first =
+                AutoDjEngine.generate(candidates, hourOfDay = 10, targetCount = 20, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+            if (first.startsWith("meas-")) measuredOpenerCount++
+        }
+        assertTrue(
+            "Expected measured-BPM tracks to open most runs (got $measuredOpenerCount/20)",
+            measuredOpenerCount >= 16,
+        )
+    }
+
+    @Test
+    fun `recency decay cools down recently played tracks`() {
+        val nowMs = 1_760_000_000_000L
+        val recent =
+            (1..30).map { i ->
+                AutoDjTrackCandidate(
+                    trackUid = "rec-$i",
+                    title = "Recent $i",
+                    artist = "R $i",
+                    effectivePlayCount = 10,
+                    rating = 4,
+                    tempoBpm = 102.0,
+                    tempoBucket = "Moderate",
+                    djEnergy = "medium",
+                    djVocals = "vocal",
+                    djScenes = emptyList(),
+                    moods = emptyList(),
+                    lastPlayedTsMs = nowMs - 2L * 3_600_000L, // 2h ago
+                )
+            }
+        val older =
+            (1..30).map { i ->
+                AutoDjTrackCandidate(
+                    trackUid = "old-$i",
+                    title = "Older $i",
+                    artist = "O $i",
+                    effectivePlayCount = 10,
+                    rating = 4,
+                    tempoBpm = 102.0,
+                    tempoBucket = "Moderate",
+                    djEnergy = "medium",
+                    djVocals = "vocal",
+                    djScenes = emptyList(),
+                    moods = emptyList(),
+                    lastPlayedTsMs = nowMs - 30L * 86_400_000L, // 30d ago
+                )
+            }
+        val res =
+            AutoDjEngine.generate(
+                candidates = recent + older,
+                hourOfDay = 10,
+                targetCount = 20,
+                nowMs = nowMs,
+                randomSeed = 99,
+            )
+        val oldCount = res.orderedTrackUids.count { it.startsWith("old-") }
+        val recCount = res.orderedTrackUids.count { it.startsWith("rec-") }
+        assertTrue("Expected older tracks ($oldCount) to outnumber <6h recent tracks ($recCount)", oldCount > recCount)
+    }
+
+    @Test
+    fun `scene opener personality and bucketed arcs diversify openers`() {
+        val nowMs = 1_760_000_000_000L
+        val focusPool =
+            (1..40).map { i ->
+                AutoDjTrackCandidate(
+                    trackUid = "inst-$i",
+                    title = "Inst $i",
+                    artist = "I $i",
+                    effectivePlayCount = 4,
+                    rating = 4,
+                    tempoBpm = 90.0 + (i % 6),
+                    tempoBucket = "Moderate",
+                    djEnergy = "low",
+                    djVocals = "instrumental",
+                    djScenes = listOf("focus"),
+                    moods = listOf("calm"),
+                )
+            } +
+                (1..40).map { i ->
+                    AutoDjTrackCandidate(
+                        trackUid = "voc-$i",
+                        title = "Voc $i",
+                        artist = "V $i",
+                        effectivePlayCount = 4,
+                        rating = 4,
+                        tempoBpm = 90.0 + (i % 6),
+                        tempoBucket = "Moderate",
+                        djEnergy = "low",
+                        djVocals = "vocal",
+                        djScenes = listOf("focus"),
+                        moods = listOf("bright"),
+                    )
+                }
+        val allIds = focusPool.map { it.trackUid }.toSet()
+        val focusCtx = AutoDjSceneContext("focus", "Focus", matchedUids = allIds, sortArc = "flat")
+        val focusInstOpeners =
+            (1..12).count { seed ->
+                AutoDjEngine.generate(focusPool, hourOfDay = 10, targetCount = 20, sceneContext = focusCtx, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+                    .startsWith("inst-")
+            }
+        assertTrue("Focus should favor instrumental openers (got $focusInstOpeners/12)", focusInstOpeners >= 9)
+
+        val popCtx = AutoDjSceneContext("pop", "Pop", matchedUids = allIds, sortArc = "flat")
+        val popVocOpeners =
+            (1..12).count { seed ->
+                AutoDjEngine.generate(focusPool, hourOfDay = 15, targetCount = 20, sceneContext = popCtx, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+                    .startsWith("voc-")
+            }
+        assertTrue("Pop should favor bright vocal openers (got $popVocOpeners/12)", popVocOpeners >= 9)
+
+        val rediscPool =
+            (1..40).map { i ->
+                AutoDjTrackCandidate(
+                    trackUid = "dusty-$i",
+                    title = "Dusty $i",
+                    artist = "D $i",
+                    effectivePlayCount = 0,
+                    rating = 0,
+                    tempoBpm = 92.0 + (i % 10),
+                    tempoBucket = "Moderate",
+                    djEnergy = "medium",
+                    djVocals = "vocal",
+                    djScenes = emptyList(),
+                    moods = listOf("warm"),
+                    lastPlayedTsMs = 0L,
+                )
+            }
+        val rediscCtx =
+            AutoDjSceneContext(
+                "rediscovery_90d",
+                "Rediscovery",
+                matchedUids = rediscPool.map { it.trackUid }.toSet(),
+                sortArc = "rediscovery_90d",
+            )
+        val rediscOpeners =
+            (1..10).map { seed ->
+                AutoDjEngine.generate(rediscPool, hourOfDay = 18, targetCount = 25, sceneContext = rediscCtx, nowMs = nowMs, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+            }
+        assertTrue(
+            "Rediscovery 90d should diversify openers (got ${rediscOpeners.toSet().size} distinct)",
+            rediscOpeners.toSet().size >= 5,
+        )
+
+        val energyPool =
+            (1..40).map { i ->
+                makeCandidate(
+                    idx = i,
+                    playCount = 4,
+                    bpm = 100.0 + (i % 20),
+                    energy = if (i <= 20) "medium" else "high",
+                    artist = "E $i",
+                )
+            }
+        val energyCtx =
+            AutoDjSceneContext(
+                "energy",
+                "Energy",
+                matchedUids = energyPool.map { it.trackUid }.toSet(),
+                sortArc = "energy_asc",
+            )
+        val energyOpeners =
+            (1..10).map { seed ->
+                AutoDjEngine.generate(energyPool, hourOfDay = 14, targetCount = 25, sceneContext = energyCtx, randomSeed = seed)
+                    .orderedTrackUids
+                    .first()
+            }
+        assertTrue(
+            "Energy asc bucket should diversify openers (got ${energyOpeners.toSet().size} distinct)",
+            energyOpeners.toSet().size >= 4,
+        )
     }
 }

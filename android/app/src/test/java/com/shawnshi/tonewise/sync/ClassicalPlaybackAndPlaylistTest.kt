@@ -318,6 +318,60 @@ class ClassicalPlaybackAndPlaylistTest {
         assertEquals(listOf(4, 5, 0, 1, 2, 3), seq)
     }
 
+    @Test
+    fun classicalWorkKey_effectiveMovementNumber_multiGenre_andLargeWorkShuffleOrder() {
+        val alb = FakeAlbum("Beethoven Piano Sonatas")
+        val m4 = FakeSong("m4", alb, "IV. Finale", "Sonata No. 1", null, null, 240_000L)
+        val m2 = FakeSong("m2", alb, "II. Adagio", "Sonata No. 1", null, null, 260_000L)
+        val m3 = FakeSong("m3", alb, "III. Menuetto", "Sonata No. 1", null, null, 210_000L)
+        val m1 = FakeSong("m1", alb, "I. Allegro", "Sonata No. 1", null, null, 300_000L)
+
+        assertEquals(1, ClassicalWorkKey.effectiveMovementNumber(m1))
+        assertEquals(2, ClassicalWorkKey.effectiveMovementNumber(m2))
+        assertEquals(3, ClassicalWorkKey.effectiveMovementNumber(m3))
+        assertEquals(4, ClassicalWorkKey.effectiveMovementNumber(m4))
+
+        val ordered = ClassicalWorkKey.orderPreservingWorks(listOf(m4, m2, m3, m1))
+        assertEquals(listOf(m1.uid, m2.uid, m3.uid, m4.uid), ordered.map { it.uid })
+
+        // Multi-genre classical detection when "Classical" is not the first genre
+        val multiGenreAlb = FakeAlbum("Orchestral Works")
+        val g1 = FakeSong(
+            "mg1",
+            multiGenreAlb,
+            "Symphony No. 1: I. Allegro",
+            null,
+            null,
+            null,
+            300_000L,
+            genres = listOf(FakeGenre("Orchestral"), FakeGenre("Classical")),
+        )
+        assertTrue(ClassicalWorkKey.workBlockKey(g1) != null)
+        assertEquals(1, ClassicalWorkKey.effectiveMovementNumber(g1))
+
+        // WorkShuffleOrder on > 128 tracks keeps multi-movement works contiguous & in strict movement order
+        val soloAlb = FakeAlbum("Pop Mix")
+        val largeQueue = ArrayList<Song>(250)
+        largeQueue.addAll(listOf(m4, m2, m3, m1))
+        for (i in 0 until 246) {
+            largeQueue.add(FakeSong("solo_$i", soloAlb, "Track $i", null, null, null, 180_000L))
+        }
+        val shuffledIdx =
+            com.shawnshi.tonewise.playback.service.WorkShuffleOrder.createWorkAwareOrder(
+                largeQueue,
+                startIndex = -1,
+                random = kotlin.random.Random(7),
+            )
+        assertEquals(250, shuffledIdx.size)
+        val shuffledSongs = shuffledIdx.map { largeQueue[it] }
+        val startPos = shuffledSongs.indexOfFirst { it.uid == m1.uid }
+        assertTrue(startPos >= 0 && startPos + 3 < shuffledSongs.size)
+        assertEquals(
+            listOf(m1.uid, m2.uid, m3.uid, m4.uid),
+            shuffledSongs.subList(startPos, startPos + 4).map { it.uid },
+        )
+    }
+
     private class FakeAlbum(title: String) : Album {
         override val uid: Music.UID =
             requireNotNull(Music.UID.fromString("uaa${UUID.nameUUIDFromBytes(title.toByteArray())}"))
@@ -331,6 +385,16 @@ class ClassicalPlaybackAndPlaylistTest {
         override val artists: List<Artist> = emptyList()
     }
 
+    private class FakeGenre(rawName: String) : Genre {
+        override val uid: Music.UID =
+            requireNotNull(Music.UID.fromString("uag${UUID.nameUUIDFromBytes(rawName.toByteArray())}"))
+        override val name: Name.Known = Naming.simple().name(rawName, null)
+        override val songs: Collection<Song> = emptyList()
+        override val artists: Collection<Artist> = emptyList()
+        override val covers: CoverCollection = CoverCollection.from(emptyList())
+        override val durationMs: Long = 0L
+    }
+
     private class FakeSong(
         idSeed: String,
         override val album: Album,
@@ -341,6 +405,7 @@ class ClassicalPlaybackAndPlaylistTest {
         override val durationMs: Long,
         override val composers: List<String> = emptyList(),
         override val conductors: List<String> = emptyList(),
+        override val genres: List<Genre> = emptyList(),
     ) : Song {
         override val uid: Music.UID =
             requireNotNull(Music.UID.fromString("uas${UUID.nameUUIDFromBytes(idSeed.toByteArray())}"))
@@ -359,6 +424,5 @@ class ClassicalPlaybackAndPlaylistTest {
         override val addedMs: Long = 0L
         override val cover: Cover? = null
         override val artists: List<Artist> = emptyList()
-        override val genres: List<Genre> = emptyList()
     }
 }

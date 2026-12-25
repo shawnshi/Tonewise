@@ -18,6 +18,7 @@
  
 package org.oxycblt.musikr.tag.interpret
 
+import java.util.concurrent.ConcurrentHashMap
 import org.oxycblt.musikr.Interpretation
 import org.oxycblt.musikr.Music
 import org.oxycblt.musikr.fs.File
@@ -42,6 +43,25 @@ internal interface TagInterpreter {
 }
 
 private class TagInterpreterImpl(private val interpretation: Interpretation) : TagInterpreter {
+    private val plainNameCache = ConcurrentHashMap<String, Name.Known>()
+    private val sortedNameCache = ConcurrentHashMap<Pair<String, String>, Name.Known>()
+
+    private fun cachedName(raw: String, sort: String?): Name.Known =
+        if (sort == null) {
+            plainNameCache.computeIfAbsent(raw) { interpretation.naming.name(it, null) }
+        } else {
+            sortedNameCache.computeIfAbsent(raw to sort) { (r, s) ->
+                interpretation.naming.name(r, s)
+            }
+        }
+
+    private fun cachedName(raw: String?, sort: String?, placeholder: Placeholder): Name =
+        if (raw != null) {
+            cachedName(raw, sort)
+        } else {
+            Name.Unknown(placeholder)
+        }
+
     private companion object {
         val VALID_DJ_VOCALS = setOf("vocal", "instrumental", "unknown")
         val VALID_DJ_ENERGY = setOf("low", "medium", "high", "unknown")
@@ -153,7 +173,7 @@ private class TagInterpreterImpl(private val interpretation: Interpretation) : T
             modifiedMs = song.file.modifiedMs,
             addedMs = song.addedMs,
             musicBrainzId = musicBrainzId,
-            name = interpretation.naming.name(songNameOrFileWithoutExtCorrect, song.tags.sortName),
+            name = cachedName(songNameOrFileWithoutExtCorrect, song.tags.sortName),
             rawName = songNameOrFileWithoutExtCorrect,
             track = song.tags.track,
             disc = song.tags.disc?.let { Disc(it, song.tags.subtitle) },
@@ -203,7 +223,7 @@ private class TagInterpreterImpl(private val interpretation: Interpretation) : T
         val name = parsedTags.albumName ?: deviceFile.path.directory.name
         return PreAlbum(
             musicBrainzId = parsedTags.albumMusicBrainzId?.toUuidOrNull(),
-            name = interpretation.naming.name(name, parsedTags.albumSortName, Placeholder.ALBUM),
+            name = cachedName(name, parsedTags.albumSortName, Placeholder.ALBUM),
             rawName = name,
             releaseType =
                 ReleaseType.parse(interpretation.separators.split(parsedTags.releaseTypes))
@@ -236,7 +256,7 @@ private class TagInterpreterImpl(private val interpretation: Interpretation) : T
         sortName: String?,
         interpretation: Interpretation,
     ): PreArtist {
-        val name = interpretation.naming.name(rawName, sortName, Placeholder.ARTIST)
+        val name = cachedName(rawName, sortName, Placeholder.ARTIST)
         val musicBrainzId = musicBrainzId?.toUuidOrNull()
         return PreArtist(musicBrainzId, name, rawName)
     }
@@ -254,7 +274,7 @@ private class TagInterpreterImpl(private val interpretation: Interpretation) : T
     }
 
     private fun makePreGenre(rawName: String?, interpretation: Interpretation) =
-        PreGenre(interpretation.naming.name(rawName, null, Placeholder.GENRE), rawName)
+        PreGenre(cachedName(rawName, null, Placeholder.GENRE), rawName)
 
     private fun unknownPreGenre() = PreGenre(Name.Unknown(Placeholder.GENRE), null)
 }

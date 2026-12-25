@@ -52,6 +52,8 @@ interface UISettings : Settings<UISettings.Listener> {
     var playbackVinylStyle: VinylStyle
     /** Whether Now Playing uses a soft cover-derived radial glow instead of the album mosaic. */
     var useAmbientPlaybackBackdrop: Boolean
+    /** Whether track rows use compact audiophile density (tighter vertical padding). */
+    var compactListDensity: Boolean
 
     interface Listener {
         /** Called when [roundMode] changes. */
@@ -62,6 +64,8 @@ interface UISettings : Settings<UISettings.Listener> {
         fun onVinylStyleChanged() {}
         /** Called when [useAmbientPlaybackBackdrop] changes. */
         fun onPlaybackBackdropChanged() {}
+        /** Called when [compactListDensity] changes. */
+        fun onListDensityChanged() {}
     }
 }
 
@@ -152,6 +156,19 @@ class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
             }
         }
 
+    override var compactListDensity: Boolean
+        get() =
+            sharedPreferences.getBoolean(
+                getString(R.string.set_key_compact_list_density),
+                false,
+            )
+        set(value) {
+            sharedPreferences.edit {
+                putBoolean(getString(R.string.set_key_compact_list_density), value)
+                apply()
+            }
+        }
+
     override fun migrate() {
         if (sharedPreferences.contains(OLD_KEY_ACCENT3)) {
             L.d("Migrating $OLD_KEY_ACCENT3")
@@ -185,6 +202,9 @@ class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
         } else if (key == getString(R.string.set_key_playback_ambient_backdrop)) {
             L.d("Dispatching playback ambient backdrop setting change")
             listener.onPlaybackBackdropChanged()
+        } else if (key == getString(R.string.set_key_compact_list_density)) {
+            L.d("Dispatching compact list density setting change")
+            listener.onListDensityChanged()
         }
     }
 

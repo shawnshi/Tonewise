@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:layout_width="match_parent"
+    android:layout_height="@dimen/size_touchable_medium"
+    android:minHeight="@dimen/size_touchable_medium"
+    tools:parentTag="androidx.constraintlayout.widget.ConstraintLayout">
+
+    <TextView
+        android:id="@+id/playback_scene_pill"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:fontFamily="sans-serif-medium"
+        android:maxLines="1"
+        android:paddingStart="12dp"
+        android:paddingTop="2dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="0dp"
+        android:textColor="?attr/colorPrimary"
+        android:textSize="11sp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent"
+        tools:text="Focus · Slot #2 (12)" />
+
+    <com.shawnshi.tonewise.image.CoverView
+        android:id="@+id/playback_cover"
+        style="@style/Widget.Auxio.Image.Small"
+        android:layout_width="38dp"
+        android:layout_height="38dp"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="6dp"
+        android:layout_marginBottom="6dp"
+        app:enablePlaybackIndicator="false"
+        app:enableSelectionBadge="false"
+        app:layout_constraintBottom_toTopOf="@+id/playback_progress_container"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@+id/playback_scene_pill" />
+
+    <TextView
+        android:id="@+id/playback_song"
+        style="@style/Widget.Auxio.TextView.Primary.Compact"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="16dp"
+        android:includeFontPadding="false"
+        android:textSize="13.5sp"
+        app:layout_constraintBottom_toTopOf="@+id/playback_info"
+        app:layout_constraintEnd_toStartOf="@+id/playback_controls_wrapper"
+        app:layout_constraintStart_toEndOf="@+id/playback_cover"
+        app:layout_constraintTop_toTopOf="@+id/playback_cover"
+        app:layout_constraintVertical_chainStyle="packed"
+        tools:text="Symphony No. 9 in D Minor" />
+
+    <TextView
+        android:id="@+id/playback_info"
+        style="@style/Widget.Auxio.TextView.Secondary.Compact"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="2dp"
+        android:layout_marginEnd="16dp"
+        android:ellipsize="marquee"
+        android:includeFontPadding="false"
+        android:marqueeRepeatLimit="marquee_forever"
+        android:textSize="11.5sp"
+        app:layout_constraintBottom_toBottomOf="@+id/playback_cover"
+        app:layout_constraintEnd_toStartOf="@+id/playback_controls_wrapper"
+        app:layout_constraintStart_toEndOf="@+id/playback_cover"
+        app:layout_constraintTop_toBottomOf="@+id/playback_song"
+        tools:text="Herbert von Karajan · Berliner Philharmoniker" />
+
+    <com.shawnshi.tonewise.playback.ui.ForcedLTRFrameLayout
+        android:id="@+id/playback_controls_wrapper"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="4dp"
+        app:layout_constraintBottom_toTopOf="@+id/playback_progress_container"
+        app:layout_constraintEnd_toStartOf="@+id/playback_appbar_more"
+        app:layout_constraintTop_toBottomOf="@+id/playback_scene_pill">
+
+        <com.google.android.material.button.MaterialButtonGroup
+            android:id="@+id/playback_controls_container"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal"
+            android:spacing="4dp"
+            app:buttonSizeChange="@xml/safe_button_group_size_change">
+
+            <com.shawnshi.tonewise.ui.RippleFixMaterialButton
+                android:id="@+id/playback_prev_action"
+                style="@style/Widget.Auxio.Button.Playback.Skip"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:contentDescription="@string/desc_skip_prev"
+                android:insetLeft="0dp"
+                android:insetTop="0dp"
+                android:insetRight="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="44dp"
+                android:minHeight="44dp"
+                android:padding="10dp"
+                app:icon="@drawable/ic_skip_prev_24"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp"
+                app:iconSize="22dp"
+                app:materialSizeOverlay="@style/SizeOverlay.Material3Expressive.Button.IconButton.Small" />
+
+            <com.shawnshi.tonewise.ui.RippleFixMaterialButton
+                android:id="@+id/playback_play_pause"
+                style="@style/Widget.Auxio.Button.Playback.PlayPause"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checkable="true"
+                android:contentDescription="@string/desc_play_pause"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="44dp"
+                android:minHeight="44dp"
+                app:icon="@drawable/sel_playing_state_24"
+                app:materialSizeOverlay="@style/SizeOverlay.Material3Expressive.Button.IconButton.Small" />
+
+            <com.shawnshi.tonewise.playback.ui.button.WidthFixMaterialButton
+                android:id="@+id/playback_secondary_action"
+                style="@style/Widget.Auxio.Button.Playback.Toggle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/desc_skip_next"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="44dp"
+                android:minHeight="44dp"
+                app:materialSizeOverlay="@style/SizeOverlay.Material3Expressive.Button.IconButton.Small"
+                tools:icon="@drawable/ic_skip_next_24" />
+        </com.google.android.material.button.MaterialButtonGroup>
+
+    </com.shawnshi.tonewise.playback.ui.ForcedLTRFrameLayout>
+
+    <com.shawnshi.tonewise.ui.RippleFixMaterialButton
+        android:id="@+id/playback_appbar_more"
+        style="@style/Widget.Auxio.Button.Playback.More"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="8dp"
+        android:contentDescription="@string/lbl_queue"
+        android:insetLeft="0dp"
+        android:insetTop="0dp"
+        android:insetRight="0dp"
+        android:insetBottom="0dp"
+        android:minWidth="44dp"
+        android:minHeight="44dp"
+        app:icon="@drawable/ic_more_24"
+        app:layout_constraintBottom_toTopOf="@+id/playback_progress_container"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@+id/playback_scene_pill"
+        app:materialSizeOverlay="@style/SizeOverlay.Material3Expressive.Button.IconButton.Small" />
+
+    <com.shawnshi.tonewise.playback.ui.ForcedLTRFrameLayout
+        android:id="@+id/playback_progress_container"
+        android:layout_width="match_parent"
+        android:layout_height="2dp"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent">
+
+        <com.google.android.material.progressindicator.LinearProgressIndicator
+            android:id="@+id/playback_progress_bar"
+            android:layout_width="match_parent"
+            android:layout_height="2dp"
+            android:layout_gravity="bottom"
+            android:layout_marginStart="0dp"
+            android:layout_marginEnd="0dp"
+            app:trackCornerRadius="0dp"
+            app:trackThickness="2dp"
+            tools:progress="70" />
+
+    </com.shawnshi.tonewise.playback.ui.ForcedLTRFrameLayout>
+
+</androidx.constraintlayout.widget.ConstraintLayout>

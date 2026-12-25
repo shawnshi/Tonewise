@@ -21,11 +21,28 @@ public sealed partial class CommandPaletteView : UserControl
 
     internal void FocusSearchBox() => CommandPaletteSearchBox.Focus(FocusState.Keyboard);
 
+    internal void ApplyInitialQuery(string text)
+    {
+        CommandPaletteSearchBox.Text = text;
+        CommandPaletteSearchBox.SelectionStart = text.Length;
+        CommandPaletteSearchBox.Focus(FocusState.Keyboard);
+    }
+
     private void OnBackdropPressed(object sender, PointerRoutedEventArgs e)
     {
         if (ReferenceEquals(e.OriginalSource, PaletteBackdrop))
         {
             _host.CloseCommandPalette();
+        }
+    }
+
+    private void OnQuickFacetChipClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string snippet })
+        {
+            CommandPaletteSearchBox.Text = snippet;
+            CommandPaletteSearchBox.SelectionStart = snippet.Length;
+            CommandPaletteSearchBox.Focus(FocusState.Keyboard);
         }
     }
 

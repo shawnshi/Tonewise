@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Tonewise.Desktop.Controls.SignalPathPopoverView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:workbench="using:Tonewise.SyncHost.Workbench">
+
+    <Border
+        Background="{ThemeResource ZuneSurfaceCardBrush}"
+        BorderBrush="{ThemeResource ZuneHairlineBrush}"
+        BorderThickness="1"
+        Padding="12,10">
+        <StackPanel Spacing="10">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Spacing="1">
+                    <TextBlock
+                        Text="信号链路拓扑 (SIGNAL PATH)"
+                        FontSize="10.5"
+                        FontWeight="SemiBold"
+                        CharacterSpacing="80"
+                        Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                    <TextBlock
+                        Text="{x:Bind TierSummary, Mode=OneWay}"
+                        FontSize="11.5"
+                        Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                        TextWrapping="Wrap" />
+                </StackPanel>
+                <Border
+                    Grid.Column="1"
+                    Padding="7,3"
+                    VerticalAlignment="Center"
+                    Background="{ThemeResource ZuneSurfaceElevatedBrush}"
+                    BorderBrush="{x:Bind TierBrush, Mode=OneWay}"
+                    BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="5">
+                        <Ellipse Width="7" Height="7" Fill="{x:Bind TierBrush, Mode=OneWay}" VerticalAlignment="Center" />
+                        <TextBlock
+                            Text="{x:Bind TierLabel, Mode=OneWay}"
+                            FontSize="11"
+                            FontWeight="SemiBold"
+                            Foreground="{x:Bind TierBrush, Mode=OneWay}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+
+            <Rectangle Height="1" Fill="{ThemeResource ZuneHairlineSubtleBrush}" />
+
+            <ItemsControl x:Name="SignalNodesControl">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="workbench:SignalPathNodeItem">
+                        <Grid ColumnSpacing="10" Margin="0,2">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="14" />
+                                <ColumnDefinition Width="52" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" VerticalAlignment="Stretch">
+                                <Rectangle Width="1" Fill="{ThemeResource ZuneHairlineBrush}" HorizontalAlignment="Center" />
+                                <Ellipse
+                                    Width="7"
+                                    Height="7"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center"
+                                    Fill="{ThemeResource ZuneSignalDspBrush}" />
+                            </Grid>
+                            <TextBlock
+                                Grid.Column="1"
+                                Text="{x:Bind Stage}"
+                                FontSize="11"
+                                Foreground="{ThemeResource ZuneInkTertiaryBrush}"
+                                VerticalAlignment="Center" />
+                            <StackPanel Grid.Column="2" Spacing="1" Padding="0,3">
+                                <TextBlock
+                                    Text="{x:Bind Title}"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource ZuneInkPrimaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
+                                <TextBlock
+                                    Text="{x:Bind Detail}"
+                                    FontSize="11"
+                                    FontFamily="Cascadia Mono, Consolas, Segoe UI"
+                                    Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                    TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Grid>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
+    </Border>
+</UserControl>

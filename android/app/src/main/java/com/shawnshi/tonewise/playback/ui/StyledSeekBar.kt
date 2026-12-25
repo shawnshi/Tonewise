@@ -62,7 +62,9 @@ constructor(context: Context, attrs: AttributeSet? = null, defStyleAttr: Int = 0
             value.toLong().dsToSecs().formatDurationSecs(true)
         }
         binding.seekBarSlider.dragTooltipFormatter = { value ->
-            value.toLong().dsToSecs().formatDurationSecs(true)
+            val posSecs = value.toLong().dsToSecs()
+            val remSecs = (durationDs.dsToSecs() - posSecs).coerceAtLeast(0L)
+            "${posSecs.formatDurationSecs(true)} · -${remSecs.formatDurationSecs(false)}"
         }
         val rippleAttr = TypedValue()
         if (context.theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, rippleAttr, true) && rippleAttr.resourceId != 0) {

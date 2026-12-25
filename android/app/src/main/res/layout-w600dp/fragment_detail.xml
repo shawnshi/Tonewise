@@ -24,7 +24,8 @@
         <com.shawnshi.tonewise.ui.AuxioToolbar
             android:id="@+id/detail_normal_toolbar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
+            android:minHeight="48dp"
             android:clickable="true"
             android:focusable="true"
             app:menu="@menu/toolbar_detail_land"
@@ -33,7 +34,8 @@
         <com.shawnshi.tonewise.ui.AuxioToolbar
             android:id="@+id/detail_selection_toolbar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
+            android:minHeight="48dp"
             android:clickable="true"
             android:focusable="true"
             app:menu="@menu/toolbar_selection"
@@ -42,7 +44,8 @@
         <com.shawnshi.tonewise.ui.AuxioToolbar
             android:id="@+id/detail_edit_toolbar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
+            android:minHeight="48dp"
             android:clickable="true"
             android:focusable="true"
             app:menu="@menu/toolbar_edit"
@@ -64,15 +67,16 @@
         android:layout_width="0dp"
         android:layout_height="0dp"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toStartOf="@+id/detail_recycler"
-        app:layout_constraintHorizontal_bias="0.5"
-        app:layout_constraintHorizontal_weight="1"
+        app:layout_constraintEnd_toStartOf="@+id/detail_pane_divider"
+        app:layout_constraintHorizontal_weight="0.40"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@+id/detail_toolbar">
+        app:layout_constraintTop_toBottomOf="@+id/detail_toolbar_divider">
 
         <com.shawnshi.tonewise.image.CoverView
             android:id="@+id/detail_cover"
             style="@style/Widget.Auxio.Image.Large"
+            android:layout_width="96dp"
+            android:layout_height="96dp"
             app:enablePlaybackIndicator="false"
             app:enableSelectionBadge="false"
             app:layout_constraintBottom_toTopOf="@+id/materialButtonGroup"
@@ -85,13 +89,13 @@
             android:id="@+id/detail_type"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="@dimen/spacing_medium"
+            android:layout_marginStart="@dimen/spacing_mid_medium"
             android:textAppearance="?attr/textAppearanceLabelMediumEmphasized"
             android:textColor="?attr/colorSecondary"
             app:layout_constraintBottom_toTopOf="@+id/detail_name"
             app:layout_constraintEnd_toEndOf="@+id/materialButtonGroup"
             app:layout_constraintStart_toEndOf="@+id/detail_cover"
-            app:layout_constraintTop_toTopOf="@+id/detail_cover"
+            app:layout_constraintTop_toTopOf="parent"
             app:layout_constraintVertical_chainStyle="packed"
             tools:text="Type" />
 
@@ -100,6 +104,8 @@
             style="@style/Widget.Auxio.TextView.Detail"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="2"
             app:layout_constraintBottom_toTopOf="@+id/detail_subhead"
             app:layout_constraintEnd_toEndOf="@+id/detail_type"
             app:layout_constraintStart_toStartOf="@+id/detail_type"
@@ -124,7 +130,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:textColor="?android:attr/textColorSecondary"
-            app:layout_constraintBottom_toBottomOf="@+id/detail_cover"
+            app:layout_constraintBottom_toTopOf="@+id/materialButtonGroup"
             app:layout_constraintEnd_toEndOf="@+id/detail_type"
             app:layout_constraintStart_toStartOf="@+id/detail_name"
             app:layout_constraintTop_toBottomOf="@+id/detail_subhead"
@@ -135,12 +141,10 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_marginHorizontal="@dimen/spacing_medium"
-            android:layout_marginTop="@dimen/spacing_mid_medium"
+            android:layout_marginTop="10dp"
             android:spacing="@dimen/spacing_small"
             app:layout_constraintBottom_toBottomOf="parent"
             app:layout_constraintEnd_toEndOf="parent"
-            app:layout_constraintHorizontal_bias="0.5"
-            app:layout_constraintHorizontal_weight="1"
             app:layout_constraintStart_toStartOf="parent"
             app:layout_constraintTop_toBottomOf="@+id/detail_cover">
 
@@ -166,6 +170,16 @@
 
     </androidx.constraintlayout.widget.ConstraintLayout>
 
+    <View
+        android:id="@+id/detail_pane_divider"
+        android:layout_width="1dp"
+        android:layout_height="0dp"
+        android:alpha="0.35"
+        android:background="?attr/colorOutlineVariant"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toStartOf="@+id/detail_recycler"
+        app:layout_constraintStart_toEndOf="@+id/detail_pane"
+        app:layout_constraintTop_toBottomOf="@+id/detail_toolbar_divider" />
 
     <com.shawnshi.tonewise.list.recycler.FastScrollRecyclerView
         android:id="@+id/detail_recycler"
@@ -174,9 +188,8 @@
         android:layout_height="0dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintHorizontal_bias="0.5"
-        app:layout_constraintHorizontal_weight="1"
-        app:layout_constraintStart_toEndOf="@+id/detail_pane"
+        app:layout_constraintHorizontal_weight="0.60"
+        app:layout_constraintStart_toEndOf="@+id/detail_pane_divider"
         app:layout_constraintTop_toBottomOf="@+id/detail_toolbar_divider"
         tools:listitem="@layout/item_song" />
 </androidx.constraintlayout.widget.ConstraintLayout>

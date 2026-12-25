@@ -82,7 +82,8 @@ public sealed partial class MainViewModel
                         t => t.ComposersDisplay,
                         t => t.ConductorsDisplay,
                         t => t.AlbumDirectory,
-                        t => t.RelPath)
+                        t => t.RelPath,
+                        t => t.AlbumArtist)
                     : null;
                 var prebuiltPins = new List<QuickplayTileItem>(rawPins.Count);
                 bool hasPlaylistPins = false;
@@ -131,7 +132,7 @@ public sealed partial class MainViewModel
     private static QuickplayTrackSeed ToQuickplaySeed(TrackItem t) => new(
         t.TrackUid, t.Title, t.Album, t.ArtistsDisplay, t.WorkName, t.ConductorsDisplay,
         t.Rating, t.EffectivePlayCount, t.LastPlayedTsMs, t.MtimeMs, t.Year, t.CoverArtPath,
-        t.DiscNumber, t.MovementNumber, t.TrackNumber, t.RelPath);
+        t.DiscNumber, t.MovementNumber, t.TrackNumber, t.RelPath, t.AlbumArtist);
 
     private void ApplyStage1LoadedLibrary(
         string musicRoot,
@@ -685,6 +686,13 @@ public sealed partial class MainViewModel
     private (long DataVersion, FiveDimTrackEntry<TrackItem>[] Entries)? _cachedFiveDimIndex;
     private long _searchSuggestionGen;
 
+    private static string ResolveTrackAlbumScope(TrackItem t) =>
+        WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay, t.AlbumArtist);
+
+    private static (string? WorkName, int? MovementNumber) ResolveTrackWorkAndMovement(TrackItem t) =>
+        WorkAwareShuffleEngine.ResolveEffectiveWorkAndMovement(
+            t.Title, t.WorkName, t.MovementName, t.MovementNumber, t.Genre, t.ComposersDisplay, t.ConductorsDisplay);
+
     private FiveDimTrackEntry<TrackItem>[] GetOrBuildFiveDimIndex()
     {
         if (_cachedFiveDimIndex is { } cached && cached.DataVersion == _libraryDataVersion)
@@ -706,7 +714,11 @@ public sealed partial class MainViewModel
             t => t.DiscNumber,
             t => t.MovementNumber,
             t => t.TrackNumber,
-            t => t.LastPlayedTsMs);
+            t => t.LastPlayedTsMs,
+            getAlbumArtist: t => t.AlbumArtist,
+            getTitle: t => t.Title,
+            getMovementName: t => t.MovementName,
+            getComposersDisplay: t => t.ComposersDisplay);
         _cachedFiveDimIndex = (_libraryDataVersion, built);
         return built;
     }
@@ -1249,6 +1261,7 @@ public sealed partial class MainViewModel
             ActiveFilterPillsSummary = IsAlbumsGridMode ? "albums · 点击任意专辑封面查看曲目" : $"{PrimarySectionTitle} · 暂无匹配实体";
         }
         RefreshBreadcrumbs(group?.Title);
+        RefreshLeftMasterIndexVisibility();
     }
 
     [RelayCommand]
@@ -1266,6 +1279,8 @@ public sealed partial class MainViewModel
         StatusMessage = $"已将当前场景 ({FilteredTracks.Count} 首) 快照固化为静态歌单: {name}";
     }
 
+    private readonly List<string> _recentAutoDjOpeners = new(8);
+
     [RelayCommand]
     public void GenerateAutoDjPlaylist()
     {
@@ -1277,30 +1292,51 @@ public sealed partial class MainViewModel
         }
 
         var candidates = playable
-            .Select(t => new AutoDjTrackCandidate(
-                TrackUid: t.TrackUid,
-                Title: t.Title,
-                Artist: t.ArtistsDisplay,
-                EffectivePlayCount: t.EffectivePlayCount,
-                Rating: t.Rating,
-                TempoBpm: t.TempoBpm,
-                TempoBucket: t.TempoBucket,
-                DjEnergy: t.DjEnergy,
-                DjVocals: t.DjVocals,
-                DjScene: t.DjScene,
-                Moods: t.Moods,
-                LastPlayedTsMs: t.LastPlayedTsMs,
-                WorkKey: WorkAwareShuffleEngine.BuildWorkBlockKey(
-                    t.WorkName,
-                    t.Album,
-                    WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay)),
-                MovementNumber: t.MovementNumber is > 0 ? t.MovementNumber : null,
-                DiscNumber: t.DiscNumber,
-                TrackNumber: t.TrackNumber,
-                RelPath: t.RelPath))
+            .Select(t =>
+            {
+                var (effWork, effMov) = ResolveTrackWorkAndMovement(t);
+                return new AutoDjTrackCandidate(
+                    TrackUid: t.TrackUid,
+                    Title: t.Title,
+                    Artist: t.ArtistsDisplay,
+                    EffectivePlayCount: t.EffectivePlayCount,
+                    Rating: t.Rating,
+                    TempoBpm: t.TempoBpm,
+                    TempoBucket: t.TempoBucket,
+                    DjEnergy: t.DjEnergy,
+                    DjVocals: t.DjVocals,
+                    DjScene: t.DjScene,
+                    Moods: t.Moods,
+                    LastPlayedTsMs: t.LastPlayedTsMs,
+                    WorkKey: WorkAwareShuffleEngine.BuildWorkBlockKey(
+                        effWork,
+                        t.Album,
+                        ResolveTrackAlbumScope(t)),
+                    MovementNumber: effMov,
+                    DiscNumber: t.DiscNumber,
+                    TrackNumber: t.TrackNumber,
+                    RelPath: t.RelPath);
+            })
             .ToList();
 
-        var res = AutoDjPlaylistGenerator.Generate(candidates, DateTime.Now, targetCount: 50);
+        var recentOpeners = _recentAutoDjOpeners.Count > 0
+            ? new HashSet<string>(_recentAutoDjOpeners, StringComparer.Ordinal)
+            : null;
+        var res = AutoDjPlaylistGenerator.Generate(
+            candidates,
+            DateTime.Now,
+            targetCount: 50,
+            recentOpenerUids: recentOpeners);
+        if (res.OrderedTrackUids.Count > 0)
+        {
+            string opener = res.OrderedTrackUids[0];
+            _recentAutoDjOpeners.RemoveAll(u => string.Equals(u, opener, StringComparison.Ordinal));
+            _recentAutoDjOpeners.Insert(0, opener);
+            if (_recentAutoDjOpeners.Count > 8)
+            {
+                _recentAutoDjOpeners.RemoveRange(8, _recentAutoDjOpeners.Count - 8);
+            }
+        }
         var byUid = playable.ToDictionary(t => t.TrackUid, StringComparer.Ordinal);
         var orderedTracks = new List<TrackItem>(res.OrderedTrackUids.Count);
         foreach (string uid in res.OrderedTrackUids)
@@ -1332,7 +1368,7 @@ public sealed partial class MainViewModel
         IsShuffleEnabled = false;
         FilteredTracks.ReplaceAll(orderedTracks);
         CurrentViewHeader = $"AutoDJ · {res.Profile.PeriodLabel} ({orderedTracks.Count} 首)";
-        ActiveFilterPillsSummary = $"常听 {res.FrequentCount} 首 (70%) · 探索 {res.DiscoveryCount} 首 (30%) · 邻曲最大差 {res.MaxAdjacentBpmDelta:0.#} BPM";
+        ActiveFilterPillsSummary = $"常听 {res.FrequentCount} 首 (60%) · 探索 {res.DiscoveryCount} 首 (40%) · 邻曲最大差 {res.MaxAdjacentBpmDelta:0.#} BPM";
         AutoDjSummaryText = $"{res.SummaryText} · 仅载入临时播放列表（未自动保存为歌单）";
         UpdateScenesStudioAndArcTelemetry();
 
@@ -1488,6 +1524,7 @@ public sealed partial class MainViewModel
 
         PrimaryViewSummary = defs.Length > 0 ? string.Join(" · ", defs.Select(d => d.Label)) : PrimarySectionTitle;
         RefreshBreadcrumbs();
+        RefreshLeftMasterIndexVisibility();
         SubTabsChanged?.Invoke();
     }
 
@@ -2095,15 +2132,19 @@ public sealed partial class MainViewModel
             var ordered = FiveDimBitmaskEvaluator.Evaluate(index, query, nowDaysBase, expandWholeWorks: true);
             if (string.Equals(query.SortArc, "work_shuffle", StringComparison.OrdinalIgnoreCase) && ordered.Count > 1)
             {
-                var descriptors = ordered.Select(t => new ShuffleTrackDescriptor(
-                    t.TrackUid,
-                    t.Album,
-                    t.WorkName,
-                    t.MovementNumber is > 0 ? t.MovementNumber : null,
-                    t.RelPath,
-                    WorkAwareShuffleEngine.BuildAlbumScope(t.Album, t.ConductorsDisplay),
-                    t.DiscNumber,
-                    t.TrackNumber)).ToList();
+                var descriptors = ordered.Select(t =>
+                {
+                    var (effWork, effMov) = ResolveTrackWorkAndMovement(t);
+                    return new ShuffleTrackDescriptor(
+                        t.TrackUid,
+                        t.Album,
+                        effWork,
+                        effMov,
+                        t.RelPath,
+                        ResolveTrackAlbumScope(t),
+                        t.DiscNumber,
+                        t.TrackNumber);
+                }).ToList();
                 int[] shuffledIdx = WorkAwareShuffleEngine.BuildWorkAwareOrder(descriptors, -1, _shuffleRandom);
                 ordered = shuffledIdx.Select(i => ordered[i]).ToList();
             }
@@ -2117,7 +2158,8 @@ public sealed partial class MainViewModel
         }
         else if (InboxAuditEvaluator.IsAuditOrRediscoveryMode(LibraryNavMode))
         {
-            working = working.Where(t => InboxAuditEvaluator.MatchesMode(
+            var poolBeforeMode = working as List<TrackItem> ?? working.ToList();
+            var modeMatches = poolBeforeMode.Where(t => InboxAuditEvaluator.MatchesMode(
                 LibraryNavMode,
                 t.Genre,
                 t.ComposersDisplay,
@@ -2130,7 +2172,40 @@ public sealed partial class MainViewModel
                 t.CoverArtPath,
                 t.DjVocals,
                 t.LastPlayedTsMs,
-                nowMs));
+                nowMs)).ToList();
+            if (string.Equals(LibraryNavMode, "rediscovery_90d", StringComparison.OrdinalIgnoreCase) && modeMatches.Count > 0)
+            {
+                var matchedWorkKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var matchedUids = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var m in modeMatches)
+                {
+                    matchedUids.Add(m.TrackUid);
+                    string? wk = BuildTrackWorkKey(m);
+                    if (!string.IsNullOrEmpty(wk)) matchedWorkKeys.Add(wk);
+                }
+                if (matchedWorkKeys.Count > 0)
+                {
+                    foreach (var cand in poolBeforeMode)
+                    {
+                        if (matchedUids.Contains(cand.TrackUid)) continue;
+                        string? wk = BuildTrackWorkKey(cand);
+                        if (!string.IsNullOrEmpty(wk) && matchedWorkKeys.Contains(wk))
+                        {
+                            modeMatches.Add(cand);
+                            matchedUids.Add(cand.TrackUid);
+                        }
+                    }
+                    var blocks = GroupTracksIntoWorkBlocks(modeMatches);
+                    var expanded = new List<TrackItem>(modeMatches.Count);
+                    foreach (var blk in blocks)
+                    {
+                        if (blk.Count > 1) blk.Sort(CompareClassicalMovements);
+                        expanded.AddRange(blk);
+                    }
+                    modeMatches = expanded;
+                }
+            }
+            working = modeMatches;
         }
 
         if (!string.IsNullOrWhiteSpace(SearchQuery))
@@ -2341,7 +2416,8 @@ public sealed partial class MainViewModel
                 t => t.ComposersDisplay,
                 t => t.ConductorsDisplay,
                 t => t.AlbumDirectory,
-                t => t.RelPath);
+                t => t.RelPath,
+                t => t.AlbumArtist);
             _cachedQuickplayIndex = built;
             _cachedQuickplayIndexVersion = dataVersion;
             return built;
@@ -2434,6 +2510,7 @@ public sealed partial class MainViewModel
         QuickplayTileCollectionHelper.ApplyDiff(QuickplayPins, snapshot.Pins);
         HasQuickplayPins = QuickplayPins.Count > 0;
         HasNoQuickplayPins = !HasQuickplayPins;
+        RefreshQuickplayDashboardTelemetry();
     }
 
     private IReadOnlyList<TrackItem> ResolveTracksForPinIndexed(
@@ -2524,8 +2601,10 @@ public sealed partial class MainViewModel
         int db = b.DiscNumber > 0 ? b.DiscNumber : int.MaxValue;
         int cmp = da.CompareTo(db);
         if (cmp != 0) return cmp;
-        int ma = a.MovementNumber is > 0 ? a.MovementNumber.Value : int.MaxValue;
-        int mb = b.MovementNumber is > 0 ? b.MovementNumber.Value : int.MaxValue;
+        int? movA = ResolveTrackWorkAndMovement(a).MovementNumber;
+        int? movB = ResolveTrackWorkAndMovement(b).MovementNumber;
+        int ma = movA is > 0 ? movA.Value : int.MaxValue;
+        int mb = movB is > 0 ? movB.Value : int.MaxValue;
         cmp = ma.CompareTo(mb);
         if (cmp != 0) return cmp;
         int ta = a.TrackNumber > 0 ? a.TrackNumber : int.MaxValue;
@@ -2548,8 +2627,8 @@ public sealed partial class MainViewModel
         {
             tracks.Sort((a, b) =>
             {
-                string scopeA = WorkAwareShuffleEngine.BuildAlbumScope(a.Album, a.ConductorsDisplay);
-                string scopeB = WorkAwareShuffleEngine.BuildAlbumScope(b.Album, b.ConductorsDisplay);
+                string scopeA = ResolveTrackAlbumScope(a);
+                string scopeB = ResolveTrackAlbumScope(b);
                 int cmp = StringComparer.OrdinalIgnoreCase.Compare(scopeA, scopeB);
                 return cmp != 0 ? cmp : CompareClassicalMovements(a, b);
             });
@@ -2583,8 +2662,8 @@ public sealed partial class MainViewModel
                 string labelB = !string.IsNullOrWhiteSpace(b[0].WorkName) ? b[0].WorkName : b[0].Album;
                 int cmp = StringComparer.CurrentCultureIgnoreCase.Compare(labelA, labelB);
                 if (cmp != 0) return cmp;
-                string scopeA = WorkAwareShuffleEngine.BuildAlbumScope(a[0].Album, a[0].ConductorsDisplay);
-                string scopeB = WorkAwareShuffleEngine.BuildAlbumScope(b[0].Album, b[0].ConductorsDisplay);
+                string scopeA = ResolveTrackAlbumScope(a[0]);
+                string scopeB = ResolveTrackAlbumScope(b[0]);
                 cmp = StringComparer.OrdinalIgnoreCase.Compare(scopeA, scopeB);
                 return cmp != 0 ? cmp : CompareClassicalMovements(a[0], b[0]);
             });

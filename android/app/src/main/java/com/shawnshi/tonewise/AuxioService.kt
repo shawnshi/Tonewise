@@ -84,13 +84,7 @@ class AuxioService :
         val task =
             Runnable {
                 synchronized(pendingIdleDemoteLock) { pendingIdleDemote = null }
-                if (!playbackFragment.isSessionOngoing && !playbackFragment.isPlaying) {
-                    updateForeground(ForegroundListener.Change.MEDIA_SESSION)
-                    if (!playbackFragment.isSessionOngoing && !playbackFragment.isPlaying && instanceForeground) {
-                        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                        setInstanceForeground(false)
-                    }
-                }
+                updateForeground(ForegroundListener.Change.INDEXER)
             }
         synchronized(pendingIdleDemoteLock) { pendingIdleDemote = task }
         mainHandler.postDelayed(task, 1500L)
@@ -114,24 +108,18 @@ class AuxioService :
         val hasActiveSessionOrPlay = playbackFragment.isSessionOngoing || playbackFragment.isPlaying
         if (hasActiveSessionOrPlay) {
             cancelPendingIdleDemote()
-            if (!instanceForeground) {
-                val activeNotification =
-                    playbackFragment.notification ?: playbackFragment.fallbackNotification
-                promoteForegroundSafe(activeNotification)
-            }
+            val activeNotification =
+                playbackFragment.notification ?: playbackFragment.fallbackNotification
+            promoteForegroundSafe(activeNotification)
         } else if (forceForeground) {
             cancelPendingIdleDemote()
-            if (!instanceForeground) {
-                val activeNotification =
-                    playbackFragment.notification ?: playbackFragment.fallbackNotification
-                promoteForegroundSafe(activeNotification)
-            }
+            val activeNotification =
+                playbackFragment.notification ?: playbackFragment.fallbackNotification
+            promoteForegroundSafe(activeNotification)
             scheduleIdleDemote()
         } else if (intent != null) {
             // Guarantees startForeground() completes synchronously within Android's 5s deadline.
-            if (!instanceForeground) {
-                promoteForegroundSafe(playbackFragment.fallbackNotification)
-            }
+            promoteForegroundSafe(playbackFragment.fallbackNotification)
             scheduleIdleDemote()
         }
         return START_NOT_STICKY
@@ -252,6 +240,22 @@ class AuxioService :
             false
         }
 
+    private fun notifySafe(notification: ForegroundServiceNotification): Boolean {
+        val canNotify =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+        if (!canNotify) return false
+        return try {
+            NotificationManagerCompat.from(this).notify(notification.code, notification.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     override fun updateForeground(change: ForegroundListener.Change) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             mainHandler.post { updateForeground(change) }
@@ -264,10 +268,20 @@ class AuxioService :
         if (mediaNotification != null || hasActivePlayback) {
             cancelPendingIdleDemote()
             val resolvedNotification = mediaNotification ?: playbackFragment.fallbackNotification
-            if (change == ForegroundListener.Change.MEDIA_SESSION || !instanceForeground) {
+            val wasForeground = instanceForeground
+            if (wasForeground && isServiceStarted) {
+                if (!notifySafe(resolvedNotification)) {
+                    promoteForegroundSafe(resolvedNotification)
+                }
+            } else {
                 promoteForegroundSafe(resolvedNotification)
             }
-            if (ServiceLifecyclePolicy.shouldEnsureStartedForPlayback(isServiceStarted, hasMediaNotification = true)) {
+            if (
+                ServiceLifecyclePolicy.shouldEnsureStartedForPlayback(
+                    isServiceStarted,
+                    hasMediaNotification = true,
+                ) || !wasForeground
+            ) {
                 val startIntent =
                     Intent(this, AuxioService::class.java)
                         .setAction(ACTION_START)
@@ -280,18 +294,9 @@ class AuxioService :
         } else {
             musicFragment.createNotification {
                 if (it != null) {
+                    cancelPendingIdleDemote()
                     if (!promoteForegroundSafe(it)) {
-                        val canNotify =
-                            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                                ContextCompat.checkSelfPermission(
-                                    this,
-                                    Manifest.permission.POST_NOTIFICATIONS,
-                                ) == PackageManager.PERMISSION_GRANTED
-                        if (canNotify) {
-                            try {
-                                NotificationManagerCompat.from(this).notify(it.code, it.build())
-                            } catch (_: SecurityException) {}
-                        }
+                        notifySafe(it)
                     }
                 } else {
                     if (playbackFragment.isSessionOngoing || playbackFragment.isPlaying) {

@@ -681,6 +681,7 @@ public sealed partial class MainViewModel
             includeLfeInDownmix: IncludeLfeInDownmix
         );
         UpdateAutoEqBadge();
+        RefreshSignalPathGraph();
         DspCurveChanged?.Invoke();
     }
 
@@ -693,6 +694,7 @@ public sealed partial class MainViewModel
             tpdfDitherEnabled: IsTpdfDitherEnabled,
             firDryWetMix: FirDryWetMix
         );
+        RefreshSignalPathGraph();
     }
 
     private static string BuildAutoEqMetaFingerprint(TrackItem track) =>

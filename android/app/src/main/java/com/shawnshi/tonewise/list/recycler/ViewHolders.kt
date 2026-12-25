@@ -21,6 +21,7 @@ package com.shawnshi.tonewise.list.recycler
 import android.annotation.SuppressLint
 import android.content.Context
 import android.view.ViewGroup
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.divider.MaterialDivider
 import com.shawnshi.tonewise.IntegerTable
@@ -36,7 +37,9 @@ import com.shawnshi.tonewise.list.adapter.SimpleDiffCallback
 import com.shawnshi.tonewise.music.areNamesTheSame
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
+import com.shawnshi.tonewise.playback.formatDurationMs
 import com.shawnshi.tonewise.playback.persist.PlayCountRepositoryImpl
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
 import com.shawnshi.tonewise.util.context
 import com.shawnshi.tonewise.util.getPlural
 import com.shawnshi.tonewise.util.inflater
@@ -60,14 +63,35 @@ class SongViewHolder private constructor(private val binding: ItemSongBinding) :
      * @param song The new [Song] to bind.
      * @param listener An [SelectableListListener] to bind interactions to.
      */
-    fun bind(song: Song, listener: SelectableListListener<Song>) {
+    fun bind(song: Song, listener: SelectableListListener<Song>, compact: Boolean = false) {
         listener.bind(song, this, menuButton = binding.songMenu)
+        val verticalPad =
+            if (compact) {
+                (4f * binding.root.resources.displayMetrics.density).toInt()
+            } else {
+                binding.root.resources.getDimensionPixelSize(R.dimen.spacing_mid_medium)
+            }
+        binding.root.setPadding(
+            binding.root.paddingLeft,
+            verticalPad,
+            binding.root.paddingRight,
+            verticalPad,
+        )
         binding.songAlbumCover.bind(song)
         binding.songName.text = song.name.resolve(binding.context)
         val artists = song.artists.resolveNames(binding.context)
         val album = song.album.name.resolve(binding.context)
         binding.songInfo.text = binding.context.getString(R.string.fmt_two, artists, album)
         binding.songMeta.text = formatSongMeta(binding.context, song)
+        binding.songDuration.text = song.durationMs.formatDurationMs(false)
+        val badge =
+            MobileUiExperienceLogic.formatAudioQualityMicroBadge(
+                sampleRateHz = song.sampleRateHz,
+                mimeType = song.format.mimeType,
+                bitrateKbps = song.bitrateKbps,
+            )
+        binding.songQualityBadge.isVisible = badge != null
+        binding.songQualityBadge.text = badge.orEmpty()
     }
 
     fun bindPlayCount(song: Song) {

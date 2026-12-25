@@ -26,37 +26,48 @@ package org.oxycblt.musikr.util
  * @return One or more [String]s split by the selector.
  */
 internal inline fun String.splitEscaped(selector: (Char) -> Boolean): List<String> {
+    if (isEmpty()) return emptyList()
+    var needsSlowPath = false
+    for (i in 0 until length) {
+        val c = this[i]
+        if (c == '\\' || selector(c)) {
+            needsSlowPath = true
+            break
+        }
+    }
+    if (!needsSlowPath) return listOf(this)
+
     val split = mutableListOf<String>()
-    var currentString = ""
+    val current = StringBuilder(length)
     var i = 0
 
     while (i < length) {
-        val a = get(i)
+        val a = this[i]
         val b = getOrNull(i + 1)
 
         if (selector(a)) {
             // Non-escaped separator, split the string here, making sure any stray whitespace
             // is removed.
-            split.add(currentString)
-            currentString = ""
+            split.add(current.toString())
+            current.setLength(0)
             i++
             continue
         }
 
         if (b != null && a == '\\' && (b == '\\' || selector(b))) {
             // Escaped backslash or separator character: emit literal char and advance past escape sequence.
-            currentString += b
+            current.append(b)
             i += 2
         } else {
             // Non-escaped, increment normally.
-            currentString += a
+            current.append(a)
             i++
         }
     }
 
-    if (currentString.isNotEmpty()) {
+    if (current.isNotEmpty()) {
         // Had an in-progress split string that is now terminated, add it.
-        split.add(currentString)
+        split.add(current.toString())
     }
 
     return split
@@ -77,4 +88,12 @@ internal fun String.correctWhitespace() = trim().ifBlank { null }
  *
  * @return A list of non-blank strings with trailing whitespace removed.
  */
-internal fun List<String>.correctWhitespace() = mapNotNull { it.correctWhitespace() }
+internal fun List<String>.correctWhitespace(): List<String> {
+    if (isEmpty()) return emptyList()
+    if (size == 1) {
+        val item = this[0]
+        val cleaned = item.correctWhitespace() ?: return emptyList()
+        return if (cleaned === item) this else listOf(cleaned)
+    }
+    return mapNotNull { it.correctWhitespace() }
+}

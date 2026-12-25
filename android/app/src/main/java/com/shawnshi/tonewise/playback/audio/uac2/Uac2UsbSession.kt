@@ -20,6 +20,7 @@ import timber.log.Timber as L
  * Manages a user-space USB Audio Class 2.0 session via Android [UsbManager] and Rust `usbdevfs`.
  */
 class Uac2UsbSession(private val context: Context) {
+    private val sessionLock = Any()
     private val usbManager: UsbManager? = context.getSystemService(UsbManager::class.java)
     private var connection: UsbDeviceConnection? = null
     private var claimedAc: UsbInterface? = null
@@ -30,7 +31,7 @@ class Uac2UsbSession(private val context: Context) {
     private var directPcmBuf: ByteBuffer? = null
 
     val isOpen: Boolean
-        get() = nativeHandle != 0L && connection != null
+        get() = synchronized(sessionLock) { nativeHandle != 0L && connection != null }
 
     val currentSampleRateHz: Int
         get() = activeSampleRateHz
@@ -50,23 +51,23 @@ class Uac2UsbSession(private val context: Context) {
         return null
     }
 
-    fun open(sampleRateHz: Int, channels: Int, minBits: Int = 24): Boolean {
+    fun open(sampleRateHz: Int, channels: Int, minBits: Int = 24): Boolean = synchronized(sessionLock) {
         close()
-        val mgr = usbManager ?: return false
-        val (device, profile) = findCompatibleUac2Device() ?: return false
-        val alt = profile.bestAltSettingFor(channels, minBits) ?: profile.bestAltSettingFor(channels, 16) ?: return false
-        val conn = runCatching { mgr.openDevice(device) }.getOrNull() ?: return false
+        val mgr = usbManager ?: return@synchronized false
+        val (device, profile) = findCompatibleUac2Device() ?: return@synchronized false
+        val alt = profile.bestAltSettingFor(channels, minBits) ?: profile.bestAltSettingFor(channels, 16) ?: return@synchronized false
+        val conn = runCatching { mgr.openDevice(device) }.getOrNull() ?: return@synchronized false
         try {
             val acIf = findInterface(device, profile.audioControlInterface, 0)
-            val asIf = findInterface(device, alt.interfaceNumber, alt.alternateSetting) ?: return closeAndFail(conn)
+            val asIf = findInterface(device, alt.interfaceNumber, alt.alternateSetting) ?: return@synchronized closeAndFail(conn)
             if (acIf != null && !conn.claimInterface(acIf, true)) {
                 L.w("UAC2 failed to claim AC interface ${acIf.id}")
             }
             if (!conn.claimInterface(asIf, true)) {
-                return closeAndFail(conn)
+                return@synchronized closeAndFail(conn)
             }
             if (!conn.setInterface(asIf)) {
-                return closeAndFail(conn)
+                return@synchronized closeAndFail(conn)
             }
             val clockId = alt.clockSourceId
             if (clockId > 0) {
@@ -86,7 +87,7 @@ class Uac2UsbSession(private val context: Context) {
                     )
                 }.getOrDefault(0L)
             if (handle == 0L) {
-                return closeAndFail(conn)
+                return@synchronized closeAndFail(conn)
             }
             connection = conn
             claimedAc = acIf
@@ -94,16 +95,16 @@ class Uac2UsbSession(private val context: Context) {
             nativeHandle = handle
             activeAlt = alt
             activeSampleRateHz = sampleRateHz
-            return true
+            true
         } catch (t: Throwable) {
             L.w(t, "UAC2 session open failed")
-            return closeAndFail(conn)
+            closeAndFail(conn)
         }
     }
 
-    fun writePcmBytes(src: ByteBuffer): Int {
+    fun writePcmBytes(src: ByteBuffer): Int = synchronized(sessionLock) {
         val handle = nativeHandle
-        if (handle == 0L || !src.hasRemaining()) return 0
+        if (handle == 0L || !src.hasRemaining()) return@synchronized 0
         val count = src.remaining()
         var direct = directPcmBuf
         if (direct == null || direct.capacity() < count) {
@@ -119,10 +120,10 @@ class Uac2UsbSession(private val context: Context) {
         direct.put(src)
         src.limit(prevLimit)
         direct.flip()
-        return TonewiseCore.uac2WritePcmDirect(handle, direct, toWrite)
+        TonewiseCore.uac2WritePcmDirect(handle, direct, toWrite)
     }
 
-    fun close() {
+    fun close() = synchronized(sessionLock) {
         val handle = nativeHandle
         nativeHandle = 0L
         if (handle != 0L) {

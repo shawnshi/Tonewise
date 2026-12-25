@@ -19,23 +19,34 @@
 package com.shawnshi.tonewise.detail
 
 import android.os.Bundle
+import androidx.core.view.isVisible
 import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
+import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearSmoothScroller
 import androidx.recyclerview.widget.RecyclerView
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.databinding.FragmentDetailBinding
 import com.shawnshi.tonewise.detail.list.AlbumDetailListAdapter
+import com.shawnshi.tonewise.detail.list.DetailListAdapter
+import com.shawnshi.tonewise.home.quickplay.QuickplayPinKind
+import com.shawnshi.tonewise.home.quickplay.QuickplayPinStore
+import com.shawnshi.tonewise.home.quickplay.prominentAlbumCoverId
 import com.shawnshi.tonewise.list.Item
 import com.shawnshi.tonewise.list.ListFragment
 import com.shawnshi.tonewise.list.menu.Menu
+import com.shawnshi.tonewise.list.recycler.TonewiseTrackSwipeCallback
 import com.shawnshi.tonewise.music.PlaylistDecision
 import com.shawnshi.tonewise.music.PlaylistMessage
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
 import com.shawnshi.tonewise.playback.PlaybackDecision
 import com.shawnshi.tonewise.playback.formatDurationMs
+import com.shawnshi.tonewise.sync.LanSyncRepository
+import com.shawnshi.tonewise.sync.QuickTagDialog
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
 import com.shawnshi.tonewise.util.collect
 import com.shawnshi.tonewise.util.collectImmediately
 import com.shawnshi.tonewise.util.getPlural
@@ -58,6 +69,8 @@ class AlbumDetailFragment : DetailFragment<Album, Song>() {
     // as a UID, as that is the only safe way to parcel an album.
     private val args: AlbumDetailFragmentArgs by navArgs()
     private val albumListAdapter = AlbumDetailListAdapter(this)
+    @Inject lateinit var quickplayPinStore: QuickplayPinStore
+    @Inject lateinit var lanSyncRepository: LanSyncRepository
 
     override fun getDetailListAdapter() = albumListAdapter
 
@@ -65,6 +78,41 @@ class AlbumDetailFragment : DetailFragment<Album, Song>() {
 
     override fun onBindingCreated(binding: FragmentDetailBinding, savedInstanceState: Bundle?) {
         super.onBindingCreated(binding, savedInstanceState)
+
+        ItemTouchHelper(
+                TonewiseTrackSwipeCallback(
+                    context = requireContext(),
+                    resolveSong = { pos -> albumListAdapter.currentList.getOrNull(pos) as? Song },
+                    isSelectionActive = { listModel.selected.value.isNotEmpty() },
+                    isLoved = { song -> lanSyncRepository.isLoved(song) },
+                    isSwipeable = { vh ->
+                        val pos = vh.bindingAdapterPosition
+                        pos != RecyclerView.NO_POSITION && albumListAdapter.currentList.getOrNull(pos) is Song
+                    },
+                    onPlayNext = { song ->
+                        playbackModel.playNext(song)
+                        requireContext().showToast(R.string.lng_queue_added)
+                    },
+                    onAddToQueue = { song ->
+                        playbackModel.addToQueue(song)
+                        requireContext().showToast(R.string.lng_queue_added)
+                    },
+                    onToggleLove = { song ->
+                        val nextLoved = !lanSyncRepository.isLoved(song)
+                        lanSyncRepository.enqueueTagMutation(song, "rating", if (nextLoved) "5" else "0")
+                        requireContext().showToast(
+                            if (nextLoved) R.string.lbl_swipe_love else R.string.lbl_swipe_unlove
+                        )
+                    },
+                    onQuickTag = { song ->
+                        if (parentFragmentManager.findFragmentByTag(QuickTagDialog.TAG) == null) {
+                            QuickTagDialog.newInstance(song.uid.toString())
+                                .show(parentFragmentManager, QuickTagDialog.TAG)
+                        }
+                    },
+                )
+            )
+            .attachToRecyclerView(binding.detailRecycler)
 
         // -- VIEWMODEL SETUP ---
         // DetailViewModel handles most initialization from the navigation argument.
@@ -153,6 +201,49 @@ class AlbumDetailFragment : DetailFragment<Album, Song>() {
 
         binding.detailPlayButton?.setOnClickListener { playbackModel.play(album) }
         binding.detailShuffleButton?.setOnClickListener { playbackModel.shuffle(album) }
+
+        val firstSong = album.songs.firstOrNull()
+        val qualityBadge =
+            firstSong?.let { s ->
+                MobileUiExperienceLogic.formatAudioQualityMicroBadge(
+                    sampleRateHz = s.sampleRateHz,
+                    mimeType = s.format.mimeType,
+                    bitrateKbps = s.bitrateKbps,
+                )
+            }
+        val specParts = buildList {
+            if (qualityBadge != null) add(qualityBadge)
+            val sr = firstSong?.sampleRateHz ?: 0
+            if (sr >= 1000) {
+                val khz = sr / 1000.0
+                add(if (khz % 1.0 == 0.0) "${khz.toInt()} kHz" else String.format(java.util.Locale.US, "%.1f kHz", khz))
+            }
+        }
+        binding.detailQuickPillsScroll?.isVisible = true
+        binding.detailPillSpec?.apply {
+            isVisible = specParts.isNotEmpty()
+            text = specParts.joinToString(" · ")
+        }
+        binding.detailPillPin?.apply {
+            val albumId = album.uid.toString()
+            val updatePinLabel = { pinned: Boolean ->
+                text = getString(if (pinned) R.string.lbl_detail_pinned else R.string.lbl_detail_pin)
+            }
+            updatePinLabel(quickplayPinStore.isPinned(QuickplayPinKind.ALBUM, albumId))
+            setOnClickListener {
+                val pinnedNow =
+                    quickplayPinStore.togglePin(
+                        kind = QuickplayPinKind.ALBUM,
+                        id = albumId,
+                        title = name,
+                        subtitle = album.artists.resolveNames(context),
+                        coverId = prominentAlbumCoverId(album),
+                    )
+                updatePinLabel(pinnedNow)
+                context.showToast(if (pinnedNow) R.string.lng_pinned_quickplay else R.string.lng_unpinned_quickplay)
+            }
+        }
+
         setToolbarPlaybackButtonsEnabled(true)
         updatePlayback(
             playbackModel.song.value,

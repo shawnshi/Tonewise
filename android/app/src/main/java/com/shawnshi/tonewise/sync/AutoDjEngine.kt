@@ -20,6 +20,8 @@ package com.shawnshi.tonewise.sync
 
 import java.util.Calendar
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -82,7 +84,7 @@ private data class SceneAcousticBias(
     val targetValence: Double,
     val preferInstrumental: Boolean = false,
     val preferVocal: Boolean = false,
-    val frequentRatio: Double = 0.70,
+    val frequentRatio: Double = AutoDjEngine.DEFAULT_FREQUENT_RATIO,
     val preferRediscovery: Boolean = false,
 )
 
@@ -92,6 +94,7 @@ private data class SceneAcousticBias(
  */
 object AutoDjEngine {
     const val DEFAULT_TARGET_COUNT = 50
+    const val DEFAULT_FREQUENT_RATIO = 0.60
 
     private val SCENE_BIASES =
         mapOf(
@@ -231,6 +234,7 @@ object AutoDjEngine {
         sceneContext: AutoDjSceneContext? = null,
         nowMs: Long = System.currentTimeMillis(),
         randomSeed: Int? = null,
+        recentOpenerUids: Set<String> = emptySet(),
     ): AutoDjResult {
         val timeProfile = resolveTimeProfile(hourOfDay)
         if (candidates.isEmpty() || targetCount <= 0) {
@@ -249,7 +253,7 @@ object AutoDjEngine {
 
         val sceneBias = resolveSceneBias(sceneContext)
         val effectiveProfile = blendProfile(timeProfile, sceneBias)
-        val frequentRatio = sceneBias?.frequentRatio ?: 0.70
+        val frequentRatio = sceneBias?.frequentRatio ?: DEFAULT_FREQUENT_RATIO
 
         val rng = if (randomSeed != null) Random(randomSeed) else Random.Default
         val deduplicated =
@@ -275,7 +279,7 @@ object AutoDjEngine {
         val targetFrequent = (total * frequentRatio).roundToInt().coerceIn(0, total)
         val targetDiscovery = total - targetFrequent
 
-        val units = buildAtomicUnits(features)
+        val units = buildAtomicUnits(features, nowMs)
 
         val freqPool: MutableList<UnitNode>
         val discPool: MutableList<UnitNode>
@@ -336,7 +340,8 @@ object AutoDjEngine {
                 u.averageCompatibilityScore +
                     log10(1.0 + u.effectivePlayCount) * 1.15 +
                     u.averageRating * 0.12 +
-                    u.jitter * 0.40
+                    u.recencyPenalty +
+                    u.gumbelNoise * 1.15
             u.isFrequent = true
             for (n in u.nodes) {
                 n.poolWeight = u.poolWeight
@@ -350,7 +355,8 @@ object AutoDjEngine {
                 u.averageCompatibilityScore +
                     rarityBonus +
                     (if (u.averageRating >= 4.5) 0.25 else 0.0) +
-                    u.jitter * 0.45
+                    u.recencyPenalty +
+                    u.gumbelNoise * 1.30
             u.isFrequent = false
             for (n in u.nodes) {
                 n.poolWeight = u.poolWeight
@@ -391,7 +397,7 @@ object AutoDjEngine {
                 val remainingMatched =
                     matchedUnits
                         .filter { it.unitKey !in usedUnitKeys }
-                        .onEach { it.poolWeight = it.averageCompatibilityScore + it.jitter * 0.35 }
+                        .onEach { it.poolWeight = it.averageCompatibilityScore + it.recencyPenalty + it.gumbelNoise * 1.10 }
                 selectedTracks +=
                     pickCohesiveUnitSubset(
                         pool = remainingMatched,
@@ -438,7 +444,7 @@ object AutoDjEngine {
             val remainingPool =
                 units
                     .filter { it.unitKey !in usedUnitKeys }
-                    .onEach { it.poolWeight = it.averageCompatibilityScore + it.jitter * 0.35 }
+                    .onEach { it.poolWeight = it.averageCompatibilityScore + it.recencyPenalty + it.gumbelNoise * 1.10 }
             selectedTracks +=
                 pickCohesiveUnitSubset(
                     pool = remainingPool,
@@ -458,29 +464,42 @@ object AutoDjEngine {
         val sequencedUnits =
             when (sceneContext?.sortArc?.trim()?.lowercase()) {
                 "energy_asc" ->
-                    selectedUnits
-                        .sortedWith(compareBy<UnitNode> { unitEnergyScore(it) }.thenBy { it.entryNode.bpm })
-                        .toMutableList()
+                    sequenceByEnergyBuckets(
+                        selected = selectedUnits,
+                        ascending = true,
+                        profile = effectiveProfile,
+                        sceneBias = sceneBias,
+                        recentOpenerUids = recentOpenerUids,
+                        rng = rng,
+                    )
                 "energy_desc_sleep" ->
-                    selectedUnits
-                        .sortedWith(
-                            compareByDescending<UnitNode> { unitEnergyScore(it) }
-                                .thenByDescending { it.entryNode.bpm }
-                        )
-                        .toMutableList()
+                    sequenceByEnergyBuckets(
+                        selected = selectedUnits,
+                        ascending = false,
+                        profile = effectiveProfile,
+                        sceneBias = sceneBias,
+                        recentOpenerUids = recentOpenerUids,
+                        rng = rng,
+                    )
                 "rediscovery_90d" ->
-                    selectedUnits
-                        .sortedWith(
-                            compareByDescending<UnitNode> { it.isRediscoveryCandidate }
-                                .thenBy { it.effectivePlayCount }
-                                .thenBy { it.minLastPlayedTsMs }
-                        )
-                        .toMutableList()
+                    sequenceRediscoveryArc(
+                        selected = selectedUnits,
+                        profile = effectiveProfile,
+                        sceneBias = sceneBias,
+                        recentOpenerUids = recentOpenerUids,
+                        rng = rng,
+                    )
                 "work_shuffle" -> selectedUnits.toMutableList().apply { shuffle(rng) }
                 else ->
-                    sequenceUnitsSmoothly(selectedUnits, effectiveProfile, frequentRatio).also {
-                        applyLocalUnitSmoothingSwaps(it)
-                    }
+                    sequenceUnitsSmoothly(
+                            selected = selectedUnits,
+                            profile = effectiveProfile,
+                            sceneBias = sceneBias,
+                            ratioTarget = frequentRatio,
+                            recentOpenerUids = recentOpenerUids,
+                            rng = rng,
+                        )
+                        .also { applyLocalUnitSmoothingSwaps(it) }
             }
 
         val sequenced = sequencedUnits.flatMap { it.nodes }
@@ -573,10 +592,12 @@ object AutoDjEngine {
         val candidate: AutoDjTrackCandidate,
         val originalIndex: Int,
         val bpm: Double,
+        val hasMeasuredBpm: Boolean,
         val arousal: Double,
         val valence: Double,
         val baseCompatibilityScore: Double,
         val jitter: Double,
+        val gumbelNoise: Double,
         val primaryArtist: String,
         val isSceneMatched: Boolean,
         val isRediscoveryCandidate: Boolean,
@@ -592,6 +613,8 @@ object AutoDjEngine {
         val averageRating: Double,
         val averageCompatibilityScore: Double,
         val jitter: Double,
+        val gumbelNoise: Double,
+        val recencyPenalty: Double,
         val primaryArtist: String,
         val isRediscoveryCandidate: Boolean,
         val isSceneMatched: Boolean,
@@ -601,6 +624,23 @@ object AutoDjEngine {
         val exitNode: FeatureNode get() = nodes.last()
         var poolWeight: Double = 0.0
         var isFrequent: Boolean = false
+    }
+
+    private fun sampleGumbel(rng: Random): Double {
+        val u = rng.nextDouble().coerceIn(1e-6, 1.0 - 1e-6)
+        return (-ln(-ln(u))).coerceIn(-2.5, 3.0)
+    }
+
+    private fun computeRecencyPenalty(lastPlayedTsMs: Long, nowMs: Long): Double {
+        if (lastPlayedTsMs <= 0L || nowMs <= lastPlayedTsMs) return 0.0
+        val elapsedHours = (nowMs - lastPlayedTsMs) / 3_600_000.0
+        return when {
+            elapsedHours < 6.0 -> -3.2
+            elapsedHours < 24.0 -> -2.0
+            elapsedHours < 168.0 -> -0.9
+            elapsedHours < 336.0 -> -0.35
+            else -> 0.0
+        }
     }
 
     private fun unitEnergyScore(unit: UnitNode): Double =
@@ -615,7 +655,16 @@ object AutoDjEngine {
             }
             .average()
 
-    private fun buildAtomicUnits(features: List<FeatureNode>): List<UnitNode> {
+    private fun unitEnergyTier(unit: UnitNode): Int {
+        val score = unitEnergyScore(unit)
+        return when {
+            score < 1.34 -> 0
+            score < 2.34 -> 1
+            else -> 2
+        }
+    }
+
+    private fun buildAtomicUnits(features: List<FeatureNode>, nowMs: Long): List<UnitNode> {
         val blocksByKey = LinkedHashMap<String, MutableList<FeatureNode>>(features.size)
         for (node in features) {
             val work = node.candidate.workKey?.trim()?.lowercase().orEmpty()
@@ -640,6 +689,7 @@ object AutoDjEngine {
                     if (pathCmp != 0) pathCmp else a.originalIndex.compareTo(b.originalIndex)
                 }
             }
+            val maxLastPlayed = list.maxOf { it.candidate.lastPlayedTsMs }
             result.add(
                 UnitNode(
                     unitKey = key,
@@ -648,6 +698,8 @@ object AutoDjEngine {
                     averageRating = list.map { it.candidate.rating.toDouble() }.average(),
                     averageCompatibilityScore = list.map { it.baseCompatibilityScore }.average(),
                     jitter = list.first().jitter,
+                    gumbelNoise = list.first().gumbelNoise,
+                    recencyPenalty = computeRecencyPenalty(maxLastPlayed, nowMs),
                     primaryArtist = list.first().primaryArtist,
                     isRediscoveryCandidate = list.any { it.isRediscoveryCandidate },
                     isSceneMatched = list.any { it.isSceneMatched },
@@ -667,6 +719,10 @@ object AutoDjEngine {
         rng: Random,
         index: Int,
     ): FeatureNode {
+        val rawBpm = candidate.tempoBpm
+        val hasMeasuredBpm =
+            (rawBpm != null && rawBpm.isFinite() && rawBpm in 30.0..240.0) ||
+                !candidate.tempoBucket.isNullOrBlank()
         val bpm = estimateBpm(candidate, profile)
         val arousal = estimateArousal(candidate, bpm)
         val valence = estimateValence(candidate)
@@ -680,6 +736,10 @@ object AutoDjEngine {
                 bandPenalty -
                 4.0 * abs(arousal - profile.targetArousal) -
                 3.5 * abs(valence - profile.targetValence)
+
+        if (!hasMeasuredBpm) {
+            compat -= 0.6
+        }
 
         val isSceneMatched = sceneContext != null && candidate.trackUid in sceneContext.matchedUids
         if (isSceneMatched) {
@@ -718,10 +778,12 @@ object AutoDjEngine {
             candidate = candidate,
             originalIndex = index,
             bpm = bpm,
+            hasMeasuredBpm = hasMeasuredBpm,
             arousal = arousal,
             valence = valence,
             baseCompatibilityScore = compat,
             jitter = rng.nextDouble(),
+            gumbelNoise = sampleGumbel(rng),
             primaryArtist = primaryArtist,
             isSceneMatched = isSceneMatched,
             isRediscoveryCandidate = isRediscovery,
@@ -830,22 +892,191 @@ object AutoDjEngine {
         return pickedTracks
     }
 
+    private fun computeOpenerScore(
+        unit: UnitNode,
+        profile: AutoDjTimeProfile,
+        sceneBias: SceneAcousticBias?,
+        recentOpenerUids: Set<String>,
+    ): Double {
+        val entry = unit.entryNode
+        var score =
+            -(abs(entry.bpm - profile.targetBpmCenter) / 10.0) -
+                3.5 * abs(entry.arousal - profile.targetArousal) -
+                2.5 * abs(entry.valence - profile.targetValence)
+
+        if (sceneBias?.preferRediscovery == true) {
+            if (unit.isRediscoveryCandidate) score += 1.2
+        } else if (unit.isFrequent) {
+            score += 1.1
+        }
+        if (unit.isSceneMatched) score += 1.8
+        if (!entry.hasMeasuredBpm) score -= 1.4
+
+        val vocals = entry.candidate.djVocals?.trim()?.lowercase().orEmpty()
+        if (sceneBias?.preferInstrumental == true) {
+            when (vocals) {
+                "instrumental" -> score += 1.4
+                "vocal" -> score -= 1.2
+            }
+            if (unit.nodes.size >= 3) score -= 0.9
+        }
+        if (sceneBias?.preferVocal == true) {
+            if (vocals == "vocal") score += 1.4
+            score += (entry.valence - 0.5) * 2.4
+        }
+        if (profile.targetArousal >= 0.65) {
+            score += (entry.arousal - 0.45) * 2.0 + (entry.valence - 0.5) * 1.2
+        } else if (profile.targetArousal <= 0.30) {
+            score += -(entry.arousal * 2.5) + (entry.valence - 0.4) * 1.0
+        }
+
+        when (profile.periodId) {
+            "morning" -> score += (entry.valence - 0.5) * 1.8
+            "late_night" -> {
+                score -= entry.arousal * 2.2
+                if (entry.bpm > 96.0) score -= 1.0
+            }
+            "day_focus" -> if (vocals == "instrumental") score += 0.6
+        }
+
+        score += unit.recencyPenalty * 0.8
+        if (recentOpenerUids.isNotEmpty() && unit.nodes.any { it.candidate.trackUid in recentOpenerUids }) {
+            score -= 8.0
+        }
+        return score
+    }
+
+    private fun pickSoftmaxOpener(
+        pool: List<UnitNode>,
+        scoreFn: (UnitNode) -> Double,
+        rng: Random,
+        recentOpenerUids: Set<String>,
+        topK: Int = 10,
+        temperature: Double = 0.85,
+    ): UnitNode {
+        if (pool.size == 1) return pool.first()
+        val nonCooldown =
+            if (recentOpenerUids.isNotEmpty()) {
+                pool.filter { u -> u.nodes.none { it.candidate.trackUid in recentOpenerUids } }
+            } else {
+                emptyList()
+            }
+        val activePool = nonCooldown.ifEmpty { pool }
+        val scored =
+            activePool
+                .map { it to scoreFn(it) }
+                .sortedByDescending { it.second }
+                .take(topK.coerceAtLeast(1))
+        if (scored.size == 1) return scored.first().first
+
+        val maxScore = scored.first().second
+        val weights = DoubleArray(scored.size) { i -> exp((scored[i].second - maxScore) / temperature) }
+        val totalW = weights.sum()
+        if (!totalW.isFinite() || totalW <= 0.0) {
+            return scored[rng.nextInt(scored.size)].first
+        }
+        var pick = rng.nextDouble() * totalW
+        for (i in scored.indices) {
+            pick -= weights[i]
+            if (pick <= 0.0) return scored[i].first
+        }
+        return scored.last().first
+    }
+
+    private fun sequenceByEnergyBuckets(
+        selected: List<UnitNode>,
+        ascending: Boolean,
+        profile: AutoDjTimeProfile,
+        sceneBias: SceneAcousticBias?,
+        recentOpenerUids: Set<String>,
+        rng: Random,
+    ): MutableList<UnitNode> {
+        if (selected.size <= 1) return selected.toMutableList()
+        val grouped = selected.groupBy { unitEnergyTier(it) }
+        val tierOrder = if (ascending) listOf(0, 1, 2) else listOf(2, 1, 0)
+        val result = ArrayList<UnitNode>(selected.size)
+        var pickedOpener = false
+
+        for (tier in tierOrder) {
+            val bucket = grouped[tier]?.toMutableList() ?: continue
+            if (bucket.isEmpty()) continue
+            if (!pickedOpener) {
+                val opener =
+                    pickSoftmaxOpener(
+                        pool = bucket,
+                        scoreFn = { computeOpenerScore(it, profile, sceneBias, recentOpenerUids) },
+                        rng = rng,
+                        recentOpenerUids = recentOpenerUids,
+                    )
+                result.add(opener)
+                bucket.remove(opener)
+                pickedOpener = true
+            }
+            if (ascending) {
+                bucket.sortBy { it.entryNode.bpm + it.gumbelNoise * 8.0 }
+            } else {
+                bucket.sortByDescending { it.entryNode.bpm + it.gumbelNoise * 8.0 }
+            }
+            result.addAll(bucket)
+        }
+        return result
+    }
+
+    private fun sequenceRediscoveryArc(
+        selected: List<UnitNode>,
+        profile: AutoDjTimeProfile,
+        sceneBias: SceneAcousticBias?,
+        recentOpenerUids: Set<String>,
+        rng: Random,
+    ): MutableList<UnitNode> {
+        if (selected.size <= 1) return selected.toMutableList()
+        val (discUnits, restUnits) = selected.partition { it.isRediscoveryCandidate }
+        val result = ArrayList<UnitNode>(selected.size)
+        var pickedOpener = false
+
+        for (rawGroup in listOf(discUnits, restUnits)) {
+            if (rawGroup.isEmpty()) continue
+            val group = rawGroup.toMutableList()
+            if (!pickedOpener) {
+                val opener =
+                    pickSoftmaxOpener(
+                        pool = group,
+                        scoreFn = { computeOpenerScore(it, profile, sceneBias, recentOpenerUids) },
+                        rng = rng,
+                        recentOpenerUids = recentOpenerUids,
+                    )
+                result.add(opener)
+                group.remove(opener)
+                pickedOpener = true
+            }
+            group.sortByDescending { unit ->
+                val unplayedBonus = if (unit.effectivePlayCount == 0) 1.0 else 0.0
+                val neverPlayedTsBonus = if (unit.minLastPlayedTsMs <= 0L) 0.5 else 0.0
+                unplayedBonus + neverPlayedTsBonus + unit.gumbelNoise * 1.4
+            }
+            result.addAll(group)
+        }
+        return result
+    }
+
     private fun sequenceUnitsSmoothly(
         selected: List<UnitNode>,
         profile: AutoDjTimeProfile,
+        sceneBias: SceneAcousticBias?,
         ratioTarget: Double,
+        recentOpenerUids: Set<String>,
+        rng: Random,
     ): MutableList<UnitNode> {
         if (selected.size <= 2) return selected.toMutableList()
         val remaining = selected.toMutableList()
         val result = ArrayList<UnitNode>(selected.size)
 
         val first =
-            remaining.minWith(
-                compareBy<UnitNode> { if (it.isFrequent) 0 else 1 }
-                    .thenBy {
-                        abs(it.entryNode.bpm - profile.targetBpmCenter) +
-                            12.0 * abs(it.entryNode.arousal - profile.targetArousal)
-                    }
+            pickSoftmaxOpener(
+                pool = remaining,
+                scoreFn = { computeOpenerScore(it, profile, sceneBias, recentOpenerUids) },
+                rng = rng,
+                recentOpenerUids = recentOpenerUids,
             )
         remaining.remove(first)
         result.add(first)
@@ -854,19 +1085,48 @@ object AutoDjEngine {
 
         while (remaining.isNotEmpty()) {
             val prev = result.last()
-            var best: UnitNode? = null
             var bestCost = Double.MAX_VALUE
+            var bestBpmDiff = Double.MAX_VALUE
+            val scored = ArrayList<Triple<UnitNode, Double, Double>>(remaining.size)
             for (cand in remaining) {
                 val projTotal = tracksSoFar + cand.nodes.size
                 val projFreq = freqSoFar + if (cand.isFrequent) cand.nodes.size else 0
                 val cadencePenalty = abs(projFreq - (ratioTarget * projTotal)) * 0.45
+                val bpmDiff = abs(prev.exitNode.bpm - cand.entryNode.bpm)
                 val cost = computeTransitionCost(prev.exitNode, cand.entryNode) + cadencePenalty
+                scored.add(Triple(cand, cost, bpmDiff))
                 if (cost < bestCost) {
                     bestCost = cost
-                    best = cand
+                    bestBpmDiff = bpmDiff
                 }
             }
-            val chosen = best ?: remaining.first()
+            val maxAllowedBpm = maxOf(16.0, bestBpmDiff + 4.0)
+            val topPool =
+                scored
+                    .filter { it.second <= bestCost + 1.2 && it.third <= maxAllowedBpm }
+                    .sortedBy { it.second }
+                    .take(3)
+            val chosen =
+                if (topPool.size <= 1) {
+                    topPool.firstOrNull()?.first ?: remaining.first()
+                } else {
+                    val weights = DoubleArray(topPool.size) { i -> exp(-(topPool[i].second - bestCost) / 0.65) }
+                    val totalW = weights.sum()
+                    if (!totalW.isFinite() || totalW <= 0.0) {
+                        topPool[0].first
+                    } else {
+                        var pick = rng.nextDouble() * totalW
+                        var selectedCand = topPool.last().first
+                        for (i in topPool.indices) {
+                            pick -= weights[i]
+                            if (pick <= 0.0) {
+                                selectedCand = topPool[i].first
+                                break
+                            }
+                        }
+                        selectedCand
+                    }
+                }
             result.add(chosen)
             remaining.remove(chosen)
             tracksSoFar += chosen.nodes.size

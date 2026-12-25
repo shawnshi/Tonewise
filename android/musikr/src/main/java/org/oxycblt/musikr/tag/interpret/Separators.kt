@@ -83,7 +83,12 @@ private object ArtistWhitelistRegistry {
                 "Brooks & Dunn",
                 "Hall & Oates",
                 "Iron & Wine",
+                "YURiCa/花たん",
+                "The 3 1/2",
+                "HUNTR/X",
+                "Au/Ra",
                 "AC/DC",
+                "K/DA",
             )
             .sortedByDescending { it.length }
 
@@ -106,12 +111,14 @@ private object ArtistWhitelistRegistry {
                 searchFrom = matchIdx + token.length
             }
         }
-        working =
-            suffixProtectionRegex.replace(working) { m ->
-                val token = "__TW_SFX_${seq++}__"
-                replacements.add(token to m.value)
-                token
-            }
+        if (working.contains(',')) {
+            working =
+                suffixProtectionRegex.replace(working) { m ->
+                    val token = "__TW_SFX_${seq++}__"
+                    replacements.add(token to m.value)
+                    token
+                }
+        }
         val chunks = splitUnmasked(working)
         if (replacements.isEmpty()) return chunks
         return chunks
@@ -132,10 +139,22 @@ private data class CharSeparators(private val chars: Set<Char>) : Separators {
     override fun split(strings: List<String>) =
         if (strings.size == 1) splitImpl(strings.first()) else strings
 
-    private fun splitImpl(string: String): List<String> =
-        ArtistWhitelistRegistry.splitPreservingWhitelist(string) { unmasked ->
+    private fun splitImpl(string: String): List<String> {
+        var hasSeparatorOrEscape = false
+        for (i in 0 until string.length) {
+            val c = string[i]
+            if (c == '\\' || chars.contains(c)) {
+                hasSeparatorOrEscape = true
+                break
+            }
+        }
+        if (!hasSeparatorOrEscape) {
+            return string.correctWhitespace()?.let(::listOf) ?: emptyList()
+        }
+        return ArtistWhitelistRegistry.splitPreservingWhitelist(string) { unmasked ->
             unmasked.splitEscaped { chars.contains(it) }.correctWhitespace()
         }
+    }
 }
 
 private object NoSeparators : Separators {
