@@ -53,7 +53,7 @@ class ClassicalHierarchyAndQueueTest {
                     composerName = "Ludwig van Beethoven",
                     recordings = listOf(symRec1, symRec2),
                     form = "symphonies",
-                    era = "romantic",
+                    era = "classical",
                 ),
                 ClassicalWork(
                     key = "bach::bwv988",
@@ -68,11 +68,11 @@ class ClassicalHierarchyAndQueueTest {
         val groups = ClassicalHierarchyLogic.groupByComposer(works)
         assertEquals(listOf("johann sebastian bach", "ludwig van beethoven"), groups.map { it.displayLowercase })
         assertEquals("baroque · 1 works · 1 recordings", ClassicalHierarchyLogic.formatComposerStatsLine(groups[0]))
-        assertEquals("romantic · 1 works · 2 recordings", ClassicalHierarchyLogic.formatComposerStatsLine(groups[1]))
+        assertEquals("classical · 1 works · 2 recordings", ClassicalHierarchyLogic.formatComposerStatsLine(groups[1]))
         assertNull(groups[0].localPortraitPath)
 
-        val romanticOnly = ClassicalHierarchyLogic.filterComposersByEra(groups, "romantic")
-        assertEquals(listOf("Ludwig van Beethoven"), romanticOnly.map { it.composerName })
+        val classicalOnly = ClassicalHierarchyLogic.filterComposersByEra(groups, "classical")
+        assertEquals(listOf("Ludwig van Beethoven"), classicalOnly.map { it.composerName })
 
         val symOnly = ClassicalHierarchyLogic.filterWorksByForm(works, "symphonies")
         assertEquals(listOf("beethoven::sym9"), symOnly.map { it.key })

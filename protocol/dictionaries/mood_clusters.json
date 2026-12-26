@@ -16,7 +16,11 @@
         "gentle",
         "relaxed",
         "ambient",
-        "meditative"
+        "meditative",
+        "focused",
+        "work",
+        "complacent",
+        "sunday brunch"
       ]
     },
     {
@@ -33,7 +37,11 @@
         "joyful",
         "optimistic",
         "warm_bright",
-        "uplifting"
+        "uplifting",
+        "groovy",
+        "bouncy",
+        "quirky",
+        "eclectic"
       ]
     },
     {
@@ -50,7 +58,15 @@
         "reflective",
         "nostalgic",
         "brooding",
-        "solemn"
+        "solemn",
+        "sad",
+        "morose",
+        "spooky",
+        "cynical",
+        "cold",
+        "depressed",
+        "bewildered",
+        "crushed"
       ]
     },
     {
@@ -66,7 +82,9 @@
         "dreamy",
         "sensual",
         "nostalgic_warm",
-        "lyrical"
+        "lyrical",
+        "trippy",
+        "drunk"
       ]
     },
     {
@@ -83,7 +101,11 @@
         "passionate",
         "fierce",
         "urgent",
-        "dynamic"
+        "dynamic",
+        "wild",
+        "rockin",
+        "angry",
+        "crazy"
       ]
     }
   ]

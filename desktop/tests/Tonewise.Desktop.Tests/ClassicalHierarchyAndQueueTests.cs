@@ -55,7 +55,7 @@ public sealed class ClassicalHierarchyAndQueueTests
 
         Assert.Equal(["joseph haydn", "ludwig van beethoven"], composers.Select(c => c.DisplayLowercase).ToArray());
         Assert.Equal("classical · 1 works · 1 recordings", composers[0].StatsLine);
-        Assert.Equal("romantic · 1 works · 2 recordings", composers[1].StatsLine);
+        Assert.Equal("classical · 1 works · 2 recordings", composers[1].StatsLine);
         Assert.Null(composers[0].LocalPortraitPath);
 
         var haydnWork = Assert.Single(composers[0].Works);
@@ -71,9 +71,10 @@ public sealed class ClassicalHierarchyAndQueueTests
         Assert.Equal(["karajan · 1963", "abbado · 2000"], beethovenWork.Recordings.Select(r => r.BadgeLabel).ToArray());
         Assert.Equal("15:02", beethovenWork.Recordings[0].Movements[0].DurationDisplay);
 
-        var romanticOnly = ClassicalHierarchyBuilder.FilterByEra(composers, "romantic");
-        Assert.Single(romanticOnly);
-        Assert.Equal("Ludwig van Beethoven", romanticOnly[0].ComposerName);
+        var classicalOnly = ClassicalHierarchyBuilder.FilterByEra(composers, "classical");
+        Assert.Equal(2, classicalOnly.Count);
+        Assert.Equal(["Joseph Haydn", "Ludwig van Beethoven"], classicalOnly.Select(c => c.ComposerName).ToArray());
+        Assert.Empty(ClassicalHierarchyBuilder.FilterByEra(composers, "romantic"));
 
         Assert.Single(ClassicalHierarchyBuilder.FilterByForm(composers[1].Works, "symphonies"));
         Assert.Empty(ClassicalHierarchyBuilder.FilterByForm(composers[1].Works, "concertos"));
@@ -241,7 +242,7 @@ public sealed class ClassicalHierarchyAndQueueTests
         var swFilter = System.Diagnostics.Stopwatch.StartNew();
         for (int i = 0; i < 1000; i++)
         {
-            Assert.Equal(6, ClassicalHierarchyBuilder.FilterByEra(baseline, "romantic").Count);
+            Assert.Equal(5, ClassicalHierarchyBuilder.FilterByEra(baseline, "romantic").Count);
         }
         swFilter.Stop();
         Assert.True(swFilter.Elapsed.TotalMilliseconds < 100.0, $"Expected 1000 era filter calls < 100ms, actual={swFilter.Elapsed.TotalMilliseconds:F2}ms");

@@ -160,7 +160,7 @@
     { "composer": "Johann Sebastian Bach", "genre": "Classical", "expected": "baroque" },
     { "composer": "Bach", "genre": "", "expected": "baroque" },
     { "composer": "Wolfgang Amadeus Mozart", "genre": "Classical", "expected": "classical" },
-    { "composer": "Ludwig van Beethoven", "genre": "Classical", "expected": "romantic" },
+    { "composer": "Ludwig van Beethoven", "genre": "Classical", "expected": "classical" },
     { "composer": "Frédéric Chopin", "genre": "Classical", "expected": "romantic" },
     { "composer": "Dmitri Shostakovich", "genre": "Classical", "expected": "modern" },
     { "composer": "Unknown Baroque Master", "genre": "Baroque", "expected": "baroque" },
