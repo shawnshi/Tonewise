@@ -534,15 +534,19 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string _lanOutboxSummaryText = "发送队列为空（在曲目、歌单、流派或艺人卡片上右键「发送到手机」）";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasNoLanOutboxItems))]
     private bool _hasLanOutboxItems;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasNoPairedDevices))]
     private bool _hasPairedDevices;
 
     [ObservableProperty]
     private bool _isUsbAutoSyncEnabled = true;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsMirrorPruneCalmSafe))]
+    [NotifyPropertyChangedFor(nameof(MirrorPruneCalmBadgeText))]
     private bool _isMirrorPruneEnabled = false;
 
     [ObservableProperty]
@@ -2065,6 +2069,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         HasCurrentTrack = value is not null;
         CurrentTrackLoved = value?.IsLoved ?? false;
         RefreshCurrentFreezeCapsule();
+        OnPropertyChanged(nameof(IsQuickplayIdleResumeVisible));
         RefreshNowPlayingClassicalActions();
         UpdateClassicalPlayingHighlight(value?.TrackUid);
         if (value is not null
@@ -2161,6 +2166,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnAppThemeChanged(string value)
     {
         OnPropertyChanged(nameof(NowPlayingBackdropModeLabel));
+        NotifyThemePresetSelectionChanged();
         SaveUserSettings();
     }
     partial void OnEnableDynamicCoverAccentChanged(bool value) => SaveUserSettings();
@@ -2552,6 +2558,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             _pausedSinceUtc ??= DateTime.UtcNow;
         }
+        OnPropertyChanged(nameof(IsQuickplayIdleResumeVisible));
     }
 
     public void Dispose()

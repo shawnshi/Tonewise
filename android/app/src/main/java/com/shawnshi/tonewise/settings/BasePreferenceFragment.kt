@@ -23,6 +23,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.annotation.XmlRes
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.updatePadding
 import androidx.navigation.fragment.findNavController
 import androidx.preference.Preference
@@ -61,6 +62,11 @@ abstract class BasePreferenceFragment(@XmlRes private val screen: Int) :
      */
     open fun onOpenDialogPreference(preference: WrappedDialogPreference) {}
 
+    /**
+     * Called when the optional Compose header above the preference list can be populated.
+     */
+    open fun onSetupHeaderCompose(composeView: ComposeView) {}
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enterTransition = MaterialSharedAxis(MaterialSharedAxis.X, true)
@@ -81,6 +87,7 @@ abstract class BasePreferenceFragment(@XmlRes private val screen: Int) :
 
         preferenceManager.onDisplayPreferenceDialogListener = this
         preferenceScreen.children.forEach(::setupPreference)
+        view.findViewById<ComposeView>(R.id.preferences_header_compose)?.let(::onSetupHeaderCompose)
 
         L.d("Fragment created")
     }

@@ -606,6 +606,11 @@ public sealed partial class MainViewModel
             return;
         }
 
+        if (string.IsNullOrWhiteSpace(LanOutboxSummaryText) || LanOutboxSummaryText == "请先打开曲库")
+        {
+            LanOutboxSummaryText = $"已订阅 {items.Count} 项同步清单 · 正在核算曲目体积...";
+        }
+
         _ = Task.Run(() =>
         {
             try

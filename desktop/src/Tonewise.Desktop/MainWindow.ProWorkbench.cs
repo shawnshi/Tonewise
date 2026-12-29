@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Tonewise.Desktop.Models;
+using Tonewise.Desktop.Motion;
 using Tonewise.SyncHost.Workbench;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
@@ -19,7 +20,7 @@ public sealed partial class MainWindow : Window
     {
         ApplyPersistedPaneWidths();
         ApplyStudioSlateBackdropIfEnabled();
-        ApplyQuickplayBentoBreakpoint(RootWorkbench?.ActualWidth ?? 1440);
+        ApplyQuickplayBentoBreakpoint(RootWorkbench?.ActualWidth > 0 ? RootWorkbench.ActualWidth : 1440);
         ViewModel.ProWorkbenchStateChanged += () =>
         {
             DispatcherQueue?.TryEnqueue(() =>
@@ -33,6 +34,7 @@ public sealed partial class MainWindow : Window
         ViewModel.RefreshLeftMasterIndexVisibility();
         ViewModel.RefreshSignalPathGraph();
         ViewModel.RefreshQuickplayDashboardTelemetry();
+        Closed += (_, _) => CancelPendingQuickplayInspectTimer();
     }
 
     private void ApplyPersistedPaneWidths()
@@ -53,15 +55,43 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ApplyStudioSlateBackdropIfEnabled()
+    internal Brush? ResolveActiveThemeBrush(string brushKey)
     {
-        if (RootWorkbench is null || _accessibilitySettings.HighContrast) return;
-        bool isDark = ResolveEffectiveIsDarkTheme();
-        string brushKey = isDark && ViewModel.UseStudioSlateDark ? "ZuneStudioSlateCanvasBrush" : "ZuneCanvasBrush";
-        if (Application.Current?.Resources.TryGetValue(brushKey, out object? res) == true && res is Brush brush)
+        string themeKey = _accessibilitySettings.HighContrast
+            ? "HighContrast"
+            : (ResolveEffectiveIsDarkTheme() ? "Default" : "Light");
+
+        if (Application.Current?.Resources.MergedDictionaries is { } merged)
         {
-            RootWorkbench.Background = brush;
+            foreach (var dict in merged)
+            {
+                if (dict.ThemeDictionaries.TryGetValue(themeKey, out object? dictObj)
+                    && dictObj is ResourceDictionary themeDict
+                    && themeDict.TryGetValue(brushKey, out object? b)
+                    && b is Brush resolved)
+                {
+                    return resolved;
+                }
+            }
         }
+        return Application.Current?.Resources.TryGetValue(brushKey, out object? fallback) == true
+            ? fallback as Brush
+            : null;
+    }
+
+    internal void ApplyStudioSlateBackdropIfEnabled()
+    {
+        if (RootWorkbench is null) return;
+        bool isDark = ResolveEffectiveIsDarkTheme();
+        if (_accessibilitySettings.HighContrast || !isDark || !ViewModel.UseStudioSlateDark)
+        {
+            RootWorkbench.ClearValue(Panel.BackgroundProperty);
+            SyncNowPlayingHeaderBackdrop();
+            return;
+        }
+
+        Brush? resolvedSlate = ResolveActiveThemeBrush("ZuneStudioSlateCanvasBrush");
+        RootWorkbench.Background = resolvedSlate ?? new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x09, 0x09, 0x0B));
         SyncNowPlayingHeaderBackdrop();
     }
 
@@ -172,48 +202,64 @@ public sealed partial class MainWindow : Window
 
     private void ApplyQuickplayBentoBreakpoint(double width)
     {
-        if (QuickplayBentoGrid is null) return;
-        if (width < 1380)
+        if (QuickplaySonicStageGrid is not null && QuickplayAutoDjHeroPane is not null && QuickplayScenesCard is not null)
         {
-            // 2-column laptop layout
-            QuickplayBentoCol2.Width = new GridLength(0);
-            QuickplayBentoCol3.Width = new GridLength(0);
-            Grid.SetRow(QuickplayPinsCard, 0);
-            Grid.SetColumn(QuickplayPinsCard, 0);
-            Grid.SetRow(QuickplayScenesCard, 0);
-            Grid.SetColumn(QuickplayScenesCard, 1);
-            Grid.SetRow(QuickplayHistoryCard, 1);
-            Grid.SetColumn(QuickplayHistoryCard, 0);
-            Grid.SetRow(QuickplayNewCard, 1);
-            Grid.SetColumn(QuickplayNewCard, 1);
+            if (width < 1120)
+            {
+                QuickplaySonicStageCol1.Width = new GridLength(0);
+                Grid.SetRow(QuickplayAutoDjHeroPane, 0);
+                Grid.SetColumn(QuickplayAutoDjHeroPane, 0);
+                Grid.SetRow(QuickplayScenesCard, 1);
+                Grid.SetColumn(QuickplayScenesCard, 0);
+            }
+            else
+            {
+                QuickplaySonicStageCol1.Width = new GridLength(1, GridUnitType.Star);
+                Grid.SetRow(QuickplayAutoDjHeroPane, 0);
+                Grid.SetColumn(QuickplayAutoDjHeroPane, 0);
+                Grid.SetRow(QuickplayScenesCard, 0);
+                Grid.SetColumn(QuickplayScenesCard, 1);
+            }
         }
-        else if (width < 1920)
+
+        if (QuickplayBentoGrid is not null && QuickplayPinsCard is not null && QuickplayHistoryCard is not null)
         {
-            // 3-column desktop layout
-            QuickplayBentoCol2.Width = new GridLength(1, GridUnitType.Star);
-            QuickplayBentoCol3.Width = new GridLength(0);
-            Grid.SetRow(QuickplayPinsCard, 0);
-            Grid.SetColumn(QuickplayPinsCard, 0);
-            Grid.SetRow(QuickplayScenesCard, 0);
-            Grid.SetColumn(QuickplayScenesCard, 1);
-            Grid.SetRow(QuickplayHistoryCard, 0);
-            Grid.SetColumn(QuickplayHistoryCard, 2);
-            Grid.SetRow(QuickplayNewCard, 1);
-            Grid.SetColumn(QuickplayNewCard, 0);
+            if (width < 1180)
+            {
+                QuickplayBentoCol1.Width = new GridLength(0);
+                Grid.SetRow(QuickplayPinsCard, 0);
+                Grid.SetColumn(QuickplayPinsCard, 0);
+                Grid.SetRow(QuickplayHistoryCard, 1);
+                Grid.SetColumn(QuickplayHistoryCard, 0);
+            }
+            else
+            {
+                QuickplayBentoCol1.Width = new GridLength(1, GridUnitType.Star);
+                Grid.SetRow(QuickplayPinsCard, 0);
+                Grid.SetColumn(QuickplayPinsCard, 0);
+                Grid.SetRow(QuickplayHistoryCard, 0);
+                Grid.SetColumn(QuickplayHistoryCard, 1);
+            }
         }
-        else
+
+        if (QuickplayDiscoveryGrid is not null && QuickplayNewCard is not null && QuickplayRediscoveryPane is not null)
         {
-            // 4-column widescreen / 4K layout
-            QuickplayBentoCol2.Width = new GridLength(1, GridUnitType.Star);
-            QuickplayBentoCol3.Width = new GridLength(1, GridUnitType.Star);
-            Grid.SetRow(QuickplayPinsCard, 0);
-            Grid.SetColumn(QuickplayPinsCard, 0);
-            Grid.SetRow(QuickplayScenesCard, 0);
-            Grid.SetColumn(QuickplayScenesCard, 1);
-            Grid.SetRow(QuickplayHistoryCard, 0);
-            Grid.SetColumn(QuickplayHistoryCard, 2);
-            Grid.SetRow(QuickplayNewCard, 0);
-            Grid.SetColumn(QuickplayNewCard, 3);
+            if (width < 1180)
+            {
+                QuickplayDiscoveryCol1.Width = new GridLength(0);
+                Grid.SetRow(QuickplayNewCard, 0);
+                Grid.SetColumn(QuickplayNewCard, 0);
+                Grid.SetRow(QuickplayRediscoveryPane, 1);
+                Grid.SetColumn(QuickplayRediscoveryPane, 0);
+            }
+            else
+            {
+                QuickplayDiscoveryCol1.Width = new GridLength(1, GridUnitType.Star);
+                Grid.SetRow(QuickplayNewCard, 0);
+                Grid.SetColumn(QuickplayNewCard, 0);
+                Grid.SetRow(QuickplayRediscoveryPane, 0);
+                Grid.SetColumn(QuickplayRediscoveryPane, 1);
+            }
         }
     }
 
@@ -295,11 +341,34 @@ public sealed partial class MainWindow : Window
     {
         if (ViewModel.CurrentTrack is not null)
         {
-            ViewModel.NavigateToPrimary("now_playing");
+            if (!ViewModel.IsPlaying)
+            {
+                ViewModel.TogglePlayPauseCommand.Execute(null);
+            }
+            else
+            {
+                ViewModel.NavigateToPrimary("now_playing");
+            }
         }
         else if (ViewModel.QuickplayHistory.Count > 0)
         {
             ViewModel.PlayQuickplayTile(ViewModel.QuickplayHistory[0]);
+        }
+    }
+
+    private void OnRelayCardPrimaryClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { DataContext: SessionRelayCardItem relay } fe)
+        {
+            ZuneMotionHelper.PulseScale(fe, 0.97f);
+            if (relay.IsPopulated)
+            {
+                ViewModel.RestoreSessionSlot(relay.SlotIndex);
+            }
+            else
+            {
+                ViewModel.SaveCurrentToSessionSlot(relay.SlotIndex);
+            }
         }
     }
 
@@ -322,6 +391,12 @@ public sealed partial class MainWindow : Window
         if (e.Key == VirtualKey.Escape && _isTheaterFullscreen)
         {
             ExitTheaterFullscreen();
+            return true;
+        }
+
+        if (e.Key == VirtualKey.Escape && ViewModel.IsSettingsViewVisible)
+        {
+            ViewModel.ExitSettingsOrGoBack();
             return true;
         }
 
@@ -368,20 +443,26 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        // Studio Inbox keyboard diff triage (Y = approve, N = reject)
+        // Studio Inbox keyboard diff triage (Y = approve next unapproved, N = reject next unapproved)
         if (ViewModel.IsInboxAuditDeckVisible && ViewModel.StagingProposalItems.Count > 0)
         {
             if (e.Key == VirtualKey.Y)
             {
-                var first = ViewModel.StagingProposalItems[0];
-                ViewModel.ApproveProposal(first.ProposalId, approved: true);
-                return true;
+                var next = Tonewise.Desktop.ViewModels.MainViewModel.SelectNextUnapprovedProposal(ViewModel.StagingProposalItems);
+                if (next is not null)
+                {
+                    ViewModel.ApproveProposal(next.ProposalId, approved: true);
+                    return true;
+                }
             }
             if (e.Key == VirtualKey.N)
             {
-                var first = ViewModel.StagingProposalItems[0];
-                ViewModel.ApproveProposal(first.ProposalId, approved: false);
-                return true;
+                var next = Tonewise.Desktop.ViewModels.MainViewModel.SelectNextUnapprovedProposal(ViewModel.StagingProposalItems);
+                if (next is not null)
+                {
+                    ViewModel.RejectProposal(next.ProposalId);
+                    return true;
+                }
             }
         }
 

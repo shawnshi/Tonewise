@@ -835,6 +835,11 @@ public sealed partial class MainWindow : Window
     {
         if (sender is FrameworkElement { Tag: string spec } && !string.IsNullOrWhiteSpace(spec))
         {
+            if (string.Equals(spec, "settings", StringComparison.OrdinalIgnoreCase) && ViewModel.IsNavSettings)
+            {
+                ViewModel.ExitSettingsOrGoBack();
+                return;
+            }
             string[] parts = spec.Split(':', 2, StringSplitOptions.TrimEntries);
             if (parts.Length == 2)
                 ViewModel.NavigateToPrimary(parts[0], parts[1]);
@@ -887,18 +892,93 @@ public sealed partial class MainWindow : Window
     }
 
     private QuickplayTileItem? _rightClickedQuickplayTile;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _quickplayClickDebounceTimer;
+    private QuickplayTileItem? _pendingQuickplayInspectTile;
+    private long _lastQuickplayDoubleTapTickMs;
+
+    private void CancelPendingQuickplayInspectTimer()
+    {
+        _pendingQuickplayInspectTile = null;
+        if (_quickplayClickDebounceTimer is { IsRunning: true } timer)
+        {
+            timer.Stop();
+        }
+    }
 
     private void OnQuickplayTileClick(object sender, RoutedEventArgs e)
     {
+        if (sender is not FrameworkElement { DataContext: QuickplayTileItem tile } el) return;
+        if (Environment.TickCount64 - _lastQuickplayDoubleTapTickMs < 360)
+        {
+            CancelPendingQuickplayInspectTimer();
+            return;
+        }
+
+        ZuneMotionHelper.PulseScale(el, 0.97f);
+        if (sender is Control { FocusState: FocusState.Keyboard })
+        {
+            CancelPendingQuickplayInspectTimer();
+            ViewModel.InspectOrOpenQuickplayTile(tile);
+            return;
+        }
+
+        _pendingQuickplayInspectTile = tile;
+        if (_quickplayClickDebounceTimer is null)
+        {
+            _quickplayClickDebounceTimer = DispatcherQueue.CreateTimer();
+            _quickplayClickDebounceTimer.IsRepeating = false;
+            _quickplayClickDebounceTimer.Interval = TimeSpan.FromMilliseconds(210);
+            _quickplayClickDebounceTimer.Tick += (_, _) =>
+            {
+                var pending = _pendingQuickplayInspectTile;
+                _pendingQuickplayInspectTile = null;
+                if (pending is not null && Environment.TickCount64 - _lastQuickplayDoubleTapTickMs >= 210)
+                {
+                    ViewModel.InspectOrOpenQuickplayTile(pending);
+                }
+            };
+        }
+        else
+        {
+            _quickplayClickDebounceTimer.Stop();
+        }
+        _quickplayClickDebounceTimer.Start();
+    }
+
+    private void OnQuickplayTileDirectPlayClick(object sender, RoutedEventArgs e)
+    {
+        CancelPendingQuickplayInspectTimer();
         if (sender is FrameworkElement { DataContext: QuickplayTileItem tile } el)
         {
-            ZuneMotionHelper.PulseScale(el, 0.96f);
+            ZuneMotionHelper.PulseScale(el, 0.92f);
             ViewModel.PlayQuickplayTile(tile);
         }
     }
 
+    private void OnQuickplayTileDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        CancelPendingQuickplayInspectTimer();
+        _lastQuickplayDoubleTapTickMs = Environment.TickCount64;
+        if ((sender as FrameworkElement)?.DataContext is QuickplayTileItem tile)
+        {
+            e.Handled = true;
+            ViewModel.PlayQuickplayTile(tile);
+        }
+    }
+
+    private void OnContextInspectQuickplayTileClick(object sender, RoutedEventArgs e)
+    {
+        var tile = _rightClickedQuickplayTile ?? (sender as FrameworkElement)?.DataContext as QuickplayTileItem;
+        _rightClickedQuickplayTile = null;
+        if (tile is not null) ViewModel.InspectOrOpenQuickplayTile(tile);
+    }
+
     private void OnQuickplayTileRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
+        if (sender is Control { ContextFlyout: { } ctxFlyout })
+        {
+            AttachFlyoutBaseThemeSync(ctxFlyout);
+        }
         _rightClickedQuickplayTile = (sender as FrameworkElement)?.DataContext as QuickplayTileItem
             ?? (e.OriginalSource as FrameworkElement)?.DataContext as QuickplayTileItem;
     }
@@ -2118,12 +2198,14 @@ public sealed partial class MainWindow : Window
     private SKPaint? _waveformHoverPaint;
     private SKTypeface? _cachedDspLabelTypeface;
     private SKFont? _cachedDspLabelFont;
+    private float _cachedDspScale;
     private SKPaint? _cachedDspLabelPaint;
     private SKPaint? _cachedDspGridPaint;
     private SKPaint? _cachedDspZeroPaint;
     private SKPaint? _cachedDspAreaFillPaint;
     private SKPaint? _cachedDspLayerAPaint;
     private SKPaint? _cachedDspCombinedPaint;
+    private SKPaint? _cachedDspNodePaint;
     private SKPathEffect? _cachedDspDashEffect;
 
     internal void DisposeCachedSkiaResources()
@@ -2132,6 +2214,7 @@ public sealed partial class MainWindow : Window
         _waveformHoverPaint = null;
         _cachedDspLabelFont?.Dispose();
         _cachedDspLabelFont = null;
+        _cachedDspScale = 0f;
         _cachedDspLabelTypeface?.Dispose();
         _cachedDspLabelTypeface = null;
         _cachedDspLabelPaint?.Dispose();
@@ -2146,6 +2229,8 @@ public sealed partial class MainWindow : Window
         _cachedDspLayerAPaint = null;
         _cachedDspCombinedPaint?.Dispose();
         _cachedDspCombinedPaint = null;
+        _cachedDspNodePaint?.Dispose();
+        _cachedDspNodePaint = null;
         _cachedDspDashEffect?.Dispose();
         _cachedDspDashEffect = null;
     }
@@ -2157,86 +2242,114 @@ public sealed partial class MainWindow : Window
 
         int w = e.Info.Width;
         int h = e.Info.Height;
-        if (w <= 8 || h <= 8) return;
+        if (w <= 16 || h <= 16) return;
 
+        float scale = (float)Math.Clamp(GetCurrentRasterScale(), 1.0, 4.0);
         bool isLight = RootWorkbench?.ActualTheme == ElementTheme.Light;
-        var (_, layerADb, combinedDb) = ViewModel.GetDspFrequencyResponseCurve(96);
+        bool isBypassed = ViewModel.IsDspEnabled && ViewModel.IsGainMatchedBypass;
+        var (_, layerADb, combinedDb) = ViewModel.GetDspFrequencyResponseCurve(128);
+
+        float padLeft = 36f * scale;
+        float padRight = 14f * scale;
+        float padTop = 12f * scale;
+        float padBottom = 20f * scale;
+        float plotW = Math.Max(8f, w - padLeft - padRight);
+        float plotH = Math.Max(8f, h - padTop - padBottom);
 
         float dbToY(double db)
         {
             double clamped = Math.Clamp(db, -15.0, 15.0);
-            return (float)(h * (15.0 - clamped) / 30.0);
+            return padTop + (float)(plotH * (15.0 - clamped) / 30.0);
         }
 
-        _cachedDspGridPaint ??= new SKPaint { StrokeWidth = 1f, Style = SKPaintStyle.Stroke, IsAntialias = false };
-        _cachedDspGridPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x22) : new SKColor(0xFF, 0xFF, 0xFF, 0x22);
+        _cachedDspGridPaint ??= new SKPaint { Style = SKPaintStyle.Stroke, IsAntialias = false };
+        _cachedDspGridPaint.StrokeWidth = Math.Max(1f, 1f * scale);
+        _cachedDspGridPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x1A) : new SKColor(0xFF, 0xFF, 0xFF, 0x18);
         var gridPaint = _cachedDspGridPaint;
 
-        _cachedDspZeroPaint ??= new SKPaint { StrokeWidth = 1.25f, Style = SKPaintStyle.Stroke, IsAntialias = false };
-        _cachedDspZeroPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x44) : new SKColor(0xFF, 0xFF, 0xFF, 0x44);
+        _cachedDspZeroPaint ??= new SKPaint { Style = SKPaintStyle.Stroke, IsAntialias = false };
+        _cachedDspZeroPaint.StrokeWidth = 1.25f * scale;
+        _cachedDspZeroPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x42) : new SKColor(0xFF, 0xFF, 0xFF, 0x40);
         var zeroPaint = _cachedDspZeroPaint;
-        foreach (double refDb in new[] { -12.0, -6.0, 6.0, 12.0 })
+
+        _cachedDspLabelTypeface ??= SKTypeface.FromFamilyName("Cascadia Mono");
+        if (_cachedDspLabelFont is null || Math.Abs(_cachedDspScale - scale) > 0.01f)
+        {
+            _cachedDspLabelFont?.Dispose();
+            _cachedDspLabelFont = new SKFont(_cachedDspLabelTypeface, 10f * scale);
+            _cachedDspDashEffect?.Dispose();
+            _cachedDspDashEffect = SKPathEffect.CreateDash([6f * scale, 4f * scale], 0f);
+            _cachedDspScale = scale;
+        }
+        _cachedDspLabelPaint ??= new SKPaint { IsAntialias = true };
+        var labelFont = _cachedDspLabelFont;
+        var labelPaint = _cachedDspLabelPaint;
+        labelPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x8C) : new SKColor(0xFF, 0xFF, 0xFF, 0x88);
+
+        foreach (double refDb in new[] { 12.0, 6.0, -6.0, -12.0 })
         {
             float y = dbToY(refDb);
-            canvas.DrawLine(0, y, w, y, gridPaint);
+            canvas.DrawLine(padLeft, y, padLeft + plotW, y, gridPaint);
+            string lbl = refDb > 0 ? $"+{refDb:0}" : $"{refDb:0}";
+            canvas.DrawText(lbl, padLeft - 5f * scale, y + 3.5f * scale, SKTextAlign.Right, labelFont, labelPaint);
         }
         float zeroY = dbToY(0.0);
-        canvas.DrawLine(0, zeroY, w, zeroY, zeroPaint);
+        canvas.DrawLine(padLeft, zeroY, padLeft + plotW, zeroY, zeroPaint);
+        canvas.DrawText("0 dB", padLeft - 5f * scale, zeroY + 3.5f * scale, SKTextAlign.Right, labelFont, labelPaint);
 
         double minLog = Math.Log10(20.0);
         double maxLog = Math.Log10(20000.0);
         var freqMarkers = new (double Hz, string Label)[]
         {
-            (60.0, "60"),
+            (31.0, "31"),
+            (62.0, "62"),
+            (125.0, "125"),
             (250.0, "250"),
+            (500.0, "500"),
             (1000.0, "1k"),
+            (2000.0, "2k"),
             (4000.0, "4k"),
+            (8000.0, "8k"),
             (16000.0, "16k"),
         };
 
-        _cachedDspLabelTypeface ??= SKTypeface.FromFamilyName("Cascadia Mono");
-        _cachedDspLabelFont ??= new SKFont(_cachedDspLabelTypeface, 9.5f);
-        _cachedDspLabelPaint ??= new SKPaint { IsAntialias = true };
-        var labelFont = _cachedDspLabelFont;
-        var labelPaint = _cachedDspLabelPaint;
-        labelPaint.Color = isLight ? new SKColor(0x00, 0x00, 0x00, 0x88) : new SKColor(0xFF, 0xFF, 0xFF, 0x88);
-
         foreach (var (hz, label) in freqMarkers)
         {
-            float fx = (float)((Math.Log10(hz) - minLog) / (maxLog - minLog) * (w - 1));
-            canvas.DrawLine(fx, 0, fx, h, gridPaint);
-            canvas.DrawText(label, fx + 3f, h - 3f, SKTextAlign.Left, labelFont, labelPaint);
+            float fx = padLeft + (float)((Math.Log10(hz) - minLog) / (maxLog - minLog) * plotW);
+            canvas.DrawLine(fx, padTop, fx, padTop + plotH, gridPaint);
+            canvas.DrawText(label, fx, h - 5f * scale, SKTextAlign.Center, labelFont, labelPaint);
         }
-        canvas.DrawText("+12", 4f, dbToY(12.0) + 9f, SKTextAlign.Left, labelFont, labelPaint);
-        canvas.DrawText("0", 4f, zeroY - 3f, SKTextAlign.Left, labelFont, labelPaint);
-        canvas.DrawText("-12", 4f, dbToY(-12.0) - 3f, SKTextAlign.Left, labelFont, labelPaint);
 
         var accent = _currentAccentInkRgb;
+        byte curveAlpha = isBypassed ? (byte)0x52 : (byte)0xFF;
         _cachedDspAreaFillPaint ??= new SKPaint { Style = SKPaintStyle.Fill, IsAntialias = true };
-        _cachedDspAreaFillPaint.Color = new SKColor(accent.R, accent.G, accent.B, isLight ? (byte)36 : (byte)48);
+        _cachedDspAreaFillPaint.Color = new SKColor(accent.R, accent.G, accent.B, isBypassed ? (byte)12 : (isLight ? (byte)32 : (byte)44));
         var areaFillPaint = _cachedDspAreaFillPaint;
         if (layerADb.Length >= 2)
         {
             using var areaBuilder = new SKPathBuilder();
-            areaBuilder.MoveTo(0f, zeroY);
+            areaBuilder.MoveTo(padLeft, zeroY);
             for (int i = 0; i < layerADb.Length; i++)
             {
-                float x = (float)i / (layerADb.Length - 1) * (w - 1);
+                float x = padLeft + (float)i / (layerADb.Length - 1) * plotW;
                 areaBuilder.LineTo(x, dbToY(layerADb[i]));
             }
-            areaBuilder.LineTo(w - 1f, zeroY);
+            areaBuilder.LineTo(padLeft + plotW, zeroY);
             areaBuilder.Close();
             using var areaPath = areaBuilder.Detach();
             canvas.DrawPath(areaPath, areaFillPaint);
         }
 
-        _cachedDspLayerAPaint ??= new SKPaint { StrokeWidth = 2f, Style = SKPaintStyle.Stroke, IsAntialias = true };
-        _cachedDspLayerAPaint.Color = new SKColor(accent.R, accent.G, accent.B, 0xFF);
+        _cachedDspLayerAPaint ??= new SKPaint { Style = SKPaintStyle.Stroke, IsAntialias = true };
+        _cachedDspLayerAPaint.StrokeWidth = 2.2f * scale;
+        _cachedDspLayerAPaint.Color = new SKColor(accent.R, accent.G, accent.B, curveAlpha);
         var layerAPaint = _cachedDspLayerAPaint;
 
-        _cachedDspDashEffect ??= SKPathEffect.CreateDash([6f, 4f], 0f);
-        _cachedDspCombinedPaint ??= new SKPaint { StrokeWidth = 1.75f, Style = SKPaintStyle.Stroke, IsAntialias = true, PathEffect = _cachedDspDashEffect };
-        _cachedDspCombinedPaint.Color = isLight ? new SKColor(0x11, 0x11, 0x11, 0xDD) : new SKColor(0xF5, 0xF5, 0xF5, 0xCC);
+        _cachedDspCombinedPaint ??= new SKPaint { Style = SKPaintStyle.Stroke, IsAntialias = true };
+        _cachedDspCombinedPaint.StrokeWidth = 1.8f * scale;
+        _cachedDspCombinedPaint.PathEffect = _cachedDspDashEffect;
+        byte combAlpha = isBypassed ? (byte)0x48 : (isLight ? (byte)0xD8 : (byte)0xCC);
+        _cachedDspCombinedPaint.Color = isLight ? new SKColor(0x14, 0x14, 0x13, combAlpha) : new SKColor(0xF5, 0xF5, 0xF7, combAlpha);
         var combinedPaint = _cachedDspCombinedPaint;
 
         void DrawCurve(double[] dbArr, SKPaint paint)
@@ -2245,7 +2358,7 @@ public sealed partial class MainWindow : Window
             using var pathBuilder = new SKPathBuilder();
             for (int i = 0; i < dbArr.Length; i++)
             {
-                float x = (float)i / (dbArr.Length - 1) * (w - 1);
+                float x = padLeft + (float)i / (dbArr.Length - 1) * plotW;
                 float y = dbToY(dbArr[i]);
                 if (i == 0) pathBuilder.MoveTo(x, y);
                 else pathBuilder.LineTo(x, y);
@@ -2256,6 +2369,28 @@ public sealed partial class MainWindow : Window
 
         DrawCurve(layerADb, layerAPaint);
         DrawCurve(combinedDb, combinedPaint);
+
+        double[] activeCurve = ViewModel.IsRackAutoEqVisible ? combinedDb : layerADb;
+        if (activeCurve.Length >= 2)
+        {
+            _cachedDspNodePaint ??= new SKPaint { Style = SKPaintStyle.Fill, IsAntialias = true };
+            _cachedDspNodePaint.Color = new SKColor(accent.R, accent.G, accent.B, curveAlpha);
+            float radius = 3.0f * scale;
+            foreach (var (hz, _) in freqMarkers)
+            {
+                double frac = Math.Clamp((Math.Log10(hz) - minLog) / (maxLog - minLog), 0.0, 1.0);
+                int idx = Math.Clamp((int)Math.Round(frac * (activeCurve.Length - 1)), 0, activeCurve.Length - 1);
+                float nx = padLeft + (float)(frac * plotW);
+                float ny = dbToY(activeCurve[idx]);
+                canvas.DrawCircle(nx, ny, radius, _cachedDspNodePaint);
+            }
+        }
+
+        if (isBypassed)
+        {
+            labelPaint.Color = new SKColor(accent.R, accent.G, accent.B, 0xEE);
+            canvas.DrawText("A/B BYPASS · 原声直通对比中", padLeft + plotW - 4f * scale, padTop + 12f * scale, SKTextAlign.Right, labelFont, labelPaint);
+        }
     }
 
     internal async void OnContextEnrichClassicalWorkClick(object sender, RoutedEventArgs e)

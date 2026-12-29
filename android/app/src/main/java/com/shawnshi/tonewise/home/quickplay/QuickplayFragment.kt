@@ -216,8 +216,9 @@ class QuickplayFragment : Fragment() {
                                 lanSyncRepository.countSongsForScenes(presetScenes)
                             }
                     }
-                val slotCoverAlbums by
-                    androidx.compose.runtime.produceState<Map<Int, Album?>>(
+                val appContext = requireContext().applicationContext
+                val slotNeedleInfo by
+                    androidx.compose.runtime.produceState<Map<Int, Pair<Album?, String?>>>(
                         initialValue = emptyMap(),
                         slots,
                         libraryRevision,
@@ -238,7 +239,10 @@ class QuickplayFragment : Fragment() {
                                                 resolved.getOrNull(slot.currentIndex.coerceIn(0, maxOf(0, resolved.lastIndex)))
                                                     ?: resolved.firstOrNull()
                                             if (targetSong != null) {
-                                                put(slot.slotIndex, targetSong.album)
+                                                val trackTitle =
+                                                    runCatching { targetSong.name.resolve(appContext) }
+                                                        .getOrNull()
+                                                put(slot.slotIndex, targetSong.album to trackTitle)
                                             }
                                         }
                                     }
@@ -276,7 +280,10 @@ class QuickplayFragment : Fragment() {
                             }
                         },
                         resolveSlotCoverAlbum = { slot ->
-                            slot?.let { slotCoverAlbums[it.slotIndex] }
+                            slot?.let { slotNeedleInfo[it.slotIndex]?.first }
+                        },
+                        resolveSlotNeedleTitle = { slot ->
+                            slot?.let { slotNeedleInfo[it.slotIndex]?.second }
                         },
                         onContinueListening = {
                             if (currentSong != null) {
@@ -313,7 +320,14 @@ class QuickplayFragment : Fragment() {
                         onLongPressSlot = { slotIdx ->
                             saveCurrentQueueToSlot(slotIdx, activeSceneLabel, activate = true)
                         },
-                        onTapAlbumSummary = { summary ->
+                        onInspectAlbumSummary = { summary ->
+                            val uid = Music.UID.fromString(summary.albumUid)
+                            val album = uid?.let { musicRepository.library?.findAlbum(it) }
+                            if (album != null) {
+                                detailModel.showAlbum(album)
+                            }
+                        },
+                        onPlayAlbumSummary = { summary ->
                             val lib = musicRepository.library
                             if (lib == null) {
                                 requireContext().showToast(R.string.lbl_indexer)
@@ -323,13 +337,6 @@ class QuickplayFragment : Fragment() {
                                 if (album != null) {
                                     playbackModel.play(album)
                                 }
-                            }
-                        },
-                        onLongPressAlbumSummary = { summary ->
-                            val uid = Music.UID.fromString(summary.albumUid)
-                            val album = uid?.let { musicRepository.library?.findAlbum(it) }
-                            if (album != null) {
-                                detailModel.showAlbum(album)
                             }
                         },
                         onLaunchRediscovery = { launch90dRediscovery() },
@@ -581,6 +588,7 @@ private fun QuickplayContent(
     onRerollOpener: () -> Unit,
     onLaunchPreviewMix: () -> Unit,
     resolveSlotCoverAlbum: (SessionSlotItem?) -> Album?,
+    resolveSlotNeedleTitle: (SessionSlotItem?) -> String?,
     onContinueListening: () -> Unit,
     onLaunchTimeAutoDj: () -> Unit,
     resolveCoverAlbum: (String) -> Album?,
@@ -589,8 +597,8 @@ private fun QuickplayContent(
     onUnpin: (QuickplayPinRecord) -> Unit,
     onTapSlot: (Int, SessionSlotItem?, SceneBanner?) -> Unit,
     onLongPressSlot: (Int) -> Unit,
-    onTapAlbumSummary: (QuickplayAlbumSummary) -> Unit,
-    onLongPressAlbumSummary: (QuickplayAlbumSummary) -> Unit,
+    onInspectAlbumSummary: (QuickplayAlbumSummary) -> Unit,
+    onPlayAlbumSummary: (QuickplayAlbumSummary) -> Unit,
     onLaunchRediscovery: () -> Unit,
 ) {
     val nestedScroll = rememberNestedScrollInteropConnection()
@@ -666,6 +674,10 @@ private fun QuickplayContent(
                         TimeGreetingPeriod.EVENING -> R.string.lbl_greeting_evening
                         TimeGreetingPeriod.LATE_NIGHT -> R.string.lbl_greeting_late_night
                     }
+                val arcHeights =
+                    remember(period) {
+                        MobileUiExperienceLogic.computeAutoDjEnergyArcHeights(period)
+                    }
                 if (isLandscapeWide) {
                     // 2-column Bento Top Deck: 0.42 Hero + 0.58 2x3 Relay Slots & Rediscovery
                     Row(
@@ -676,12 +688,6 @@ private fun QuickplayContent(
                             modifier =
                                 Modifier.weight(0.42f)
                                     .fillMaxHeight()
-                                    .clip(MaterialTheme.shapes.small)
-                                    .border(
-                                        1.dp,
-                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                                        MaterialTheme.shapes.small,
-                                    )
                                     .background(MaterialTheme.colorScheme.surfaceContainerLow),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -695,16 +701,28 @@ private fun QuickplayContent(
                                 modifier = Modifier.weight(1f).padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(
-                                    text = stringResource(greetingRes),
-                                    fontFamily = TonewiseDisplayFontFamily,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Light,
-                                    letterSpacing = (-0.4).sp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(greetingRes),
+                                        fontFamily = TonewiseDisplayFontFamily,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Light,
+                                        letterSpacing = (-0.4).sp,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    QuickplayEnergyArcBars(
+                                        heights = arcHeights,
+                                        accentInk = accentInk,
+                                        maxBarHeight = 16.dp,
+                                    )
+                                }
                                 if (songCount > 0) {
                                     Text(
                                         text = stringResource(R.string.fmt_library_stats_compact, albumCount, songCount),
@@ -788,19 +806,32 @@ private fun QuickplayContent(
                                                 } ?: presetScenes.getOrNull(idx)
                                             val isActive = activeSlotIndex == slotIdx
                                             val hasTracks = existing != null && existing.queueTrackUids.isNotEmpty()
+                                            val needleTitle =
+                                                remember(existing?.slotIndex, existing?.currentIndex, resolveSlotNeedleTitle) {
+                                                    resolveSlotNeedleTitle(existing)
+                                                }
+                                            val emptySubtitle =
+                                                if (presetScene != null) {
+                                                    val rawCount = sceneCounts[presetScene.id] ?: 0
+                                                    val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
+                                                    if (targetCount > 0) "Auto DJ · $targetCount" else "Auto DJ"
+                                                } else {
+                                                    stringResource(R.string.lbl_save_current_slot)
+                                                }
+                                            val slotSubtitle =
+                                                MobileUiExperienceLogic.resolveRelaySlotSubtitle(
+                                                    slotCurrentIndex = existing?.currentIndex ?: 0,
+                                                    slotQueueSize = existing?.queueTrackUids?.size ?: 0,
+                                                    resolvedTrackTitle = needleTitle,
+                                                    rawSceneId = existing?.sceneId,
+                                                    emptyLabel = emptySubtitle,
+                                                )
                                             Row(
                                                 modifier =
                                                     Modifier.weight(1f)
                                                         .fillMaxHeight()
                                                         .defaultMinSize(minHeight = 56.dp)
                                                         .clip(MaterialTheme.shapes.small)
-                                                        .border(
-                                                            width = 1.dp,
-                                                            color =
-                                                                if (isActive) accentInk
-                                                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-                                                            shape = MaterialTheme.shapes.small,
-                                                        )
                                                         .background(
                                                             if (isActive) accentInk.copy(alpha = 0.14f)
                                                             else MaterialTheme.colorScheme.surfaceContainerLow
@@ -846,16 +877,7 @@ private fun QuickplayContent(
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
                                                         Text(
-                                                            text =
-                                                                if (hasTracks) {
-                                                                    "${existing.queueTrackUids.size} tracks"
-                                                                } else if (presetScene != null) {
-                                                                    val rawCount = sceneCounts[presetScene.id] ?: 0
-                                                                    val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
-                                                                    if (targetCount > 0) "Auto DJ · $targetCount" else "Auto DJ"
-                                                                } else {
-                                                                    stringResource(R.string.lbl_save_current_slot)
-                                                                },
+                                                            text = slotSubtitle,
                                                             style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             maxLines = 1,
@@ -891,7 +913,6 @@ private fun QuickplayContent(
                                                         .fillMaxHeight()
                                                         .defaultMinSize(minHeight = 56.dp)
                                                         .clip(MaterialTheme.shapes.small)
-                                                        .border(1.dp, accentInk.copy(alpha = 0.45f), shape = MaterialTheme.shapes.small)
                                                         .background(accentInk.copy(alpha = 0.08f))
                                                         .clickable {
                                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -943,12 +964,6 @@ private fun QuickplayContent(
                         modifier =
                             Modifier.fillMaxWidth()
                                 .height(IntrinsicSize.Min)
-                                .clip(MaterialTheme.shapes.small)
-                                .border(
-                                    1.dp,
-                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
-                                    MaterialTheme.shapes.small,
-                                )
                                 .background(MaterialTheme.colorScheme.surfaceContainerLow),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -960,16 +975,28 @@ private fun QuickplayContent(
                         )
                         Column(
                             modifier = Modifier.weight(1f).padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(
-                                text = stringResource(greetingRes),
-                                fontFamily = TonewiseDisplayFontFamily,
-                                fontSize = 24.sp,
-                                fontWeight = FontWeight.Light,
-                                letterSpacing = (-0.5).sp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(greetingRes),
+                                    fontFamily = TonewiseDisplayFontFamily,
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.Light,
+                                    letterSpacing = (-0.5).sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                QuickplayEnergyArcBars(
+                                    heights = arcHeights,
+                                    accentInk = accentInk,
+                                    maxBarHeight = 20.dp,
+                                )
+                            }
                             if (songCount > 0) {
                                 Text(
                                     text = stringResource(R.string.fmt_library_stats_compact, albumCount, songCount),
@@ -978,31 +1005,40 @@ private fun QuickplayContent(
                                 )
                             }
                             if (openerSong != null) {
-                                val ctx = androidx.compose.ui.platform.LocalContext.current
+                                val ctx = LocalContext.current
                                 val openerTitle = openerSong.name.resolve(ctx)
                                 val openerArtist = openerSong.artists.resolveNames(ctx)
                                 Row(
                                     modifier =
                                         Modifier.fillMaxWidth()
-                                            .border(
-                                                1.dp,
-                                                accentInk.copy(alpha = 0.35f),
-                                                MaterialTheme.shapes.small,
-                                            )
-                                            .background(accentInk.copy(alpha = 0.06f))
+                                            .background(MaterialTheme.colorScheme.surfaceContainer)
                                             .clickable {
                                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                 onLaunchPreviewMix()
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            .padding(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Box(
+                                        modifier =
+                                            Modifier.size(48.dp)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    ) {
+                                        ZuneBoundCoverTile(
+                                            target = openerSong.album,
+                                            cachedCoverId = "",
+                                            fallbackLabel = openerTitle,
+                                        )
+                                    }
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
                                         Text(
                                             text = "${stringResource(R.string.lbl_quickplay_opener_preview)} · $openerTitle",
                                             style = MaterialTheme.typography.bodySmall,
-                                            fontWeight = FontWeight.Medium,
+                                            fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSurface,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -1014,6 +1050,15 @@ private fun QuickplayContent(
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
+                                        if (!openerSummary.isNullOrBlank()) {
+                                            Text(
+                                                text = openerSummary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = accentInk,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                     Text(
                                         text = stringResource(R.string.lbl_quickplay_reroll_opener),
@@ -1025,11 +1070,10 @@ private fun QuickplayContent(
                                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                                     onRerollOpener()
                                                 }
-                                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                .padding(horizontal = 8.dp, vertical = 6.dp),
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(2.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1070,6 +1114,64 @@ private fun QuickplayContent(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                }
+                            }
+                            // Idle quiet resume strip when a track is paused/loaded
+                            if (currentSong != null && !isPlaying) {
+                                val ctx = LocalContext.current
+                                val curTitle = currentSong.name.resolve(ctx)
+                                val curArtist = currentSong.artists.resolveNames(ctx)
+                                Box(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                                )
+                                Row(
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .clickable {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onContinueListening()
+                                            }
+                                            .padding(top = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Box(
+                                        modifier =
+                                            Modifier.size(34.dp)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    ) {
+                                        ZuneBoundCoverTile(
+                                            target = currentSong.album,
+                                            cachedCoverId = "",
+                                            fallbackLabel = curTitle,
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = curTitle,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = curArtist,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = stringResource(R.string.lbl_quickplay_resume_quiet),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = accentInk,
+                                    )
                                 }
                             }
                         }
@@ -1185,18 +1287,31 @@ private fun QuickplayContent(
                                 remember(libraryRevision, existing?.slotIndex, existing?.queueTrackUids, existing?.currentIndex, resolveSlotCoverAlbum) {
                                     resolveSlotCoverAlbum(existing)
                                 }
+                            val needleTitle =
+                                remember(existing?.slotIndex, existing?.currentIndex, resolveSlotNeedleTitle) {
+                                    resolveSlotNeedleTitle(existing)
+                                }
+                            val emptySubtitle =
+                                if (presetScene != null) {
+                                    val rawCount = sceneCounts[presetScene.id] ?: 0
+                                    val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
+                                    if (targetCount > 0) "Auto DJ · $targetCount tracks" else "Auto DJ"
+                                } else {
+                                    stringResource(R.string.lbl_save_current_slot)
+                                }
+                            val slotSubtitle =
+                                MobileUiExperienceLogic.resolveRelaySlotSubtitle(
+                                    slotCurrentIndex = existing?.currentIndex ?: 0,
+                                    slotQueueSize = existing?.queueTrackUids?.size ?: 0,
+                                    resolvedTrackTitle = needleTitle,
+                                    rawSceneId = existing?.sceneId,
+                                    emptyLabel = emptySubtitle,
+                                )
                             Row(
                                 modifier =
-                                    Modifier.width(168.dp)
+                                    Modifier.width(178.dp)
                                         .height(IntrinsicSize.Min)
                                         .clip(MaterialTheme.shapes.small)
-                                        .border(
-                                            width = 1.dp,
-                                            color =
-                                                if (isActive) accentInk
-                                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                                            shape = MaterialTheme.shapes.small,
-                                        )
                                         .background(
                                             if (isActive) accentInk.copy(alpha = 0.14f)
                                             else MaterialTheme.colorScheme.surfaceContainerLow
@@ -1231,11 +1346,7 @@ private fun QuickplayContent(
                                             Box(
                                                 modifier =
                                                     Modifier.size(38.dp)
-                                                        .border(
-                                                            1.dp,
-                                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                                            MaterialTheme.shapes.extraSmall,
-                                                        )
+                                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                             ) {
                                                 ZuneBoundCoverTile(
                                                     target = slotAlbum,
@@ -1264,22 +1375,7 @@ private fun QuickplayContent(
                                                 overflow = TextOverflow.Ellipsis,
                                             )
                                             Text(
-                                                text =
-                                                    if (hasTracks) {
-                                                    val idxOneBased =
-                                                        existing.currentIndex.coerceIn(0, existing.queueTrackUids.lastIndex) + 1
-                                                    if (existing.currentIndex > 0) {
-                                                        "#$idxOneBased/${existing.queueTrackUids.size} · ${existing.queueTrackUids.size} tracks"
-                                                    } else {
-                                                        "${existing.queueTrackUids.size} tracks"
-                                                    }
-                                                } else if (presetScene != null) {
-                                                    val rawCount = sceneCounts[presetScene.id] ?: 0
-                                                    val targetCount = minOf(rawCount, AutoDjEngine.DEFAULT_TARGET_COUNT)
-                                                    if (targetCount > 0) "Auto DJ · $targetCount tracks" else "Auto DJ"
-                                                } else {
-                                                    stringResource(R.string.lbl_save_current_slot)
-                                                },
+                                                text = slotSubtitle,
                                                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -1337,8 +1433,8 @@ private fun QuickplayContent(
                                     summary = item,
                                     album = album,
                                     tileSize = if (isLandscapeWide) 104.dp else 116.dp,
-                                    onClick = { onTapAlbumSummary(item) },
-                                    onLongClick = { onLongPressAlbumSummary(item) },
+                                    onInspectAlbum = { onInspectAlbumSummary(item) },
+                                    onPlayAlbum = { onPlayAlbumSummary(item) },
                                 )
                             }
                         }
@@ -1411,8 +1507,8 @@ private fun QuickplayContent(
                                         summary = item,
                                         album = album,
                                         tileSize = 104.dp,
-                                        onClick = { onTapAlbumSummary(item) },
-                                        onLongClick = { onLongPressAlbumSummary(item) },
+                                        onInspectAlbum = { onInspectAlbumSummary(item) },
+                                        onPlayAlbum = { onPlayAlbumSummary(item) },
                                     )
                                 }
                             }
@@ -1436,8 +1532,8 @@ private fun QuickplayContent(
                                             QuickplayAlbumTile(
                                                 summary = item,
                                                 album = album,
-                                                onClick = { onTapAlbumSummary(item) },
-                                                onLongClick = { onLongPressAlbumSummary(item) },
+                                                onInspectAlbum = { onInspectAlbumSummary(item) },
+                                                onPlayAlbum = { onPlayAlbumSummary(item) },
                                             )
                                         }
                                     }
@@ -1474,39 +1570,63 @@ private fun ZuneSectionTitle(title: String) {
     }
 }
 
+@Composable
+private fun QuickplayEnergyArcBars(
+    heights: List<Float>,
+    accentInk: Color,
+    maxBarHeight: Dp,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.Bottom,
+        modifier = Modifier.height(maxBarHeight),
+    ) {
+        heights.forEachIndexed { idx, frac ->
+            val clamped = frac.coerceIn(0.18f, 1.0f)
+            Box(
+                modifier =
+                    Modifier.width(3.dp)
+                        .height(maxBarHeight * clamped)
+                        .background(
+                            accentInk.copy(alpha = if (idx == heights.lastIndex / 2) 1.0f else 0.52f)
+                        )
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QuickplayAlbumTile(
     summary: QuickplayAlbumSummary,
     album: Album?,
     tileSize: Dp = 116.dp,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
+    onInspectAlbum: () -> Unit,
+    onPlayAlbum: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
+    val accentInk = LocalTonewiseAccentInk.current
+    val inspectDesc = stringResource(R.string.desc_quickplay_inspect_album, summary.albumTitle)
+    val playDesc = stringResource(R.string.desc_quickplay_play_album, summary.albumTitle)
     Column(
         modifier =
             Modifier.width(tileSize)
                 .combinedClickable(
                     onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onClick()
+                        onInspectAlbum()
                     },
                     onLongClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onLongClick()
+                        onPlayAlbum()
                     },
                 )
+                .semantics { contentDescription = inspectDesc }
     ) {
         Box(
             modifier =
                 Modifier.size(tileSize)
                     .clip(MaterialTheme.shapes.extraSmall)
-                    .border(
-                        1.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f),
-                        shape = MaterialTheme.shapes.extraSmall,
-                    )
                     .background(MaterialTheme.colorScheme.surfaceContainer)
         ) {
             ZuneBoundCoverTile(
@@ -1517,20 +1637,40 @@ private fun QuickplayAlbumTile(
             Box(
                 modifier =
                     Modifier.fillMaxWidth()
-                        .height(36.dp)
+                        .height(38.dp)
                         .align(Alignment.BottomCenter)
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f))
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.50f))
                             )
                         )
             )
-            Text(
-                text = "▸",
-                fontSize = 11.sp,
-                color = Color.White.copy(alpha = 0.88f),
-                modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp).semantics { contentDescription = "" },
-            )
+            // Dual-hotzone direct play button (44dp touch buffer wrapping 32dp badge)
+            Box(
+                modifier =
+                    Modifier.align(Alignment.BottomEnd)
+                        .size(44.dp)
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPlayAlbum()
+                        }
+                        .semantics { contentDescription = playDesc },
+                contentAlignment = Alignment.BottomEnd,
+            ) {
+                Box(
+                    modifier =
+                        Modifier.padding(6.dp)
+                            .size(28.dp)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.94f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "▶",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                }
+            }
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(

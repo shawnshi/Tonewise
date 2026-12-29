@@ -145,4 +145,64 @@ class MobilePro100xUpgradeTest {
         assertEquals(SignalPathPurityTier.DSP_ENHANCED, dspNodes[2].tier)
         assertEquals(SignalPathPurityTier.OS_MIXER, dspNodes[3].tier)
     }
+
+    @Test
+    fun wave3_relaySlotSubtitle_energyArc_themePreset_andSourceContractsHold() {
+        // Relay slot subtitle: prefers track title, maps protocol UUIDs, never leaks raw GUIDs
+        assertEquals(
+            "Empty",
+            MobileUiExperienceLogic.resolveRelaySlotSubtitle(0, 0, "Song", "11111111-1111-4111-8111-111111111111", "Empty"),
+        )
+        assertEquals(
+            "#3/50 · Goldberg Variations",
+            MobileUiExperienceLogic.resolveRelaySlotSubtitle(2, 50, "Goldberg Variations", "11111111-1111-4111-8111-111111111111", "Empty"),
+        )
+        assertEquals(
+            "#1/50 · 专注",
+            MobileUiExperienceLogic.resolveRelaySlotSubtitle(0, 50, null, "11111111-1111-4111-8111-111111111111", "Empty"),
+        )
+        assertEquals(
+            "#2/50 · 跨端队列",
+            MobileUiExperienceLogic.resolveRelaySlotSubtitle(1, 50, "", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "Empty"),
+        )
+
+        // Energy arc heights: 5 normalized bars per period
+        for (period in TimeGreetingPeriod.entries) {
+            val bars = MobileUiExperienceLogic.computeAutoDjEnergyArcHeights(period)
+            assertEquals(5, bars.size)
+            assertTrue(bars.all { it > 0f && it <= 1f })
+        }
+
+        // Theme swatch preset selector: pure int constants (NO=1, YES=2, others=system)
+        assertEquals("warm_paper", MobileUiExperienceLogic.resolveThemeSwatchPresetId(1, useBlackTheme = true))
+        assertEquals("oled_black", MobileUiExperienceLogic.resolveThemeSwatchPresetId(2, useBlackTheme = true))
+        assertEquals("studio_slate", MobileUiExperienceLogic.resolveThemeSwatchPresetId(2, useBlackTheme = false))
+        assertEquals("system", MobileUiExperienceLogic.resolveThemeSwatchPresetId(-1, useBlackTheme = true))
+
+        // Structural contract guards across Quickplay, Sync, DSP, and Settings
+        val root = findAndroidRoot()
+        val quickplaySrc = File(root, "app/src/main/java/com/shawnshi/tonewise/home/quickplay/QuickplayFragment.kt").readText()
+        assertTrue(quickplaySrc.contains("resolveRelaySlotSubtitle"))
+        assertTrue(quickplaySrc.contains("onInspectAlbum"))
+        assertTrue(quickplaySrc.contains("onPlayAlbum"))
+        assertTrue(quickplaySrc.contains("computeAutoDjEnergyArcHeights"))
+
+        val syncSrc = File(root, "app/src/main/java/com/shawnshi/tonewise/sync/ScenesAndSyncDialog.kt").readText()
+        assertTrue(syncSrc.contains("SessionSlotStore"))
+        assertTrue(syncSrc.contains("lbl_sync_tab_direct"))
+        assertTrue(syncSrc.contains("lbl_sync_tab_lastfm"))
+        assertTrue(syncSrc.contains("lbl_lastfm_spec_title"))
+        assertTrue(!syncSrc.contains("ElevatedCard"))
+
+        val dspSrc = File(root, "app/src/main/java/com/shawnshi/tonewise/playback/dsp/DspControlDialog.kt").readText()
+        assertTrue(dspSrc.contains("DspInlineSignalChainRibbon"))
+        assertTrue(dspSrc.contains("lbl_dsp_bypass_overlay"))
+        assertTrue(dspSrc.contains("lbl_dsp_reset_eq"))
+
+        val prefsXml = File(root, "app/src/main/res/layout/fragment_preferences.xml").readText()
+        assertTrue(prefsXml.contains("preferences_header_compose"))
+
+        val uiPrefSrc = File(root, "app/src/main/java/com/shawnshi/tonewise/settings/categories/UIPreferenceFragment.kt").readText()
+        assertTrue(uiPrefSrc.contains("resolveThemeSwatchPresetId"))
+    }
 }

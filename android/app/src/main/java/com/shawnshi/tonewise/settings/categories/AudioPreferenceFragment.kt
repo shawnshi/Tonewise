@@ -18,19 +18,169 @@
  
 package com.shawnshi.tonewise.settings.categories
 
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.activityViewModels
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.fragment.findNavController
 import com.shawnshi.tonewise.R
+import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.playback.audio.SignalPathDialog
+import com.shawnshi.tonewise.playback.audio.SignalQualityTier
+import com.shawnshi.tonewise.playback.dsp.DspControlDialog
 import com.shawnshi.tonewise.settings.BasePreferenceFragment
 import com.shawnshi.tonewise.settings.ui.WrappedDialogPreference
+import com.shawnshi.tonewise.ui.DynamicAccentController
+import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseSignalPurityColors
+import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.navigateSafe
+import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 import timber.log.Timber as L
 
 /**
- * Audio settings interface.
- *
- * @author Alexander Capehart (OxygenCobalt)
+ * Audio settings interface with a live signal-path and DSP rack quick-launch header.
  */
+@AndroidEntryPoint
 class AudioPreferenceFragment : BasePreferenceFragment(R.xml.preferences_audio) {
+    private val playbackModel: PlaybackViewModel by activityViewModels()
+
+    @Inject lateinit var uiSettings: UISettings
+    @Inject lateinit var dynamicAccentController: DynamicAccentController
+
+    override fun onSetupHeaderCompose(composeView: ComposeView) {
+        composeView.visibility = View.VISIBLE
+        composeView.setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        composeView.setContent {
+            val path by playbackModel.signalPath.collectAsStateWithLifecycle()
+            val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
+
+            TonewiseComposeTheme(
+                roundMode = uiSettings.roundMode,
+                dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
+            ) {
+                val bg = MaterialTheme.colorScheme.surface
+                val isDark = (0.2126f * bg.red + 0.7152f * bg.green + 0.0722f * bg.blue) < 0.5f
+                val purityColor =
+                    when (path.qualityTier) {
+                        SignalQualityTier.BIT_PERFECT -> TonewiseSignalPurityColors.bitPerfect(isDark)
+                        SignalQualityTier.HIGH_RES_FLOAT ->
+                            if (path.dspBypassed) TonewiseSignalPurityColors.lossless(isDark)
+                            else TonewiseSignalPurityColors.dspEnhanced(isDark)
+                        SignalQualityTier.SYSTEM_MIXER -> TonewiseSignalPurityColors.osMixer(isDark)
+                    }
+                val verdictText =
+                    stringResource(
+                        when (path.qualityTier) {
+                            SignalQualityTier.BIT_PERFECT -> R.string.lbl_signal_verdict_bitperfect
+                            SignalQualityTier.HIGH_RES_FLOAT ->
+                                if (path.dspBypassed) R.string.lbl_signal_verdict_lossless
+                                else R.string.lbl_signal_verdict_dsp
+                            SignalQualityTier.SYSTEM_MIXER -> R.string.lbl_signal_verdict_mixer
+                        }
+                    )
+
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Column(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(modifier = Modifier.size(8.dp).background(purityColor))
+                            Text(
+                                text = verdictText,
+                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Text(
+                            text = "${path.outputDeviceName} · ${path.dspSummaryLabel}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (parentFragmentManager.findFragmentByTag(DspControlDialog.TAG) == null) {
+                                        DspControlDialog.newInstance()
+                                            .show(parentFragmentManager, DspControlDialog.TAG)
+                                    }
+                                },
+                                shape = MaterialTheme.shapes.small,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.lbl_settings_header_dsp_rack),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (parentFragmentManager.findFragmentByTag(SignalPathDialog.TAG) == null) {
+                                        SignalPathDialog.newInstance()
+                                            .show(parentFragmentManager, SignalPathDialog.TAG)
+                                    }
+                                },
+                                shape = MaterialTheme.shapes.small,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                modifier = Modifier.weight(1f).defaultMinSize(minHeight = 48.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.lbl_settings_header_signal),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     override fun onOpenDialogPreference(preference: WrappedDialogPreference) {
         if (preference.key == getString(R.string.set_key_pre_amp)) {

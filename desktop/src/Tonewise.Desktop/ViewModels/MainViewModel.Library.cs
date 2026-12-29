@@ -166,6 +166,8 @@ public sealed partial class MainViewModel
 
         ReloadSessionSlots();
         RestoreSavedPlaybackSession(musicRoot);
+        RefreshQuickplayDashboardTelemetry();
+        RefreshSettingsRackAndStorageTelemetry();
 
         if (PrimaryNavId is "quickplay" or "now_playing")
         {
@@ -1152,6 +1154,10 @@ public sealed partial class MainViewModel
                 (long)((Stopwatch.GetTimestamp() - quickplayNavStart) * 1_000_000.0 / Stopwatch.Frequency);
         }
         NavigationSettled?.Invoke(PrimaryNavId, SecondarySubTab);
+        if (normalized == "studio" && targetSubTab == "usb")
+        {
+            RefreshUsbExportPreviewTelemetry();
+        }
         if (normalized == "studio" && targetSubTab is "sync" or "lastfm" or "usb"
             && _uiContext is not null && !_lanSyncManuallyStopped && _syncHost is not { IsRunning: true }
             && !string.IsNullOrWhiteSpace(_store.MusicRoot))
@@ -1486,6 +1492,16 @@ public sealed partial class MainViewModel
         IsSettingsAudioSubTab = IsNavSettings && SecondarySubTab == "audio";
         IsSettingsStorageSubTab = IsNavSettings && SecondarySubTab == "storage";
         IsSettingsApisUiSubTab = IsNavSettings && SecondarySubTab == "apis_ui";
+        if (IsNavSettings)
+        {
+            SettingsSectionSubtitle = SecondarySubTab switch
+            {
+                "storage" => "本地无损曲库目录、格式资产分布与实时文件监测",
+                "apis_ui" => "双场纸墨色板、播放舞台黑胶材质与全局键盘速查",
+                _ => "64-bit 浮点声学信号机架、独占传输与响度校准",
+            };
+            RefreshSettingsRackAndStorageTelemetry();
+        }
 
         PrimarySectionTitle = PrimaryNavId switch
         {
@@ -1933,6 +1949,33 @@ public sealed partial class MainViewModel
         AuditMissingCoverLabel = $"缺封面 ({counts.MissingCover})";
         AuditMissingVocalsLabel = $"缺人声标签 ({counts.MissingVocals})";
         AuditRediscovery90dLabel = $"90天未听 ({counts.Rediscovery90d})";
+
+        int totalTracks = _allTracks.Count;
+        if (totalTracks <= 0)
+        {
+            LibraryHealthPercent = 100.0;
+            LibraryHealthLabel = "馆藏完整度 —";
+        }
+        else
+        {
+            // Core metadata completeness across 6 universal fields (Genre, Album, Cover, Scene, Tempo, Vocals)
+            long totalSlots = totalTracks * 6L;
+            long missingSlots = (long)counts.MissingGenre
+                + counts.MissingAlbum
+                + counts.MissingCover
+                + counts.MissingScene
+                + counts.MissingTempo
+                + counts.MissingVocals;
+            double pct = Math.Clamp(100.0 * (totalSlots - Math.Min(totalSlots, missingSlots)) / totalSlots, 0.0, 100.0);
+            if (missingSlots > 0 && pct > 99.9)
+            {
+                pct = 99.9;
+            }
+            LibraryHealthPercent = pct;
+            LibraryHealthLabel = $"馆藏完整度 {pct:0.0}%";
+        }
+        RefreshUsbExportPreviewTelemetry();
+        RefreshSettingsRackAndStorageTelemetry();
     }
 
     [RelayCommand]

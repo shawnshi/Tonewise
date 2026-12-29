@@ -44,7 +44,8 @@ public sealed partial class SignalPathPopoverView : UserControl
         string tierLabel,
         string tierSummary,
         SignalPurityTier overallTier,
-        ObservableCollection<SignalPathNodeItem> nodes)
+        ObservableCollection<SignalPathNodeItem> nodes,
+        Func<string, Brush?>? themeBrushResolver = null)
     {
         TierLabel = tierLabel;
         TierSummary = tierSummary;
@@ -55,9 +56,14 @@ public sealed partial class SignalPathPopoverView : UserControl
             SignalPurityTier.SharedMixer => "ZuneSignalSharedBrush",
             _ => "ZuneInkTertiaryBrush",
         };
-        if (Application.Current?.Resources.TryGetValue(brushKey, out object? res) == true && res is Brush b)
+        Brush? resolved = themeBrushResolver?.Invoke(brushKey);
+        if (resolved is null && Application.Current?.Resources.TryGetValue(brushKey, out object? res) == true)
         {
-            TierBrush = b;
+            resolved = res as Brush;
+        }
+        if (resolved is not null)
+        {
+            TierBrush = resolved;
         }
         SignalNodesControl.ItemsSource = nodes;
     }

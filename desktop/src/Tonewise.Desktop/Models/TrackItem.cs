@@ -509,10 +509,45 @@ public sealed record StagingProposalViewItem(
     string FieldName,
     string ValueTransition,
     string SourceBadge,
-    string Status
+    string Status,
+    string OriginalDisplay = "",
+    string SuggestedDisplay = "",
+    double ConfidenceFraction = 0.0,
+    string ConfidenceText = "",
+    string SourceOnlyLabel = ""
 )
 {
+    public bool IsApprovedState => string.Equals(Status, "Approved", StringComparison.OrdinalIgnoreCase);
+    public double ConfidenceBarWidth => Math.Clamp(ConfidenceFraction, 0.08, 1.0) * 52.0;
+    public string EffectiveOriginalDisplay => string.IsNullOrWhiteSpace(OriginalDisplay) ? "未设置" : OriginalDisplay;
+    public string EffectiveSuggestedDisplay => string.IsNullOrWhiteSpace(SuggestedDisplay) ? ValueTransition : SuggestedDisplay;
+    public string EffectiveSourceLabel => string.IsNullOrWhiteSpace(SourceOnlyLabel) ? SourceBadge : SourceOnlyLabel;
+
+    public static StagingProposalViewItem? SelectNextUnapproved(IReadOnlyList<StagingProposalViewItem>? items)
+    {
+        if (items is null || items.Count == 0) return null;
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (!items[i].IsApprovedState)
+            {
+                return items[i];
+            }
+        }
+        return null;
+    }
+
     public override string ToString() => $"{TrackDisplay} · {FieldName}: {ValueTransition} ({Status})";
+}
+
+public static class ZuneThemePresetSelector
+{
+    public static string ResolveActivePresetId(string? appTheme, bool useStudioSlateDark) =>
+        (appTheme ?? "dark").Trim().ToLowerInvariant() switch
+        {
+            "light" => "warm_paper",
+            "system" => "system",
+            _ => useStudioSlateDark ? "studio_slate" : "oled_black",
+        };
 }
 
 public sealed record EntityGroupItem(
@@ -540,8 +575,40 @@ public sealed record QuickplayTileItem(
     bool IsPinned = false
 )
 {
+    public string KindMicroLabel => (Kind ?? "").ToLowerInvariant() switch
+    {
+        "work" => "作品",
+        "playlist" => "歌单",
+        "folder" => "目录",
+        "genre" => "流派",
+        "track" => "单曲",
+        "entity" => "艺术家",
+        _ => "专辑",
+    };
+
+    public string EditorialSubline =>
+        IsPinned
+            ? (string.IsNullOrWhiteSpace(Subtitle) ? $"{KindMicroLabel} · {BadgeText}" : $"{KindMicroLabel} · {Subtitle}")
+            : (string.IsNullOrWhiteSpace(Subtitle) ? BadgeText : Subtitle);
+
     public override string ToString() =>
         string.IsNullOrWhiteSpace(Subtitle) ? Title : $"{Title} · {Subtitle}";
+}
+
+public sealed record SessionRelayCardItem(
+    int SlotIndex,
+    string SlotCode,
+    string Title,
+    string ProgressMeta,
+    string SceneBadge,
+    string? CoverArtPath,
+    bool IsActive,
+    bool IsPopulated
+)
+{
+    public double CardOpacity => IsPopulated || IsActive ? 1.0 : 0.68;
+    public string PrimaryActionLabel => IsPopulated ? "接续 ▶" : "存入 ↓";
+    public override string ToString() => $"{SlotCode} · {Title} ({ProgressMeta})";
 }
 
 public sealed record QuickplayMaterializedSnapshot(

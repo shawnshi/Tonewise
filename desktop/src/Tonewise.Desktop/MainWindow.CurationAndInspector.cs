@@ -333,7 +333,7 @@ public sealed partial class MainWindow : Window
     internal async void OnMirrorPruneSwitchToggled(object sender, RoutedEventArgs e)
     {
         if (!_mirrorPruneConfirmArmed || _suppressMirrorPruneConfirm) return;
-        if (sender is not ToggleSwitch sw || !sw.IsOn) return;
+        if (sender is not ToggleSwitch sw || !sw.IsLoaded || !sw.IsOn) return;
 
         await RunSafeUiActionAsync(async () =>
         {

@@ -1173,6 +1173,7 @@ public sealed partial class MainViewModel
         CurrentTrack = nextTrack;
         _pendingRestorePositionSec = 0.0;
         ResolveAndUpdateCurrentAutoEq(nextTrack, keepWorkLockFromPrevious: true, previousWorkKeyOverride: prevWorkKey);
+        DspCurveChanged?.Invoke();
         ResetScrobbleSession(nextTrack);
         if (previousTrack is not null && !string.Equals(previousTrack.TrackUid, nextTrack.TrackUid, StringComparison.Ordinal))
         {
@@ -2766,6 +2767,7 @@ public sealed partial class MainViewModel
                 : $"空槽位 #{idx} — 点击保存当前队列";
             QueueSlotChips.Add(new QueueSlotChipItem(idx, label, tip, active, populated));
         }
+        RefreshSessionRelayCards();
     }
 
     private void CancelPendingPlaybackRecovery(bool releasePowerKeepAlive = false)

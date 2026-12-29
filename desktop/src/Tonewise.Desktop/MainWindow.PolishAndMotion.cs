@@ -77,39 +77,39 @@ public sealed partial class MainWindow : Window
     private void OnTransportHeartButtonClick(object sender, RoutedEventArgs e) =>
         ZuneMotionHelper.PulseScale(TransportHeartIcon, 0.84f);
 
-    private void OnQuickplayCardPointerEntered(object sender, PointerRoutedEventArgs e)
+    private void SetQuickplayCardHighlight(FrameworkElement? card, bool highlighted)
     {
-        if (sender is not FrameworkElement card) return;
+        if (card is null) return;
         if (card.FindName("QuickplayHoverBadge") is UIElement badge)
         {
-            ZuneMotionHelper.AnimateOpacity(badge, 1.0f, durationMs: 120);
+            badge.IsHitTestVisible = highlighted;
+            ZuneMotionHelper.AnimateOpacity(badge, highlighted ? 1.0f : 0.0f, durationMs: 120);
+        }
+        if (card.FindName("QuickplayHoverScrim") is UIElement scrim)
+        {
+            ZuneMotionHelper.AnimateOpacity(scrim, highlighted ? 1.0f : 0.0f, durationMs: 120);
         }
         if (card.FindName("QuickplayCoverFrame") is Border frame)
         {
             if (!_accessibilitySettings.HighContrast)
             {
-                frame.BorderBrush = GetCachedAccentBorderBrush();
+                frame.BorderBrush = highlighted ? GetCachedAccentBorderBrush() : GetCachedHairlineBorderBrush();
             }
-            ZuneMotionHelper.AnimateHoverLift(frame, lifted: true, liftScale: 1.022f, liftY: -2f);
+            ZuneMotionHelper.AnimateHoverLift(frame, lifted: highlighted, liftScale: 1.018f, liftY: -2f);
         }
     }
 
-    private void OnQuickplayCardPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if (sender is not FrameworkElement card) return;
-        if (card.FindName("QuickplayHoverBadge") is UIElement badge)
-        {
-            ZuneMotionHelper.AnimateOpacity(badge, 0.0f, durationMs: 120);
-        }
-        if (card.FindName("QuickplayCoverFrame") is Border frame)
-        {
-            if (!_accessibilitySettings.HighContrast)
-            {
-                frame.BorderBrush = GetCachedHairlineBorderBrush();
-            }
-            ZuneMotionHelper.AnimateHoverLift(frame, lifted: false);
-        }
-    }
+    private void OnQuickplayCardPointerEntered(object sender, PointerRoutedEventArgs e) =>
+        SetQuickplayCardHighlight(sender as FrameworkElement, highlighted: true);
+
+    private void OnQuickplayCardPointerExited(object sender, PointerRoutedEventArgs e) =>
+        SetQuickplayCardHighlight(sender as FrameworkElement, highlighted: false);
+
+    private void OnQuickplayCardGotFocus(object sender, RoutedEventArgs e) =>
+        SetQuickplayCardHighlight(sender as FrameworkElement, highlighted: true);
+
+    private void OnQuickplayCardLostFocus(object sender, RoutedEventArgs e) =>
+        SetQuickplayCardHighlight(sender as FrameworkElement, highlighted: false);
 
     private void OnNowPlayingCoverPointerEntered(object sender, PointerRoutedEventArgs e)
     {

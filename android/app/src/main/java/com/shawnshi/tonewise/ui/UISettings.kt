@@ -39,7 +39,7 @@ interface UISettings : Settings<UISettings.Listener> {
     /** The current theme. Represented by the AppCompatDelegate constants. */
     var theme: Int
     /** Whether to use a black background when a dark theme is currently used. */
-    val useBlackTheme: Boolean
+    var useBlackTheme: Boolean
     /** The current [Accent] (Color Scheme). */
     var accent: Accent
     /** Whether to round additional UI elements that require album covers to be rounded. */
@@ -84,8 +84,14 @@ class UISettingsImpl @Inject constructor(@ApplicationContext context: Context) :
             }
         }
 
-    override val useBlackTheme: Boolean
+    override var useBlackTheme: Boolean
         get() = sharedPreferences.getBoolean(getString(R.string.set_key_black_theme), true)
+        set(value) {
+            sharedPreferences.edit {
+                putBoolean(getString(R.string.set_key_black_theme), value)
+                apply()
+            }
+        }
 
     override var accent: Accent
         get() =

@@ -1034,6 +1034,8 @@ public sealed partial class MainWindow : Window
             _ = ApplyDynamicAccentFromCoverAsync(ViewModel.CurrentTrack?.CoverArtPath);
             SyncSubSelectorBarItems();
             RefreshDynamicAccentControls();
+            ApplyStudioSlateBackdropIfEnabled();
+            _settingsPanelView?.RefreshThemeDependentVisuals();
             NowPlayingMosaicCanvas?.Invalidate();
         }
         finally
@@ -1078,6 +1080,7 @@ public sealed partial class MainWindow : Window
 
         WaveformCanvas?.Invalidate();
         NowPlayingMosaicCanvas?.Invalidate();
+        _settingsPanelView?.RefreshThemeDependentVisuals();
         SyncSubSelectorBarItems();
         RefreshDynamicAccentControls();
     }
@@ -1192,10 +1195,12 @@ public sealed partial class MainWindow : Window
         {
             bool active = btn.Tag is string tag
                 && string.Equals(tag, ViewModel.LibraryNavMode, StringComparison.OrdinalIgnoreCase);
+            bool zeroCount = btn.Content is string label && label.EndsWith("(0)", StringComparison.Ordinal);
             btn.Background = active ? activeBg : inactiveBg;
             btn.BorderBrush = active ? activeBorder : inactiveBorder;
             btn.Foreground = active ? activeFg : inactiveFg;
             btn.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+            btn.Opacity = active ? 1.0 : (zeroCount ? 0.48 : 0.94);
         }
     }
 

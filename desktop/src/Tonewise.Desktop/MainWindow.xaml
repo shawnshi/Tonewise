@@ -452,6 +452,7 @@
                             <AppBarButton
                                 Label="发送到手机"
                                 Click="OnToolbarSendToPhoneClick"
+                                Visibility="{x:Bind ViewModel.IsNavCollection, Mode=OneWay}"
                                 AutomationProperties.Name="将选中曲目发送到手机"
                                 ToolTipService.ToolTip="将当前选中的一首或多首曲目发送到手机">
                                 <AppBarButton.Icon>
@@ -462,7 +463,7 @@
                                 x:Name="LocatePlayingTrackToolbarButton"
                                 Label="定位播放"
                                 Click="OnLocatePlayingTrackClick"
-                                Visibility="{x:Bind ViewModel.HasCurrentTrack, Mode=OneWay}"
+                                Visibility="{x:Bind VisibleWhenBoth(ViewModel.IsNavCollection, ViewModel.HasCurrentTrack), Mode=OneWay}"
                                 AutomationProperties.Name="定位当前播放曲目"
                                 ToolTipService.ToolTip="定位当前播放曲目 (Ctrl+L)">
                                 <AppBarButton.Icon>
@@ -472,6 +473,7 @@
                             <AppBarButton
                                 Label="添加到歌单"
                                 Click="OnToolbarAddToPlaylistClick"
+                                Visibility="{x:Bind ViewModel.IsNavCollection, Mode=OneWay}"
                                 AutomationProperties.Name="将选中曲目或专辑添加到指定歌单"
                                 ToolTipService.ToolTip="将当前选中的曲目或专辑添加到指定歌单 (Ctrl+Shift+P)">
                                 <AppBarButton.Icon>
@@ -558,407 +560,671 @@
             <SplitView.Content>
                 <Grid x:Name="StageContainer" Background="Transparent">
 
-                    <!-- STAGE A: QUICKPLAY RESPONSIVE BENTO DASHBOARD -->
+                    <!-- STAGE A: QUICKPLAY EDITORIAL PANORAMA (3-Band Zero-Void Architecture) -->
                     <ScrollViewer
                         x:Name="QuickplayScrollViewer"
                         Visibility="{x:Bind ViewModel.IsQuickplayViewVisible, Mode=OneWay}"
                         HorizontalScrollBarVisibility="Disabled"
                         VerticalScrollBarVisibility="Auto">
-                        <StackPanel Spacing="18" Padding="24,14,24,24" MaxWidth="2200" HorizontalAlignment="Stretch">
+                        <StackPanel Spacing="28" Padding="24,14,24,32" MaxWidth="1960" HorizontalAlignment="Stretch">
 
-                            <!-- TOP HERO ROW: Resume Playing + Live AutoDJ Opener Preview -->
-                            <Grid ColumnSpacing="16">
+                            <!-- BAND 1: ABOVE-THE-FOLD SONIC STAGE (Time-Aware AutoDJ Cover Stage + Borderless 2x2 Scene Matrix) -->
+                            <Grid x:Name="QuickplaySonicStageGrid" ColumnSpacing="20" RowSpacing="16">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="1.25*" />
-                                    <ColumnDefinition Width="1*" />
-                                </Grid.ColumnDefinitions>
-
-                                <!-- Resume / Now Playing Hero -->
-                                <Button
-                                    Grid.Column="0"
-                                    Style="{StaticResource ZuneFlatButtonStyle}"
-                                    HorizontalAlignment="Stretch"
-                                    HorizontalContentAlignment="Stretch"
-                                    Padding="16"
-                                    Click="OnOpenQuickplayResumeClick"
-                                    AutomationProperties.Name="继续播放当前或最近专辑">
-                                    <Grid ColumnSpacing="16">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="84" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Width="84" Height="84" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
-                                            <Grid>
-                                                <FontIcon Glyph="&#xE8D6;" FontSize="26" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                <Image Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(ViewModel.QuickplayResumeCoverPath), Mode=OneWay}" Stretch="UniformToFill" />
-                                            </Grid>
-                                        </Border>
-                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="5">
-                                            <TextBlock Text="RESUME LISTENING" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="90" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                            <TextBlock Text="{x:Bind ViewModel.QuickplayResumeTitle, Mode=OneWay}" FontFamily="{StaticResource ZuneDisplayFontFamily}" FontSize="22" FontWeight="SemiLight" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                            <TextBlock Text="{x:Bind ViewModel.QuickplayResumeSubtitle, Mode=OneWay}" FontSize="12.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                            <ProgressBar Value="{x:Bind ViewModel.PlaybackProgress, Mode=OneWay}" Maximum="1" Height="2" Margin="0,4,0,0" Foreground="{ThemeResource ZuneAccentBrush}" />
-                                        </StackPanel>
-                                        <Border Grid.Column="2" Width="40" Height="40" Background="{ThemeResource ZuneAccentBrush}" VerticalAlignment="Center">
-                                            <FontIcon Glyph="&#xE768;" FontSize="16" Foreground="{ThemeResource ZuneInkOnAccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                        </Border>
-                                    </Grid>
-                                </Button>
-
-                                <!-- Live Time-of-Day AutoDJ Opener Preview Card -->
-                                <Border Grid.Column="1" Background="{ThemeResource ZuneSurfaceCardBrush}" BorderBrush="{ThemeResource ZuneAccentInkBrush}" BorderThickness="1" Padding="16">
-                                    <Grid RowSpacing="8">
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="*" />
-                                            <RowDefinition Height="Auto" />
-                                        </Grid.RowDefinitions>
-                                        <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
-                                            <TextBlock Text="SMART MIX · 50 TRACKS" FontSize="10.5" FontWeight="SemiBold" CharacterSpacing="90" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                            <TextBlock Text="·" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
-                                            <TextBlock Text="{x:Bind ViewModel.AutoDjActiveSlotLabel, Mode=OneWay}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                        </StackPanel>
-                                        <TextBlock Grid.Row="1" Text="{x:Bind ViewModel.AutoDjPreviewOpenerText, Mode=OneWay}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">
-                                            <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Content="起播 50 首 AutoDJ" Command="{x:Bind ViewModel.GenerateAutoDjPlaylistCommand}" Padding="14,6" />
-                                            <Button Style="{StaticResource ZuneFlatButtonStyle}" Content="换一首开场" Command="{x:Bind ViewModel.RerollAutoDjOpenerCommand}" Padding="12,6" />
-                                        </StackPanel>
-                                    </Grid>
-                                </Border>
-                            </Grid>
-
-                            <!-- ADAPTIVE BENTO MATRIX (2-col <1380px / 3-col 1380..1919px / 4-col >=1920px) -->
-                            <Grid x:Name="QuickplayBentoGrid" ColumnSpacing="24" RowSpacing="24">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="1*" />
-                                    <ColumnDefinition Width="1*" />
-                                    <ColumnDefinition x:Name="QuickplayBentoCol2" Width="1*" />
-                                    <ColumnDefinition x:Name="QuickplayBentoCol3" Width="0" />
+                                    <ColumnDefinition Width="1.36*" />
+                                    <ColumnDefinition x:Name="QuickplaySonicStageCol1" Width="1*" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
-                            <!-- Card 1: PINS (Sharp Cover Tiles) -->
-                            <StackPanel x:Name="QuickplayPinsCard" Grid.Row="0" Grid.Column="0" Spacing="12">
-                                <TextBlock Text="pins" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                <!-- Left Lead: Time-Aware AutoDJ Editorial Cover Stage (+ Idle-Only Resume Companion) -->
                                 <Border
-                                    Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                    BorderThickness="1"
-                                    Padding="16"
-                                    Visibility="{x:Bind ViewModel.HasNoQuickplayPins, Mode=OneWay}">
-                                    <StackPanel Spacing="8">
-                                        <TextBlock Text="暂无固定馆藏" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                        <TextBlock Text="在 collection 的专辑、古典作品或歌单上右键选择「固定到 quickplay」，即可在此形成个人直达墙。" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
-                                        <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Content="浏览 albums 馆藏" Tag="collection:albums" Click="OnQuickplayNavLinkClick" />
-                                    </StackPanel>
-                                </Border>
-                                <ItemsRepeater
-                                    ItemsSource="{x:Bind ViewModel.QuickplayPins, Mode=OneWay}"
-                                    Visibility="{x:Bind ViewModel.HasQuickplayPins, Mode=OneWay}">
-                                    <ItemsRepeater.Layout>
-                                        <UniformGridLayout MinItemWidth="156" MinItemHeight="204" MinColumnSpacing="12" MinRowSpacing="12" MaximumRowsOrColumns="2" />
-                                    </ItemsRepeater.Layout>
-                                    <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="models:QuickplayTileItem">
+                                    x:Name="QuickplayAutoDjHeroPane"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    Background="{ThemeResource ZuneSurfaceSectionBrush}"
+                                    BorderThickness="0"
+                                    Padding="20,18">
+                                    <Grid RowSpacing="14">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="*" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <Grid Grid.Row="0" ColumnSpacing="20">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="132" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+
+                                            <!-- Opener Cover Art -->
+                                            <Border
+                                                Grid.Column="0"
+                                                Width="132"
+                                                Height="132"
+                                                VerticalAlignment="Center"
+                                                Background="{ThemeResource ZuneSurfaceElevatedBrush}"
+                                                BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}"
+                                                BorderThickness="1">
+                                                <Grid>
+                                                    <FontIcon Glyph="&#xE8D6;" FontSize="32" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                    <Image Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(ViewModel.AutoDjOpenerCoverPath), Mode=OneWay}" Stretch="UniformToFill" />
+                                                    <Border VerticalAlignment="Bottom" HorizontalAlignment="Left" Background="{ThemeResource ZuneAccentBrush}" Padding="6,2">
+                                                        <TextBlock Text="首曲预览" FontSize="10.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
+                                                    </Border>
+                                                </Grid>
+                                            </Border>
+
+                                            <!-- Editorial Copy, Energy Arc Micro-Graph & Actions -->
+                                            <Grid Grid.Column="1" RowSpacing="8" VerticalAlignment="Center">
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition Height="Auto" />
+                                                </Grid.RowDefinitions>
+
+                                                <Grid Grid.Row="0" ColumnSpacing="12">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBlock
+                                                        Grid.Column="0"
+                                                        Text="{x:Bind ViewModel.AutoDjActiveSlotLabel, Mode=OneWay}"
+                                                        FontFamily="{StaticResource ZuneDisplayFontFamily}"
+                                                        FontSize="24"
+                                                        FontWeight="SemiLight"
+                                                        CharacterSpacing="-8"
+                                                        Foreground="{ThemeResource ZuneInkPrimaryBrush}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                    <!-- 5-Segment Energy Arc Sparkline -->
+                                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Bottom" Margin="0,0,0,3" ToolTipService.ToolTip="当前时段能量编排弧线">
+                                                        <Rectangle Width="3.5" Height="{x:Bind ViewModel.AutoDjArcH1, Mode=OneWay}" Fill="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Bottom" Opacity="0.55" />
+                                                        <Rectangle Width="3.5" Height="{x:Bind ViewModel.AutoDjArcH2, Mode=OneWay}" Fill="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Bottom" Opacity="0.72" />
+                                                        <Rectangle Width="3.5" Height="{x:Bind ViewModel.AutoDjArcH3, Mode=OneWay}" Fill="{ThemeResource ZuneAccentBrush}" VerticalAlignment="Bottom" />
+                                                        <Rectangle Width="3.5" Height="{x:Bind ViewModel.AutoDjArcH4, Mode=OneWay}" Fill="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Bottom" Opacity="0.80" />
+                                                        <Rectangle Width="3.5" Height="{x:Bind ViewModel.AutoDjArcH5, Mode=OneWay}" Fill="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Bottom" Opacity="0.60" />
+                                                    </StackPanel>
+                                                </Grid>
+
+                                                <StackPanel Grid.Row="1" Spacing="3">
+                                                    <TextBlock
+                                                        Text="{x:Bind ViewModel.AutoDjOpenerTitle, Mode=OneWay}"
+                                                        FontSize="15"
+                                                        FontWeight="SemiBold"
+                                                        Foreground="{ThemeResource ZuneInkPrimaryBrush}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock
+                                                        Text="{x:Bind ViewModel.AutoDjOpenerSubtitle, Mode=OneWay}"
+                                                        FontSize="12.5"
+                                                        Foreground="{ThemeResource ZuneInkSecondaryBrush}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock
+                                                        Text="{x:Bind ViewModel.AutoDjFormulaSummary, Mode=OneWay}"
+                                                        FontSize="11.5"
+                                                        Foreground="{ThemeResource ZuneInkTertiaryBrush}"
+                                                        TextTrimming="CharacterEllipsis" />
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" Margin="0,2,0,0">
+                                                    <Button
+                                                        Style="{StaticResource ZuneAccentActionButtonStyle}"
+                                                        Command="{x:Bind ViewModel.GenerateAutoDjPlaylistCommand}"
+                                                        Padding="16,7">
+                                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                                            <FontIcon Glyph="&#xE768;" FontSize="12" />
+                                                            <TextBlock Text="立即入景 · 50 首" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        Style="{StaticResource ZuneGhostButtonStyle}"
+                                                        Command="{x:Bind ViewModel.RerollAutoDjOpenerCommand}"
+                                                        Padding="11,7"
+                                                        ToolTipService.ToolTip="重新抽取本时段开场首曲">
+                                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                                            <FontIcon Glyph="&#xE72C;" FontSize="12" />
+                                                            <TextBlock Text="换首开场" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                </StackPanel>
+                                            </Grid>
+                                        </Grid>
+
+                                        <!-- Idle-Only Resume Strip (Automatically hides while actively playing to avoid duplicating bottom transport bar) -->
+                                        <Border
+                                            Grid.Row="1"
+                                            BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}"
+                                            BorderThickness="0,1,0,0"
+                                            Padding="0,12,0,0"
+                                            Visibility="{x:Bind ViewModel.IsQuickplayIdleResumeVisible, Mode=OneWay}">
                                             <Button
-                                                Padding="0"
-                                                Background="Transparent"
-                                                BorderThickness="0"
+                                                Style="{StaticResource ZuneGhostButtonStyle}"
+                                                HorizontalAlignment="Stretch"
                                                 HorizontalContentAlignment="Stretch"
-                                                VerticalContentAlignment="Stretch"
-                                                Click="OnQuickplayTileClick"
-                                                RightTapped="OnQuickplayTileRightTapped"
-                                                AutomationProperties.Name="{x:Bind Title}">
-                                                <Button.ContextFlyout>
-                                                    <MenuFlyout>
-                                                        <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Text="取消固定" Click="OnContextUnpinQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77A;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                    </MenuFlyout>
-                                                </Button.ContextFlyout>
-                                                <StackPanel
-                                                    Spacing="6"
-                                                    Width="156"
-                                                    PointerEntered="OnQuickplayCardPointerEntered"
-                                                    PointerExited="OnQuickplayCardPointerExited">
-                                                    <Border x:Name="QuickplayCoverFrame" Width="156" Height="156" Background="{ThemeResource ZuneSurfaceSubtleBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
+                                                Padding="8,6"
+                                                Click="OnOpenQuickplayResumeClick"
+                                                AutomationProperties.Name="续播上次停留曲目">
+                                                <Grid ColumnSpacing="12">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="38" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <Border Grid.Column="0" Width="38" Height="38" Background="{ThemeResource ZuneSurfaceElevatedBrush}">
                                                         <Grid>
-                                                            <FontIcon Glyph="&#xE8D6;" FontSize="28" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                            <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
-                                                            <Border
-                                                                x:Name="QuickplayHoverBadge"
-                                                                Background="{ThemeResource ZuneAccentBrush}"
-                                                                HorizontalAlignment="Right"
-                                                                VerticalAlignment="Bottom"
-                                                                Margin="0,0,6,6"
-                                                                Padding="7,5"
-                                                                Opacity="0"
-                                                                IsHitTestVisible="False">
-                                                                <FontIcon Glyph="&#xE768;" FontSize="11" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
-                                                            </Border>
+                                                            <FontIcon Glyph="&#xE8D6;" FontSize="14" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                            <Image Source="{x:Bind services:CoverArtImageCache.GetRowCover(ViewModel.QuickplayResumeCoverPath), Mode=OneWay}" Stretch="UniformToFill" />
                                                         </Grid>
                                                     </Border>
-                                                    <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                </StackPanel>
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
+                                                        <TextBlock Text="{x:Bind ViewModel.QuickplayResumeTitle, Mode=OneWay}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Text="{x:Bind ViewModel.QuickplayResumeSubtitle, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                        <TextBlock Text="续播上次停留" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                                                        <FontIcon Glyph="&#xE768;" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </Grid>
                                             </Button>
-                                        </DataTemplate>
-                                    </ItemsRepeater.ItemTemplate>
-                                </ItemsRepeater>
-                            </StackPanel>
+                                        </Border>
+                                    </Grid>
+                                </Border>
 
-                            <!-- Card 2: SCENES & RELAY (4 Live-Count Scenes + 5 Session Slots) -->
-                            <StackPanel x:Name="QuickplayScenesCard" Grid.Row="0" Grid.Column="1" Spacing="12">
-                                <TextBlock Text="scenes &amp; relay" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-
-                                <Grid ColumnSpacing="8" RowSpacing="8">
+                                <!-- Right Lead: Borderless 2x2 Acoustic Scene Matrix -->
+                                <Grid x:Name="QuickplayScenesCard" Grid.Row="0" Grid.Column="1" ColumnSpacing="10" RowSpacing="10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition Height="*" />
                                     </Grid.RowDefinitions>
-                                    <Button Grid.Row="0" Grid.Column="0" Style="{StaticResource ZuneFlatButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdDeepFocusSceneCommand}">
+
+                                    <Button Grid.Row="0" Grid.Column="0" Style="{StaticResource ZuneGalleryActionButtonStyle}" Background="{ThemeResource ZuneSurfaceSectionBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdDeepFocusSceneCommand}">
                                         <Grid>
-                                            <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="2" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusSuccessBrush}" />
-                                            <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <Grid><TextBlock Text="深度专注" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusSuccessBrush}" /><TextBlock Text="{x:Bind ViewModel.DeepFocusCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
-                                                <TextBlock Text="器乐 · 低能量" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                            </StackPanel>
+                                            <Grid Grid.Column="1" Padding="16,14" RowSpacing="6">
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                                                <Grid Grid.Row="0">
+                                                    <TextBlock Text="深度专注" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                    <TextBlock Text="{x:Bind ViewModel.DeepFocusCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneStatusSuccessBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                </Grid>
+                                                <TextBlock Grid.Row="1" Text="纯器乐 · 低能量 · 沉静阅读" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" />
+                                            </Grid>
                                         </Grid>
                                     </Button>
-                                    <Button Grid.Row="0" Grid.Column="1" Style="{StaticResource ZuneFlatButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateCodingQuickSceneCommand}">
+
+                                    <Button Grid.Row="0" Grid.Column="1" Style="{StaticResource ZuneGalleryActionButtonStyle}" Background="{ThemeResource ZuneSurfaceSectionBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateCodingQuickSceneCommand}">
                                         <Grid>
-                                            <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="2" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusInfoBrush}" />
-                                            <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <Grid><TextBlock Text="心流编程" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusInfoBrush}" /><TextBlock Text="{x:Bind ViewModel.CodingCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
-                                                <TextBlock Text="排除人声" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                            </StackPanel>
+                                            <Grid Grid.Column="1" Padding="16,14" RowSpacing="6">
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                                                <Grid Grid.Row="0">
+                                                    <TextBlock Text="心流编程" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                    <TextBlock Text="{x:Bind ViewModel.CodingCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneStatusInfoBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                </Grid>
+                                                <TextBlock Grid.Row="1" Text="排除人声 · 稳态律动" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" />
+                                            </Grid>
                                         </Grid>
                                     </Button>
-                                    <Button Grid.Row="1" Grid.Column="0" Style="{StaticResource ZuneFlatButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdAfternoonRelaxSceneCommand}">
+
+                                    <Button Grid.Row="1" Grid.Column="0" Style="{StaticResource ZuneGalleryActionButtonStyle}" Background="{ThemeResource ZuneSurfaceSectionBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdAfternoonRelaxSceneCommand}">
                                         <Grid>
-                                            <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="2" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneAccentBrush}" />
-                                            <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <Grid><TextBlock Text="午后休憩" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" /><TextBlock Text="{x:Bind ViewModel.RelaxCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
-                                                <TextBlock Text="放松 · 平静温暖" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                            </StackPanel>
+                                            <Grid Grid.Column="1" Padding="16,14" RowSpacing="6">
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                                                <Grid Grid.Row="0">
+                                                    <TextBlock Text="午后休憩" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                    <TextBlock Text="{x:Bind ViewModel.RelaxCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                </Grid>
+                                                <TextBlock Grid.Row="1" Text="温暖松弛 · 爵士与室内乐" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" />
+                                            </Grid>
                                         </Grid>
                                     </Button>
-                                    <Button Grid.Row="1" Grid.Column="1" Style="{StaticResource ZuneFlatButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdNightSleepSceneCommand}">
+
+                                    <Button Grid.Row="1" Grid.Column="1" Style="{StaticResource ZuneGalleryActionButtonStyle}" Background="{ThemeResource ZuneSurfaceSectionBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" Padding="0" Command="{x:Bind ViewModel.ActivateDtdNightSleepSceneCommand}">
                                         <Grid>
-                                            <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="2" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                             <Rectangle Grid.Column="0" Fill="{ThemeResource ZuneStatusPurpleBrush}" />
-                                            <StackPanel Grid.Column="1" Spacing="2" Padding="10,10">
-                                                <Grid><TextBlock Text="深夜助眠" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneStatusPurpleBrush}" /><TextBlock Text="{x:Bind ViewModel.SleepCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" /></Grid>
-                                                <TextBlock Text="能量递减" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
-                                            </StackPanel>
+                                            <Grid Grid.Column="1" Padding="16,14" RowSpacing="6">
+                                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                                                <Grid Grid.Row="0">
+                                                    <TextBlock Text="深夜助眠" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                    <TextBlock Text="{x:Bind ViewModel.SleepCountBadge, Mode=OneWay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneStatusPurpleBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                </Grid>
+                                                <TextBlock Grid.Row="1" Text="能量与 BPM 逐首衰减" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis" />
+                                            </Grid>
                                         </Grid>
                                     </Button>
                                 </Grid>
+                            </Grid>
 
-                                <TextBlock Text="跨端场景接力槽位" Style="{StaticResource ZuneSectionLabelStyle}" Margin="0,6,0,0" />
-                                <ItemsControl ItemsSource="{x:Bind ViewModel.SessionSlots, Mode=OneWay}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="interop:SessionSlotDto">
-                                            <Button
-                                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                                HorizontalAlignment="Stretch"
-                                                HorizontalContentAlignment="Stretch"
-                                                Padding="10,7"
-                                                Margin="0,0,0,4"
-                                                Tag="{x:Bind SlotIndex}"
-                                                Click="OnRestoreSessionSlotClick">
-                                                <Grid ColumnSpacing="8">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="24" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="{x:Bind SlotIndex}" FontSize="12" FontWeight="Bold" FontFamily="Cascadia Mono, Consolas, Segoe UI" Typography.NumeralAlignment="Tabular" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{x:Bind Name}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="2" Text="接续 ▶" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
+                            <!-- BAND 2: TWO-WING CURATED COVER SHELVES (pins & history · Dual-Hotzone D2-A) -->
+                            <Grid x:Name="QuickplayBentoGrid" ColumnSpacing="32" RowSpacing="28">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1*" />
+                                    <ColumnDefinition x:Name="QuickplayBentoCol1" Width="1*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Left Wing: PINS -->
+                                <StackPanel x:Name="QuickplayPinsCard" Grid.Row="0" Grid.Column="0" Spacing="14">
+                                    <Grid BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,8">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12">
+                                            <TextBlock Text="pins" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                            <TextBlock Text="个人固定直达墙" FontSize="12.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Style="{StaticResource ZuneGhostButtonStyle}" Content="浏览专辑馆藏 →" Tag="collection:albums" Click="OnQuickplayNavLinkClick" VerticalAlignment="Bottom" Padding="8,4" />
+                                    </Grid>
+
+                                    <Border
+                                        Style="{StaticResource ZuneTonalSurfaceStyle}"
+                                        Visibility="{x:Bind ViewModel.HasNoQuickplayPins, Mode=OneWay}">
+                                        <StackPanel Spacing="10">
+                                            <TextBlock Text="尚未固定常听典藏" FontSize="14.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                            <TextBlock Text="在 collection 的专辑、古典作品或歌单上右键选择「固定到 quickplay」，即可在此建立一触即达的私人唱片架。" FontSize="12.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                            <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Content="前往 albums 挑选典藏" Tag="collection:albums" Click="OnQuickplayNavLinkClick" HorizontalAlignment="Left" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <ItemsRepeater
+                                        ItemsSource="{x:Bind ViewModel.QuickplayPins, Mode=OneWay}"
+                                        Visibility="{x:Bind ViewModel.HasQuickplayPins, Mode=OneWay}">
+                                        <ItemsRepeater.Layout>
+                                            <UniformGridLayout MinItemWidth="152" MinItemHeight="202" MinColumnSpacing="14" MinRowSpacing="18" ItemsStretch="None" />
+                                        </ItemsRepeater.Layout>
+                                        <ItemsRepeater.ItemTemplate>
+                                            <DataTemplate x:DataType="models:QuickplayTileItem">
+                                                <Grid
+                                                    Width="152"
+                                                    PointerEntered="OnQuickplayCardPointerEntered"
+                                                    PointerExited="OnQuickplayCardPointerExited"
+                                                    GotFocus="OnQuickplayCardGotFocus"
+                                                    LostFocus="OnQuickplayCardLostFocus">
+                                                    <Button
+                                                        Padding="0"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        HorizontalAlignment="Stretch"
+                                                        VerticalAlignment="Stretch"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        VerticalContentAlignment="Stretch"
+                                                        Click="OnQuickplayTileClick"
+                                                        DoubleTapped="OnQuickplayTileDoubleTapped"
+                                                        RightTapped="OnQuickplayTileRightTapped"
+                                                        ToolTipService.ToolTip="单击查看详情 · 右下角 ▶ 或双击立即起播"
+                                                        AutomationProperties.Name="{x:Bind Title}">
+                                                        <Button.ContextFlyout>
+                                                            <MenuFlyout>
+                                                                <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutItem Text="查看专辑 / 作品详情" Click="OnContextInspectQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutSeparator />
+                                                                <MenuFlyoutItem Text="取消固定" Click="OnContextUnpinQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77A;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                            </MenuFlyout>
+                                                        </Button.ContextFlyout>
+                                                        <StackPanel Spacing="6" Width="152">
+                                                            <Border x:Name="QuickplayCoverFrame" Width="152" Height="152" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="1">
+                                                                <Grid>
+                                                                    <FontIcon Glyph="&#xE8D6;" FontSize="28" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
+                                                                    <Border x:Name="QuickplayHoverScrim" VerticalAlignment="Bottom" Height="48" Background="{ThemeResource ZuneScrimBottomBrush}" Opacity="0" IsHitTestVisible="False" />
+                                                                </Grid>
+                                                            </Border>
+                                                            <TextBlock Text="{x:Bind Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{x:Bind EditorialSubline}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayHoverBadge"
+                                                        Style="{StaticResource ZuneAccentActionButtonStyle}"
+                                                        Width="32"
+                                                        Height="32"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,112,8,0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Click="OnQuickplayTileDirectPlayClick"
+                                                        ToolTipService.ToolTip="立即播放"
+                                                        AutomationProperties.Name="立即播放该典藏">
+                                                        <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
+                                                    </Button>
                                                 </Grid>
-                                            </Button>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsRepeater.ItemTemplate>
+                                    </ItemsRepeater>
+                                </StackPanel>
 
-                            <!-- Card 3: HISTORY (Recently Played Albums / Classical Works) -->
-                            <StackPanel x:Name="QuickplayHistoryCard" Grid.Row="0" Grid.Column="2" Spacing="12">
-                                <TextBlock Text="history" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                <Border
-                                    Background="{ThemeResource ZuneSurfaceSubtleBrush}"
-                                    BorderBrush="{ThemeResource ZuneHairlineBrush}"
-                                    BorderThickness="1"
-                                    Padding="16"
-                                    Visibility="{x:Bind NegateToVisibility(ViewModel.HasQuickplayHistory), Mode=OneWay}">
-                                    <TextBlock Text="播放任意专辑或古典作品后，最近聆听记录会自动汇聚于此。" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
-                                </Border>
-                                <ItemsRepeater
-                                    ItemsSource="{x:Bind ViewModel.QuickplayHistory, Mode=OneWay}"
-                                    Visibility="{x:Bind ViewModel.HasQuickplayHistory, Mode=OneWay}">
+                                <!-- Right Wing: HISTORY -->
+                                <StackPanel x:Name="QuickplayHistoryCard" Grid.Row="0" Grid.Column="1" Spacing="14">
+                                    <Grid BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,8">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12">
+                                            <TextBlock Text="history" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                            <TextBlock Text="最近聆听作品与专辑" FontSize="12.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Style="{StaticResource ZuneGhostButtonStyle}" Content="古典作品馆 →" Tag="collection:classical" Click="OnQuickplayNavLinkClick" VerticalAlignment="Bottom" Padding="8,4" />
+                                    </Grid>
+
+                                    <Border
+                                        Style="{StaticResource ZuneTonalSurfaceStyle}"
+                                        Visibility="{x:Bind NegateToVisibility(ViewModel.HasQuickplayHistory), Mode=OneWay}">
+                                        <TextBlock Text="播放任意无损专辑或古典作品后，最近聆听足迹会自动按整部作品汇聚于此。" FontSize="12.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
+                                    </Border>
+
+                                    <ItemsRepeater
+                                        ItemsSource="{x:Bind ViewModel.QuickplayHistory, Mode=OneWay}"
+                                        Visibility="{x:Bind ViewModel.HasQuickplayHistory, Mode=OneWay}">
+                                        <ItemsRepeater.Layout>
+                                            <UniformGridLayout MinItemWidth="152" MinItemHeight="202" MinColumnSpacing="14" MinRowSpacing="18" ItemsStretch="None" />
+                                        </ItemsRepeater.Layout>
+                                        <ItemsRepeater.ItemTemplate>
+                                            <DataTemplate x:DataType="models:QuickplayTileItem">
+                                                <Grid
+                                                    Width="152"
+                                                    PointerEntered="OnQuickplayCardPointerEntered"
+                                                    PointerExited="OnQuickplayCardPointerExited"
+                                                    GotFocus="OnQuickplayCardGotFocus"
+                                                    LostFocus="OnQuickplayCardLostFocus">
+                                                    <Button
+                                                        Padding="0"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        HorizontalAlignment="Stretch"
+                                                        VerticalAlignment="Stretch"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        VerticalContentAlignment="Stretch"
+                                                        Click="OnQuickplayTileClick"
+                                                        DoubleTapped="OnQuickplayTileDoubleTapped"
+                                                        RightTapped="OnQuickplayTileRightTapped"
+                                                        ToolTipService.ToolTip="单击查看详情 · 右下角 ▶ 或双击立即起播"
+                                                        AutomationProperties.Name="{x:Bind Title}">
+                                                        <Button.ContextFlyout>
+                                                            <MenuFlyout>
+                                                                <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutItem Text="查看专辑 / 作品详情" Click="OnContextInspectQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutItem Text="在曲目表中检索" Click="OnContextLocateQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE721;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                            </MenuFlyout>
+                                                        </Button.ContextFlyout>
+                                                        <StackPanel Spacing="6" Width="152">
+                                                            <Border x:Name="QuickplayCoverFrame" Width="152" Height="152" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="1">
+                                                                <Grid>
+                                                                    <FontIcon Glyph="&#xE8D6;" FontSize="28" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
+                                                                    <Border x:Name="QuickplayHoverScrim" VerticalAlignment="Bottom" Height="48" Background="{ThemeResource ZuneScrimBottomBrush}" Opacity="0" IsHitTestVisible="False" />
+                                                                </Grid>
+                                                            </Border>
+                                                            <TextBlock Text="{x:Bind Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayHoverBadge"
+                                                        Style="{StaticResource ZuneAccentActionButtonStyle}"
+                                                        Width="32"
+                                                        Height="32"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,112,8,0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Click="OnQuickplayTileDirectPlayClick"
+                                                        ToolTipService.ToolTip="立即播放"
+                                                        AutomationProperties.Name="立即播放该记录">
+                                                        <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
+                                                    </Button>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsRepeater.ItemTemplate>
+                                    </ItemsRepeater>
+                                </StackPanel>
+                            </Grid>
+
+                            <!-- BAND 3A: 5-SLOT CROSS-DEVICE RELAY STRIP (With Album Covers & Progress Telemetry) -->
+                            <StackPanel Spacing="12">
+                                <Grid BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12">
+                                        <TextBlock Text="relay" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                        <TextBlock Text="5 槽位跨端场景接力（PC ⇄ 手机双向记忆）" FontSize="12.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                                    </StackPanel>
+                                    <Button Grid.Column="1" Style="{StaticResource ZuneGhostButtonStyle}" Content="近场同步管理 →" Tag="studio:sync" Click="OnQuickplayNavLinkClick" VerticalAlignment="Bottom" Padding="8,4" />
+                                </Grid>
+
+                                <ItemsRepeater ItemsSource="{x:Bind ViewModel.SessionRelayCards, Mode=OneWay}">
                                     <ItemsRepeater.Layout>
-                                        <UniformGridLayout MinItemWidth="156" MinItemHeight="204" MinColumnSpacing="12" MinRowSpacing="12" MaximumRowsOrColumns="2" />
+                                        <UniformGridLayout MinItemWidth="240" MinItemHeight="72" MinColumnSpacing="12" MinRowSpacing="12" MaximumRowsOrColumns="5" ItemsStretch="Fill" />
                                     </ItemsRepeater.Layout>
                                     <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="models:QuickplayTileItem">
-                                            <Button
-                                                Padding="0"
-                                                Background="Transparent"
-                                                BorderThickness="0"
-                                                HorizontalContentAlignment="Stretch"
-                                                VerticalContentAlignment="Stretch"
-                                                Click="OnQuickplayTileClick"
-                                                RightTapped="OnQuickplayTileRightTapped"
-                                                AutomationProperties.Name="{x:Bind Title}">
-                                                <Button.ContextFlyout>
-                                                    <MenuFlyout>
-                                                        <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Text="在曲目表中查看" Click="OnContextLocateQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                    </MenuFlyout>
-                                                </Button.ContextFlyout>
-                                                <StackPanel
-                                                    Spacing="6"
-                                                    Width="156"
-                                                    PointerEntered="OnQuickplayCardPointerEntered"
-                                                    PointerExited="OnQuickplayCardPointerExited">
-                                                    <Border x:Name="QuickplayCoverFrame" Width="156" Height="156" Background="{ThemeResource ZuneSurfaceSubtleBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
-                                                        <Grid>
-                                                            <FontIcon Glyph="&#xE8D6;" FontSize="28" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                            <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
-                                                            <Border
-                                                                x:Name="QuickplayHoverBadge"
-                                                                Background="{ThemeResource ZuneAccentBrush}"
-                                                                HorizontalAlignment="Right"
-                                                                VerticalAlignment="Bottom"
-                                                                Margin="0,0,6,6"
-                                                                Padding="7,5"
-                                                                Opacity="0"
-                                                                IsHitTestVisible="False">
-                                                                <FontIcon Glyph="&#xE768;" FontSize="11" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
-                                                            </Border>
-                                                        </Grid>
-                                                    </Border>
-                                                    <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                </StackPanel>
-                                            </Button>
+                                        <DataTemplate x:DataType="models:SessionRelayCardItem">
+                                            <Grid BorderBrush="{ThemeResource ZuneTonalBorderBrush}" BorderThickness="1">
+                                                <Button
+                                                    Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                    Background="{ThemeResource ZuneSurfaceSectionBrush}"
+                                                    HorizontalAlignment="Stretch"
+                                                    VerticalAlignment="Stretch"
+                                                    HorizontalContentAlignment="Stretch"
+                                                    Padding="12,10,44,10"
+                                                    Click="OnRelayCardPrimaryClick"
+                                                    AutomationProperties.Name="{x:Bind Title}">
+                                                    <Grid ColumnSpacing="12">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="48" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Grid.Column="0" Width="48" Height="48" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="1">
+                                                            <Grid>
+                                                                <TextBlock Text="{x:Bind SlotCode}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="13" FontWeight="Bold" Foreground="{ThemeResource ZuneAccentInkBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                <Image Source="{x:Bind services:CoverArtImageCache.GetRowCover(CoverArtPath)}" Stretch="UniformToFill" />
+                                                                <Border VerticalAlignment="Top" HorizontalAlignment="Left" Background="{ThemeResource ZuneOverlaySurfaceBrush}" Padding="4,1">
+                                                                    <TextBlock Text="{x:Bind SlotCode}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="10" FontWeight="Bold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                                </Border>
+                                                            </Grid>
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                                            <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                                <TextBlock Text="{x:Bind ProgressMeta}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                <TextBlock Text="·" FontSize="11.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                                                <TextBlock Text="{x:Bind SceneBadge}" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </Button>
+                                                <Rectangle Width="3" HorizontalAlignment="Left" VerticalAlignment="Stretch" Fill="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind IsActive}" IsHitTestVisible="False" />
+                                                <Button
+                                                    Style="{StaticResource ZuneIconButtonStyle}"
+                                                    Width="32"
+                                                    Height="32"
+                                                    HorizontalAlignment="Right"
+                                                    VerticalAlignment="Center"
+                                                    Margin="0,0,8,0"
+                                                    Tag="{x:Bind SlotIndex}"
+                                                    Click="OnSaveSessionSlotClick"
+                                                    ToolTipService.ToolTip="将当前播放队列覆写存入此槽位"
+                                                    AutomationProperties.Name="将当前队列存入此槽位">
+                                                    <FontIcon Glyph="&#xE74E;" FontSize="13" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                </Button>
+                                            </Grid>
                                         </DataTemplate>
                                     </ItemsRepeater.ItemTemplate>
                                 </ItemsRepeater>
                             </StackPanel>
 
-                            <!-- Card 4: NEW & REDISCOVERY -->
-                            <StackPanel x:Name="QuickplayNewCard" Grid.Row="1" Grid.Column="0" Spacing="14">
-                                <TextBlock Text="new &amp; rediscovery" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                <TextBlock Text="新近入库" Style="{StaticResource ZuneSectionLabelStyle}" />
-                                <ItemsRepeater
-                                    ItemsSource="{x:Bind ViewModel.QuickplayNewAlbums, Mode=OneWay}">
-                                    <ItemsRepeater.Layout>
-                                        <UniformGridLayout MinItemWidth="156" MinItemHeight="200" MinColumnSpacing="12" MinRowSpacing="12" MaximumRowsOrColumns="2" />
-                                    </ItemsRepeater.Layout>
-                                    <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="models:QuickplayTileItem">
-                                            <Button
-                                                Padding="0"
-                                                Background="Transparent"
-                                                BorderThickness="0"
-                                                HorizontalContentAlignment="Stretch"
-                                                Click="OnQuickplayTileClick"
-                                                RightTapped="OnQuickplayTileRightTapped"
-                                                AutomationProperties.Name="{x:Bind Title}">
-                                                <Button.ContextFlyout>
-                                                    <MenuFlyout>
-                                                        <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                        <MenuFlyoutItem Text="在曲目表中查看" Click="OnContextLocateQuickplayTileClick">
-                                                            <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
-                                                        </MenuFlyoutItem>
-                                                    </MenuFlyout>
-                                                </Button.ContextFlyout>
-                                                <StackPanel
-                                                    Spacing="5"
+                            <!-- BAND 3B: NEW ARRIVALS & 90-DAY REDISCOVERY SYMMETRIC GALLERY -->
+                            <Grid x:Name="QuickplayDiscoveryGrid" ColumnSpacing="32" RowSpacing="24">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="1.12*" />
+                                    <ColumnDefinition x:Name="QuickplayDiscoveryCol1" Width="1*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <!-- Left: Newly Added Albums -->
+                                <StackPanel x:Name="QuickplayNewCard" Grid.Row="0" Grid.Column="0" Spacing="14">
+                                    <Grid BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,8">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <TextBlock Text="new arrivals" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                            <TextBlock Text="新近入库唱片" FontSize="12.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <ItemsRepeater ItemsSource="{x:Bind ViewModel.QuickplayNewAlbums, Mode=OneWay}">
+                                        <ItemsRepeater.Layout>
+                                            <UniformGridLayout MinItemWidth="156" MinItemHeight="204" MinColumnSpacing="14" MinRowSpacing="16" ItemsStretch="None" />
+                                        </ItemsRepeater.Layout>
+                                        <ItemsRepeater.ItemTemplate>
+                                            <DataTemplate x:DataType="models:QuickplayTileItem">
+                                                <Grid
                                                     Width="156"
                                                     PointerEntered="OnQuickplayCardPointerEntered"
-                                                    PointerExited="OnQuickplayCardPointerExited">
-                                                    <Border x:Name="QuickplayCoverFrame" Width="156" Height="156" Background="{ThemeResource ZuneSurfaceSubtleBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
-                                                        <Grid>
-                                                            <FontIcon Glyph="&#xE8D6;" FontSize="24" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                            <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
-                                                            <Border
-                                                                x:Name="QuickplayHoverBadge"
-                                                                Background="{ThemeResource ZuneAccentBrush}"
-                                                                HorizontalAlignment="Right"
-                                                                VerticalAlignment="Bottom"
-                                                                Margin="0,0,6,6"
-                                                                Padding="7,5"
-                                                                Opacity="0"
-                                                                IsHitTestVisible="False">
-                                                                <FontIcon Glyph="&#xE768;" FontSize="11" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
+                                                    PointerExited="OnQuickplayCardPointerExited"
+                                                    GotFocus="OnQuickplayCardGotFocus"
+                                                    LostFocus="OnQuickplayCardLostFocus">
+                                                    <Button
+                                                        Padding="0"
+                                                        Background="Transparent"
+                                                        BorderThickness="0"
+                                                        HorizontalAlignment="Stretch"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        Click="OnQuickplayTileClick"
+                                                        DoubleTapped="OnQuickplayTileDoubleTapped"
+                                                        RightTapped="OnQuickplayTileRightTapped"
+                                                        ToolTipService.ToolTip="单击查看详情 · 右下角 ▶ 或双击立即起播"
+                                                        AutomationProperties.Name="{x:Bind Title}">
+                                                        <Button.ContextFlyout>
+                                                            <MenuFlyout>
+                                                                <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutItem Text="查看专辑 / 作品详情" Click="OnContextInspectQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                                <MenuFlyoutItem Text="在曲目表中检索" Click="OnContextLocateQuickplayTileClick">
+                                                                    <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE721;" /></MenuFlyoutItem.Icon>
+                                                                </MenuFlyoutItem>
+                                                            </MenuFlyout>
+                                                        </Button.ContextFlyout>
+                                                        <StackPanel Spacing="5" Width="156">
+                                                            <Border x:Name="QuickplayCoverFrame" Width="156" Height="156" Background="{ThemeResource ZuneSurfaceSectionBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="1">
+                                                                <Grid>
+                                                                    <FontIcon Glyph="&#xE8D6;" FontSize="24" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                    <Image x:Name="TileCoverImage" Source="{x:Bind services:CoverArtImageCache.GetQuickplayCover(CoverArtPath)}" Stretch="UniformToFill" />
+                                                                    <Border x:Name="QuickplayHoverScrim" VerticalAlignment="Bottom" Height="44" Background="{ThemeResource ZuneScrimBottomBrush}" Opacity="0" IsHitTestVisible="False" />
+                                                                </Grid>
                                                             </Border>
-                                                        </Grid>
-                                                    </Border>
-                                                    <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Text="{x:Bind BadgeText}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" TextTrimming="CharacterEllipsis" />
-                                                </StackPanel>
-                                            </Button>
-                                        </DataTemplate>
-                                    </ItemsRepeater.ItemTemplate>
-                                </ItemsRepeater>
-
-                                <TextBlock Text="90天未听唤醒" Style="{StaticResource ZuneSectionLabelStyle}" Margin="0,6,0,0" />
-                                <ItemsControl ItemsSource="{x:Bind ViewModel.QuickplayRediscovery, Mode=OneWay}">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="models:QuickplayTileItem">
-                                            <Button
-                                                Style="{StaticResource ZuneFlatButtonStyle}"
-                                                HorizontalAlignment="Stretch"
-                                                HorizontalContentAlignment="Stretch"
-                                                Padding="8,7"
-                                                Margin="0,0,0,4"
-                                                Click="OnQuickplayTileClick">
-                                                <Grid ColumnSpacing="10">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="40" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Width="40" Height="40" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1">
-                                                        <Grid>
-                                                            <FontIcon Glyph="&#xE8D6;" FontSize="14" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                                            <Image Source="{x:Bind services:CoverArtImageCache.GetRowCover(CoverArtPath)}" Stretch="UniformToFill" />
-                                                        </Grid>
-                                                    </Border>
-                                                    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-                                                        <TextBlock Text="{x:Bind Title}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                        <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
-                                                    </StackPanel>
-                                                    <TextBlock Grid.Column="2" Text="{x:Bind BadgeText}" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                                                            <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{x:Bind BadgeText}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" TextTrimming="CharacterEllipsis" />
+                                                        </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayHoverBadge"
+                                                        Style="{StaticResource ZuneAccentActionButtonStyle}"
+                                                        Width="32"
+                                                        Height="32"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,116,8,0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Click="OnQuickplayTileDirectPlayClick"
+                                                        ToolTipService.ToolTip="立即播放"
+                                                        AutomationProperties.Name="立即播放新近入库唱片">
+                                                        <FontIcon Glyph="&#xE768;" FontSize="12" Foreground="{ThemeResource ZuneInkOnAccentBrush}" />
+                                                    </Button>
                                                 </Grid>
-                                            </Button>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
-                            </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsRepeater.ItemTemplate>
+                                    </ItemsRepeater>
+                                </StackPanel>
+
+                                <!-- Right: 90-Day Rediscovery Editorial List -->
+                                <StackPanel x:Name="QuickplayRediscoveryPane" Grid.Row="0" Grid.Column="1" Spacing="14">
+                                    <Grid BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="0,0,0,8">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12">
+                                            <TextBlock Text="rediscovery" Style="{StaticResource ZunePivotHeaderStyle}" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                            <TextBlock Text="90 天未听高分馆藏唤醒" FontSize="12.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Bottom" Margin="0,0,0,5" />
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <ItemsControl ItemsSource="{x:Bind ViewModel.QuickplayRediscovery, Mode=OneWay}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="models:QuickplayTileItem">
+                                                <Border BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1">
+                                                    <Grid>
+                                                        <Button
+                                                            Style="{StaticResource ZuneGalleryActionButtonStyle}"
+                                                            HorizontalAlignment="Stretch"
+                                                            HorizontalContentAlignment="Stretch"
+                                                            Padding="8,8,44,8"
+                                                            Click="OnQuickplayTileClick"
+                                                            DoubleTapped="OnQuickplayTileDoubleTapped"
+                                                            AutomationProperties.Name="{x:Bind Title}">
+                                                            <Grid ColumnSpacing="12">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="46" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="46" Height="46" Background="{ThemeResource ZuneSurfaceElevatedBrush}">
+                                                                    <Grid>
+                                                                        <FontIcon Glyph="&#xE8D6;" FontSize="16" Foreground="{ThemeResource ZuneInkTertiaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                        <Image Source="{x:Bind services:CoverArtImageCache.GetRowCover(CoverArtPath)}" Stretch="UniformToFill" />
+                                                                    </Grid>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                    <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                                </StackPanel>
+                                                                <TextBlock Grid.Column="2" Text="{x:Bind BadgeText}" FontSize="11.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </Button>
+                                                        <Button
+                                                            Style="{StaticResource ZuneIconButtonStyle}"
+                                                            Width="32"
+                                                            Height="32"
+                                                            HorizontalAlignment="Right"
+                                                            VerticalAlignment="Center"
+                                                            Margin="0,0,6,0"
+                                                            Click="OnQuickplayTileDirectPlayClick"
+                                                            ToolTipService.ToolTip="立即唤醒播放"
+                                                            AutomationProperties.Name="立即唤醒播放">
+                                                            <FontIcon Glyph="&#xE768;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                        </Button>
+                                                    </Grid>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
                             </Grid>
                         </StackPanel>
                     </ScrollViewer>
@@ -1321,118 +1587,229 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 5) Inbox & Audit Deck -->
+                            <!-- 5) Inbox & Audit Deck (Linear-Class Compact Health Ribbon + Semantic Diff Triage Workbench) -->
                             <Border
-                                Style="{StaticResource StudioCardStyle}"
+                                Background="{ThemeResource ZuneSurfaceSectionBrush}"
+                                BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}"
+                                BorderThickness="0,0,0,1"
+                                Padding="16,12"
                                 Visibility="{x:Bind ViewModel.IsInboxAuditDeckVisible, Mode=OneWay}">
-                                <StackPanel Spacing="6">
-                                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Padding="0,0,0,6">
-                                        <StackPanel x:Name="InboxAuditChipsPanel" Orientation="Horizontal" Spacing="6">
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingGenreLabel, Mode=OneWay}" Tag="audit_missing_genre" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingComposerLabel, Mode=OneWay}" Tag="audit_missing_composer" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingConductorLabel, Mode=OneWay}" Tag="audit_missing_conductor" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingAlbumLabel, Mode=OneWay}" Tag="audit_missing_album" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingPublisherLabel, Mode=OneWay}" Tag="audit_missing_publisher" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingSceneLabel, Mode=OneWay}" Tag="audit_missing_scene" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingTempoLabel, Mode=OneWay}" Tag="audit_missing_tempo" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingCoverLabel, Mode=OneWay}" Tag="audit_missing_cover" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditMissingVocalsLabel, Mode=OneWay}" Tag="audit_missing_vocals" Click="OnNavModeClick" />
-                                            <Button Style="{StaticResource StudioChipButtonStyle}" Content="{x:Bind ViewModel.AuditRediscovery90dLabel, Mode=OneWay}" Tag="rediscovery_90d" Click="OnNavModeClick" />
-                                        </StackPanel>
-                                    </ScrollViewer>
-                                    <Grid ColumnSpacing="10">
+                                <StackPanel Spacing="10">
+
+                                    <!-- Top Row: Library Completeness Meter + Single Primary Scan + Consolidated Autocomplete & Maintenance Drawers -->
+                                    <Grid ColumnSpacing="14">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="1.45*" />
-                                            <ColumnDefinition Width="1.15*" />
-                                            <ColumnDefinition Width="1.05*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
 
-                                        <Border Grid.Column="0" Style="{StaticResource ZuneStudioGroupCardStyle}">
-                                            <StackPanel Spacing="6">
-                                                <TextBlock Text="① 扫描与自动补全" Style="{StaticResource ZuneSectionLabelStyle}" />
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button Style="{StaticResource GoldActionButtonStyle}" Content="扫描元数据缺口" Command="{x:Bind ViewModel.RunFillMissingScanCommand}" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="补全基础信息" Command="{x:Bind ViewModel.FetchMissingBasicInfoForCurrentListCommand}" ToolTipService.ToolTip="补全当前列表缺失基础信息（专辑优先整轨传播 + 缓存）" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="补全五维标签" Command="{x:Bind ViewModel.FetchMissing5DTagsForCurrentListCommand}" ToolTipService.ToolTip="补全当前列表缺失五维标签（零解码 + Fast5D Rayon）" />
-                                                </StackPanel>
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button x:Name="StudioFetchMissingCoversButton" Style="{StaticResource StudioChipButtonStyle}" Content="极速补全缺失封面" Command="{x:Bind ViewModel.FetchMissingCoversForLibraryCommand}" ToolTipService.ToolTip="优先从音频内嵌封面零延迟提取，再并发多源抓取高清专辑封面" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="抓取缺失封面与传记" Command="{x:Bind ViewModel.EnrichLibraryCoversAndBiosCommand}" />
-                                                </StackPanel>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                            <StackPanel Spacing="4" Width="148" VerticalAlignment="Center">
+                                                <TextBlock
+                                                    Text="{x:Bind ViewModel.LibraryHealthLabel, Mode=OneWay}"
+                                                    Style="{StaticResource ZuneMonoMetricStyle}"
+                                                    FontSize="12"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                <ProgressBar
+                                                    Value="{x:Bind ViewModel.LibraryHealthPercent, Mode=OneWay}"
+                                                    Maximum="100"
+                                                    Height="3"
+                                                    Foreground="{ThemeResource ZuneSignalBitPerfectBrush}"
+                                                    AutomationProperties.Name="曲库元数据完整度" />
                                             </StackPanel>
-                                        </Border>
 
-                                        <Border Grid.Column="1" Style="{StaticResource ZuneStudioGroupCardStyle}">
-                                            <StackPanel Spacing="6">
-                                                <TextBlock Text="② 提案审校与批处理" Style="{StaticResource ZuneSectionLabelStyle}" />
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="批准高置信度 (≥80%)…" Click="OnApproveAllHighConfidenceClick" />
-                                                    <Button Style="{StaticResource GoldActionButtonStyle}" Content="应用已批准的变更" Command="{x:Bind ViewModel.CommitStagingBatchCommand}" />
-                                                </StackPanel>
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="撤回上一批次" Command="{x:Bind ViewModel.RollbackLastBatchCommand}" />
-                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Content="清除待审…" Click="OnClearPendingStagingClick" />
-                                                </StackPanel>
-                                            </StackPanel>
-                                        </Border>
+                                            <Rectangle Width="1" Height="22" Fill="{ThemeResource ZuneHairlineBrush}" VerticalAlignment="Center" />
 
-                                        <Border Grid.Column="2" Style="{StaticResource ZuneStudioGroupCardStyle}">
-                                            <StackPanel Spacing="6">
-                                                <TextBlock Text="③ 曲库深度维护" Style="{StaticResource ZuneSectionLabelStyle}" />
+                                            <Button
+                                                Style="{StaticResource ZuneAccentActionButtonStyle}"
+                                                Command="{x:Bind ViewModel.RunFillMissingScanCommand}"
+                                                Padding="14,6">
                                                 <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button x:Name="StudioOrganizeFoldersButton" Style="{StaticResource StudioChipButtonStyle}" Content="文件夹整理" Click="OnOrganizeLibraryFoldersClick" ToolTipService.ToolTip="极速四阶段流水线按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 归档整理并收敛超长路径" />
-                                                    <Button x:Name="StudioDuplicateAuditButton" Style="{StaticResource StudioChipButtonStyle}" Content="检查重复曲目" Click="OnCheckDuplicatesClick" ToolTipService.ToolTip="检测音频指纹完全一致及元数据高度疑似的重复曲目" />
+                                                    <FontIcon Glyph="&#xE721;" FontSize="12" />
+                                                    <TextBlock Text="扫描元数据缺口" />
                                                 </StackPanel>
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <Button x:Name="StudioOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" Content="OGG 转 FLAC" Click="OnConvertOggToFlacClick" ToolTipService.ToolTip="批量将曲库中 .ogg 无损重封装为 .flac 并安全替换原文件" />
-                                                </StackPanel>
-                                            </StackPanel>
-                                        </Border>
+                                            </Button>
+
+                                            <!-- Consolidated Autocomplete Flyout -->
+                                            <DropDownButton Style="{StaticResource ZuneFilterDropDownStyle}" Height="31" Padding="12,0,10,0">
+                                                <DropDownButton.Content>
+                                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                        <FontIcon Glyph="&#xE896;" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                        <TextBlock Text="自动补全与抓取" FontSize="12.5" />
+                                                    </StackPanel>
+                                                </DropDownButton.Content>
+                                                <DropDownButton.Flyout>
+                                                    <Flyout x:Name="StudioAutocompleteFlyout" Placement="BottomEdgeAlignedLeft">
+                                                        <Flyout.FlyoutPresenterStyle>
+                                                            <Style TargetType="FlyoutPresenter">
+                                                                <Setter Property="Background" Value="{ThemeResource ZuneSurfaceElevatedBrush}" />
+                                                                <Setter Property="BorderBrush" Value="{ThemeResource ZuneHairlineBrush}" />
+                                                                <Setter Property="BorderThickness" Value="1" />
+                                                                <Setter Property="Padding" Value="12" />
+                                                            </Style>
+                                                        </Flyout.FlyoutPresenterStyle>
+                                                        <StackPanel Spacing="6" Width="260">
+                                                            <TextBlock Text="批量元数据与封面推理" Style="{StaticResource ZuneSectionLabelStyle}" Margin="0,0,0,2" />
+                                                            <Button Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="补全当前列表基础信息" Command="{x:Bind ViewModel.FetchMissingBasicInfoForCurrentListCommand}" ToolTipService.ToolTip="专辑优先整轨传播 + 本地缓存" />
+                                                            <Button Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="推理当前列表五维声学标签" Command="{x:Bind ViewModel.FetchMissing5DTagsForCurrentListCommand}" ToolTipService.ToolTip="零解码 + Fast5D 并行声学推理" />
+                                                            <Button x:Name="StudioFetchMissingCoversButton" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="极速补全全库缺失封面" Command="{x:Bind ViewModel.FetchMissingCoversForLibraryCommand}" ToolTipService.ToolTip="优先提取音频内嵌封面，再并发多瀑布流抓取" />
+                                                            <Button Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="抓取缺失专辑封面与艺术家传记" Command="{x:Bind ViewModel.EnrichLibraryCoversAndBiosCommand}" />
+                                                        </StackPanel>
+                                                    </Flyout>
+                                                </DropDownButton.Flyout>
+                                            </DropDownButton>
+
+                                            <!-- Consolidated Deep Maintenance Flyout -->
+                                            <DropDownButton Style="{StaticResource ZuneFilterDropDownStyle}" Height="31" Padding="12,0,10,0">
+                                                <DropDownButton.Content>
+                                                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                                        <FontIcon Glyph="&#xE90F;" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                        <TextBlock Text="曲库深度维护" FontSize="12.5" />
+                                                    </StackPanel>
+                                                </DropDownButton.Content>
+                                                <DropDownButton.Flyout>
+                                                    <Flyout x:Name="StudioMaintenanceFlyout" Placement="BottomEdgeAlignedLeft">
+                                                        <Flyout.FlyoutPresenterStyle>
+                                                            <Style TargetType="FlyoutPresenter">
+                                                                <Setter Property="Background" Value="{ThemeResource ZuneSurfaceElevatedBrush}" />
+                                                                <Setter Property="BorderBrush" Value="{ThemeResource ZuneHairlineBrush}" />
+                                                                <Setter Property="BorderThickness" Value="1" />
+                                                                <Setter Property="Padding" Value="12" />
+                                                            </Style>
+                                                        </Flyout.FlyoutPresenterStyle>
+                                                        <StackPanel Spacing="6" Width="260">
+                                                            <TextBlock Text="目录归档 · 去重审计 · 无损重封装" Style="{StaticResource ZuneSectionLabelStyle}" Margin="0,0,0,2" />
+                                                            <Button x:Name="StudioOrganizeFoldersButton" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="规范归档整理文件夹" Click="OnOrganizeLibraryFoldersClick" ToolTipService.ToolTip="按 &lt;Album Artist&gt;\&lt;Album&gt;\&lt;Disc-Track#&gt; &lt;Title&gt; 归档整理并收敛超长路径" />
+                                                            <Button x:Name="StudioDuplicateAuditButton" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="音频指纹与重复曲目审查" Click="OnCheckDuplicatesClick" ToolTipService.ToolTip="检测音频帧 BLAKE3 完全一致及元数据高度疑似的重复曲目" />
+                                                            <Button x:Name="StudioOggToFlacButton" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Content="批量 OGG 转无损 FLAC" Click="OnConvertOggToFlacClick" ToolTipService.ToolTip="将曲库中 .ogg 无损重封装为 .flac 并同步更新歌单" />
+                                                        </StackPanel>
+                                                    </Flyout>
+                                                </DropDownButton.Flyout>
+                                            </DropDownButton>
+                                        </StackPanel>
+
+                                        <TextBlock
+                                            Grid.Column="1"
+                                            x:Name="InboxAuditResultSummaryBlock"
+                                            Text="{x:Bind ViewModel.InboxAuditResultSummaryText, Mode=OneWay}"
+                                            FontSize="12.5"
+                                            FontWeight="SemiBold"
+                                            Foreground="{ThemeResource ZuneAccentInkBrush}"
+                                            VerticalAlignment="Center"
+                                            HorizontalAlignment="Right"
+                                            TextTrimming="CharacterEllipsis" />
+
+                                        <Button
+                                            Grid.Column="2"
+                                            Style="{StaticResource ZuneGhostButtonStyle}"
+                                            Content="撤回上批写入"
+                                            Command="{x:Bind ViewModel.RollbackLastBatchCommand}"
+                                            VerticalAlignment="Center"
+                                            Padding="10,5" />
                                     </Grid>
 
-                                    <TextBlock
-                                        x:Name="InboxAuditResultSummaryBlock"
-                                        Text="{x:Bind ViewModel.InboxAuditResultSummaryText, Mode=OneWay}"
-                                        FontSize="13"
-                                        FontWeight="SemiBold"
-                                        Foreground="{ThemeResource ZuneAccentInkBrush}"
-                                        TextWrapping="Wrap" />
+                                    <!-- Second Row: 10-Dimension Facet Audit Rail (Zero-Count Buckets Quietly Dimmed) -->
+                                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                                        <StackPanel x:Name="InboxAuditChipsPanel" Orientation="Horizontal" Spacing="6">
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingGenreLabel, Mode=OneWay}" Tag="audit_missing_genre" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingComposerLabel, Mode=OneWay}" Tag="audit_missing_composer" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingConductorLabel, Mode=OneWay}" Tag="audit_missing_conductor" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingAlbumLabel, Mode=OneWay}" Tag="audit_missing_album" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingPublisherLabel, Mode=OneWay}" Tag="audit_missing_publisher" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingSceneLabel, Mode=OneWay}" Tag="audit_missing_scene" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingTempoLabel, Mode=OneWay}" Tag="audit_missing_tempo" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingCoverLabel, Mode=OneWay}" Tag="audit_missing_cover" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditMissingVocalsLabel, Mode=OneWay}" Tag="audit_missing_vocals" Click="OnNavModeClick" />
+                                            <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,4" Content="{x:Bind ViewModel.AuditRediscovery90dLabel, Mode=OneWay}" Tag="rediscovery_90d" Click="OnNavModeClick" />
+                                        </StackPanel>
+                                    </ScrollViewer>
 
-                                    <TextBlock Text="{x:Bind ViewModel.StagingSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                    <!-- Third Section: Collapsible Semantic Diff Triage Workbench (Shown ONLY when pending/approved proposals exist) -->
+                                    <Border
+                                        Background="{ThemeResource ZuneCanvasBrush}"
+                                        BorderBrush="{ThemeResource ZuneHairlineBrush}"
+                                        BorderThickness="1"
+                                        Padding="12,10"
+                                        Visibility="{x:Bind ViewModel.HasStagingProposals, Mode=OneWay}">
+                                        <StackPanel Spacing="8">
+                                            <Grid ColumnSpacing="10">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind ViewModel.StagingSummaryText, Mode=OneWay}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" />
+                                                    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                        <Border Style="{StaticResource ZuneKeycapStyle}" Padding="5,1"><TextBlock Text="Y" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="10.5" Foreground="{ThemeResource ZuneSignalBitPerfectBrush}" HorizontalAlignment="Center" /></Border>
+                                                        <TextBlock Text="批准首条待审" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                                        <Border Style="{StaticResource ZuneKeycapStyle}" Padding="5,1"><TextBlock Text="N" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="10.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" HorizontalAlignment="Center" /></Border>
+                                                        <TextBlock Text="驳回首条待审" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" />
+                                                    </StackPanel>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                                    <Button Style="{StaticResource StudioChipButtonStyle}" Padding="10,5" Content="一键批准高置信度 (≥80%)" Click="OnApproveAllHighConfidenceClick" />
+                                                    <Button Style="{StaticResource ZuneAccentActionButtonStyle}" Padding="14,5" Content="写入已批准标签变更" Command="{x:Bind ViewModel.CommitStagingBatchCommand}" />
+                                                    <Button Style="{StaticResource ZuneGhostButtonStyle}" Padding="10,5" Content="清空待审" Click="OnClearPendingStagingClick" />
+                                                </StackPanel>
+                                            </Grid>
 
-                                <ListView
-                                    ItemsSource="{x:Bind ViewModel.StagingProposalItems, Mode=OneWay}"
-                                    Visibility="{x:Bind ViewModel.HasStagingProposals, Mode=OneWay}"
-                                    MaxHeight="340">
-                                        <ListView.ItemTemplate>
-                                            <DataTemplate x:DataType="models:StagingProposalViewItem">
-                                                <Border Background="{ThemeResource ZuneSurfaceCardBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="6,5">
-                                                <Grid ColumnSpacing="10">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="220" />
-                                                        <ColumnDefinition Width="86" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="120" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="{x:Bind TrackDisplay}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <Border Grid.Column="1" Padding="5,2" Background="{ThemeResource ZuneSurfaceElevatedBrush}" BorderBrush="{ThemeResource ZuneHairlineBrush}" BorderThickness="1" VerticalAlignment="Center" HorizontalAlignment="Left">
-                                                        <TextBlock Text="{x:Bind FieldName}" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" />
-                                                    </Border>
-                                                    <TextBlock Grid.Column="2" Text="{x:Bind ValueTransition}" FontSize="12" FontFamily="Cascadia Mono, Consolas, Segoe UI" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="3" Text="{x:Bind SourceBadge}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" VerticalAlignment="Center" />
-                                                    <Button Grid.Column="4" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnApproveProposalClick" AutomationProperties.Name="批准此变更提案" ToolTipService.ToolTip="批准 (Y)">
-                                                        <FontIcon Glyph="&#xE73E;" FontSize="12" Foreground="{ThemeResource ZuneSignalBitPerfectBrush}" />
-                                                    </Button>
-                                                    <Button Grid.Column="5" Style="{StaticResource ZuneIconButtonStyle}" Padding="8,4" Tag="{x:Bind ProposalId}" Click="OnRejectProposalClick" AutomationProperties.Name="驳回此变更提案" ToolTipService.ToolTip="驳回 (N)">
-                                                        <FontIcon Glyph="&#xE711;" FontSize="12" />
-                                                    </Button>
-                                                </Grid>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ListView.ItemTemplate>
-                                    </ListView>
+                                            <ListView
+                                                ItemsSource="{x:Bind ViewModel.StagingProposalItems, Mode=OneWay}"
+                                                SelectionMode="None"
+                                                MaxHeight="220">
+                                                <ListView.ItemContainerStyle>
+                                                    <Style TargetType="ListViewItem">
+                                                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                                        <Setter Property="Padding" Value="0" />
+                                                        <Setter Property="MinHeight" Value="34" />
+                                                    </Style>
+                                                </ListView.ItemContainerStyle>
+                                                <ListView.ItemTemplate>
+                                                    <DataTemplate x:DataType="models:StagingProposalViewItem">
+                                                        <Border BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="6,5">
+                                                            <Grid ColumnSpacing="12">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="1.35*" />
+                                                                    <ColumnDefinition Width="74" />
+                                                                    <ColumnDefinition Width="0.95*" />
+                                                                    <ColumnDefinition Width="18" />
+                                                                    <ColumnDefinition Width="1.25*" />
+                                                                    <ColumnDefinition Width="148" />
+                                                                    <ColumnDefinition Width="Auto" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{x:Bind TrackDisplay}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <Border Grid.Column="1" Padding="6,2" Background="{ThemeResource ZuneSurfaceSectionBrush}" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                                                    <TextBlock Text="{x:Bind FieldName}" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                                </Border>
+                                                                <TextBlock Grid.Column="2" Text="{x:Bind EffectiveOriginalDisplay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <TextBlock Grid.Column="3" Text="→" FontSize="12" Foreground="{ThemeResource ZuneAccentInkBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                                <TextBlock Grid.Column="4" Text="{x:Bind EffectiveSuggestedDisplay}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <StackPanel Grid.Column="5" Spacing="3" VerticalAlignment="Center">
+                                                                    <Grid>
+                                                                        <TextBlock Text="{x:Bind EffectiveSourceLabel}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" MaxWidth="104" />
+                                                                        <TextBlock Text="{x:Bind ConfidenceText}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneSignalBitPerfectBrush}" HorizontalAlignment="Right" />
+                                                                    </Grid>
+                                                                    <Border Width="52" Height="2.5" Background="{ThemeResource ZuneHairlineBrush}" HorizontalAlignment="Left">
+                                                                        <Rectangle Width="{x:Bind ConfidenceBarWidth}" Height="2.5" Fill="{ThemeResource ZuneSignalBitPerfectBrush}" HorizontalAlignment="Left" />
+                                                                    </Border>
+                                                                </StackPanel>
+                                                                <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                                                                    <Button Style="{StaticResource ZuneIconButtonStyle}" Width="28" Height="28" Tag="{x:Bind ProposalId}" Click="OnApproveProposalClick" AutomationProperties.Name="批准此变更提案" ToolTipService.ToolTip="批准 (Y)">
+                                                                        <FontIcon Glyph="&#xE73E;" FontSize="12" Foreground="{ThemeResource ZuneSignalBitPerfectBrush}" />
+                                                                    </Button>
+                                                                    <Button Style="{StaticResource ZuneIconButtonStyle}" Width="28" Height="28" Tag="{x:Bind ProposalId}" Click="OnRejectProposalClick" AutomationProperties.Name="驳回此变更提案" ToolTipService.ToolTip="驳回 (N)">
+                                                                        <FontIcon Glyph="&#xE711;" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                                    </Button>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ListView.ItemTemplate>
+                                            </ListView>
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
                             </Border>
 
@@ -1766,7 +2143,7 @@
                                 </ListView>
 
                                 <StackPanel
-                                    Grid.Row="1"
+                                    Grid.Row="2"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
                                     Spacing="10"
@@ -1777,7 +2154,7 @@
                                 </StackPanel>
 
                                 <StackPanel
-                                    Grid.Row="1"
+                                    Grid.Row="2"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center"
                                     Spacing="12"

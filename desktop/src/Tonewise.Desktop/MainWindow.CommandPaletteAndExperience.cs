@@ -713,7 +713,7 @@ public sealed partial class MainWindow : Window
         ElementTheme desiredTheme = RootWorkbench?.RequestedTheme ?? ElementTheme.Default;
         if (flyout is MenuFlyout mf)
         {
-            if (mf.MenuFlyoutPresenterStyle is null || _syncedFlyoutBases.Add(flyout))
+            if (_syncedFlyoutBases.Add(flyout))
             {
                 mf.Opening += (s, _) =>
                 {
@@ -748,6 +748,8 @@ public sealed partial class MainWindow : Window
     private void AttachAllContextFlyoutThemeSync()
     {
         AttachFlyoutThemeSync(LexiconTagMatrixFlyout);
+        AttachFlyoutThemeSync(StudioAutocompleteFlyout);
+        AttachFlyoutThemeSync(StudioMaintenanceFlyout);
         AttachFlyoutThemeSync(AcousticRackFlyout);
         AttachFlyoutThemeSync(PlaybackQueueFlyout);
         AttachFlyoutBaseThemeSync(TrackListView?.ContextFlyout);
@@ -756,6 +758,7 @@ public sealed partial class MainWindow : Window
         AttachFlyoutBaseThemeSync(PlaylistsListView?.ContextFlyout);
         AttachFlyoutBaseThemeSync(NowPlayingCoverFlyout);
         AttachFlyoutBaseThemeSync(NowPlayingVinylFlyout);
+        AttachFlyoutBaseThemeSync(NowPlayingVinylFinishPickerFlyout);
     }
 
     private async void OnRowInlineLoveClick(object sender, RoutedEventArgs e)

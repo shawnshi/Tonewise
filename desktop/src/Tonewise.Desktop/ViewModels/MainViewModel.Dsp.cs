@@ -74,6 +74,7 @@ public sealed partial class MainViewModel
             _suppressDspSync = prevSup;
             _suppressSettingsSave = prevSaveSup;
         }
+        RefreshSettingsRackAndStorageTelemetry();
 
         if (handleLostSelection && reconciled.LostPreviousSelection && SelectedEndpoint is not null)
         {
@@ -150,6 +151,8 @@ public sealed partial class MainViewModel
         _firImpulseFilePath = null;
         FirImpulseFileName = "FIR: 未加载";
         OnPropertyChanged(nameof(HasFirImpulse));
+        RefreshSignalPathGraph();
+        DspCurveChanged?.Invoke();
         SaveUserSettings();
     }
 
@@ -159,6 +162,8 @@ public sealed partial class MainViewModel
         _firImpulseFilePath = wavPath;
         FirImpulseFileName = $"FIR: {Path.GetFileName(wavPath)}";
         OnPropertyChanged(nameof(HasFirImpulse));
+        RefreshSignalPathGraph();
+        DspCurveChanged?.Invoke();
         SaveUserSettings();
     }
 

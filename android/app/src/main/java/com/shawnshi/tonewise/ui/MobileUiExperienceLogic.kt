@@ -351,4 +351,54 @@ object MobileUiExperienceLogic {
             ),
         )
     }
+
+    private val UUID_REGEX =
+        Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+    fun resolveRelaySlotSubtitle(
+        slotCurrentIndex: Int,
+        slotQueueSize: Int,
+        resolvedTrackTitle: String?,
+        rawSceneId: String?,
+        emptyLabel: String,
+    ): String {
+        if (slotQueueSize <= 0) return emptyLabel
+        val oneBased = slotCurrentIndex.coerceIn(0, slotQueueSize - 1) + 1
+        val cleanTrack = resolvedTrackTitle?.trim().orEmpty()
+        if (cleanTrack.isNotEmpty()) {
+            return "#$oneBased/$slotQueueSize · $cleanTrack"
+        }
+        val raw = rawSceneId?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val mappedScene =
+            when (raw) {
+                "focus", "11111111-1111-4111-8111-111111111111" -> "专注"
+                "coding", "22222222-2222-4222-8222-222222222222" -> "编程"
+                "relax", "33333333-3333-4333-8333-333333333333" -> "松弛"
+                "night", "sleep", "44444444-4444-4444-8444-444444444444" -> "深夜"
+                "energy", "55555555-5555-4555-8555-555555555555" -> "活力"
+                "pop", "66666666-6666-4666-8666-666666666666" -> "流行"
+                "", "all" -> "跨端队列"
+                else -> if (UUID_REGEX.matches(raw)) "跨端队列" else rawSceneId!!.trim()
+            }
+        return "#$oneBased/$slotQueueSize · $mappedScene"
+    }
+
+    fun computeAutoDjEnergyArcHeights(period: TimeGreetingPeriod): List<Float> =
+        when (period) {
+            TimeGreetingPeriod.MORNING -> listOf(0.36f, 0.52f, 0.72f, 0.88f, 1.0f)
+            TimeGreetingPeriod.AFTERNOON -> listOf(0.64f, 0.88f, 1.0f, 0.92f, 0.76f)
+            TimeGreetingPeriod.EVENING -> listOf(0.72f, 0.92f, 1.0f, 0.80f, 0.56f)
+            TimeGreetingPeriod.LATE_NIGHT -> listOf(0.92f, 0.72f, 0.56f, 0.40f, 0.28f)
+        }
+
+    /**
+     * Maps AppCompatDelegate integer night modes (NO=1, YES=2, others=system) plus [useBlackTheme]
+     * to a canonical swatch preset id without depending on Android runtime classes.
+     */
+    fun resolveThemeSwatchPresetId(themeMode: Int, useBlackTheme: Boolean): String =
+        when (themeMode) {
+            1 -> "warm_paper"
+            2 -> if (useBlackTheme) "oled_black" else "studio_slate"
+            else -> "system"
+        }
 }

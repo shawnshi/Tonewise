@@ -114,7 +114,8 @@ public sealed partial class MainWindow : Window
             ViewModel.SignalPathTierLabel,
             ViewModel.SignalPathTierSummary,
             ViewModel.SignalPathOverallTier,
-            ViewModel.SignalPathNodes);
+            ViewModel.SignalPathNodes,
+            ResolveActiveThemeBrush);
     }
 
     private void OnToggleVolumeDisplayUnitClick(object sender, RoutedEventArgs e)

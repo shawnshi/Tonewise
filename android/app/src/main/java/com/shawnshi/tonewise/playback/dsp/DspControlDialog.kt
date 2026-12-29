@@ -120,10 +120,16 @@ import kotlinx.coroutines.flow.map
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.PlaybackViewModel
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
+import com.shawnshi.tonewise.playback.audio.OutputRouteType
+import com.shawnshi.tonewise.playback.audio.SignalPathDialog
 import com.shawnshi.tonewise.playback.audio.SignalPathState
+import com.shawnshi.tonewise.playback.audio.SignalQualityTier
 import com.shawnshi.tonewise.ui.DynamicAccentController
 import com.shawnshi.tonewise.ui.LocalTonewiseAccentInk
+import com.shawnshi.tonewise.ui.MobileUiExperienceLogic
+import com.shawnshi.tonewise.ui.SignalPathPurityTier
 import com.shawnshi.tonewise.ui.TonewiseComposeTheme
+import com.shawnshi.tonewise.ui.TonewiseSignalPurityColors
 import com.shawnshi.tonewise.ui.UISettings
 import com.shawnshi.tonewise.util.showToast
 import kotlin.math.PI
@@ -200,6 +206,40 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
                 ) {
                     val initiallyPreventClip = remember { mutableStateOf(playbackSettings.replayGainPreventClipping) }
+                    val callbacks =
+                        remember(playbackModel, dspRepository, audioOutputManager, playbackSettings) {
+                            DspSheetCallbacks(
+                                onTogglePreventClipping = { enabled ->
+                                    initiallyPreventClip.value = enabled
+                                    playbackSettings.setReplayGainPreventClipping(enabled)
+                                },
+                                onDisableBitPerfect = { playbackSettings.setUsbBitPerfect(false) },
+                                onUpdateConfig = { transform -> dspRepository.updateConfig(transform) },
+                                onApplyPreset = { preset -> dspRepository.applyPreset(preset) },
+                                onImportApo = { raw ->
+                                    val count = dspRepository.importEqualizerApo(raw)
+                                    requireContext().showToast(R.string.fmt_dsp_apo_imported)
+                                    count
+                                },
+                                onUpdateAutoEqPolicy = { transform -> dspRepository.updateAutoEqPolicy(transform) },
+                                onSaveAutoEqRule = { slotKey, rule -> dspRepository.saveAutoEqRule(slotKey, rule) },
+                                onResetAutoEqRule = { slotKey -> dspRepository.resetAutoEqRule(slotKey) },
+                                onImportAutoEqRuleApo = { slotKey, raw, crossOverride ->
+                                    val count = dspRepository.importApoToAutoEqRule(slotKey, raw, crossOverride)
+                                    requireContext().showToast(R.string.fmt_dsp_apo_imported)
+                                    count
+                                },
+                                onLaunchExternalEq = { launchSystemEqualizer() },
+                                onResetClipCount = { audioOutputManager.resetTruePeakClipCount() },
+                                onOpenSignalPath = {
+                                    val fm = parentFragmentManager
+                                    dismiss()
+                                    if (fm.findFragmentByTag(SignalPathDialog.TAG) == null) {
+                                        SignalPathDialog.newInstance().show(fm, SignalPathDialog.TAG)
+                                    }
+                                },
+                            )
+                        }
                     DspControlSheet(
                         config = config,
                         effectiveConfig = effectiveConfig,
@@ -210,28 +250,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                         signalPathFlow = playbackModel.signalPath,
                         romHint = romHint,
                         preventClipping = initiallyPreventClip.value,
-                        onTogglePreventClipping = { enabled ->
-                            initiallyPreventClip.value = enabled
-                            playbackSettings.setReplayGainPreventClipping(enabled)
-                        },
-                        onDisableBitPerfect = { playbackSettings.setUsbBitPerfect(false) },
-                        onUpdateConfig = { transform -> dspRepository.updateConfig(transform) },
-                        onApplyPreset = { preset -> dspRepository.applyPreset(preset) },
-                        onImportApo = { raw ->
-                            val count = dspRepository.importEqualizerApo(raw)
-                            requireContext().showToast(R.string.fmt_dsp_apo_imported)
-                            count
-                        },
-                        onUpdateAutoEqPolicy = { transform -> dspRepository.updateAutoEqPolicy(transform) },
-                        onSaveAutoEqRule = { slotKey, rule -> dspRepository.saveAutoEqRule(slotKey, rule) },
-                        onResetAutoEqRule = { slotKey -> dspRepository.resetAutoEqRule(slotKey) },
-                        onImportAutoEqRuleApo = { slotKey, raw, crossOverride ->
-                            val count = dspRepository.importApoToAutoEqRule(slotKey, raw, crossOverride)
-                            requireContext().showToast(R.string.fmt_dsp_apo_imported)
-                            count
-                        },
-                        onLaunchExternalEq = { launchSystemEqualizer() },
-                        onResetClipCount = { audioOutputManager.resetTruePeakClipCount() },
+                        callbacks = callbacks,
                     )
                 }
             }
@@ -257,6 +276,21 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
     }
 }
 
+private class DspSheetCallbacks(
+    val onTogglePreventClipping: (Boolean) -> Unit,
+    val onDisableBitPerfect: () -> Unit,
+    val onUpdateConfig: ((DspChainConfig) -> DspChainConfig) -> Unit,
+    val onApplyPreset: (DspPresetId) -> Unit,
+    val onImportApo: (String) -> Int,
+    val onUpdateAutoEqPolicy: ((AutoEqPolicy) -> AutoEqPolicy) -> Unit,
+    val onSaveAutoEqRule: (String, AutoEqRuleOverride) -> Unit,
+    val onResetAutoEqRule: (String) -> Unit,
+    val onImportAutoEqRuleApo: (String, String, Boolean?) -> Int,
+    val onLaunchExternalEq: () -> Unit,
+    val onResetClipCount: () -> Unit,
+    val onOpenSignalPath: () -> Unit,
+)
+
 @Composable
 private fun DspControlSheet(
     config: DspChainConfig,
@@ -268,30 +302,13 @@ private fun DspControlSheet(
     signalPathFlow: StateFlow<SignalPathState>,
     romHint: String?,
     preventClipping: Boolean,
-    onTogglePreventClipping: (Boolean) -> Unit,
-    onDisableBitPerfect: () -> Unit,
-    onUpdateConfig: ((DspChainConfig) -> DspChainConfig) -> Unit,
-    onApplyPreset: (DspPresetId) -> Unit,
-    onImportApo: (String) -> Int,
-    onUpdateAutoEqPolicy: ((AutoEqPolicy) -> AutoEqPolicy) -> Unit,
-    onSaveAutoEqRule: (String, AutoEqRuleOverride) -> Unit,
-    onResetAutoEqRule: (String) -> Unit,
-    onImportAutoEqRuleApo: (String, String, Boolean?) -> Int,
-    onLaunchExternalEq: () -> Unit,
-    onResetClipCount: () -> Unit = {},
+    callbacks: DspSheetCallbacks,
 ) {
     val controlsEnabled = !isBitPerfect
     val accentInk = LocalTonewiseAccentInk.current
     var showApoBox by remember { mutableStateOf(false) }
     var apoDraft by remember {
         mutableStateOf("Preamp: -4.5 dB\nFilter: ON LSC Fc 85 Hz Gain 4.5 dB Q 0.71")
-    }
-    var showRuleEditor by remember { mutableStateOf(false) }
-    var selectedGenre by remember { mutableStateOf(AutoEqGenreFamily.CLASSICAL) }
-    var selectedVocal by remember { mutableStateOf(AutoEqVocalClass.INSTRUMENTAL) }
-    var showRuleApoBox by remember { mutableStateOf(false) }
-    var ruleApoDraft by remember {
-        mutableStateOf("Preamp: 0.0 dB\nFilter: ON PK Fc 2000 Hz Gain 1.5 dB Q 1.41")
     }
     var selectedTab by remember { mutableIntStateOf(0) }
     var isFaderDragging by remember { mutableStateOf(false) }
@@ -328,10 +345,26 @@ private fun DspControlSheet(
 
             DspTelemetryBanner(signalPathFlow = signalPathFlow, accentInk = accentInk)
 
+            DspInlineSignalChainRibbon(
+                signalPathFlow = signalPathFlow,
+                onClick = callbacks.onOpenSignalPath,
+            )
+
             if (isBitPerfect) {
-                ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier.width(3.dp)
+                                .height(72.dp)
+                                .background(MaterialTheme.colorScheme.error)
+                    )
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        modifier = Modifier.weight(1f).padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(
@@ -340,7 +373,7 @@ private fun DspControlSheet(
                             color = MaterialTheme.colorScheme.error,
                         )
                         OutlinedButton(
-                            onClick = onDisableBitPerfect,
+                            onClick = callbacks.onDisableBitPerfect,
                             shape = MaterialTheme.shapes.small,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
@@ -351,10 +384,21 @@ private fun DspControlSheet(
             }
 
             if (romHint != null && config.enabled && !config.externalBridgeMode && controlsEnabled) {
-                ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
+                Row(
+                    modifier =
+                        Modifier.fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier =
+                            Modifier.width(3.dp)
+                                .height(44.dp)
+                                .background(accentInk)
+                    )
                     Text(
                         text = romHint,
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.weight(1f).padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -370,7 +414,7 @@ private fun DspControlSheet(
                     modifier = Modifier.weight(1f),
                     selected = !config.externalBridgeMode,
                     enabled = controlsEnabled,
-                    onClick = { if (controlsEnabled) onUpdateConfig { it.copy(externalBridgeMode = false) } },
+                    onClick = { if (controlsEnabled) callbacks.onUpdateConfig { it.copy(externalBridgeMode = false) } },
                     label = {
                         Text(
                             text = stringResource(R.string.lbl_dsp_mode_internal),
@@ -385,7 +429,7 @@ private fun DspControlSheet(
                     modifier = Modifier.weight(1f),
                     selected = config.externalBridgeMode,
                     enabled = controlsEnabled,
-                    onClick = { if (controlsEnabled) onUpdateConfig { it.copy(externalBridgeMode = true) } },
+                    onClick = { if (controlsEnabled) callbacks.onUpdateConfig { it.copy(externalBridgeMode = true) } },
                     label = {
                         Text(
                             text = stringResource(R.string.lbl_dsp_mode_external),
@@ -405,7 +449,7 @@ private fun DspControlSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Button(
-                    onClick = { if (controlsEnabled) onLaunchExternalEq() },
+                    onClick = { if (controlsEnabled) callbacks.onLaunchExternalEq() },
                     enabled = controlsEnabled,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
@@ -421,14 +465,18 @@ private fun DspControlSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.lbl_dsp_master_enable), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = stringResource(R.string.lbl_dsp_master_enable),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
                 Switch(
                     checked = config.enabled,
                     enabled = controlsEnabled,
                     onCheckedChange = { checked ->
                         if (controlsEnabled) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onUpdateConfig { it.copy(enabled = checked) }
+                            callbacks.onUpdateConfig { it.copy(enabled = checked) }
                         }
                     },
                 )
@@ -439,14 +487,18 @@ private fun DspControlSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(stringResource(R.string.lbl_dsp_gain_matched_ab), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = stringResource(R.string.lbl_dsp_gain_matched_ab),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                )
                 Switch(
                     checked = config.gainMatchedBypass,
                     enabled = controlsEnabled && config.enabled,
                     onCheckedChange = { checked ->
                         if (controlsEnabled) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onUpdateConfig { it.copy(gainMatchedBypass = checked) }
+                            callbacks.onUpdateConfig { it.copy(gainMatchedBypass = checked) }
                         }
                     },
                 )
@@ -514,7 +566,7 @@ private fun DspControlSheet(
                                 onClick = {
                                     if (controlsEnabled) {
                                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onApplyPreset(id)
+                                        callbacks.onApplyPreset(id)
                                     }
                                 },
                                 label = { Text(label) },
@@ -539,7 +591,7 @@ private fun DspControlSheet(
                         enabled = controlsEnabled,
                         onValueChange = { v ->
                             if (controlsEnabled) {
-                                onUpdateConfig {
+                                callbacks.onUpdateConfig {
                                     it.copy(
                                         presetId = DspPresetId.CUSTOM,
                                         preampDb = ((v * 2f).roundToInt() / 2.0),
@@ -553,12 +605,11 @@ private fun DspControlSheet(
                     HorizontalDivider()
 
                     // Stage 2: 64-bit Biquad PEQ Console (Option B: Composite Curve + 10 Vertical Faders)
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
                             Text(
                                 text = stringResource(R.string.lbl_dsp_peq_title),
                                 style = MaterialTheme.typography.titleSmall,
@@ -570,12 +621,33 @@ private fun DspControlSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        OutlinedButton(
-                            onClick = { if (controlsEnabled) showApoBox = !showApoBox },
-                            enabled = controlsEnabled,
-                            shape = MaterialTheme.shapes.small,
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text(stringResource(R.string.lbl_dsp_import_apo))
+                            OutlinedButton(
+                                onClick = {
+                                    if (controlsEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        callbacks.onApplyPreset(DspPresetId.FLAT)
+                                    }
+                                },
+                                enabled = controlsEnabled,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(stringResource(R.string.lbl_dsp_reset_eq), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
+                            OutlinedButton(
+                                onClick = { if (controlsEnabled) showApoBox = !showApoBox },
+                                enabled = controlsEnabled,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(stringResource(R.string.lbl_dsp_import_apo), maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            }
                         }
                     }
 
@@ -584,7 +656,8 @@ private fun DspControlSheet(
                         effectiveConfig = effectiveConfig,
                         accentInk = accentInk,
                         active = controlsEnabled && config.enabled && !config.gainMatchedBypass,
-                        modifier = Modifier.fillMaxWidth().height(132.dp),
+                        bypassed = config.gainMatchedBypass,
+                        modifier = Modifier.fillMaxWidth().height(184.dp),
                     )
 
                     if (showApoBox) {
@@ -600,7 +673,7 @@ private fun DspControlSheet(
                         Button(
                             onClick = {
                                 if (controlsEnabled) {
-                                    onImportApo(apoDraft)
+                                    callbacks.onImportApo(apoDraft)
                                     showApoBox = false
                                 }
                             },
@@ -630,7 +703,7 @@ private fun DspControlSheet(
                                 onDragStateChange = { dragging -> isFaderDragging = dragging },
                                 onGainChange = { snapped ->
                                     if (controlsEnabled) {
-                                        onUpdateConfig { cur ->
+                                        callbacks.onUpdateConfig { cur ->
                                             val mutable = cur.bands.toMutableList()
                                             if (idx in mutable.indices) {
                                                 mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
@@ -671,7 +744,7 @@ private fun DspControlSheet(
                             )
                             DspIspClipBadge(
                                 signalPathFlow = signalPathFlow,
-                                onResetClipCount = onResetClipCount,
+                                onResetClipCount = callbacks.onResetClipCount,
                             )
                         }
                         Text(
@@ -685,7 +758,7 @@ private fun DspControlSheet(
                             onValueChange = { v ->
                                 if (stageControlsEnabled) {
                                     val snapped = ((v * 2f).roundToInt() / 2.0).coerceIn(-6.0, 0.0)
-                                    onUpdateConfig { it.copy(headroomDb = snapped) }
+                                    callbacks.onUpdateConfig { it.copy(headroomDb = snapped) }
                                 }
                             },
                             valueRange = -6f..0f,
@@ -701,7 +774,7 @@ private fun DspControlSheet(
                                     onClick = {
                                         if (stageControlsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onUpdateConfig { it.copy(headroomDb = presetHr) }
+                                            callbacks.onUpdateConfig { it.copy(headroomDb = presetHr) }
                                         }
                                     },
                                     label = {
@@ -738,7 +811,7 @@ private fun DspControlSheet(
                             onCheckedChange = { checked ->
                                 if (controlsEnabled) {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onTogglePreventClipping(checked)
+                                    callbacks.onTogglePreventClipping(checked)
                                 }
                             },
                         )
@@ -756,7 +829,7 @@ private fun DspControlSheet(
                             enabled = controlsEnabled,
                             onCheckedChange = { checked ->
                                 if (controlsEnabled) {
-                                    onUpdateConfig {
+                                    callbacks.onUpdateConfig {
                                         it.copy(
                                             presetId = DspPresetId.CUSTOM,
                                             enabled = it.enabled || checked,
@@ -786,7 +859,7 @@ private fun DspControlSheet(
                                     onClick = {
                                         if (controlsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onUpdateConfig {
+                                            callbacks.onUpdateConfig {
                                                 it.copy(
                                                     presetId = DspPresetId.CUSTOM,
                                                     crossfeedModel = model,
@@ -816,7 +889,7 @@ private fun DspControlSheet(
                                     enabled = controlsEnabled,
                                     onValueChange = { v ->
                                         if (controlsEnabled) {
-                                            onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
+                                            callbacks.onUpdateConfig { it.copy(crossfeedCutoffHz = ((v / 25f).roundToInt() * 25.0)) }
                                         }
                                     },
                                     valueRange = 500f..900f,
@@ -826,7 +899,7 @@ private fun DspControlSheet(
                                     enabled = controlsEnabled,
                                     onValueChange = { v ->
                                         if (controlsEnabled) {
-                                            onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
+                                            callbacks.onUpdateConfig { it.copy(crossfeedFeedDb = ((v * 2f).roundToInt() / 2.0)) }
                                         }
                                     },
                                     valueRange = 1.5f..9.5f,
@@ -885,7 +958,7 @@ private fun DspControlSheet(
                                     onClick = {
                                         if (stageControlsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onUpdateConfig { it.copy(nightDrcStrength = lvl) }
+                                            callbacks.onUpdateConfig { it.copy(nightDrcStrength = lvl) }
                                         }
                                     },
                                     label = { Text(label) },
@@ -911,7 +984,7 @@ private fun DspControlSheet(
                         enabled = controlsEnabled,
                         onValueChange = { v ->
                             if (controlsEnabled) {
-                                onUpdateConfig {
+                                callbacks.onUpdateConfig {
                                     it.copy(
                                         enabled = it.enabled || abs(v) > 0.05f,
                                         balanceDb = (v * 10f).roundToInt() / 10.0,
@@ -930,7 +1003,7 @@ private fun DspControlSheet(
                             enabled = controlsEnabled,
                             onClick = {
                                 if (controlsEnabled) {
-                                    onUpdateConfig { it.copy(enabled = true, invertLeftPhase = !it.invertLeftPhase) }
+                                    callbacks.onUpdateConfig { it.copy(enabled = true, invertLeftPhase = !it.invertLeftPhase) }
                                 }
                             },
                             label = { Text("L 180°") },
@@ -940,7 +1013,7 @@ private fun DspControlSheet(
                             enabled = controlsEnabled,
                             onClick = {
                                 if (controlsEnabled) {
-                                    onUpdateConfig { it.copy(enabled = true, invertRightPhase = !it.invertRightPhase) }
+                                    callbacks.onUpdateConfig { it.copy(enabled = true, invertRightPhase = !it.invertRightPhase) }
                                 }
                             },
                             label = { Text("R 180°") },
@@ -950,7 +1023,7 @@ private fun DspControlSheet(
                             enabled = controlsEnabled,
                             onClick = {
                                 if (controlsEnabled) {
-                                    onUpdateConfig { it.copy(enabled = true, monoFold = !it.monoFold) }
+                                    callbacks.onUpdateConfig { it.copy(enabled = true, monoFold = !it.monoFold) }
                                 }
                             },
                             label = { Text("Mono Fold") },
@@ -970,7 +1043,7 @@ private fun DspControlSheet(
                             onCheckedChange = { checked ->
                                 if (controlsEnabled) {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onUpdateConfig { it.copy(limiterEnabled = checked) }
+                                    callbacks.onUpdateConfig { it.copy(limiterEnabled = checked) }
                                 }
                             },
                         )
@@ -993,7 +1066,7 @@ private fun DspControlSheet(
                                     onClick = {
                                         if (controlsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onUpdateConfig { it.copy(limiterCeilingDb = ceilingDb) }
+                                            callbacks.onUpdateConfig { it.copy(limiterCeilingDb = ceilingDb) }
                                         }
                                     },
                                     label = {
@@ -1035,7 +1108,7 @@ private fun DspControlSheet(
                                     onClick = {
                                         if (controlsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onUpdateConfig {
+                                            callbacks.onUpdateConfig {
                                                 it.copy(
                                                     noiseShapingMode = mode,
                                                     noiseShapingEnabled = mode != NoiseShapingMode.OFF,
@@ -1051,313 +1124,341 @@ private fun DspControlSheet(
                 }
 
                 else -> {
-                    // Layer B: Genre + Vocal Auto-EQ (Cascade Overlay)
-                    ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.medium) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.lbl_auto_eq_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = accentInk,
-                            )
-                            val activeBadgeText =
-                                when {
-                                    isBitPerfect -> stringResource(R.string.lbl_dsp_usb_bypass_notice)
-                                    !autoEqPolicy.enabled -> stringResource(R.string.lbl_dsp_auto_eq_disabled)
-                                    !config.enabled -> stringResource(R.string.lbl_dsp_auto_eq_bypassed)
-                                    !activeAutoEq.applied -> stringResource(R.string.lbl_dsp_auto_eq_ready)
-                                    !activeAutoEq.hasNonZeroEq && activeAutoEq.enableCrossfeed ->
-                                        "${activeAutoEq.displayLabel} · Flat 0 dB + Crossfeed"
-                                    !activeAutoEq.hasNonZeroEq -> "${activeAutoEq.displayLabel} · Flat 0 dB"
-                                    activeAutoEq.enableCrossfeed ->
-                                        stringResource(R.string.fmt_dsp_auto_eq_eq_crossfeed, activeAutoEq.displayLabel)
-                                    else ->
-                                        stringResource(R.string.fmt_dsp_auto_eq_eq, activeAutoEq.displayLabel)
-                                }
-                            Text(
-                                text = activeBadgeText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = autoEqPolicy.enabled,
-                            enabled = controlsEnabled,
-                            onCheckedChange = { checked ->
-                                if (controlsEnabled) {
-                                    onUpdateAutoEqPolicy { it.copy(enabled = checked) }
-                                }
-                            },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.lbl_auto_eq_classical_crossfeed),
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Switch(
-                            checked = autoEqPolicy.classicalAutoCrossfeed,
-                            enabled = controlsEnabled,
-                            onCheckedChange = { checked ->
-                                if (controlsEnabled) {
-                                    onUpdateAutoEqPolicy { it.copy(classicalAutoCrossfeed = checked) }
-                                }
-                            },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.lbl_auto_eq_lock_work),
-                            modifier = Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Switch(
-                            checked = autoEqPolicy.lockWithinClassicalWork,
-                            enabled = controlsEnabled,
-                            onCheckedChange = { checked ->
-                                if (controlsEnabled) {
-                                    onUpdateAutoEqPolicy { it.copy(lockWithinClassicalWork = checked) }
-                                }
-                            },
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = { if (controlsEnabled) showRuleEditor = !showRuleEditor },
-                        enabled = controlsEnabled,
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.lbl_auto_eq_customize_rules))
-                    }
-
-                    if (showRuleEditor) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (g in AutoEqGenreFamily.entries) {
-                                FilterChip(
-                                    selected = selectedGenre == g,
-                                    enabled = controlsEnabled,
-                                    onClick = { if (controlsEnabled) selectedGenre = g },
-                                    label = { Text(g.displayName) },
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            for (v in AutoEqVocalClass.entries) {
-                                FilterChip(
-                                    selected = selectedVocal == v,
-                                    enabled = controlsEnabled,
-                                    onClick = { if (controlsEnabled) selectedVocal = v },
-                                    label = { Text(v.displayName) },
-                                )
-                            }
-                        }
-
-                        val slotKey = "${selectedGenre.slotKey}:${selectedVocal.slotKey}"
-                        val catalogEntry =
-                            remember(slotKey) {
-                                AutoEqResolverBridge.defaultCatalog().firstOrNull { it.slotKey == slotKey }
-                            }
-                        val customRule = autoEqPolicy.customRules[slotKey]
-                        val fullSlotBands =
-                            remember(slotKey, customRule, catalogEntry) {
-                                (customRule?.bands ?: catalogEntry?.defaultBands ?: DspChainConfig.defaultTenBands())
-                            }
-                        val slotBands = remember(fullSlotBands) { fullSlotBands.take(10) }
-                        val crossOverride = customRule?.crossfeedOverride
-
-                        Text(
-                            text =
-                                if (customRule != null) {
-                                    stringResource(R.string.fmt_dsp_auto_eq_slot_custom, slotKey)
-                                } else {
-                                    stringResource(R.string.fmt_dsp_auto_eq_slot_default, slotKey)
-                                },
-                            style = MaterialTheme.typography.labelMedium,
-                            color = accentInk,
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            FilterChip(
-                                selected = crossOverride == null,
-                                enabled = controlsEnabled,
-                                onClick = {
-                                    if (controlsEnabled) {
-                                        onSaveAutoEqRule(
-                                            slotKey,
-                                            AutoEqRuleOverride(
-                                                preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = fullSlotBands,
-                                                crossfeedOverride = null,
-                                            ),
-                                        )
-                                    }
-                                },
-                                label = { Text(stringResource(R.string.lbl_dsp_crossfeed_auto)) },
-                            )
-                            FilterChip(
-                                selected = crossOverride == true,
-                                enabled = controlsEnabled,
-                                onClick = {
-                                    if (controlsEnabled) {
-                                        onSaveAutoEqRule(
-                                            slotKey,
-                                            AutoEqRuleOverride(
-                                                preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = fullSlotBands,
-                                                crossfeedOverride = true,
-                                            ),
-                                        )
-                                    }
-                                },
-                                label = { Text(stringResource(R.string.lbl_dsp_crossfeed_force_on)) },
-                            )
-                            FilterChip(
-                                selected = crossOverride == false,
-                                enabled = controlsEnabled,
-                                onClick = {
-                                    if (controlsEnabled) {
-                                        onSaveAutoEqRule(
-                                            slotKey,
-                                            AutoEqRuleOverride(
-                                                preampDb = customRule?.preampDb ?: 0.0,
-                                                bands = fullSlotBands,
-                                                crossfeedOverride = false,
-                                            ),
-                                        )
-                                    }
-                                },
-                                label = { Text(stringResource(R.string.lbl_dsp_crossfeed_force_off)) },
-                            )
-                        }
-
-                        slotBands.forEachIndexed { idx, band ->
-                            val freqLabel = formatEqBandFreq(band.freqHz)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    text = freqLabel,
-                                    modifier = Modifier.weight(0.28f),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                                Slider(
-                                    value = band.gainDb.toFloat(),
-                                    enabled = controlsEnabled,
-                                    onValueChange = { v ->
-                                        if (controlsEnabled) {
-                                            val snapped = (v * 2f).roundToInt() / 2.0
-                                            val mutable = fullSlotBands.toMutableList()
-                                            if (idx in mutable.indices) {
-                                                mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
-                                            }
-                                            onSaveAutoEqRule(
-                                                slotKey,
-                                                AutoEqRuleOverride(
-                                                    preampDb = customRule?.preampDb ?: 0.0,
-                                                    bands = mutable,
-                                                    crossfeedOverride = crossOverride,
-                                                ),
-                                            )
-                                        }
-                                    },
-                                    valueRange = -12f..12f,
-                                    modifier = Modifier.weight(0.54f),
-                                )
-                                Text(
-                                    text = String.format(Locale.US, "%+.1f", band.gainDb),
-                                    modifier = Modifier.weight(0.18f),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { if (controlsEnabled) showRuleApoBox = !showRuleApoBox },
-                                enabled = controlsEnabled,
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(stringResource(R.string.lbl_dsp_import_apo))
-                            }
-                            OutlinedButton(
-                                onClick = { if (controlsEnabled) onResetAutoEqRule(slotKey) },
-                                enabled = controlsEnabled,
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(stringResource(R.string.lbl_auto_eq_reset_slot))
-                            }
-                        }
-
-                        if (showRuleApoBox) {
-                            OutlinedTextField(
-                                value = ruleApoDraft,
-                                onValueChange = { if (controlsEnabled) ruleApoDraft = it },
-                                enabled = controlsEnabled,
-                                label = { Text("EqualizerAPO .txt ($slotKey)") },
-                                minLines = 3,
-                                maxLines = 6,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Button(
-                                onClick = {
-                                    if (controlsEnabled) {
-                                        onImportAutoEqRuleApo(slotKey, ruleApoDraft, crossOverride)
-                                        showRuleApoBox = false
-                                    }
-                                },
-                                enabled = controlsEnabled,
-                                shape = MaterialTheme.shapes.small,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(stringResource(R.string.lbl_dsp_apply_apo))
-                            }
-                        }
-                    }
-                }
-            }
+                    DspAutoEqTabSection(
+                        configEnabled = config.enabled,
+                        autoEqPolicy = autoEqPolicy,
+                        activeAutoEq = activeAutoEq,
+                        isBitPerfect = isBitPerfect,
+                        controlsEnabled = controlsEnabled,
+                        accentInk = accentInk,
+                        callbacks = callbacks,
+                    )
                 }
             }
 
             Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DspAutoEqTabSection(
+    configEnabled: Boolean,
+    autoEqPolicy: AutoEqPolicy,
+    activeAutoEq: ResolvedAutoEq,
+    isBitPerfect: Boolean,
+    controlsEnabled: Boolean,
+    accentInk: Color,
+    callbacks: DspSheetCallbacks,
+) {
+    var showRuleEditor by remember { mutableStateOf(false) }
+    var selectedGenre by remember { mutableStateOf(AutoEqGenreFamily.CLASSICAL) }
+    var selectedVocal by remember { mutableStateOf(AutoEqVocalClass.INSTRUMENTAL) }
+    var showRuleApoBox by remember { mutableStateOf(false) }
+    var ruleApoDraft by remember {
+        mutableStateOf("Preamp: 0.0 dB\nFilter: ON PK Fc 2000 Hz Gain 1.5 dB Q 1.41")
+    }
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.lbl_auto_eq_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = accentInk,
+                )
+                val activeBadgeText =
+                    when {
+                        isBitPerfect -> stringResource(R.string.lbl_dsp_usb_bypass_notice)
+                        !autoEqPolicy.enabled -> stringResource(R.string.lbl_dsp_auto_eq_disabled)
+                        !configEnabled -> stringResource(R.string.lbl_dsp_auto_eq_bypassed)
+                        !activeAutoEq.applied -> stringResource(R.string.lbl_dsp_auto_eq_ready)
+                        !activeAutoEq.hasNonZeroEq && activeAutoEq.enableCrossfeed ->
+                            "${activeAutoEq.displayLabel} · Flat 0 dB + Crossfeed"
+                        !activeAutoEq.hasNonZeroEq -> "${activeAutoEq.displayLabel} · Flat 0 dB"
+                        activeAutoEq.enableCrossfeed ->
+                            stringResource(R.string.fmt_dsp_auto_eq_eq_crossfeed, activeAutoEq.displayLabel)
+                        else ->
+                            stringResource(R.string.fmt_dsp_auto_eq_eq, activeAutoEq.displayLabel)
+                    }
+                Text(
+                    text = activeBadgeText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = autoEqPolicy.enabled,
+                enabled = controlsEnabled,
+                onCheckedChange = { checked ->
+                    if (controlsEnabled) {
+                        callbacks.onUpdateAutoEqPolicy { it.copy(enabled = checked) }
+                    }
+                },
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.lbl_auto_eq_classical_crossfeed),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Switch(
+                checked = autoEqPolicy.classicalAutoCrossfeed,
+                enabled = controlsEnabled,
+                onCheckedChange = { checked ->
+                    if (controlsEnabled) {
+                        callbacks.onUpdateAutoEqPolicy { it.copy(classicalAutoCrossfeed = checked) }
+                    }
+                },
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.lbl_auto_eq_lock_work),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Switch(
+                checked = autoEqPolicy.lockWithinClassicalWork,
+                enabled = controlsEnabled,
+                onCheckedChange = { checked ->
+                    if (controlsEnabled) {
+                        callbacks.onUpdateAutoEqPolicy { it.copy(lockWithinClassicalWork = checked) }
+                    }
+                },
+            )
+        }
+
+        OutlinedButton(
+            onClick = { if (controlsEnabled) showRuleEditor = !showRuleEditor },
+            enabled = controlsEnabled,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(stringResource(R.string.lbl_auto_eq_customize_rules))
+        }
+
+        if (showRuleEditor) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (g in AutoEqGenreFamily.entries) {
+                    FilterChip(
+                        selected = selectedGenre == g,
+                        enabled = controlsEnabled,
+                        onClick = { if (controlsEnabled) selectedGenre = g },
+                        label = { Text(g.displayName) },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (v in AutoEqVocalClass.entries) {
+                    FilterChip(
+                        selected = selectedVocal == v,
+                        enabled = controlsEnabled,
+                        onClick = { if (controlsEnabled) selectedVocal = v },
+                        label = { Text(v.displayName) },
+                    )
+                }
+            }
+
+            val slotKey = "${selectedGenre.slotKey}:${selectedVocal.slotKey}"
+            val catalogEntry =
+                remember(slotKey) {
+                    AutoEqResolverBridge.defaultCatalog().firstOrNull { it.slotKey == slotKey }
+                }
+            val customRule = autoEqPolicy.customRules[slotKey]
+            val fullSlotBands =
+                remember(slotKey, customRule, catalogEntry) {
+                    (customRule?.bands ?: catalogEntry?.defaultBands ?: DspChainConfig.defaultTenBands())
+                }
+            val slotBands = remember(fullSlotBands) { fullSlotBands.take(10) }
+            val crossOverride = customRule?.crossfeedOverride
+
+            Text(
+                text =
+                    if (customRule != null) {
+                        stringResource(R.string.fmt_dsp_auto_eq_slot_custom, slotKey)
+                    } else {
+                        stringResource(R.string.fmt_dsp_auto_eq_slot_default, slotKey)
+                    },
+                style = MaterialTheme.typography.labelMedium,
+                color = accentInk,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = crossOverride == null,
+                    enabled = controlsEnabled,
+                    onClick = {
+                        if (controlsEnabled) {
+                            callbacks.onSaveAutoEqRule(
+                                slotKey,
+                                AutoEqRuleOverride(
+                                    preampDb = customRule?.preampDb ?: 0.0,
+                                    bands = fullSlotBands,
+                                    crossfeedOverride = null,
+                                ),
+                            )
+                        }
+                    },
+                    label = { Text(stringResource(R.string.lbl_dsp_crossfeed_auto)) },
+                )
+                FilterChip(
+                    selected = crossOverride == true,
+                    enabled = controlsEnabled,
+                    onClick = {
+                        if (controlsEnabled) {
+                            callbacks.onSaveAutoEqRule(
+                                slotKey,
+                                AutoEqRuleOverride(
+                                    preampDb = customRule?.preampDb ?: 0.0,
+                                    bands = fullSlotBands,
+                                    crossfeedOverride = true,
+                                ),
+                            )
+                        }
+                    },
+                    label = { Text(stringResource(R.string.lbl_dsp_crossfeed_force_on)) },
+                )
+                FilterChip(
+                    selected = crossOverride == false,
+                    enabled = controlsEnabled,
+                    onClick = {
+                        if (controlsEnabled) {
+                            callbacks.onSaveAutoEqRule(
+                                slotKey,
+                                AutoEqRuleOverride(
+                                    preampDb = customRule?.preampDb ?: 0.0,
+                                    bands = fullSlotBands,
+                                    crossfeedOverride = false,
+                                ),
+                            )
+                        }
+                    },
+                    label = { Text(stringResource(R.string.lbl_dsp_crossfeed_force_off)) },
+                )
+            }
+
+            slotBands.forEachIndexed { idx, band ->
+                val freqLabel = formatEqBandFreq(band.freqHz)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = freqLabel,
+                        modifier = Modifier.weight(0.28f),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    Slider(
+                        value = band.gainDb.toFloat(),
+                        enabled = controlsEnabled,
+                        onValueChange = { v ->
+                            if (controlsEnabled) {
+                                val snapped = (v * 2f).roundToInt() / 2.0
+                                val mutable = fullSlotBands.toMutableList()
+                                if (idx in mutable.indices) {
+                                    mutable[idx] = mutable[idx].copy(gainDb = snapped, enabled = true)
+                                }
+                                callbacks.onSaveAutoEqRule(
+                                    slotKey,
+                                    AutoEqRuleOverride(
+                                        preampDb = customRule?.preampDb ?: 0.0,
+                                        bands = mutable,
+                                        crossfeedOverride = crossOverride,
+                                    ),
+                                )
+                            }
+                        },
+                        valueRange = -12f..12f,
+                        modifier = Modifier.weight(0.54f),
+                    )
+                    Text(
+                        text = String.format(Locale.US, "%+.1f", band.gainDb),
+                        modifier = Modifier.weight(0.18f),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { if (controlsEnabled) showRuleApoBox = !showRuleApoBox },
+                    enabled = controlsEnabled,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.lbl_dsp_import_apo))
+                }
+                OutlinedButton(
+                    onClick = { if (controlsEnabled) callbacks.onResetAutoEqRule(slotKey) },
+                    enabled = controlsEnabled,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(stringResource(R.string.lbl_auto_eq_reset_slot))
+                }
+            }
+
+            if (showRuleApoBox) {
+                OutlinedTextField(
+                    value = ruleApoDraft,
+                    onValueChange = { if (controlsEnabled) ruleApoDraft = it },
+                    enabled = controlsEnabled,
+                    label = { Text("EqualizerAPO .txt ($slotKey)") },
+                    minLines = 3,
+                    maxLines = 6,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        if (controlsEnabled) {
+                            callbacks.onImportAutoEqRuleApo(slotKey, ruleApoDraft, crossOverride)
+                            showRuleApoBox = false
+                        }
+                    },
+                    enabled = controlsEnabled,
+                    shape = MaterialTheme.shapes.small,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.lbl_dsp_apply_apo))
+                }
             }
         }
     }
@@ -1525,17 +1626,121 @@ private fun VerticalEqFader(
 }
 
 @Composable
+private fun DspInlineSignalChainRibbon(
+    signalPathFlow: StateFlow<SignalPathState>,
+    onClick: () -> Unit,
+) {
+    val state by signalPathFlow.collectAsStateWithLifecycle(initialValue = signalPathFlow.value)
+    val surfaceColor = MaterialTheme.colorScheme.surface
+    val isDark =
+        (0.2126f * surfaceColor.red + 0.7152f * surfaceColor.green + 0.0722f * surfaceColor.blue) < 0.5f
+    val routeStr =
+        when (state.outputRouteType) {
+            OutputRouteType.USB_DAC -> "USB DAC"
+            OutputRouteType.BLUETOOTH -> "Bluetooth"
+            OutputRouteType.WIRED -> "Wired"
+            OutputRouteType.SPEAKER -> "Speaker"
+            OutputRouteType.UNKNOWN -> "Output"
+        }
+    val nodes =
+        remember(state, routeStr) {
+            MobileUiExperienceLogic.buildSignalPathNodes(
+                sourceCodec = state.sourceCodec,
+                sourceSampleRateHz = state.sourceSampleRateHz,
+                sourceBitrateKbps = state.sourceBitrateKbps,
+                decoderName = state.decoderName,
+                pcmLabel = if (state.floatPipelineEnabled) "32f" else "PCM",
+                dspBypassed = state.dspBypassed,
+                dspSummaryLabel = state.dspSummaryLabel,
+                replayGainDb = state.replayGainDb,
+                uac2DirectActive = state.uac2DirectActive,
+                mixerBehaviorLabel = state.mixerBehaviorLabel,
+                outputDeviceName = state.outputDeviceName,
+                outputRouteLabel = routeStr,
+                outputSampleRateHz = state.outputSampleRateHz,
+                trackChannelCount = state.trackChannelCount,
+                activeProfileName = state.activeProfileName,
+                isBitPerfect = state.qualityTier == SignalQualityTier.BIT_PERFECT,
+                isFloatPipeline = state.floatPipelineEnabled,
+                internalResamplerActive = state.internalResamplerActive,
+            )
+        }
+    Column(
+        modifier =
+            Modifier.fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.lbl_dsp_signal_ribbon_title),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            for (node in nodes) {
+                val dotColor =
+                    when (node.tier) {
+                        SignalPathPurityTier.BIT_PERFECT -> TonewiseSignalPurityColors.bitPerfect(isDark)
+                        SignalPathPurityTier.LOSSLESS -> TonewiseSignalPurityColors.lossless(isDark)
+                        SignalPathPurityTier.DSP_ENHANCED -> TonewiseSignalPurityColors.dspEnhanced(isDark)
+                        SignalPathPurityTier.OS_MIXER -> TonewiseSignalPurityColors.osMixer(isDark)
+                    }
+                Column(
+                    modifier =
+                        Modifier.width(114.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(modifier = Modifier.size(5.dp).background(dotColor))
+                        Text(
+                            text = "0${node.stepNumber} ${node.stageTitle.substringBefore(' ')}",
+                            style = TextStyle(fontSize = 9.sp, fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = node.headline,
+                        style = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun FrequencyResponseCanvas(
     layerAConfig: DspChainConfig,
     effectiveConfig: DspChainConfig,
     accentInk: Color,
     active: Boolean,
+    bypassed: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val surfaceColor = MaterialTheme.colorScheme.surfaceContainerLow
     val gridColor = MaterialTheme.colorScheme.outlineVariant
-    val layerAColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-    val curveColor = if (active) accentInk else MaterialTheme.colorScheme.onSurfaceVariant
+    val layerAColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (bypassed) 0.35f else 0.72f)
+    val curveColor =
+        when {
+            bypassed -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+            active -> accentInk
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
 
     val layerAEffectivePreamp =
         remember(layerAConfig) {
@@ -1566,25 +1771,32 @@ private fun FrequencyResponseCanvas(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(R.string.lbl_dsp_eq_curve_title),
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = stringResource(R.string.lbl_dsp_eq_layer_a),
                     style = MaterialTheme.typography.labelSmall,
                     color = layerAColor,
+                    maxLines = 1,
+                    softWrap = false,
                 )
                 Text(
                     text = stringResource(R.string.lbl_dsp_eq_layer_ab),
                     style = MaterialTheme.typography.labelSmall,
                     color = curveColor,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -1602,70 +1814,136 @@ private fun FrequencyResponseCanvas(
         }
         val logMin = remember { ln(20.0) }
         val logSpan = remember { ln(20000.0) - ln(20.0) }
-
-        Canvas(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            val w = size.width
-            val h = size.height
-            if (w <= 0f || h <= 0f) return@Canvas
-
-            val maxDb = 15f
-            fun dbToY(db: Float): Float =
-                ((maxDb - db.coerceIn(-maxDb, maxDb)) / (2f * maxDb)) * h
-
-            val gridStrokeZero = 1.2.dp.toPx()
-            val gridStrokeMinor = 0.7.dp.toPx()
-            val gridStrokeOctave = 0.6.dp.toPx()
-            for (dbGrid in dbGridLines) {
-                val y = dbToY(dbGrid)
-                drawLine(
-                    color = if (dbGrid == 0f) gridColor else gridColor.copy(alpha = 0.45f),
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = if (dbGrid == 0f) gridStrokeZero else gridStrokeMinor,
-                )
+        val freqLabels = remember { listOf("31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k") }
+        val dbLabels = remember { listOf("+12", "+6", "0", "-6", "-12") }
+        val enabledBands =
+            remember(effectiveConfig.bands) {
+                effectiveConfig.bands.filter { it.enabled && it.freqHz in 20.0..20000.0 }
             }
 
-            for (hz in octaveHz) {
-                val x = (((ln(hz) - logMin) / logSpan) * w).toFloat()
-                drawLine(
-                    color = gridColor.copy(alpha = 0.35f),
-                    start = Offset(x, 0f),
-                    end = Offset(x, h),
-                    strokeWidth = gridStrokeOctave,
-                )
-            }
+        Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+            Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxHeight().width(24.dp),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    for (lbl in dbLabels) {
+                        Text(
+                            text = lbl,
+                            style = TextStyle(fontSize = 8.5.sp, fontFeatureSettings = "tnum"),
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Canvas(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 0f || h <= 0f) return@Canvas
 
-            fun fillCurvePath(target: Path, points: FloatArray) {
-                target.reset()
-                val last = (points.size - 1).coerceAtLeast(1)
-                for (i in points.indices) {
-                    val x = (i.toFloat() / last) * w
-                    val y = dbToY(points[i])
-                    if (i == 0) target.moveTo(x, y) else target.lineTo(x, y)
+                    val maxDb = 15f
+                    fun dbToY(db: Float): Float =
+                        ((maxDb - db.coerceIn(-maxDb, maxDb)) / (2f * maxDb)) * h
+
+                    val gridStrokeZero = 1.2.dp.toPx()
+                    val gridStrokeMinor = 0.7.dp.toPx()
+                    val gridStrokeOctave = 0.6.dp.toPx()
+                    for (dbGrid in dbGridLines) {
+                        val y = dbToY(dbGrid)
+                        drawLine(
+                            color = if (dbGrid == 0f) gridColor else gridColor.copy(alpha = 0.45f),
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = if (dbGrid == 0f) gridStrokeZero else gridStrokeMinor,
+                        )
+                    }
+
+                    for (hz in octaveHz) {
+                        val x = (((ln(hz) - logMin) / logSpan) * w).toFloat()
+                        drawLine(
+                            color = gridColor.copy(alpha = 0.35f),
+                            start = Offset(x, 0f),
+                            end = Offset(x, h),
+                            strokeWidth = gridStrokeOctave,
+                        )
+                    }
+
+                    fun fillCurvePath(target: Path, points: FloatArray) {
+                        target.reset()
+                        val last = (points.size - 1).coerceAtLeast(1)
+                        for (i in points.indices) {
+                            val x = (i.toFloat() / last) * w
+                            val y = dbToY(points[i])
+                            if (i == 0) target.moveTo(x, y) else target.lineTo(x, y)
+                        }
+                    }
+
+                    // Layer A dashed baseline
+                    fillCurvePath(layerAPath, layerAPoints)
+                    drawPath(
+                        path = layerAPath,
+                        color = layerAColor,
+                        style = Stroke(width = 1.3.dp.toPx(), pathEffect = dashEffect),
+                    )
+
+                    // Combined Layer A + B solid response + fill toward 0 dB
+                    fillCurvePath(combinedPath, combinedPoints)
+                    fillPath.reset()
+                    fillPath.addPath(combinedPath)
+                    fillPath.lineTo(w, dbToY(0f))
+                    fillPath.lineTo(0f, dbToY(0f))
+                    fillPath.close()
+                    drawPath(path = fillPath, brush = fillBrush)
+                    drawPath(
+                        path = combinedPath,
+                        color = curveColor,
+                        style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+
+                    // Active band control node markers
+                    val dotRadius = 3.dp.toPx()
+                    val lastIdx = (combinedPoints.size - 1).coerceAtLeast(1)
+                    for (band in enabledBands) {
+                        val normX = ((ln(band.freqHz) - logMin) / logSpan).toFloat().coerceIn(0f, 1f)
+                        val sampleIdx = (normX * lastIdx).roundToInt().coerceIn(0, lastIdx)
+                        val cx = normX * w
+                        val cy = dbToY(combinedPoints[sampleIdx])
+                        drawCircle(color = surfaceColor, radius = dotRadius + 1.2.dp.toPx(), center = Offset(cx, cy))
+                        drawCircle(color = curveColor, radius = dotRadius, center = Offset(cx, cy))
+                    }
                 }
             }
-
-            // Layer A dashed baseline
-            fillCurvePath(layerAPath, layerAPoints)
-            drawPath(
-                path = layerAPath,
-                color = layerAColor,
-                style = Stroke(width = 1.3.dp.toPx(), pathEffect = dashEffect),
-            )
-
-            // Combined Layer A + B solid response + fill toward 0 dB
-            fillCurvePath(combinedPath, combinedPoints)
-            fillPath.reset()
-            fillPath.addPath(combinedPath)
-            fillPath.lineTo(w, dbToY(0f))
-            fillPath.lineTo(0f, dbToY(0f))
-            fillPath.close()
-            drawPath(path = fillPath, brush = fillBrush)
-            drawPath(
-                path = combinedPath,
-                color = curveColor,
-                style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
+            if (bypassed) {
+                Box(
+                    modifier =
+                        Modifier.align(Alignment.TopEnd)
+                            .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.lbl_dsp_bypass_overlay),
+                        style = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.4.sp),
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.surface,
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 28.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            for (lbl in freqLabels) {
+                Text(
+                    text = lbl,
+                    style = TextStyle(fontSize = 8.5.sp, fontFeatureSettings = "tnum"),
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

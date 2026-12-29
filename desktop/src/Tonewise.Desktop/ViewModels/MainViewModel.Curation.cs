@@ -717,6 +717,7 @@ public sealed partial class MainViewModel
             RefreshPlaylists();
             TriggerFilterRefresh();
             RefreshStagingProposals();
+            RefreshSettingsRackAndStorageTelemetry();
             StatusMessage = $"已重建指纹库并索引 {_allTracks.Count:N0} 首曲目。";
             Notify($"曲库索引重建完成：共 {_allTracks.Count:N0} 首曲目。", "success");
         }
@@ -1872,7 +1873,12 @@ public sealed partial class MainViewModel
                 FieldName: FormatProposalFieldLabel(p.FieldName),
                 ValueTransition: $"{origLabel} → {suggestedLabel}",
                 SourceBadge: $"{statusTag} ({p.Confidence:P0})",
-                Status: p.Status
+                Status: p.Status,
+                OriginalDisplay: origLabel,
+                SuggestedDisplay: suggestedLabel,
+                ConfidenceFraction: p.Confidence,
+                ConfidenceText: $"{p.Confidence:P0}",
+                SourceOnlyLabel: statusTag
             ));
         }
         StagingProposalItems.ReplaceAll(viewItems);
@@ -1981,7 +1987,12 @@ public sealed partial class MainViewModel
                         FieldName: FormatProposalFieldLabel(p.FieldName),
                         ValueTransition: $"{origLabel} → {suggestedLabel}",
                         SourceBadge: $"{statusTag} ({p.Confidence:P0})",
-                        Status: p.Status
+                        Status: p.Status,
+                        OriginalDisplay: origLabel,
+                        SuggestedDisplay: suggestedLabel,
+                        ConfidenceFraction: p.Confidence,
+                        ConfidenceText: $"{p.Confidence:P0}",
+                        SourceOnlyLabel: statusTag
                     ));
                 }
                 return (appCnt, pendCnt, list, items);

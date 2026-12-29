@@ -35,6 +35,7 @@
             <SolidColorBrush x:Key="ZuneDangerInkBrush" Color="#FDA4AF" />
             <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#26262C" />
             <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#1C1C22" />
+            <SolidColorBrush x:Key="ZuneTonalBorderBrush" Color="Transparent" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="#737373" />
             <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="#FF5C9E" />
             <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="#10B981" />
@@ -56,7 +57,7 @@
             <SolidColorBrush x:Key="ZuneTransportBrush" Color="#F4F2ED" />
             <SolidColorBrush x:Key="ZuneInkPrimaryBrush" Color="#141413" />
             <SolidColorBrush x:Key="ZuneInkSecondaryBrush" Color="#52514C" />
-            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#6E6C65" />
+            <SolidColorBrush x:Key="ZuneInkTertiaryBrush" Color="#595751" />
             <SolidColorBrush x:Key="ZuneInkOnAccentBrush" Color="#FFFFFF" />
             <SolidColorBrush x:Key="ZuneAccentBrush" Color="#C20052" />
             <SolidColorBrush x:Key="ZuneAccentHoverBrush" Color="#A80046" />
@@ -72,6 +73,7 @@
             <SolidColorBrush x:Key="ZuneDangerInkBrush" Color="#B42318" />
             <SolidColorBrush x:Key="ZuneHairlineBrush" Color="#DFDDD6" />
             <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="#EAE7E0" />
+            <SolidColorBrush x:Key="ZuneTonalBorderBrush" Color="Transparent" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="#737373" />
             <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="#C20052" />
             <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="#047857" />
@@ -109,6 +111,7 @@
             <SolidColorBrush x:Key="ZuneDangerInkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneHairlineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneHairlineSubtleBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+            <SolidColorBrush x:Key="ZuneTonalBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneBorderControlBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             <SolidColorBrush x:Key="ZuneSplitterHoverBrush" Color="{ThemeResource SystemColorHighlightColor}" />
             <SolidColorBrush x:Key="ZuneSignalBitPerfectBrush" Color="{ThemeResource SystemColorHighlightColor}" />
@@ -622,6 +625,98 @@
                                         <Setter Target="RootBorder.Background" Value="{ThemeResource ZuneAccentSubtleBrush}" />
                                         <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource ZuneAccentInkBrush}" />
                                         <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource ZuneInkPrimaryBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Disabled">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootBorder.Opacity" Value="0.4" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                            </VisualStateGroup>
+                        </VisualStateManager.VisualStateGroups>
+                        <ContentPresenter
+                            x:Name="ContentPresenter"
+                            Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                            VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                            AutomationProperties.AccessibilityView="Raw" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="ZuneTonalSurfaceStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ZuneSurfaceSectionBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource ZuneTonalBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Padding" Value="20,16" />
+    </Style>
+
+    <Style x:Key="ZuneEditorialSectionTitleStyle" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource ZuneDisplayFontFamily}" />
+        <Setter Property="FontSize" Value="24" />
+        <Setter Property="FontWeight" Value="SemiLight" />
+        <Setter Property="CharacterSpacing" Value="-8" />
+        <Setter Property="Foreground" Value="{ThemeResource ZuneInkPrimaryBrush}" />
+    </Style>
+
+    <Style x:Key="ZunePreferenceRowStyle" TargetType="Border">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="{ThemeResource ZuneHairlineSubtleBrush}" />
+        <Setter Property="BorderThickness" Value="0,0,0,1" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Padding" Value="0,12" />
+    </Style>
+
+    <Style x:Key="ZuneKeycapStyle" TargetType="Border">
+        <Setter Property="Background" Value="{ThemeResource ZuneSurfaceElevatedBrush}" />
+        <Setter Property="BorderBrush" Value="{ThemeResource ZuneHairlineBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Padding" Value="7,2" />
+        <Setter Property="MinWidth" Value="24" />
+    </Style>
+
+    <Style x:Key="ZuneGhostButtonStyle" TargetType="Button">
+        <Setter Property="FontFamily" Value="{StaticResource ZuneBodyFontFamily}" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{ThemeResource ZuneInkSecondaryBrush}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="0" />
+        <Setter Property="Padding" Value="10,6" />
+        <Setter Property="FontSize" Value="12.5" />
+        <Setter Property="UseSystemFocusVisuals" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border
+                        x:Name="RootBorder"
+                        Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        CornerRadius="{TemplateBinding CornerRadius}"
+                        Padding="{TemplateBinding Padding}">
+                        <Border.BackgroundTransition>
+                            <BrushTransition Duration="0:0:0.14" />
+                        </Border.BackgroundTransition>
+                        <VisualStateManager.VisualStateGroups>
+                            <VisualStateGroup x:Name="CommonStates">
+                                <VisualState x:Name="Normal" />
+                                <VisualState x:Name="PointerOver">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootBorder.Background" Value="{ThemeResource ZuneSurfaceHoverBrush}" />
+                                        <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource ZuneHairlineBrush}" />
+                                        <Setter Target="ContentPresenter.Foreground" Value="{ThemeResource ZuneInkPrimaryBrush}" />
+                                    </VisualState.Setters>
+                                </VisualState>
+                                <VisualState x:Name="Pressed">
+                                    <VisualState.Setters>
+                                        <Setter Target="RootBorder.Background" Value="{ThemeResource ZuneSurfaceElevatedBrush}" />
+                                        <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource ZuneAccentInkBrush}" />
                                     </VisualState.Setters>
                                 </VisualState>
                                 <VisualState x:Name="Disabled">
