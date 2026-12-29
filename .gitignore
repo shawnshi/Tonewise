@@ -8,8 +8,7 @@ release/
 .cxx/
 .kotlin/
 *.apk
-!releases/
-!releases/*.apk
+releases/
 *.idsig
 *.aab
 android/musikr/.Rhistory

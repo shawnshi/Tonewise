@@ -63,19 +63,18 @@
 | [android/](android) | Kotlin / Jetpack Compose / Media3 | Android 客户端（`:app`、`:musikr` 标签引擎、定制 `media/` 与 `patches/`） |
 | [protocol/](protocol) | SQL / JSON / Fixture | `manifest.db` Schema v3 DDL、五维场景定义、共享词典与古典归并黄金夹具 |
 | [scripts/](scripts) | PowerShell 7 | Media3 补丁应用与 Rust 双端产物（`.dll` / `.so`）编译分发脚本 |
-| [releases/](releases) | APK / ZIP | 已校验的 Android APK 与 Windows x64 发行归档 |
 | [docs/assets/](docs/assets) | Assets | 品牌图标、横幅与双端界面预览图 |
 
 ---
 
 ## 发行包下载（`v1.0.13`）
 
-仓库随附最新构建并校验的双端 Release 发行包：
+最新构建并校验的双端发行包通过 [GitHub Releases (`v1.0.13`)](https://github.com/shawnshi/Tonewise/releases/tag/v1.0.13) 附件分发：
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [releases/tonewise-android-release.apk](releases/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `19,041,103` bytes（~`18.16` MiB） | `6e58d29f21ef921166e466c42eda48dce3fa85871e841f0a889b6305605e130e` |
-| **Windows x64** | [releases/tonewise-windows-x64-release.zip](releases/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `52,686,564` bytes（~`50.25` MiB） | `0cc7fe846036c7a83b9ef37c73fe93342506aaa1342ccd818a4d533c7cf4680a` |
+| **Android** | [tonewise-android-release.apk](https://github.com/shawnshi/Tonewise/releases/download/v1.0.13/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.13`（`versionCode 113`） | `19,041,103` bytes（~`18.16` MiB） | `6e58d29f21ef921166e466c42eda48dce3fa85871e841f0a889b6305605e130e` |
+| **Windows x64** | [tonewise-windows-x64-release.zip](https://github.com/shawnshi/Tonewise/releases/download/v1.0.13/tonewise-windows-x64-release.zip) | `v1.0.13` · WinUI 3（`net11.0-windows10.0.26100.0`） | `52,686,564` bytes（~`50.25` MiB） | `0cc7fe846036c7a83b9ef37c73fe93342506aaa1342ccd818a4d533c7cf4680a` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
 * **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、SkiaSharp `4.159.0`（ANGLE GPU）、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
@@ -165,7 +164,7 @@ Set-Location android
 
 # 本地开发/覆盖升级签名（使用调试密钥）
 .\gradlew.bat :app:assembleRelease -PuseDebugSigning
-adb install -r -d ..\releases\tonewise-android-release.apk
+adb install -r -d app\build\outputs\apk\release\app-release.apk
 ```
 
 ---
