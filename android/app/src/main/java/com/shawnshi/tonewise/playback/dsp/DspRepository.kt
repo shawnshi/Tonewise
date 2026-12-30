@@ -24,6 +24,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.edit
 import dagger.hilt.android.qualifiers.ApplicationContext
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +35,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+
+data class SyncedDspProfileSummary(
+    val fileName: String,
+    val displayName: String,
+    val boundDeviceName: String?,
+    val hasFirImpulse: Boolean,
+    val hasIso226: Boolean,
+)
 
 @Singleton
 class DspRepository
@@ -104,14 +113,176 @@ internal constructor(
         MutableStateFlow(prefs.getBoolean(KEY_USB_VOLUME_CONFIRMED, false))
     val usbBitPerfectConfirmed: StateFlow<Boolean> = _usbBitPerfectConfirmed
 
+    private val _syncedProfiles = MutableStateFlow<List<SyncedDspProfileSummary>>(emptyList())
+    val syncedProfiles: StateFlow<List<SyncedDspProfileSummary>> = _syncedProfiles
+
+    init {
+        if (context != null) {
+            ioScope.launch { refreshSyncedDeviceProfiles() }
+        }
+    }
+
     fun onDeviceRouteChanged(routeTypeName: String, deviceName: String) {
         val cleanName = deviceName.trim().ifEmpty { "System Output" }
         val fp = "$routeTypeName:${cleanName.lowercase()}"
         if (fp == _activeDeviceFingerprint.value) return
         _activeDeviceFingerprint.value = fp
         _activeProfileLabel.value = "$cleanName ($routeTypeName)"
-        _deviceConfig.value = loadConfigForFingerprint(fp)
+        val hasUserOverride = prefs.contains("$KEY_PROFILE_PREFIX$fp")
+        _deviceConfig.value =
+            if (hasUserOverride) {
+                loadConfigForFingerprint(fp)
+            } else {
+                tryAutoLoadSyncedProfileForDevice(cleanName) ?: DspChainConfig()
+            }
         recomputeEffectiveConfig()
+    }
+
+    fun listSyncedDeviceProfiles(): List<SyncedDspProfileSummary> = _syncedProfiles.value
+
+    fun refreshSyncedDeviceProfiles() {
+        val ctx = context ?: return
+        val dir = File(ctx.filesDir, SYNCED_PROFILES_REL_DIR)
+        if (!dir.isDirectory) {
+            _syncedProfiles.value = emptyList()
+            return
+        }
+        val list =
+            dir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
+                .take(128)
+                .mapNotNull { file ->
+                    val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return@mapNotNull null
+                    val directives = TonewiseDspEngine.parseExtendedApoDirectives(raw)
+                    val relName = file.relativeTo(dir).path.replace('\\', '/')
+                    SyncedDspProfileSummary(
+                        fileName = relName,
+                        displayName = file.nameWithoutExtension,
+                        boundDeviceName = directives.boundDeviceName,
+                        hasFirImpulse = !directives.firImpulsePath.isNullOrBlank(),
+                        hasIso226 = directives.iso226Enabled == true,
+                    )
+                }
+                .sortedBy { it.displayName.lowercase() }
+                .toList()
+        _syncedProfiles.value = list
+
+        // If current active device has no user override yet, auto-apply a newly synced matching profile.
+        val fp = _activeDeviceFingerprint.value
+        if (!prefs.contains("$KEY_PROFILE_PREFIX$fp")) {
+            val deviceName = fp.substringAfter(':', "")
+            if (deviceName.isNotEmpty()) {
+                tryAutoLoadSyncedProfileForDevice(deviceName)?.let { loaded ->
+                    _deviceConfig.value = loaded
+                    recomputeEffectiveConfig()
+                }
+            }
+        }
+    }
+
+    fun applySyncedDeviceProfile(fileName: String): Boolean {
+        val ctx = context ?: return false
+        val dir = File(ctx.filesDir, SYNCED_PROFILES_REL_DIR)
+        val file = resolveSafeProfileFile(dir, fileName) ?: return false
+        val parsed = parseSyncedProfileFile(file, dir) ?: return false
+        val fp = _activeDeviceFingerprint.value
+        pendingSaveJob?.cancel()
+        pendingSaveJob = null
+        _deviceConfig.value = parsed
+        saveConfigForFingerprint(fp, parsed)
+        recomputeEffectiveConfig()
+        return true
+    }
+
+    internal fun tryAutoLoadSyncedProfileForDevice(
+        deviceName: String,
+        profilesDirOverride: File? = null,
+    ): DspChainConfig? {
+        val dir =
+            profilesDirOverride
+                ?: context?.let { File(it.filesDir, SYNCED_PROFILES_REL_DIR) }
+                ?: return null
+        if (!dir.isDirectory || deviceName.isBlank()) return null
+
+        val files =
+            dir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("txt", ignoreCase = true) }
+                .take(128)
+                .toList()
+        for (file in files) {
+            val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+            val directives = TonewiseDspEngine.parseExtendedApoDirectives(raw)
+            val stem = file.nameWithoutExtension
+            val matches =
+                (!directives.boundDeviceName.isNullOrBlank() &&
+                    deviceName.contains(directives.boundDeviceName, ignoreCase = true)) ||
+                    (stem.length >= 2 && deviceName.contains(stem, ignoreCase = true))
+            if (!matches) continue
+            return parseSyncedProfileText(raw, file.parentFile ?: dir, dir)
+        }
+        return null
+    }
+
+    private fun parseSyncedProfileFile(file: File, rootDir: File): DspChainConfig? {
+        if (!file.isFile) return null
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return null
+        return parseSyncedProfileText(raw, file.parentFile ?: rootDir, rootDir)
+    }
+
+    private fun parseSyncedProfileText(raw: String, baseDir: File, rootDir: File): DspChainConfig {
+        val base = TonewiseDspEngine.parseEqualizerApo(raw)
+        val directives = TonewiseDspEngine.parseExtendedApoDirectives(raw)
+        val resolvedFir =
+            directives.firImpulsePath?.let { rawPath ->
+                val clean = rawPath.replace('\\', '/').trimStart('/')
+                if (clean.contains("..") || clean.startsWith("/") || clean.contains(":")) {
+                    null
+                } else {
+                    val cand = runCatching { File(baseDir, clean).canonicalFile }.getOrNull()
+                    val rootCanon = runCatching { rootDir.canonicalFile }.getOrNull()
+                    if (cand != null && rootCanon != null &&
+                        cand.path.startsWith(rootCanon.path + File.separator) &&
+                        cand.isFile
+                    ) {
+                        cand.absolutePath
+                    } else {
+                        null
+                    }
+                }
+            }
+        val cur = _deviceConfig.value
+        return base.copy(
+            externalBridgeMode = false,
+            crossfeedEnabled = cur.crossfeedEnabled,
+            crossfeedCutoffHz = cur.crossfeedCutoffHz,
+            crossfeedFeedDb = cur.crossfeedFeedDb,
+            crossfeedDelayMs = cur.crossfeedDelayMs,
+            balanceDb = cur.balanceDb,
+            invertLeftPhase = cur.invertLeftPhase,
+            invertRightPhase = cur.invertRightPhase,
+            monoFold = cur.monoFold,
+            limiterEnabled = cur.limiterEnabled,
+            limiterCeilingDb = cur.limiterCeilingDb,
+            noiseShapingEnabled = cur.noiseShapingEnabled,
+            noiseShapingMode = cur.resolvedNoiseShapingMode(),
+            headroomDb = cur.headroomDb,
+            crossfeedModel = cur.crossfeedModel,
+            nightDrcStrength = cur.nightDrcStrength,
+            iso226Enabled = directives.iso226Enabled ?: cur.iso226Enabled,
+            iso226RefSplDb = directives.iso226RefSplDb ?: cur.iso226RefSplDb,
+            firWavPath = resolvedFir ?: cur.firWavPath,
+            firDryWetMix = cur.firDryWetMix,
+        )
+    }
+
+    private fun resolveSafeProfileFile(rootDir: File, rawRelName: String): File? {
+        val clean = rawRelName.replace('\\', '/').trim().trimStart('/')
+        if (clean.isEmpty() || clean.contains("..") || clean.contains(':') || clean.contains('\u0000')) {
+            return null
+        }
+        val rootCanon = runCatching { rootDir.canonicalFile }.getOrNull() ?: return null
+        val cand = runCatching { File(rootDir, clean).canonicalFile }.getOrNull() ?: return null
+        return if (cand.path.startsWith(rootCanon.path + File.separator) && cand.isFile) cand else null
     }
 
     fun updateConfig(transform: (DspChainConfig) -> DspChainConfig) {
@@ -429,11 +600,12 @@ internal constructor(
             .getOrDefault(false)
     }
 
-    private companion object {
-        val DISABLED_AUTO_EQ = ResolvedAutoEq(applied = false)
-        const val PREFS_NAME = "tonewise_dsp_profiles"
-        const val KEY_PROFILE_PREFIX = "profile_"
-        const val KEY_AUTO_EQ_POLICY = "auto_eq_policy_v1"
-        const val KEY_USB_VOLUME_CONFIRMED = "usb_bit_perfect_volume_confirmed"
+    companion object {
+        private val DISABLED_AUTO_EQ = ResolvedAutoEq(applied = false)
+        private const val PREFS_NAME = "tonewise_dsp_profiles"
+        private const val KEY_PROFILE_PREFIX = "profile_"
+        private const val KEY_AUTO_EQ_POLICY = "auto_eq_policy_v1"
+        private const val KEY_USB_VOLUME_CONFIRMED = "usb_bit_perfect_volume_confirmed"
+        const val SYNCED_PROFILES_REL_DIR = ".tonewise/dsp_profiles"
     }
 }

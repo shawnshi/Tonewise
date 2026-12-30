@@ -151,11 +151,29 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
     @Inject lateinit var uiSettings: UISettings
     @Inject lateinit var dynamicAccentController: DynamicAccentController
     private var equalizerLauncher: ActivityResultLauncher<Intent>? = null
+    private var firFileLauncher: ActivityResultLauncher<Array<String>>? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         equalizerLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {}
+        firFileLauncher =
+            registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                if (uri != null) {
+                    val imported = FirImpulseLoader.importFromUri(requireContext(), uri)
+                    if (imported != null) {
+                        dspRepository.updateConfig {
+                            it.copy(
+                                enabled = true,
+                                firWavPath = imported.absolutePath,
+                            )
+                        }
+                        requireContext().showToast(R.string.lbl_dsp_fir_imported)
+                    } else {
+                        requireContext().showToast(R.string.lbl_dsp_fir_import_failed)
+                    }
+                }
+            }
     }
 
     override fun onStart() {
@@ -176,6 +194,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
 
     override fun onDestroy() {
         equalizerLauncher = null
+        firFileLauncher = null
         super.onDestroy()
     }
 
@@ -199,6 +218,7 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                     initialValue = playbackModel.signalPath.value.dspBypassed
                 )
                 val romHint by dspRepository.romConflictHint.collectAsStateWithLifecycle()
+                val syncedProfiles by dspRepository.syncedProfiles.collectAsStateWithLifecycle()
                 val activeAccent by dynamicAccentController.activeAccentArgb.collectAsStateWithLifecycle()
 
                 TonewiseComposeTheme(
@@ -206,12 +226,36 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
                 ) {
                     val initiallyPreventClip = remember { mutableStateOf(playbackSettings.replayGainPreventClipping) }
+                    val targetLufsState = remember { mutableFloatStateOf(playbackSettings.replayGainTargetLufs) }
                     val callbacks =
                         remember(playbackModel, dspRepository, audioOutputManager, playbackSettings) {
                             DspSheetCallbacks(
                                 onTogglePreventClipping = { enabled ->
                                     initiallyPreventClip.value = enabled
                                     playbackSettings.setReplayGainPreventClipping(enabled)
+                                },
+                                onSelectTargetLufs = { lufs ->
+                                    targetLufsState.floatValue = lufs
+                                    playbackSettings.setReplayGainTargetLufs(lufs)
+                                },
+                                onPickFirFile = {
+                                    runCatching {
+                                        firFileLauncher?.launch(arrayOf("audio/wav", "audio/x-wav", "application/octet-stream"))
+                                    }.onFailure {
+                                        requireContext().showToast(R.string.err_no_app)
+                                    }
+                                },
+                                onClearFirFile = {
+                                    dspRepository.updateConfig { it.copy(firWavPath = null) }
+                                },
+                                onApplySyncedProfile = { fileName ->
+                                    if (dspRepository.applySyncedDeviceProfile(fileName)) {
+                                        android.widget.Toast.makeText(
+                                            requireContext(),
+                                            getString(R.string.fmt_dsp_synced_profile_applied, fileName),
+                                            android.widget.Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
                                 },
                                 onDisableBitPerfect = { playbackSettings.setUsbBitPerfect(false) },
                                 onUpdateConfig = { transform -> dspRepository.updateConfig(transform) },
@@ -250,6 +294,8 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
                         signalPathFlow = playbackModel.signalPath,
                         romHint = romHint,
                         preventClipping = initiallyPreventClip.value,
+                        targetLufs = targetLufsState.floatValue,
+                        syncedProfiles = syncedProfiles,
                         callbacks = callbacks,
                     )
                 }
@@ -278,6 +324,10 @@ class DspControlDialog : BackportBottomSheetDialogFragment() {
 
 private class DspSheetCallbacks(
     val onTogglePreventClipping: (Boolean) -> Unit,
+    val onSelectTargetLufs: (Float) -> Unit,
+    val onPickFirFile: () -> Unit,
+    val onClearFirFile: () -> Unit,
+    val onApplySyncedProfile: (String) -> Unit,
     val onDisableBitPerfect: () -> Unit,
     val onUpdateConfig: ((DspChainConfig) -> DspChainConfig) -> Unit,
     val onApplyPreset: (DspPresetId) -> Unit,
@@ -302,6 +352,8 @@ private fun DspControlSheet(
     signalPathFlow: StateFlow<SignalPathState>,
     romHint: String?,
     preventClipping: Boolean,
+    targetLufs: Float,
+    syncedProfiles: List<SyncedDspProfileSummary>,
     callbacks: DspSheetCallbacks,
 ) {
     val controlsEnabled = !isBitPerfect
@@ -574,6 +626,37 @@ private fun DspControlSheet(
                         }
                     }
 
+                    if (syncedProfiles.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = stringResource(R.string.lbl_dsp_synced_profiles),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                for (p in syncedProfiles) {
+                                    FilterChip(
+                                        selected = false,
+                                        enabled = controlsEnabled,
+                                        onClick = {
+                                            if (controlsEnabled) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                callbacks.onApplySyncedProfile(p.fileName)
+                                            }
+                                        },
+                                        label = {
+                                            val suffix = if (p.hasFirImpulse) " · FIR" else ""
+                                            Text(p.displayName + suffix)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Stage 1: Preamp
                     Text(
                         text =
@@ -815,6 +898,162 @@ private fun DspControlSheet(
                                 }
                             },
                         )
+                    }
+
+                    // ReplayGain Target Loudness (-18 / -16 / -14 LUFS)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_target_lufs),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            for ((lufs, label) in listOf(-18f to "-18 LUFS (Hi-Fi)", -16f to "-16 LUFS", -14f to "-14 LUFS (Stream)")) {
+                                FilterChip(
+                                    selected = abs(targetLufs - lufs) < 0.25f,
+                                    enabled = controlsEnabled,
+                                    onClick = {
+                                        if (controlsEnabled) {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            callbacks.onSelectTargetLufs(lufs)
+                                        }
+                                    },
+                                    label = { Text(label, fontFamily = FontFamily.Monospace) },
+                                )
+                            }
+                        }
+                    }
+
+                    // ISO 226 Dynamic Loudness Compensation
+                    Column(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = stringResource(R.string.lbl_dsp_iso226_title),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = stringResource(R.string.lbl_dsp_iso226_desc),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = config.iso226Enabled,
+                                enabled = stageControlsEnabled,
+                                onCheckedChange = { checked ->
+                                    if (stageControlsEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        callbacks.onUpdateConfig { it.copy(iso226Enabled = checked) }
+                                    }
+                                },
+                            )
+                        }
+                        if (config.iso226Enabled) {
+                            Text(
+                                text = String.format(Locale.US, "Ref SPL: %.0f dB", config.iso226RefSplDb),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Slider(
+                                value = config.iso226RefSplDb.toFloat().coerceIn(70f, 90f),
+                                enabled = stageControlsEnabled,
+                                onValueChange = { v ->
+                                    if (stageControlsEnabled) {
+                                        callbacks.onUpdateConfig {
+                                            it.copy(iso226RefSplDb = v.roundToInt().toDouble().coerceIn(70.0, 90.0))
+                                        }
+                                    }
+                                },
+                                valueRange = 70f..90f,
+                            )
+                        }
+                    }
+
+                    // FIR Convolution Loader (.wav)
+                    Column(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.lbl_dsp_fir_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        val firLabel =
+                            config.firWavPath
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { java.io.File(it).name }
+                                ?: stringResource(R.string.lbl_dsp_fir_empty)
+                        Text(
+                            text = firLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = { if (stageControlsEnabled) callbacks.onPickFirFile() },
+                                enabled = stageControlsEnabled,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(stringResource(R.string.lbl_dsp_fir_load))
+                            }
+                            if (!config.firWavPath.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { if (stageControlsEnabled) callbacks.onClearFirFile() },
+                                    enabled = stageControlsEnabled,
+                                    shape = MaterialTheme.shapes.small,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(stringResource(R.string.lbl_dsp_fir_clear))
+                                }
+                            }
+                        }
+                        if (!config.firWavPath.isNullOrBlank()) {
+                            Text(
+                                text =
+                                    String.format(
+                                        Locale.US,
+                                        "%s: %.0f%%",
+                                        stringResource(R.string.lbl_dsp_fir_mix),
+                                        config.firDryWetMix.coerceIn(0.0, 1.0) * 100.0,
+                                    ),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            Slider(
+                                value = config.firDryWetMix.toFloat().coerceIn(0f, 1f),
+                                enabled = stageControlsEnabled,
+                                onValueChange = { v ->
+                                    if (stageControlsEnabled) {
+                                        val snapped = ((v * 20f).roundToInt() / 20.0).coerceIn(0.0, 1.0)
+                                        callbacks.onUpdateConfig { it.copy(firDryWetMix = snapped) }
+                                    }
+                                },
+                                valueRange = 0f..1f,
+                            )
+                        }
                     }
 
                     // Stage 3: Bauer / BS2B / Linkwitz Crossfeed

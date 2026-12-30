@@ -43,6 +43,53 @@
             app:summary="@string/set_usb_bit_perfect_desc"
             app:title="@string/set_usb_bit_perfect" />
 
+        <SwitchPreferenceCompat
+            app:defaultValue="false"
+            app:key="@string/set_key_usb_uac2_direct"
+            app:summary="@string/set_usb_uac2_direct_desc"
+            app:title="@string/set_usb_uac2_direct" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:key="@string/set_key_internal_resampler_enabled"
+            app:summary="@string/set_internal_resampler_desc"
+            app:title="@string/set_internal_resampler" />
+
+        <com.shawnshi.tonewise.settings.ui.IntListPreference
+            app:defaultValue="0"
+            app:entries="@array/entries_resampler_phase_mode"
+            app:entryValues="@array/values_resampler_phase_mode"
+            app:key="@string/set_key_resampler_phase_mode"
+            app:title="@string/set_resampler_phase_mode" />
+
+        <com.shawnshi.tonewise.settings.ui.IntListPreference
+            app:defaultValue="0"
+            app:entries="@array/entries_upsampling_mode"
+            app:entryValues="@array/values_upsampling_mode"
+            app:key="@string/set_key_upsampling_mode"
+            app:title="@string/set_upsampling_mode" />
+
+        <com.shawnshi.tonewise.settings.ui.IntListPreference
+            app:defaultValue="0"
+            app:entries="@array/entries_resync_delay_ms"
+            app:entryValues="@array/values_resync_delay_ms"
+            app:key="@string/set_key_sample_rate_resync_delay_ms"
+            app:title="@string/set_resync_delay_ms" />
+
+        <com.shawnshi.tonewise.settings.ui.IntListPreference
+            app:defaultValue="30"
+            app:entries="@array/entries_dsd_lowpass_khz"
+            app:entryValues="@array/values_dsd_lowpass_khz"
+            app:key="@string/set_key_dsd_lowpass_cutoff_khz"
+            app:title="@string/set_dsd_lowpass_cutoff" />
+
+        <com.shawnshi.tonewise.settings.ui.IntListPreference
+            app:defaultValue="176400"
+            app:entries="@array/entries_dsd_target_rate"
+            app:entryValues="@array/values_dsd_target_rate"
+            app:key="@string/set_key_dsd_target_pcm_rate_hz"
+            app:title="@string/set_dsd_target_rate" />
+
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/set_replay_gain">

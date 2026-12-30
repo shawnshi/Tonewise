@@ -212,4 +212,37 @@ public sealed class AutoEqCascadeAndSyncTests
             try { Directory.Delete(tempRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void SyncHost_DspProfilesManifest_AndPathTraversalGuard()
+    {
+        string tempTonewise = Path.Combine(Path.GetTempPath(), "tonewise_dsp_sync_" + Guid.NewGuid().ToString("N")[..8]);
+        string profilesDir = Path.Combine(tempTonewise, "dsp_profiles");
+        Directory.CreateDirectory(profilesDir);
+        try
+        {
+            File.WriteAllText(Path.Combine(profilesDir, "hd650.txt"), "Preamp: -3.0 dB\n");
+            File.WriteAllBytes(Path.Combine(profilesDir, "hd650.wav"), new byte[64]);
+            File.WriteAllText(Path.Combine(profilesDir, "ignored.exe"), "nope");
+
+            var manifest = SyncHostServer.BuildDspProfilesManifest(tempTonewise);
+            Assert.Equal(2, manifest.Count);
+            Assert.Equal("hd650.txt", manifest[0].Name);
+            Assert.Equal("hd650.wav", manifest[1].Name);
+            Assert.Equal(64, manifest[0].Sha256.Length);
+
+            Assert.True(SyncHostServer.TryResolveSafeDspProfilePath(tempTonewise, "hd650.txt", out string okPath, out string ct));
+            Assert.EndsWith("hd650.txt", okPath, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith("text/plain", ct, StringComparison.OrdinalIgnoreCase);
+
+            Assert.False(SyncHostServer.TryResolveSafeDspProfilePath(tempTonewise, "../secret.txt", out _, out _));
+            Assert.False(SyncHostServer.TryResolveSafeDspProfilePath(tempTonewise, "..\\secret.txt", out _, out _));
+            Assert.False(SyncHostServer.TryResolveSafeDspProfilePath(tempTonewise, "ignored.exe", out _, out _));
+            Assert.False(SyncHostServer.TryResolveSafeDspProfilePath(tempTonewise, "C:/Windows/win.ini", out _, out _));
+        }
+        finally
+        {
+            if (Directory.Exists(tempTonewise)) Directory.Delete(tempTonewise, recursive: true);
+        }
+    }
 }

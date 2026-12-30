@@ -1190,7 +1190,8 @@ public sealed record DesktopUserSettings(
     double NowPlayingQueueWidth = 380.0,
     string TrackRowDensity = "standard",
     bool UseStudioSlateDark = false,
-    string VolumeDisplayUnit = "percent"
+    string VolumeDisplayUnit = "percent",
+    double ReplayGainTargetLufs = -18.0
 );
 
 public static class DesktopSettingsStore
@@ -2426,6 +2427,11 @@ public static class WorkAwareShuffleEngine
 
 public static class ReplayGainResolver
 {
+    public const double MaxPositiveTagGainDb = 9.0;
+    public const double QuietMovementDivergenceThresholdDb = 6.0;
+    public const double MaxDynamicTrackOverAlbumBoostDb = 4.0;
+    public const double MaxUnverifiedPeakPositiveGainDb = 3.0;
+
     public static bool ShouldUseAlbumReplayGain(
         bool isShuffleEnabled,
         int queueCount,
@@ -2484,7 +2490,8 @@ public static class ReplayGainResolver
         double preAmpWithTagDb = 0.0,
         double preAmpWithoutTagDb = 0.0,
         double? peakLinear = null,
-        bool preventClipping = true)
+        bool preventClipping = true,
+        double targetLufs = -18.0)
     {
         string normalized = (mode ?? "dynamic").Trim().ToLowerInvariant();
         if (normalized == "off") return 0.0;
@@ -2493,6 +2500,8 @@ public static class ReplayGainResolver
         double? safeAlbum = albumDb is { } a && double.IsFinite(a) ? a : null;
         double safeWithTag = double.IsFinite(preAmpWithTagDb) ? preAmpWithTagDb : 0.0;
         double safeWithoutTag = double.IsFinite(preAmpWithoutTagDb) ? preAmpWithoutTagDb : 0.0;
+        double clampedTargetLufs = double.IsFinite(targetLufs) ? Math.Clamp(targetLufs, -23.0, -10.0) : -18.0;
+        double lufsOffsetDb = clampedTargetLufs - (-18.0);
 
         double? resolved = normalized switch
         {
@@ -2501,14 +2510,40 @@ public static class ReplayGainResolver
             _ => isAlbumContext ? (safeAlbum ?? safeTrack) : (safeTrack ?? safeAlbum),
         };
 
-        double targetDb = resolved.HasValue
-            ? resolved.Value + safeWithTag
-            : safeWithoutTag;
-
-        if (preventClipping && peakLinear is { } p && double.IsFinite(p) && p > 1e-6)
+        double targetDb;
+        if (resolved.HasValue)
         {
-            double maxNoClipGainDb = -20.0 * Math.Log10(p);
-            targetDb = Math.Min(targetDb, maxNoClipGainDb);
+            double clampedTagDb = Math.Min(resolved.Value, MaxPositiveTagGainDb);
+            // Preserve natural concert-hall scale on intentionally quiet movements/interludes in dynamic
+            // mix/shuffle playback when track gain diverges sharply above album gain (e.g. +27 dB adagio).
+            if (normalized == "dynamic"
+                && !isAlbumContext
+                && safeTrack.HasValue
+                && safeAlbum.HasValue
+                && safeTrack.Value > 0.0
+                && (safeTrack.Value - safeAlbum.Value) > QuietMovementDivergenceThresholdDb)
+            {
+                clampedTagDb = Math.Min(clampedTagDb, safeAlbum.Value + MaxDynamicTrackOverAlbumBoostDb);
+            }
+            targetDb = clampedTagDb + safeWithTag + lufsOffsetDb;
+        }
+        else
+        {
+            // Never blindly boost unmeasured/untagged tracks above safeWithoutTag when TargetLufs > -18 LUFS.
+            targetDb = lufsOffsetDb < 0.0 ? safeWithoutTag + lufsOffsetDb : safeWithoutTag;
+        }
+
+        if (preventClipping)
+        {
+            if (peakLinear is { } p && double.IsFinite(p) && p > 1e-6)
+            {
+                double maxNoClipGainDb = -20.0 * Math.Log10(p);
+                targetDb = Math.Min(targetDb, maxNoClipGainDb);
+            }
+            else if (resolved.HasValue && targetDb > MaxUnverifiedPeakPositiveGainDb)
+            {
+                targetDb = MaxUnverifiedPeakPositiveGainDb;
+            }
         }
 
         return targetDb;

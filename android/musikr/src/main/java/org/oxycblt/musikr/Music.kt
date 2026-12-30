@@ -362,6 +362,12 @@ interface Song : Music {
     /** Canonical 5D Tempo bucket derived from [tempoBpm], if present. */
     val tempoBucket: String?
         get() = bpmToTempoBucket(tempoBpm)
+    /** Virtual CUE sheet start position in milliseconds (0 for standalone tracks). */
+    val cueStartMs: Long
+        get() = 0L
+    /** Virtual CUE sheet end position in milliseconds (null = play to end of file). */
+    val cueEndMs: Long?
+        get() = null
 }
 
 fun bpmToTempoBucket(bpm: Float?): String? {

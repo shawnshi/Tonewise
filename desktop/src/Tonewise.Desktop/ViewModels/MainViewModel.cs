@@ -883,6 +883,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private CancellationTokenSource? _busyCts;
     private bool _syncingVolume;
+    private bool _syncingExternalMute;
+    private bool _syncingExternalVolume;
+    private bool _suppressExplicitHardwareUnmute;
+    private bool _suppressHardwareVolumeWrite;
     private string? _explicitNotificationLevel;
 
     public double PlaybackPositionSeconds { get; private set; }
@@ -1273,6 +1277,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             void ApplyState()
             {
+                if (Volatile.Read(ref _disposed) != 0) return;
                 IsHardwareVolumeSupported = _engine.CurrentSignalPath.SampleRateHz > 0
                     ? _engine.IsHardwareVolumeSupported
                     : TonewiseAudioEngine.ProbeHardwareVolumeSupport(SelectedEndpoint?.Id);
@@ -1321,24 +1326,74 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         };
         _engine.PlaybackEnded += () =>
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
-                _uiContext.Post(_ => HandlePlaybackEnded(), null);
+                _uiContext.Post(_ => { if (Volatile.Read(ref _disposed) == 0) HandlePlaybackEnded(); }, null);
             else
                 HandlePlaybackEnded();
         };
         _engine.GaplessTrackAdvanced += nextPath =>
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
-                _uiContext.Post(_ => HandleGaplessTrackAdvanced(nextPath), null);
+                _uiContext.Post(_ => { if (Volatile.Read(ref _disposed) == 0) HandleGaplessTrackAdvanced(nextPath); }, null);
             else
                 HandleGaplessTrackAdvanced(nextPath);
         };
         _engine.PlaybackInterrupted += interruption =>
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
-                _uiContext.Post(_ => HandlePlaybackInterrupted(interruption), null);
+                _uiContext.Post(_ => { if (Volatile.Read(ref _disposed) == 0) HandlePlaybackInterrupted(interruption); }, null);
             else
                 HandlePlaybackInterrupted(interruption);
+        };
+        _engine.ExternalMuteChanged += osMuted =>
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            void ApplyExternalMute()
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (IsVolumeLockedByBitPerfect && !UseHardwareEndpointVolume) return;
+                if (IsMuted == osMuted) return;
+                _syncingExternalMute = true;
+                try
+                {
+                    IsMuted = osMuted;
+                }
+                finally
+                {
+                    _syncingExternalMute = false;
+                }
+            }
+            if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+                _uiContext.Post(_ => ApplyExternalMute(), null);
+            else
+                ApplyExternalMute();
+        };
+        _engine.ExternalVolumeChanged += osAttenDb =>
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            void ApplyExternalVolume()
+            {
+                if (Volatile.Read(ref _disposed) != 0) return;
+                if (IsVolumeLockedByBitPerfect) return;
+                double rounded = Math.Round(Math.Clamp(osAttenDb, -80.0, 0.0), 1);
+                if (Math.Abs(VolumeAttenuationDb - rounded) <= 0.05) return;
+                _syncingExternalVolume = true;
+                try
+                {
+                    VolumeAttenuationDb = rounded;
+                }
+                finally
+                {
+                    _syncingExternalVolume = false;
+                }
+            }
+            if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
+                _uiContext.Post(_ => ApplyExternalVolume(), null);
+            else
+                ApplyExternalVolume();
         };
         _deviceChangeWatcher.EndpointsChanged += ScheduleEndpointRefresh;
         PlaybackQueue.CollectionChanged += (_, _) =>
@@ -1411,6 +1466,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             ReplayGainPreAmpWithTagDb = Math.Clamp(saved.ReplayGainPreAmpWithTagDb, -15.0, 15.0);
             ReplayGainPreAmpWithoutTagDb = Math.Clamp(saved.ReplayGainPreAmpWithoutTagDb, -15.0, 15.0);
             ReplayGainPreventClipping = saved.ReplayGainPreventClipping;
+            ReplayGainTargetLufs = double.IsFinite(saved.ReplayGainTargetLufs)
+                ? Math.Clamp(saved.ReplayGainTargetLufs, -23.0, -10.0)
+                : -18.0;
             HeadroomDb = Math.Clamp(saved.HeadroomDb, -6.0, 0.0);
             ResamplerPhaseMode = Enum.TryParse<Tonewise.Audio.ResamplerPhaseMode>(saved.ResamplerPhaseMode, true, out var rpm) ? rpm.ToString() : "LinearPhase";
             UpsamplingMode = Enum.TryParse<Tonewise.Audio.UpsamplingMode>(saved.UpsamplingMode, true, out var um) ? um.ToString() : "Off";
@@ -1428,7 +1486,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             RememberPauseOnSkip = saved.RememberPauseOnSkip;
             PauseOnSingleRepeat = saved.PauseOnSingleRepeat;
             ExclusiveIdleReleaseMinutes = saved.ExclusiveIdleReleaseMinutes is 0 or 5 or 15 or 30 ? saved.ExclusiveIdleReleaseMinutes : 15;
-            _deviceDspProfiles = DesktopDspChainConfig.DeserializeDeviceProfileMap(saved.DeviceDspProfilesJson);
+            // Gain-matched A/B blind-listening bypass is a momentary comparison mode; clear it on cold launch
+            // so a previous A/B check never silently leaves EQ/Crossfeed permanently bypassed across sessions.
+            _deviceDspProfiles = DesktopDspChainConfig.DeserializeDeviceProfileMap(
+                saved.DeviceDspProfilesJson,
+                clearTransientAbBypass: true);
             ApplyAutoEqPolicyToViewModel(SyncHostServer.DeserializeAutoEqPolicy(saved.AutoEqPolicyJson));
             _deskClockX = saved.DeskClockX;
             _deskClockY = saved.DeskClockY;
@@ -1626,7 +1688,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             NowPlayingQueueWidth: NowPlayingQueueWidth,
             TrackRowDensity: TrackRowDensity,
             UseStudioSlateDark: UseStudioSlateDark,
-            VolumeDisplayUnit: VolumeDisplayUnit);
+            VolumeDisplayUnit: VolumeDisplayUnit,
+            ReplayGainTargetLufs: ReplayGainTargetLufs);
 
         lock (_settingsSaveLock)
         {
@@ -1906,13 +1969,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             bool prevSup = _suppressSettingsSave;
             _suppressSettingsSave = true;
+            _suppressExplicitHardwareUnmute = true;
+            _suppressHardwareVolumeWrite = true;
             try
             {
-                if (IsMuted) IsMuted = false;
+                if (IsMuted && !UseHardwareEndpointVolume)
+                {
+                    IsMuted = false;
+                }
                 if (Math.Abs(VolumeAttenuationDb) > 0.01) VolumeAttenuationDb = 0.0;
             }
             finally
             {
+                _suppressHardwareVolumeWrite = false;
+                _suppressExplicitHardwareUnmute = false;
                 _suppressSettingsSave = prevSup;
             }
         }
@@ -1984,12 +2054,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_suppressSettingsSave) return;
         PushEnginePreferences();
+        PreloadNextGaplessTrack();
         SaveUserSettings();
     }
     partial void OnReplayGainPreAmpWithoutTagDbChanged(double value)
     {
         if (_suppressSettingsSave) return;
         PushEnginePreferences();
+        PreloadNextGaplessTrack();
         SaveUserSettings();
     }
     partial void OnReplayGainPreventClippingChanged(bool value)
@@ -2087,6 +2159,12 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     }
     partial void OnVolumeAttenuationDbChanged(double value)
     {
+        if (_syncingExternalVolume)
+        {
+            SyncVolumePercentFromDb(value);
+            OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
+            return;
+        }
         if (IsVolumeLockedByBitPerfect && Math.Abs(value) > 0.01)
         {
             bool prevSup = _suppressSettingsSave;
@@ -2107,7 +2185,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             string curKey = string.IsNullOrWhiteSpace(SelectedEndpoint?.Id) ? "__default__" : SelectedEndpoint.Id!;
             _endpointVolumesDb[curKey] = Math.Round(Math.Clamp(value, -80.0, 0.0), 1);
         }
-        PushAcousticPipeline();
+        PushAcousticPipeline(writeHardwareVolume: !_suppressHardwareVolumeWrite && !IsVolumeLockedByBitPerfect);
         SyncVolumePercentFromDb(value);
         OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
         SaveUserSettings();
@@ -2139,12 +2217,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnIsMutedChanged(bool value)
     {
-        if (IsVolumeLockedByBitPerfect && value)
+        if (IsVolumeLockedByBitPerfect && !UseHardwareEndpointVolume && value)
         {
-            IsMuted = false;
+            _suppressExplicitHardwareUnmute = true;
+            try
+            {
+                IsMuted = false;
+            }
+            finally
+            {
+                _suppressExplicitHardwareUnmute = false;
+            }
             return;
         }
-        _engine.IsMuted = value;
+        if (!_syncingExternalMute)
+        {
+            _engine.SetMuted(value, explicitUserAction: !_suppressExplicitHardwareUnmute);
+        }
         OnPropertyChanged(nameof(VolumeUnitReadoutLabel));
         UpdateVolumeToolTip();
     }

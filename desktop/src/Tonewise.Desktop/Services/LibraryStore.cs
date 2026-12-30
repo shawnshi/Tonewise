@@ -1705,6 +1705,84 @@ public sealed partial class LibraryStore
         }
     }
 
+    /// <summary>
+    /// Backfills measured BS.1770 ReplayGain track loudness and linear peak into <c>manifest.db</c>
+    /// strictly for rows missing <c>replaygain_track_db</c> (or missing <c>replaygain_peak</c>),
+    /// never overwriting existing embedded file tags. Returns <c>-1</c> if the database write could not commit.
+    /// </summary>
+    public int BackfillReplayGainBatch(
+        IReadOnlyList<(string TrackUid, double ReplayGainTrackDb, double? ReplayGainPeak)> updates,
+        string? explicitManifestDbPath = null)
+    {
+        string? dbPath = !string.IsNullOrWhiteSpace(explicitManifestDbPath) ? explicitManifestDbPath : ManifestDbPath;
+        if (string.IsNullOrWhiteSpace(dbPath) || updates is null || updates.Count == 0 || !File.Exists(dbPath))
+            return 0;
+
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using var conn = TonewiseSqlite.OpenReadWrite(dbPath);
+                var cols = ReadExistingColumns(conn);
+                if (!cols.Contains("replaygain_track_db"))
+                    return 0;
+                bool hasPeakCol = cols.Contains("replaygain_peak");
+
+                using var tx = TonewiseSqlite.BeginImmediateTransaction(conn);
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = hasPeakCol
+                    ? """
+                      UPDATE tracks
+                      SET replaygain_track_db = COALESCE(replaygain_track_db, $rg),
+                          replaygain_peak = COALESCE(replaygain_peak, $pk)
+                      WHERE track_uid = $uid
+                        AND (replaygain_track_db IS NULL OR ($pk IS NOT NULL AND replaygain_peak IS NULL));
+                      """
+                    : """
+                      UPDATE tracks
+                      SET replaygain_track_db = COALESCE(replaygain_track_db, $rg)
+                      WHERE track_uid = $uid
+                        AND replaygain_track_db IS NULL;
+                      """;
+
+                var pUid = cmd.Parameters.Add("$uid", SqliteType.Text);
+                var pRg = cmd.Parameters.Add("$rg", SqliteType.Real);
+                SqliteParameter? pPk = hasPeakCol ? cmd.Parameters.Add("$pk", SqliteType.Real) : null;
+                cmd.Prepare();
+
+                int updated = 0;
+                foreach (var (uid, rgDb, peak) in updates)
+                {
+                    if (string.IsNullOrWhiteSpace(uid) || !double.IsFinite(rgDb))
+                        continue;
+                    double clampedRg = Math.Round(Math.Clamp(rgDb, -48.0, 24.0), 2);
+                    double? cleanPeak = peak is { } pk && double.IsFinite(pk) && pk > 1e-6 ? Math.Round(pk, 6) : null;
+
+                    pUid.Value = uid;
+                    pRg.Value = clampedRg;
+                    if (pPk is not null)
+                    {
+                        pPk.Value = cleanPeak.HasValue ? cleanPeak.Value : DBNull.Value;
+                    }
+                    updated += cmd.ExecuteNonQuery();
+                }
+
+                tx.Commit();
+                return updated;
+            }
+            catch (SqliteException ex) when (attempt == 0 && (ex.SqliteErrorCode == 5 || ex.SqliteErrorCode == 6))
+            {
+                Thread.Sleep(40);
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
     public static HashSet<string>? SearchTrackUidsFts5(string manifestDbPath, string query, int limit = 4000)
     {
         if (string.IsNullOrWhiteSpace(manifestDbPath) || string.IsNullOrWhiteSpace(query) || !File.Exists(manifestDbPath))

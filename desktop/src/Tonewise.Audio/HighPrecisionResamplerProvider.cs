@@ -186,6 +186,71 @@ public sealed class HighPrecisionResamplerProvider : ISampleProvider
     }
 
     /// <summary>
+    /// Resolves an exclusive-compatible fallback sample rate when the endpoint rejects the source's
+    /// native rate (e.g. 352.8 kHz DXD/DSD or 384 kHz PCM on 192 kHz-max DACs), preferring exact
+    /// same-clock-family integer divisors (2:1, 4:1, 8:1) before cross-family high-rate fallbacks so
+    /// playback remains in WASAPI Exclusive / ASIO and bypasses Windows Shared Mixer &amp; OEM APOs.
+    /// </summary>
+    public static int ResolveExclusiveFallbackRate(
+        int sourceRateHz,
+        Func<int, bool> isRateSupported)
+    {
+        if (sourceRateHz <= 0) return sourceRateHz;
+        ArgumentNullException.ThrowIfNull(isRateSupported);
+
+        try
+        {
+            if (isRateSupported(sourceRateHz))
+            {
+                return sourceRateHz;
+            }
+        }
+        catch
+        {
+            // Proceed to fallback candidates
+        }
+
+        // Tier 1: Exact same-clock-family integer decimation (e.g. 352.8 -> 176.4 -> 88.2 -> 44.1 kHz)
+        for (int div = 2; div <= 16; div *= 2)
+        {
+            if (sourceRateHz % div != 0) continue;
+            int candidate = sourceRateHz / div;
+            if (candidate < 44_100) break;
+            try
+            {
+                if (isRateSupported(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+                // Probe next divisor
+            }
+        }
+
+        // Tier 2: Highest supported standard audiophile rate across families (stays Exclusive, avoiding Shared APOs)
+        ReadOnlySpan<int> standardRates = [192_000, 176_400, 96_000, 88_200, 48_000, 44_100];
+        foreach (int candidate in standardRates)
+        {
+            if (candidate == sourceRateHz) continue;
+            try
+            {
+                if (isRateSupported(candidate))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+                // Probe next standard rate
+            }
+        }
+
+        return sourceRateHz;
+    }
+
+    /// <summary>
     /// Thread-safe reset request (safe to call from UI thread during Seek while WASAPI audio thread pulls Read).
     /// </summary>
     public void Reset()

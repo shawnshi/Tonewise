@@ -49,9 +49,17 @@ class PreAmpCustomizeDialog : ViewBindingMaterialDialogFragment<DialogPreAmpBind
                 val binding = requireBinding()
                 playbackSettings.replayGainPreAmp =
                     ReplayGainPreAmp(binding.withTagsSlider.value, binding.withoutTagsSlider.value)
+                val targetLufs =
+                    when (binding.targetLufsGroup.checkedChipId) {
+                        R.id.chip_lufs_14 -> -14f
+                        R.id.chip_lufs_16 -> -16f
+                        else -> -18f
+                    }
+                playbackSettings.setReplayGainTargetLufs(targetLufs)
             }
             .setNeutralButton(R.string.lbl_reset) { _, _ ->
                 playbackSettings.replayGainPreAmp = ReplayGainPreAmp(0f, 0f)
+                playbackSettings.setReplayGainTargetLufs(-18f)
             }
             .setNegativeButton(R.string.lbl_cancel, null)
     }
@@ -65,6 +73,14 @@ class PreAmpCustomizeDialog : ViewBindingMaterialDialogFragment<DialogPreAmpBind
             L.d("Initializing from $preAmp")
             binding.withTagsSlider.value = preAmp.with
             binding.withoutTagsSlider.value = preAmp.without
+            val targetLufs = playbackSettings.replayGainTargetLufs
+            val chipId =
+                when {
+                    targetLufs >= -15f -> R.id.chip_lufs_14
+                    targetLufs >= -17f -> R.id.chip_lufs_16
+                    else -> R.id.chip_lufs_18
+                }
+            binding.targetLufsGroup.check(chipId)
         }
 
         // The listener always fires when the Slider restores it's own state, *except* when

@@ -1656,7 +1656,31 @@ public sealed partial class MainViewModel
                 }
             }
 
-            // 4. Multi-modal batch inference with intra-album coherence
+            // 4. Opportunistically backfill measured BS.1770 ReplayGain for any untagged tracks decoded above
+            var rgBackfill = new List<(string TrackUid, double RgDb, double? Peak)>();
+            foreach (var t in targets)
+            {
+                if (!t.ReplayGainTrackDb.HasValue
+                    && !CueSheetParser.TryParseVirtualPath(t.FullPath, out _)
+                    && analysisByUid.TryGetValue(t.TrackUid, out var dto)
+                    && dto?.ReplayGainTrackDb is { } rg
+                    && float.IsFinite(rg))
+                {
+                    double? pk = float.IsFinite(dto.PeakLinear) && dto.PeakLinear > 1e-6f ? dto.PeakLinear : null;
+                    rgBackfill.Add((t.TrackUid, rg, pk));
+                }
+            }
+            string? targetManifestPath = _store.ManifestDbPath;
+            if (rgBackfill.Count > 0 && !string.IsNullOrWhiteSpace(targetManifestPath) && Volatile.Read(ref _curationWriteInProgress) == 0)
+            {
+                int persisted = await Task.Run(() => _store.BackfillReplayGainBatch(rgBackfill, targetManifestPath), token);
+                if (persisted >= 0 && string.Equals(_store.ManifestDbPath, targetManifestPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    ApplyMeasuredReplayGainInMemory(rgBackfill);
+                }
+            }
+
+            // 5. Multi-modal batch inference with intra-album coherence
             var inferInputs = new List<(Track5DContext Context, NativeAudioAnalysisDto? Analysis, string? AlbumDirectory)>(targets.Count);
             foreach (var t in targets)
             {

@@ -716,11 +716,137 @@ public sealed partial class MainViewModel
         RefreshNowPlayingStageTelemetry();
     }
 
+    private static bool IsDsdAudioPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || CueSheetParser.TryParseVirtualPath(path, out _))
+            return false;
+        string ext = Path.GetExtension(path);
+        return ext.Equals(".dsf", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".dff", StringComparison.OrdinalIgnoreCase)
+               || ext.Equals(".iso", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal void ApplyMeasuredReplayGainInMemory(
+        IReadOnlyList<(string TrackUid, double ReplayGainTrackDb, double? ReplayGainPeak)> updates)
+    {
+        if (updates is null || updates.Count == 0) return;
+
+        var byUid = new Dictionary<string, (double RgDb, double? Peak)>(updates.Count, StringComparer.Ordinal);
+        foreach (var (uid, rg, pk) in updates)
+        {
+            if (string.IsNullOrWhiteSpace(uid) || !double.IsFinite(rg)) continue;
+            double clampedRg = Math.Round(Math.Clamp(rg, -48.0, 24.0), 2);
+            double? cleanPk = pk is { } p && double.IsFinite(p) && p > 1e-6 ? Math.Round(p, 6) : null;
+            byUid[uid] = (clampedRg, cleanPk);
+        }
+        if (byUid.Count == 0) return;
+
+        static TrackItem MergeRgIfMissing(TrackItem item, (double RgDb, double? Peak) measured, out bool changed)
+        {
+            double? nextRg = item.ReplayGainTrackDb ?? measured.RgDb;
+            double? nextPk = item.ReplayGainPeak ?? measured.Peak;
+            changed = nextRg != item.ReplayGainTrackDb || nextPk != item.ReplayGainPeak;
+            return changed ? item with { ReplayGainTrackDb = nextRg, ReplayGainPeak = nextPk } : item;
+        }
+
+        for (int i = 0; i < _allTracks.Count; i++)
+        {
+            if (byUid.TryGetValue(_allTracks[i].TrackUid, out var m))
+            {
+                var next = MergeRgIfMissing(_allTracks[i], m, out bool changed);
+                if (changed) _allTracks[i] = next;
+            }
+        }
+        for (int i = 0; i < _unshuffledQueueSnapshot.Count; i++)
+        {
+            if (byUid.TryGetValue(_unshuffledQueueSnapshot[i].TrackUid, out var m))
+            {
+                var next = MergeRgIfMissing(_unshuffledQueueSnapshot[i], m, out bool changed);
+                if (changed) _unshuffledQueueSnapshot[i] = next;
+            }
+        }
+
+        bool queueItemUpdated = false;
+        for (int i = 0; i < PlaybackQueue.Count; i++)
+        {
+            if (byUid.TryGetValue(PlaybackQueue[i].TrackUid, out var m))
+            {
+                var next = MergeRgIfMissing(PlaybackQueue[i], m, out bool changed);
+                if (changed)
+                {
+                    PlaybackQueue[i] = next;
+                    queueItemUpdated = true;
+                }
+            }
+        }
+
+        if (updates.Count <= 2)
+        {
+            for (int i = 0; i < FilteredTracks.Count; i++)
+            {
+                if (byUid.TryGetValue(FilteredTracks[i].TrackUid, out var m))
+                {
+                    var next = MergeRgIfMissing(FilteredTracks[i], m, out bool changed);
+                    if (changed)
+                    {
+                        FilteredTracks[i] = next;
+                    }
+                }
+            }
+        }
+
+        if (InspectedTrack is not null && byUid.TryGetValue(InspectedTrack.TrackUid, out var inspMeasured))
+        {
+            var nextInsp = MergeRgIfMissing(InspectedTrack, inspMeasured, out bool inspChanged);
+            if (inspChanged)
+            {
+                InspectedTrack = nextInsp;
+            }
+        }
+
+        bool currentUpdated = false;
+        if (CurrentTrack is not null && byUid.TryGetValue(CurrentTrack.TrackUid, out var curMeasured))
+        {
+            var nextCur = MergeRgIfMissing(CurrentTrack, curMeasured, out currentUpdated);
+            if (currentUpdated)
+            {
+                bool prevSup = _suppressCurrentTrackSideEffects;
+                _suppressCurrentTrackSideEffects = true;
+                try
+                {
+                    CurrentTrack = nextCur;
+                }
+                finally
+                {
+                    _suppressCurrentTrackSideEffects = prevSup;
+                }
+                _lastFormattedRgBadge = null;
+                UpdateFormattedTimeDisplayIfChanged(PlaybackPositionSeconds, PlaybackDurationSeconds);
+                if (!string.Equals(ReplayGainMode, "off", StringComparison.OrdinalIgnoreCase))
+                {
+                    PushEnginePreferences(applyToActiveStream: true);
+                }
+            }
+        }
+
+        if (queueItemUpdated && CurrentTrack is not null)
+        {
+            PreloadNextGaplessTrack();
+        }
+    }
+
     private void ScheduleOnDemandWaveformLoad(TrackItem track)
     {
-        if (CurrentWaveform is not null) return;
+        bool needsWaveform = CurrentWaveform is null;
+        bool needsReplayGain = !track.ReplayGainTrackDb.HasValue
+            && !string.IsNullOrWhiteSpace(track.FullPath)
+            && !IsDsdAudioPath(track.FullPath);
+        if (!needsWaveform && !needsReplayGain) return;
+
         string uid = track.TrackUid;
         string fullPath = track.FullPath;
+        string? capturedManifestPath = _store.ManifestDbPath;
+        int delayMs = needsReplayGain ? 60 : 350;
         var nextCts = new CancellationTokenSource();
         var oldCts = Interlocked.Exchange(ref _waveformLoadCts, nextCts);
         if (oldCts is not null)
@@ -732,39 +858,71 @@ public sealed partial class MainViewModel
 
         _ = Task.Run(async () =>
         {
-            await Task.Delay(350, ct).ConfigureAwait(false);
+            await Task.Delay(delayMs, ct).ConfigureAwait(false);
             if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
             await _waveformLoadLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
                 if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
-                var analysis = TonewiseCoreClient.AnalyzeAudioFile(fullPath);
-                if (ct.IsCancellationRequested || analysis.Waveform150.Count == 0) return;
-                _store.SaveCachedWaveform(uid, analysis.Waveform150);
-                float[] wf = new float[analysis.Waveform150.Count];
-                for (int i = 0; i < wf.Length; i++)
+                bool isCueVirtual = CueSheetParser.TryParseVirtualPath(fullPath, out var cueRange);
+                string analysisPath = isCueVirtual ? cueRange.AudioFilePath : fullPath;
+                var analysis = TonewiseCoreClient.AnalyzeAudioFile(analysisPath);
+                if (ct.IsCancellationRequested) return;
+
+                float[]? wf = null;
+                if (needsWaveform && analysis.Waveform150.Count > 0)
                 {
-                    wf[i] = analysis.Waveform150[i] / 255f;
+                    _store.SaveCachedWaveform(uid, analysis.Waveform150);
+                    wf = new float[analysis.Waveform150.Count];
+                    for (int i = 0; i < wf.Length; i++)
+                    {
+                        wf[i] = analysis.Waveform150[i] / 255f;
+                    }
                 }
-                void ApplyWaveform()
+
+                (string TrackUid, double RgDb, double? Peak)? rgUpdate = null;
+                if (!isCueVirtual
+                    && analysis.ReplayGainTrackDb is { } measuredRg
+                    && float.IsFinite(measuredRg))
                 {
-                    if (CurrentTrack?.TrackUid == uid)
+                    double? measuredPeak = float.IsFinite(analysis.PeakLinear) && analysis.PeakLinear > 1e-6f
+                        ? analysis.PeakLinear
+                        : null;
+                    var candidate = (uid, (double)measuredRg, measuredPeak);
+                    int persisted = Volatile.Read(ref _curationWriteInProgress) == 0 && !string.IsNullOrWhiteSpace(capturedManifestPath)
+                        ? _store.BackfillReplayGainBatch([candidate], capturedManifestPath)
+                        : 0;
+                    if (persisted >= 0)
+                    {
+                        rgUpdate = candidate;
+                    }
+                }
+
+                void ApplyAnalysisToUi()
+                {
+                    if (Volatile.Read(ref _disposed) != 0) return;
+                    if (wf is not null && CurrentTrack?.TrackUid == uid)
                     {
                         CurrentWaveform = wf;
                         WaveformUpdated?.Invoke();
                     }
+                    if (rgUpdate.HasValue
+                        && string.Equals(_store.ManifestDbPath, capturedManifestPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ApplyMeasuredReplayGainInMemory([rgUpdate.Value]);
+                    }
                 }
                 if (_uiContext is not null && SynchronizationContext.Current != _uiContext)
-                    _uiContext.Post(_ => ApplyWaveform(), null);
+                    _uiContext.Post(_ => ApplyAnalysisToUi(), null);
                 else
-                    ApplyWaveform();
+                    ApplyAnalysisToUi();
             }
             catch (OperationCanceledException)
             {
             }
             catch
             {
-                // Non-fatal on-demand waveform fallback
+                // Non-fatal on-demand waveform/ReplayGain analysis fallback
             }
             finally
             {
@@ -1191,6 +1349,7 @@ public sealed partial class MainViewModel
             TrackChanged?.Invoke(nextTrack);
         }
         WaveformUpdated?.Invoke();
+        ScheduleOnDemandWaveformLoad(nextTrack);
         IsPlaying = _engine.IsPlaying;
         RefreshQuickplayCollections();
         StatusMessage = $"正在播放：{nextTrack.Title}";

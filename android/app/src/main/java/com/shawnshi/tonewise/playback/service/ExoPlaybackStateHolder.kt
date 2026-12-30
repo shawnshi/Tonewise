@@ -115,6 +115,7 @@ class ExoPlaybackStateHolder(
     private val lanSyncRepository: LanSyncRepository,
     private val ffmpegSink: DefaultAudioSink? = null,
     private val mediaCodecSink: DefaultAudioSink? = null,
+    private val uac2Session: Uac2UsbSession? = null,
 ) :
     PlaybackStateHolder,
     Player.Listener,
@@ -143,7 +144,21 @@ class ExoPlaybackStateHolder(
     private var lastAppliedPipelineTarget: OutputPipelineTarget? = null
     private var consecutiveErrorCount = 0
     private var lastMediaItemIndex: Int = C.INDEX_UNSET
+    private val transportOpGen = AtomicLong(0L)
+    private var pendingTransportJob: Job? = null
+    private var usbPermissionReceiverRegistered: Boolean = false
     private val classicalShuffleLock = ClassicalSessionShuffleLock()
+    private val usbPermissionReceiver =
+        object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == Uac2UsbSession.ACTION_USB_PERMISSION) {
+                    val granted = intent.getBooleanExtra(android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    if (granted) {
+                        audioOutputManager.refreshRoute()
+                    }
+                }
+            }
+        }
     private val analyticsListener =
         object : AnalyticsListener {
             override fun onAudioDecoderInitialized(
@@ -209,9 +224,33 @@ class ExoPlaybackStateHolder(
         player.addAnalyticsListener(analyticsListener)
         ffmpegReplayGainProcessor.attach()
         mediaCodecReplayGainProcessor.attach()
-        audioOutputManager.registerRouteDetailListener { routeType, lockedRate ->
-            ffmpegReplayGainProcessor.setActiveOutputRoute(routeType, lockedRate)
-            mediaCodecReplayGainProcessor.setActiveOutputRoute(routeType, lockedRate)
+        ffmpegReplayGainProcessor.setResamplerStateListener {
+            syncInternalResamplerBadge()
+        }
+        mediaCodecReplayGainProcessor.setResamplerStateListener {
+            syncInternalResamplerBadge()
+        }
+        audioOutputManager.registerVolumeAttenuationListener { attenDb ->
+            ffmpegReplayGainProcessor.setIso226VolumeAttenuationDb(attenDb)
+            mediaCodecReplayGainProcessor.setIso226VolumeAttenuationDb(attenDb)
+            if (uac2Session?.isOpen == true) {
+                uac2Session.setHardwareVolumeDb(attenDb)
+            }
+        }
+        if (!usbPermissionReceiverRegistered) {
+            runCatching {
+                androidx.core.content.ContextCompat.registerReceiver(
+                    context,
+                    usbPermissionReceiver,
+                    android.content.IntentFilter(Uac2UsbSession.ACTION_USB_PERMISSION),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+                usbPermissionReceiverRegistered = true
+            }
+        }
+        audioOutputManager.registerRouteDetailListener { routeType, targetResampleRate ->
+            ffmpegReplayGainProcessor.setActiveOutputRoute(routeType, targetResampleRate)
+            mediaCodecReplayGainProcessor.setActiveOutputRoute(routeType, targetResampleRate)
         }
         audioOutputManager.registerPipelineTargetListener { target ->
             ffmpegSink?.setEnableFloatOutput(target.enableFloatOutput)
@@ -263,11 +302,48 @@ class ExoPlaybackStateHolder(
                         it.nightDrcStrength,
                         it.resolvedNoiseShapingMode(),
                         it.limiterEnabled,
+                        it.iso226Enabled,
+                        it.iso226RefSplDb,
+                        it.firWavPath,
+                        it.firDryWetMix,
                     )
                 }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect { audioOutputManager.refreshRoute() }
+        }
+        mainScope.launch {
+            var lastLoadedFirPath: String? = null
+            dspRepository.config
+                .map { it.firWavPath to it.firDryWetMix }
+                .distinctUntilChanged()
+                .collect { (path, mix) ->
+                    if (path.isNullOrBlank()) {
+                        if (lastLoadedFirPath != null) {
+                            lastLoadedFirPath = null
+                            ffmpegReplayGainProcessor.clearFirImpulse()
+                            mediaCodecReplayGainProcessor.clearFirImpulse()
+                        }
+                    } else if (path != lastLoadedFirPath) {
+                        lastLoadedFirPath = path
+                        val ir =
+                            withContext(Dispatchers.IO) {
+                                com.shawnshi.tonewise.playback.dsp.FirImpulseLoader.loadFromFile(java.io.File(path))
+                            }
+                        if (!released && dspRepository.config.value.firWavPath == path) {
+                            if (ir != null) {
+                                ffmpegReplayGainProcessor.loadFirImpulse(ir.left, ir.right, ir.sampleRateHz, mix)
+                                mediaCodecReplayGainProcessor.loadFirImpulse(ir.left, ir.right, ir.sampleRateHz, mix)
+                            } else {
+                                ffmpegReplayGainProcessor.clearFirImpulse()
+                                mediaCodecReplayGainProcessor.clearFirImpulse()
+                            }
+                        }
+                    } else {
+                        ffmpegReplayGainProcessor.setFirDryWetMix(mix)
+                        mediaCodecReplayGainProcessor.setFirDryWetMix(mix)
+                    }
+                }
         }
         mainScope.launch {
             dspRepository.activeContentResolution
@@ -331,12 +407,21 @@ class ExoPlaybackStateHolder(
             }
         }
         saveJob.cancel()
+        pendingTransportJob?.cancel()
+        transportOpGen.incrementAndGet()
+        if (usbPermissionReceiverRegistered) {
+            runCatching { context.unregisterReceiver(usbPermissionReceiver) }
+            usbPermissionReceiverRegistered = false
+        }
         playbackManager.unregisterStateHolder(this)
         musicRepository.removeUpdateListener(this)
         player.removeListener(this)
         player.removeAnalyticsListener(analyticsListener)
         player.release()
         audioOutputManager.stop()
+        uac2Session?.close()
+        ffmpegReplayGainProcessor.setResamplerStateListener(null)
+        mediaCodecReplayGainProcessor.setResamplerStateListener(null)
         ffmpegReplayGainProcessor.release()
         mediaCodecReplayGainProcessor.release()
         imageSettings.unregisterListener(this)
@@ -461,32 +546,71 @@ class ExoPlaybackStateHolder(
     }
 
     override fun playing(playing: Boolean) {
+        val gen = transportOpGen.incrementAndGet()
+        pendingTransportJob?.cancel()
+        pendingTransportJob = null
         if (playing) {
             consecutiveErrorCount = 0
             sessionOngoing = true
             if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
                 player.prepare()
             }
-            if (!player.isPlaying) {
-                ffmpegReplayGainProcessor.requestSmoothFadeIn()
-                mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+            if (!player.isPlaying && !audioOutputManager.signalPath.value.dspBypassed) {
+                ffmpegReplayGainProcessor.requestSmoothFadeIn(12.0)
+                mediaCodecReplayGainProcessor.requestSmoothFadeIn(12.0)
             }
-        }
-        player.playWhenReady = playing
-        if (!playing) {
-            deferSave()
+            player.playWhenReady = true
+        } else {
+            val shouldFadeOut =
+                player.isPlaying && !audioOutputManager.signalPath.value.dspBypassed
+            if (shouldFadeOut) {
+                ffmpegReplayGainProcessor.requestSmoothFadeOut(15.0)
+                mediaCodecReplayGainProcessor.requestSmoothFadeOut(15.0)
+                pendingTransportJob =
+                    mainScope.launch {
+                        delay(24L)
+                        if (!released && gen == transportOpGen.get()) {
+                            player.playWhenReady = false
+                            ffmpegReplayGainProcessor.resetTransportFadeFull()
+                            mediaCodecReplayGainProcessor.resetTransportFadeFull()
+                            deferSave()
+                        }
+                    }
+            } else {
+                player.playWhenReady = false
+                deferSave()
+            }
         }
     }
 
     override fun seekTo(positionMs: Long) {
         consecutiveErrorCount = 0
-        if (player.isPlaying) {
-            ffmpegReplayGainProcessor.requestSmoothFadeIn()
-            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        runWithTransportMicroFade {
+            player.seekTo(positionMs)
+            deferSave()
         }
-        player.seekTo(positionMs)
-        deferSave()
         // Ack handled w/ExoPlayer events
+    }
+
+    private fun runWithTransportMicroFade(action: () -> Unit) {
+        val gen = transportOpGen.incrementAndGet()
+        pendingTransportJob?.cancel()
+        pendingTransportJob = null
+        if (player.isPlaying && !audioOutputManager.signalPath.value.dspBypassed) {
+            ffmpegReplayGainProcessor.requestSmoothFadeOut(10.0)
+            mediaCodecReplayGainProcessor.requestSmoothFadeOut(10.0)
+            pendingTransportJob =
+                mainScope.launch {
+                    delay(16L)
+                    if (!released && gen == transportOpGen.get()) {
+                        action()
+                        ffmpegReplayGainProcessor.requestSmoothFadeIn(12.0)
+                        mediaCodecReplayGainProcessor.requestSmoothFadeIn(12.0)
+                    }
+                }
+        } else {
+            action()
+        }
     }
 
     override fun repeatMode(repeatMode: RepeatMode) {
@@ -618,51 +742,47 @@ class ExoPlaybackStateHolder(
         val hadPendingShuffle = shuffleBuildJob?.isActive == true
         shuffleBuildJob?.cancel()
         shuffleGen.incrementAndGet()
-        if (player.isPlaying) {
-            ffmpegReplayGainProcessor.requestSmoothFadeIn()
-            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
-        }
-        // Replicate the old pseudo-circular queue behavior when no repeat option is implemented.
-        // Basically, you can't skip back and wrap around the queue, but you can skip forward and
-        // wrap around the queue, albeit playback will be paused.
-        if (player.repeatMode == Player.REPEAT_MODE_ALL || player.hasNextMediaItem()) {
-            player.seekToNext()
-            if (!playbackSettings.rememberPause) {
-                player.play()
+        runWithTransportMicroFade {
+            // Replicate the old pseudo-circular queue behavior when no repeat option is implemented.
+            // Basically, you can't skip back and wrap around the queue, but you can skip forward and
+            // wrap around the queue, albeit playback will be paused.
+            if (player.repeatMode == Player.REPEAT_MODE_ALL || player.hasNextMediaItem()) {
+                player.seekToNext()
+                if (!playbackSettings.rememberPause) {
+                    player.play()
+                }
+            } else {
+                player.seekTo(
+                    player.currentTimeline.getFirstWindowIndex(player.shuffleModeEnabled),
+                    C.TIME_UNSET,
+                )
+                // TODO: Dislike the UX implications of this, I feel should I bite the bullet
+                //  and switch to dynamic skip enable/disable?
+                if (!playbackSettings.rememberPause) {
+                    player.pause()
+                }
             }
-        } else {
-            player.seekTo(
-                player.currentTimeline.getFirstWindowIndex(player.shuffleModeEnabled),
-                C.TIME_UNSET,
-            )
-            // TODO: Dislike the UX implications of this, I feel should I bite the bullet
-            //  and switch to dynamic skip enable/disable?
-            if (!playbackSettings.rememberPause) {
-                player.pause()
-            }
+            playbackManager.ack(this, StateAck.IndexMoved)
+            reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
+            deferSave()
         }
-        playbackManager.ack(this, StateAck.IndexMoved)
-        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
-        deferSave()
     }
 
     override fun prev() {
-        if (player.isPlaying) {
-            ffmpegReplayGainProcessor.requestSmoothFadeIn()
-            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
+        runWithTransportMicroFade {
+            if (playbackSettings.rewindWithPrev) {
+                player.seekToPrevious()
+            } else if (player.hasPreviousMediaItem()) {
+                player.seekToPreviousMediaItem()
+            } else {
+                player.seekTo(0)
+            }
+            if (!playbackSettings.rememberPause) {
+                player.play()
+            }
+            playbackManager.ack(this, StateAck.IndexMoved)
+            deferSave()
         }
-        if (playbackSettings.rewindWithPrev) {
-            player.seekToPrevious()
-        } else if (player.hasPreviousMediaItem()) {
-            player.seekToPreviousMediaItem()
-        } else {
-            player.seekTo(0)
-        }
-        if (!playbackSettings.rememberPause) {
-            player.play()
-        }
-        playbackManager.ack(this, StateAck.IndexMoved)
-        deferSave()
     }
 
     override fun goto(index: Int) {
@@ -675,18 +795,16 @@ class ExoPlaybackStateHolder(
         shuffleGen.incrementAndGet()
 
         consecutiveErrorCount = 0
-        if (player.isPlaying) {
-            ffmpegReplayGainProcessor.requestSmoothFadeIn()
-            mediaCodecReplayGainProcessor.requestSmoothFadeIn()
-        }
         val trueIndex = indices[index]
-        player.seekTo(trueIndex, C.TIME_UNSET) // Handles remaining custom logic
-        if (!playbackSettings.rememberPause) {
-            player.play()
+        runWithTransportMicroFade {
+            player.seekTo(trueIndex, C.TIME_UNSET) // Handles remaining custom logic
+            if (!playbackSettings.rememberPause) {
+                player.play()
+            }
+            playbackManager.ack(this, StateAck.IndexMoved)
+            reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
+            deferSave()
         }
-        playbackManager.ack(this, StateAck.IndexMoved)
-        reschedulePendingWorkShuffleIfNeeded(hadPendingShuffle)
-        deferSave()
     }
 
     override fun playNext(songs: List<Song>, ack: StateAck.PlayNext) {
@@ -1078,8 +1196,16 @@ class ExoPlaybackStateHolder(
         )
     }
 
+    private fun syncInternalResamplerBadge() {
+        val active =
+            ffmpegReplayGainProcessor.isInternalResamplerActive ||
+                mediaCodecReplayGainProcessor.isInternalResamplerActive
+        audioOutputManager.setInternalResamplerActive(active)
+    }
+
     private fun syncSignalPath(song: Song?) {
         val activeProcessor = activeReplayGainProcessor()
+        syncInternalResamplerBadge()
         val bitPerfect =
             audioOutputManager.updatePlaybackMetadata(
                 song = song,
@@ -1208,6 +1334,12 @@ class ExoPlaybackStateHolder(
     }
 
     override fun onAudioOutputSettingsChanged() {
+        if (playbackSettings.usbUac2Direct) {
+            uac2Session?.requestPermissionIfNeeded(context)
+        } else if (uac2Session?.isOpen == true) {
+            uac2Session.close()
+            audioOutputManager.setUac2DirectActive(false)
+        }
         audioOutputManager.refreshRoute()
         syncSignalPath(player.currentMediaItem?.song)
     }
@@ -1289,7 +1421,24 @@ class ExoPlaybackStateHolder(
         currentSaveJob = saveScope.launch { block() }
     }
 
-    private fun Song.buildMediaItem() = MediaItem.Builder().setUri(uri).setTag(this).build()
+    private fun Song.buildMediaItem(): MediaItem {
+        val cueBounds =
+            if (cueStartMs > 0L || cueEndMs != null) {
+                cueStartMs to cueEndMs
+            } else {
+                com.shawnshi.tonewise.playback.audio.cue.CueSheetParser.parseVirtualCueFragment(uri.fragment)
+            }
+        return if (cueBounds != null) {
+            com.shawnshi.tonewise.playback.audio.cue.CueSheetParser.buildCueMediaItem(
+                uri = uri,
+                startMs = cueBounds.first,
+                endMs = cueBounds.second,
+                tag = this,
+            )
+        } else {
+            MediaItem.Builder().setUri(uri).setTag(this).build()
+        }
+    }
 
     private val MediaItem.song: Song?
         get() = this.localConfiguration?.tag as? Song?
@@ -1383,38 +1532,32 @@ class ExoPlaybackStateHolder(
                 target.enableIntegerHighResPassthrough,
                 target.preferredIntegerEncoding,
             )
-            val ffmpegAudioSink: AudioSink
-            val mediaCodecAudioSink: AudioSink
-            if (playbackSettings.usbUac2Direct) {
-                val uac2Session = Uac2UsbSession(context)
-                ffmpegAudioSink =
-                    Uac2DelegatingAudioSink(
-                        delegate = ffmpegSink,
-                        isUac2Enabled = { playbackSettings.usbUac2Direct },
-                        tryOpenUac2 = { sr, ch, enc ->
-                            val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
-                            uac2Session.open(sr, ch, minBits)
-                        },
-                        writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
-                        closeUac2 = { uac2Session.close() },
-                        onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
-                    )
-                mediaCodecAudioSink =
-                    Uac2DelegatingAudioSink(
-                        delegate = mediaCodecSink,
-                        isUac2Enabled = { playbackSettings.usbUac2Direct },
-                        tryOpenUac2 = { sr, ch, enc ->
-                            val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
-                            uac2Session.open(sr, ch, minBits)
-                        },
-                        writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
-                        closeUac2 = { uac2Session.close() },
-                        onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
-                    )
-            } else {
-                ffmpegAudioSink = ffmpegSink
-                mediaCodecAudioSink = mediaCodecSink
-            }
+            // Always wrap with Uac2DelegatingAudioSink so toggling usbUac2Direct takes effect without restart.
+            val uac2Session = Uac2UsbSession(context)
+            val ffmpegAudioSink: AudioSink =
+                Uac2DelegatingAudioSink(
+                    delegate = ffmpegSink,
+                    isUac2Enabled = { playbackSettings.usbUac2Direct },
+                    tryOpenUac2 = { sr, ch, enc ->
+                        val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
+                        uac2Session.open(sr, ch, minBits)
+                    },
+                    writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
+                    closeUac2 = { uac2Session.close() },
+                    onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
+                )
+            val mediaCodecAudioSink: AudioSink =
+                Uac2DelegatingAudioSink(
+                    delegate = mediaCodecSink,
+                    isUac2Enabled = { playbackSettings.usbUac2Direct },
+                    tryOpenUac2 = { sr, ch, enc ->
+                        val minBits = if (enc == C.ENCODING_PCM_16BIT) 16 else 24
+                        uac2Session.open(sr, ch, minBits)
+                    },
+                    writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
+                    closeUac2 = { uac2Session.close() },
+                    onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
+                )
             // Since Auxio is a music player, only specify an audio renderer to save
             // battery/apk size/cache size]
             val audioRenderer = RenderersFactory { handler, _, audioListener, _, _ ->
@@ -1465,6 +1608,7 @@ class ExoPlaybackStateHolder(
                 lanSyncRepository,
                 ffmpegSink,
                 mediaCodecSink,
+                uac2Session,
             )
         }
     }

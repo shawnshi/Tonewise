@@ -739,6 +739,12 @@ class TonewiseDspEngine : AutoCloseable {
     @Volatile private var iso226VolumeAttenDb: Double = 0.0
     @Volatile private var appliedIso226VolumeAttenDb: Double = 0.0
 
+    // Cached FIR impulse state so nativeHandle recreation (on sample-rate/channel change) preserves FIR.
+    private var cachedFirLeft: DoubleArray? = null
+    private var cachedFirRight: DoubleArray? = null
+    private var cachedFirSampleRateHz: Int = 48_000
+    private var cachedFirDryWetMix: Double = 1.0
+
     private var nativeHandle: Long = 0L
     private var nativeSampleRateHz: Int = -1
     private var nativeChannels: Int = -1
@@ -877,6 +883,13 @@ class TonewiseDspEngine : AutoCloseable {
             nativeSampleRateHz = sampleRateHz
             nativeChannels = channels
             pushNativeConfigLocked(created)
+            val firL = cachedFirLeft
+            val firR = cachedFirRight
+            if (firL != null && firR != null) {
+                runCatching {
+                    TonewiseCore.dspLoadFirIr(created, firL, firR, cachedFirSampleRateHz, cachedFirDryWetMix)
+                }
+            }
         }
         return created
     }
@@ -1007,20 +1020,33 @@ class TonewiseDspEngine : AutoCloseable {
 
     fun loadFirImpulse(left: DoubleArray, right: DoubleArray, irSampleRateHz: Int, dryWetMix: Double = 1.0): Boolean =
         synchronized(stateLock) {
+            val safeMix = if (dryWetMix.isFinite()) dryWetMix.coerceIn(0.0, 1.0) else 1.0
+            val safeRate = irSampleRateHz.coerceIn(8_000, 768_000)
+            cachedFirLeft = left.copyOf()
+            cachedFirRight = right.copyOf()
+            cachedFirSampleRateHz = safeRate
+            cachedFirDryWetMix = safeMix
             val handle = ensureNativeEngineLocked()
             if (handle == 0L) return@synchronized false
-            TonewiseCore.dspLoadFirIr(handle, left, right, irSampleRateHz, dryWetMix) == 0
+            TonewiseCore.dspLoadFirIr(handle, cachedFirLeft!!, cachedFirRight!!, safeRate, safeMix) == 0
         }
 
     fun clearFirImpulse() =
         synchronized(stateLock) {
+            cachedFirLeft = null
+            cachedFirRight = null
             if (nativeHandle != 0L) TonewiseCore.dspClearFirIr(nativeHandle)
         }
 
     fun setFirDryWetMix(mix: Double) =
         synchronized(stateLock) {
-            if (nativeHandle != 0L) TonewiseCore.dspSetFirMix(nativeHandle, mix.coerceIn(0.0, 1.0))
+            val safeMix = if (mix.isFinite()) mix.coerceIn(0.0, 1.0) else 1.0
+            cachedFirDryWetMix = safeMix
+            if (nativeHandle != 0L) TonewiseCore.dspSetFirMix(nativeHandle, safeMix)
         }
+
+    val hasLoadedFirImpulse: Boolean
+        get() = synchronized(stateLock) { cachedFirLeft != null && cachedFirRight != null }
 
     private fun applyPendingConfigLocked() {
         val next = pendingConfig.getAndSet(null)
@@ -1933,6 +1959,61 @@ class TonewiseDspEngine : AutoCloseable {
             val delayMs: Double,
             val twoPole: Boolean,
         )
+
+        data class ExtendedApoDirectives(
+            val boundDeviceName: String? = null,
+            val firImpulsePath: String? = null,
+            val iso226Enabled: Boolean? = null,
+            val iso226RefSplDb: Double? = null,
+        )
+
+        fun parseExtendedApoDirectives(text: String): ExtendedApoDirectives {
+            var deviceName: String? = null
+            var firPath: String? = null
+            var isoEnabled: Boolean? = null
+            var isoRefSpl: Double? = null
+            for (rawLine in text.lines()) {
+                val line = rawLine.trim().trimStart('\uFEFF')
+                if (line.isEmpty()) continue
+                val stripped = line.trimStart('#', ';', '/').trim()
+                when {
+                    stripped.startsWith("Device:", ignoreCase = true) -> {
+                        val v = stripped.substringAfter(':').trim()
+                        if (v.isNotEmpty() && !v.equals("all", ignoreCase = true)) {
+                            deviceName = v
+                        }
+                    }
+                    stripped.startsWith("Convolution:", ignoreCase = true) ||
+                        stripped.startsWith("Conv:", ignoreCase = true) ||
+                        stripped.startsWith("FIR:", ignoreCase = true) -> {
+                        val v = stripped.substringAfter(':').trim().trim('"')
+                        if (v.isNotEmpty()) firPath = v
+                    }
+                    stripped.startsWith("ISO226:", ignoreCase = true) ||
+                        stripped.startsWith("ISO 226:", ignoreCase = true) -> {
+                        val v = stripped.substringAfter(':').trim()
+                        val tokens = v.split(Regex("[\\s,;]+")).filter { it.isNotEmpty() }
+                        if (tokens.isNotEmpty()) {
+                            isoEnabled =
+                                tokens[0].equals("on", true) ||
+                                    tokens[0].equals("true", true) ||
+                                    tokens[0] == "1"
+                            tokens.getOrNull(1)
+                                ?.replace(Regex("db$", RegexOption.IGNORE_CASE), "")
+                                ?.toDoubleOrNull()
+                                ?.takeIf { it.isFinite() }
+                                ?.let { isoRefSpl = it.coerceIn(70.0, 90.0) }
+                        }
+                    }
+                }
+            }
+            return ExtendedApoDirectives(
+                boundDeviceName = deviceName,
+                firImpulsePath = firPath,
+                iso226Enabled = isoEnabled,
+                iso226RefSplDb = isoRefSpl,
+            )
+        }
 
         private fun parseApoNumericToken(token: String, suffixRegex: Regex): Double? =
             token.replace(suffixRegex, "").trim().toDoubleOrNull()

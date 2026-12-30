@@ -1562,6 +1562,14 @@ constructor(
                             throw authErr
                         } catch (_: Throwable) {
                         }
+                        try {
+                            syncDspProfilesFromHost(cleanBase, token, cancelToken)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (authErr: LanSyncAuthException) {
+                            throw authErr
+                        } catch (_: Throwable) {
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (authErr: LanSyncAuthException) {
@@ -3016,6 +3024,60 @@ constructor(
         val dir = File(context.filesDir, ".tonewise")
         if (!dir.exists()) dir.mkdirs()
         File(dir, name).writeBytes(bytes)
+    }
+
+    private suspend fun syncDspProfilesFromHost(
+        cleanBase: String,
+        token: String,
+        cancelToken: LanHttpClient.CancelToken,
+    ) {
+        val manifestRaw = httpGetString("$cleanBase/api/v1/dsp-profiles", token, cancelToken)
+        @Suppress("UNCHECKED_CAST")
+        val root = TonewiseCore.parseJson(manifestRaw) as? Map<String, Any?> ?: return
+        @Suppress("UNCHECKED_CAST")
+        val profiles = root["profiles"] as? List<Map<String, Any?>> ?: return
+        val localDir = File(context.filesDir, com.shawnshi.tonewise.playback.dsp.DspRepository.SYNCED_PROFILES_REL_DIR)
+        if (!localDir.exists()) localDir.mkdirs()
+        val rootCanon = runCatching { localDir.canonicalFile }.getOrNull() ?: return
+
+        var updatedAny = false
+        for (entry in profiles.take(256)) {
+            cancelToken.throwIfCancelled()
+            val relName = (entry["name"] as? String)?.replace('\\', '/')?.trim()?.trimStart('/') ?: continue
+            if (relName.isEmpty() || relName.contains("..") || relName.contains(':') || relName.contains('\u0000')) continue
+            val lower = relName.lowercase()
+            if (!lower.endsWith(".txt") && !lower.endsWith(".wav")) continue
+
+            val remoteSha = (entry["sha256"] as? String)?.trim().orEmpty()
+            val targetFile = runCatching { File(localDir, relName).canonicalFile }.getOrNull() ?: continue
+            if (!targetFile.path.startsWith(rootCanon.path + File.separator)) continue
+
+            val kvKey = "dsp_profile_sha_$relName"
+            val localSha = syncDb.syncKvDao().getValue(kvKey).orEmpty()
+            val needsDownload =
+                !targetFile.isFile ||
+                    (remoteSha.isNotEmpty() && !localSha.equals(remoteSha, ignoreCase = true))
+            if (!needsDownload) continue
+
+            targetFile.parentFile?.mkdirs()
+            val encodedPath =
+                relName.split('/').joinToString("/") { seg ->
+                    java.net.URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+                }
+            LanHttpClient.downloadFileToTempAndReplace(
+                url = "$cleanBase/api/v1/dsp-profiles/$encodedPath",
+                bearerToken = token,
+                targetFile = targetFile,
+                cancelToken = cancelToken,
+            )
+            if (remoteSha.isNotEmpty()) {
+                syncDb.syncKvDao().putValue(SyncKvEntity(kvKey, remoteSha))
+            }
+            updatedAny = true
+        }
+        if (updatedAny) {
+            dspRepository.refreshSyncedDeviceProfiles()
+        }
     }
 
     fun moveScene(fromIndex: Int, toIndex: Int) {

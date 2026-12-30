@@ -195,7 +195,7 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
     private void UpdateGainMatchedBypassLinearUnlocked()
     {
         double db = double.IsFinite(_lastReplayGainDb + _rmsShiftDb + _headroomDb)
-            ? Math.Clamp(_lastReplayGainDb + _rmsShiftDb + _headroomDb, -24.0, 12.0)
+            ? Math.Clamp(_lastReplayGainDb + _rmsShiftDb + _headroomDb, -48.0, 24.0)
             : 0.0;
         _targetGainMatchedBypassLinear = Math.Pow(10.0, db / 20.0);
         _currentGainMatchedBypassLinear = _targetGainMatchedBypassLinear;

@@ -22,6 +22,9 @@ data class Uac2DeviceProfile(
     val audioControlInterface: Int,
     val clockSourceIds: List<Int>,
     val streamingAlts: List<Uac2FormatAltSetting>,
+    val featureUnitId: Int = 0,
+    val hasHardwareVolume: Boolean = false,
+    val hasHardwareMute: Boolean = false,
 ) {
     fun bestAltSettingFor(channels: Int, minBits: Int = 16): Uac2FormatAltSetting? =
         streamingAlts
@@ -43,12 +46,16 @@ object Uac2DescriptorParser {
     private const val SUBCLASS_AUDIOSTREAMING = 0x02
     private const val PROTOCOL_UAC2 = 0x20
 
+    private const val AC_FEATURE_UNIT = 0x06
     private const val AC_CLOCK_SOURCE = 0x0A
     private const val AS_GENERAL = 0x01
     private const val AS_FORMAT_TYPE = 0x02
 
     fun parse(rawDescriptors: ByteArray): Uac2DeviceProfile? {
         var acInterface = -1
+        var featureUnitId = 0
+        var hasHardwareVolume = false
+        var hasHardwareMute = false
         val clockIds = mutableListOf<Int>()
         val alts = mutableListOf<Uac2FormatAltSetting>()
 
@@ -129,6 +136,21 @@ object Uac2DescriptorParser {
                         if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_CLOCK_SOURCE && len >= 8) {
                             val clockId = rawDescriptors[off + 3].toInt() and 0xFF
                             if (clockId !in clockIds) clockIds += clockId
+                        } else if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_FEATURE_UNIT && len >= 10) {
+                            // UAC2 Feature Unit: bUnitID(3), bSourceID(4), bmaControls(0)(5..8) [LE uint32]
+                            val unitId = rawDescriptors[off + 3].toInt() and 0xFF
+                            val masterCtrl =
+                                (rawDescriptors[off + 5].toInt() and 0xFF) or
+                                    ((rawDescriptors[off + 6].toInt() and 0xFF) shl 8) or
+                                    ((rawDescriptors[off + 7].toInt() and 0xFF) shl 16) or
+                                    ((rawDescriptors[off + 8].toInt() and 0xFF) shl 24)
+                            val rwMute = (masterCtrl and 0x03) == 0x03
+                            val rwVol = (masterCtrl and 0x0C) == 0x0C
+                            if (featureUnitId == 0 || rwVol) {
+                                featureUnitId = unitId
+                                hasHardwareMute = hasHardwareMute || rwMute
+                                hasHardwareVolume = hasHardwareVolume || rwVol
+                            }
                         } else if (curSubClass == SUBCLASS_AUDIOSTREAMING) {
                             if (subType == AS_GENERAL && len >= 16) {
                                 // UAC2 AS_GENERAL: bTerminalLink(3), bmControls(4), bFormatType(5), bmFormats(6..9), bNrChannels(10)
@@ -180,7 +202,14 @@ object Uac2DescriptorParser {
         flushAlt()
 
         if (acInterface < 0 || alts.isEmpty()) return null
-        return Uac2DeviceProfile(acInterface, clockIds, alts)
+        return Uac2DeviceProfile(
+            audioControlInterface = acInterface,
+            clockSourceIds = clockIds,
+            streamingAlts = alts,
+            featureUnitId = featureUnitId,
+            hasHardwareVolume = hasHardwareVolume,
+            hasHardwareMute = hasHardwareMute,
+        )
     }
 
     private fun Int.ifZero(fallback: () -> Int): Int = if (this != 0) this else fallback()

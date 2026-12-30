@@ -18,7 +18,10 @@
  
 package com.shawnshi.tonewise.playback.audio
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -28,11 +31,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.shawnshi.tonewise.music.resolve
@@ -135,10 +140,47 @@ constructor(
     @Volatile private var lastTruePeakClipCount: Long = 0L
     private var routeListener: ((Boolean) -> Unit)? = null
     private var routeDetailListener: ((OutputRouteType, Int?) -> Unit)? = null
+    private var volumeAttenuationListener: ((Double) -> Unit)? = null
     private var pipelineTargetListener: ((OutputPipelineTarget) -> Unit)? = null
     private var clipResetCallback: (() -> Unit)? = null
+    private var volumeReceiverRegistered: Boolean = false
     @Volatile private var uac2DirectActive: Boolean = false
     @Volatile private var internalResamplerActive: Boolean = false
+
+    private val volumeChangeReceiver =
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == VOLUME_CHANGED_ACTION) {
+                    volumeAttenuationListener?.invoke(computeCurrentSystemVolumeAttenuationDb())
+                }
+            }
+        }
+
+    fun registerVolumeAttenuationListener(listener: (Double) -> Unit) {
+        volumeAttenuationListener = listener
+        listener(computeCurrentSystemVolumeAttenuationDb())
+    }
+
+    fun computeCurrentSystemVolumeAttenuationDb(): Double {
+        val manager = audioManager ?: return 0.0
+        val maxVol = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (maxVol <= 0) return 0.0
+        val curVol = manager.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
+        if (curVol <= 0) return -60.0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val deviceType =
+                runCatching {
+                    val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                    selectPrimaryDevice(outputs)?.type ?: AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }.getOrDefault(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+            val curDb = runCatching { manager.getStreamVolumeDb(AudioManager.STREAM_MUSIC, curVol, deviceType) }.getOrNull()
+            val maxDb = runCatching { manager.getStreamVolumeDb(AudioManager.STREAM_MUSIC, maxVol, deviceType) }.getOrNull()
+            if (curDb != null && maxDb != null && curDb.isFinite() && maxDb.isFinite()) {
+                return (curDb - maxDb).toDouble().coerceIn(-60.0, 0.0)
+            }
+        }
+        return (20.0 * log10(curVol.toDouble() / maxVol.toDouble())).coerceIn(-60.0, 0.0)
+    }
 
     fun setUac2DirectActive(active: Boolean) {
         if (uac2DirectActive != active) {
@@ -157,16 +199,32 @@ constructor(
     fun registerRouteDetailListener(listener: (OutputRouteType, Int?) -> Unit) {
         routeDetailListener = listener
         val cur = _signalPath.value
-        val lockedRate = resolveLockedMixerRate(cur.outputRouteType, cur.hardwareMixerVerified)
-        listener(cur.outputRouteType, lockedRate)
+        val outputs = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
+        val primary = selectPrimaryDevice(outputs)
+        val targetRate = resolveTargetResampleRate(cur.outputRouteType, cur.hardwareMixerVerified, cur.dspBypassed, primary)
+        listener(cur.outputRouteType, targetRate)
     }
 
-    private fun resolveLockedMixerRate(routeType: OutputRouteType, hardwareMixerVerified: Boolean): Int? =
+    private fun resolveTargetResampleRate(
+        routeType: OutputRouteType,
+        hardwareMixerVerified: Boolean,
+        isBitPerfectActive: Boolean,
+        primaryDevice: AudioDeviceInfo?,
+    ): Int? {
         if (!hardwareMixerVerified && !uac2DirectActive && routeType != OutputRouteType.UNKNOWN) {
-            48_000
-        } else {
-            null
+            return 48_000
         }
+        val upsampleMode = playbackSettings.upsamplingMode
+        val srcRate = lastSong?.sampleRateHz ?: 0
+        if (routeType == OutputRouteType.USB_DAC && !isBitPerfectActive && upsampleMode > 0 && srcRate > 0) {
+            val deviceRates =
+                primaryDevice?.sampleRates?.takeIf { it.isNotEmpty() }
+                    ?: if (uac2DirectActive) STANDARD_UAC2_RATES else IntArray(0)
+            val target = resolveIntegerUpsampleTargetRate(srcRate, upsampleMode, deviceRates)
+            if (target > srcRate) return target
+        }
+        return null
+    }
 
     fun setActiveFloatPipeline(enabled: Boolean) {
         activeFloatPipeline = enabled
@@ -267,14 +325,31 @@ constructor(
     fun start(onBitPerfectChanged: (Boolean) -> Unit) {
         routeListener = onBitPerfectChanged
         audioManager?.registerAudioDeviceCallback(deviceCallback, mainHandler)
+        if (!volumeReceiverRegistered) {
+            runCatching {
+                ContextCompat.registerReceiver(
+                    context,
+                    volumeChangeReceiver,
+                    IntentFilter(VOLUME_CHANGED_ACTION),
+                    ContextCompat.RECEIVER_EXPORTED,
+                )
+                volumeReceiverRegistered = true
+            }
+        }
+        volumeAttenuationListener?.invoke(computeCurrentSystemVolumeAttenuationDb())
         refreshRoute()
     }
 
     fun stop() {
         routeListener = null
         routeDetailListener = null
+        volumeAttenuationListener = null
         pipelineTargetListener = null
         clipResetCallback = null
+        if (volumeReceiverRegistered) {
+            runCatching { context.unregisterReceiver(volumeChangeReceiver) }
+            volumeReceiverRegistered = false
+        }
         mainHandler.removeCallbacksAndMessages(null)
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -478,6 +553,12 @@ constructor(
                         if (dspCfg.nightDrcStrength in 1..3) {
                             append(" + Night DRC")
                         }
+                        if (dspCfg.iso226Enabled) {
+                            append(" + ISO 226")
+                        }
+                        if (!dspCfg.firWavPath.isNullOrBlank()) {
+                            append(" + FIR")
+                        }
                         if (dspCfg.limiterEnabled) append(" + 4× True Peak")
                     }
                 else -> if (autoLabel != null) "64-bit Flat ($autoLabel)" else "64-bit Flat"
@@ -536,8 +617,8 @@ constructor(
 
         val detailListener = routeDetailListener
         if (detailListener != null) {
-            val lockedRate = resolveLockedMixerRate(routeType, hardwareMixerVerified)
-            detailListener.invoke(routeType, lockedRate)
+            val targetRate = resolveTargetResampleRate(routeType, hardwareMixerVerified, isBitPerfectActive, primaryDevice)
+            detailListener.invoke(routeType, targetRate)
         }
 
         val listener = routeListener
@@ -651,6 +732,43 @@ constructor(
     data class BitPerfectCandidate(val sampleRateHz: Int, val audioFormatEncoding: Int)
 
     companion object {
+        private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
+        private val STANDARD_UAC2_RATES = intArrayOf(44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000)
+
+        /**
+         * Selects the highest same-family integer multiple output sample rate supported by the endpoint.
+         * Keeps 44.1 kHz and 48 kHz clock families strictly isolated (mirrors PC `HighPrecisionResamplerProvider`).
+         */
+        fun resolveIntegerUpsampleTargetRate(
+            sourceRateHz: Int,
+            upsamplingMode: Int,
+            supportedRates: IntArray,
+        ): Int {
+            if (upsamplingMode <= 0 || sourceRateHz <= 0 || supportedRates.isEmpty()) return sourceRateHz
+            val maxFactor =
+                when (upsamplingMode) {
+                    1 -> 2
+                    2 -> 4
+                    3 -> 16
+                    else -> 1
+                }
+            if (maxFactor <= 1) return sourceRateHz
+            val candidates =
+                when {
+                    sourceRateHz % 44_100 == 0 -> intArrayOf(352_800, 176_400, 88_200)
+                    sourceRateHz % 48_000 == 0 -> intArrayOf(384_000, 192_000, 96_000)
+                    else -> return sourceRateHz
+                }
+            val maxAllowed = sourceRateHz.toLong() * maxFactor
+            val supportedSet = supportedRates.toHashSet()
+            for (cand in candidates) {
+                if (cand > sourceRateHz && cand.toLong() <= maxAllowed && cand in supportedSet) {
+                    return cand
+                }
+            }
+            return sourceRateHz
+        }
+
         const val PCM_ENCODING_INVALID = 0
         const val PCM_ENCODING_16BIT = 2 // AudioFormat.ENCODING_PCM_16BIT
         const val PCM_ENCODING_FLOAT = 4 // AudioFormat.ENCODING_PCM_FLOAT

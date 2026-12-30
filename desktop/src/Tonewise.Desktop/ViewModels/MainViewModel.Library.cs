@@ -335,6 +335,10 @@ public sealed partial class MainViewModel
                     }
                 }
             }
+            if (_uiContext is not null && !ct.IsCancellationRequested)
+            {
+                _ = BackfillMissingReplayGainInBackgroundAsync(musicRoot, ct);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -343,6 +347,175 @@ public sealed partial class MainViewModel
         catch (Exception ex)
         {
             App.WriteCrashLog("MainViewModel.HydrateSecondaryLibraryStateAsync", ex);
+        }
+    }
+
+    private async Task BackfillMissingReplayGainInBackgroundAsync(string musicRoot, CancellationToken ct)
+    {
+        try
+        {
+            // Snapshot mutable UI collections on the calling UI thread before ConfigureAwait(false) hops to ThreadPool.
+            string? manifestPath = _store.ManifestDbPath;
+            if (string.IsNullOrWhiteSpace(manifestPath) || !string.Equals(_store.MusicRoot, musicRoot, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            var queuePriorityUids = PlaybackQueue.Select(t => t.TrackUid).ToHashSet(StringComparer.Ordinal);
+            var candidates = _allTracks
+                .Where(t => !t.ReplayGainTrackDb.HasValue
+                            && !t.ReplayGainAlbumDb.HasValue
+                            && !string.IsNullOrWhiteSpace(t.FullPath)
+                            && !CueSheetParser.TryParseVirtualPath(t.FullPath, out _)
+                            && !IsDsdAudioPath(t.FullPath))
+                .OrderByDescending(t => queuePriorityUids.Contains(t.TrackUid))
+                .ToList();
+            if (candidates.Count == 0) return;
+
+            await Task.Delay(900, ct).ConfigureAwait(false);
+            if (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0) return;
+            if (!string.Equals(_store.MusicRoot, musicRoot, StringComparison.OrdinalIgnoreCase)) return;
+
+            string? stateDbPath = DesktopStateStore.ResolveStateDbPath(manifestPath);
+
+            // Phase 1: Zero-decode harvest from existing 5D acoustic_features_cache
+            var remaining = new List<TrackItem>(candidates.Count);
+            if (!string.IsNullOrWhiteSpace(stateDbPath) && File.Exists(stateDbPath))
+            {
+                var allUids = candidates.Select(c => c.TrackUid).Distinct(StringComparer.Ordinal).ToList();
+                var cachedMap = await Task.Run(
+                    () => DesktopStateStore.LoadAcousticFeatureCache(stateDbPath, allUids, Acoustic5DInferenceService.Fast5DAnalysisVersion),
+                    ct).ConfigureAwait(false);
+
+                var cacheHarvest = new List<(string TrackUid, double RgDb, double? Peak)>();
+                foreach (var tr in candidates)
+                {
+                    if (cachedMap.TryGetValue(tr.TrackUid, out var entry)
+                        && (tr.MtimeMs <= 0 || entry.FileMtimeMs <= 0 || Math.Abs(entry.FileMtimeMs - tr.MtimeMs) <= 2000))
+                    {
+                        try
+                        {
+                            var dto = JsonSerializer.Deserialize<NativeAudioAnalysisDto>(entry.PayloadJson);
+                            if (dto?.ReplayGainTrackDb is { } rg && float.IsFinite(rg))
+                            {
+                                double? pk = float.IsFinite(dto.PeakLinear) && dto.PeakLinear > 1e-6f ? dto.PeakLinear : null;
+                                cacheHarvest.Add((tr.TrackUid, rg, pk));
+                                continue;
+                            }
+                        }
+                        catch { }
+                    }
+                    remaining.Add(tr);
+                }
+
+                if (cacheHarvest.Count > 0 && !ct.IsCancellationRequested && Volatile.Read(ref _curationWriteInProgress) == 0)
+                {
+                    int persisted = await Task.Run(() => _store.BackfillReplayGainBatch(cacheHarvest, manifestPath), ct).ConfigureAwait(false);
+                    if (persisted >= 0)
+                    {
+                        var capturedHarvest = cacheHarvest;
+                        PostToUi(() =>
+                        {
+                            if (Volatile.Read(ref _disposed) == 0
+                                && string.Equals(_store.MusicRoot, musicRoot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                ApplyMeasuredReplayGainInMemory(capturedHarvest);
+                            }
+                        });
+                    }
+                }
+            }
+            else
+            {
+                remaining.AddRange(candidates);
+            }
+
+            // Phase 2: Gentle chunked multi-core BS.1770 fast measurement for remaining untagged tracks
+            const int chunkSize = 16;
+            for (int offset = 0; offset < remaining.Count; offset += chunkSize)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _disposed) != 0 || !string.Equals(_store.MusicRoot, musicRoot, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                while (Volatile.Read(ref _curationWriteInProgress) != 0)
+                {
+                    await Task.Delay(500, ct).ConfigureAwait(false);
+                }
+
+                var chunk = remaining
+                    .Skip(offset)
+                    .Take(chunkSize)
+                    .Where(t => LongPathHelper.FileExists(t.FullPath))
+                    .ToList();
+                if (chunk.Count == 0) continue;
+
+                var ioPaths = chunk.Select(t => LongPathHelper.ToExtendedIfLong(t.FullPath)).ToList();
+                var batchRes = await Task.Run(() => TonewiseCoreClient.AnalyzeAudio5DBatch(ioPaths), ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested) return;
+
+                var byPath = new Dictionary<string, Batch5DAnalysisItemDto>(batchRes.Count, StringComparer.Ordinal);
+                foreach (var item in batchRes)
+                {
+                    byPath[item.Path] = item;
+                }
+
+                var rgBatch = new List<(string TrackUid, double RgDb, double? Peak)>(chunk.Count);
+                var cacheBatch = new List<DesktopStateStore.CachedAcousticFeatureEntry>(chunk.Count);
+                for (int i = 0; i < chunk.Count; i++)
+                {
+                    var tr = chunk[i];
+                    if (byPath.TryGetValue(ioPaths[i], out var item) && item.Analysis is { } dto)
+                    {
+                        if (dto.ReplayGainTrackDb is { } rg && float.IsFinite(rg))
+                        {
+                            double? pk = float.IsFinite(dto.PeakLinear) && dto.PeakLinear > 1e-6f ? dto.PeakLinear : null;
+                            rgBatch.Add((tr.TrackUid, rg, pk));
+                        }
+                        if (!string.IsNullOrWhiteSpace(stateDbPath))
+                        {
+                            cacheBatch.Add(new DesktopStateStore.CachedAcousticFeatureEntry(
+                                tr.TrackUid,
+                                tr.MtimeMs,
+                                Acoustic5DInferenceService.Fast5DAnalysisVersion,
+                                JsonSerializer.Serialize(dto),
+                                item.LyricsHint));
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(stateDbPath) && cacheBatch.Count > 0)
+                {
+                    await Task.Run(() => DesktopStateStore.UpsertAcousticFeatureCacheBatch(stateDbPath, cacheBatch), ct).ConfigureAwait(false);
+                }
+                if (rgBatch.Count > 0)
+                {
+                    while (Volatile.Read(ref _curationWriteInProgress) != 0)
+                    {
+                        await Task.Delay(500, ct).ConfigureAwait(false);
+                    }
+                    int persisted = await Task.Run(() => _store.BackfillReplayGainBatch(rgBatch, manifestPath), ct).ConfigureAwait(false);
+                    if (persisted >= 0)
+                    {
+                        var capturedBatch = rgBatch;
+                        PostToUi(() =>
+                        {
+                            if (Volatile.Read(ref _disposed) == 0
+                                && string.Equals(_store.MusicRoot, musicRoot, StringComparison.OrdinalIgnoreCase))
+                            {
+                                ApplyMeasuredReplayGainInMemory(capturedBatch);
+                            }
+                        });
+                    }
+                }
+
+                await Task.Delay(120, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            App.WriteCrashLog("MainViewModel.BackfillMissingReplayGainInBackgroundAsync", ex);
         }
     }
 

@@ -736,6 +736,29 @@ public sealed class SyncHostServer : IAsyncDisposable
             return Results.Text(json, "application/json", Encoding.UTF8);
         });
 
+        app.MapGet("/api/v1/dsp-profiles", (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out _, out var authErr))
+                return authErr!;
+
+            var manifest = BuildDspProfilesManifest(_tonewiseDir);
+            return Results.Json(new { profiles = manifest });
+        });
+
+        app.MapGet("/api/v1/dsp-profiles/{*name}", (HttpRequest request, string name) =>
+        {
+            if (!TryAuthenticateV2(request, out _, out var authErr))
+                return authErr!;
+
+            if (!TryResolveSafeDspProfilePath(_tonewiseDir, name, out string fullPath, out string contentType))
+                return Results.BadRequest(new { error = "invalid dsp profile path" });
+
+            if (!File.Exists(fullPath))
+                return Results.NotFound(new { error = "dsp profile not found" });
+
+            return Results.File(fullPath, contentType);
+        });
+
         // === v2 LAN Sync Content & Auth Endpoints ===
 
         app.MapGet("/api/v2/ping", (HttpRequest request) => Results.Json(new
@@ -2065,6 +2088,89 @@ public sealed class SyncHostServer : IAsyncDisposable
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         return Convert.ToHexStringLower(SHA256.HashData(fs));
+    }
+
+    public sealed record DspProfileManifestEntry(
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("sha256")] string Sha256,
+        [property: JsonPropertyName("size_bytes")] long SizeBytes);
+
+    public static List<DspProfileManifestEntry> BuildDspProfilesManifest(string tonewiseDir)
+    {
+        const int maxFiles = 256;
+        const long maxBytes = 32L * 1024L * 1024L;
+        string profilesDir = Path.Combine(tonewiseDir, "dsp_profiles");
+        if (!Directory.Exists(profilesDir)) return [];
+
+        string rootFull = Path.GetFullPath(profilesDir);
+        var entries = new List<DspProfileManifestEntry>();
+        foreach (string file in Directory.EnumerateFiles(rootFull, "*", SearchOption.AllDirectories))
+        {
+            if (entries.Count >= maxFiles) break;
+            string ext = Path.GetExtension(file);
+            if (!ext.Equals(".txt", StringComparison.OrdinalIgnoreCase)
+                && !ext.Equals(".wav", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            var fi = new FileInfo(file);
+            if (!fi.Exists || fi.Length <= 0 || fi.Length > maxBytes) continue;
+            string rel = Path.GetRelativePath(rootFull, fi.FullName).Replace('\\', '/');
+            entries.Add(new DspProfileManifestEntry(rel, ComputeSha256Hex(fi.FullName), fi.Length));
+        }
+        entries.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        return entries;
+    }
+
+    public static bool TryResolveSafeDspProfilePath(
+        string tonewiseDir,
+        string? rawRelativeName,
+        out string fullPath,
+        out string contentType)
+    {
+        fullPath = "";
+        contentType = "application/octet-stream";
+        if (string.IsNullOrWhiteSpace(rawRelativeName)) return false;
+
+        string normalized = rawRelativeName.Replace('\\', '/').Trim().TrimStart('/');
+        if (normalized.Length == 0
+            || Path.IsPathRooted(normalized)
+            || normalized.Contains('\0')
+            || normalized.Contains(':'))
+        {
+            return false;
+        }
+        string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0 || segments.Any(s => s == "." || s == ".."))
+        {
+            return false;
+        }
+
+        string ext = Path.GetExtension(normalized);
+        if (ext.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+        {
+            contentType = "text/plain; charset=utf-8";
+        }
+        else if (ext.Equals(".wav", StringComparison.OrdinalIgnoreCase))
+        {
+            contentType = "audio/wav";
+        }
+        else
+        {
+            return false;
+        }
+
+        string profilesDir = Path.GetFullPath(Path.Combine(tonewiseDir, "dsp_profiles"));
+        string rootWithSep = profilesDir.EndsWith(Path.DirectorySeparatorChar)
+            ? profilesDir
+            : profilesDir + Path.DirectorySeparatorChar;
+        string candidate = Path.GetFullPath(Path.Combine(profilesDir, Path.Combine(segments)));
+        if (!candidate.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        fullPath = candidate;
+        return true;
     }
 
     private static readonly Lazy<string> LazyDefaultScenesJson = new(() =>

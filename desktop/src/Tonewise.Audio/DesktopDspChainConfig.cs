@@ -212,15 +212,27 @@ public sealed record DesktopDspChainConfig(
     public static string SerializeDeviceProfileMap(IReadOnlyDictionary<string, DesktopDspChainConfig> map) =>
         JsonSerializer.Serialize(map);
 
-    public static Dictionary<string, DesktopDspChainConfig> DeserializeDeviceProfileMap(string? json)
+    public static Dictionary<string, DesktopDspChainConfig> DeserializeDeviceProfileMap(
+        string? json,
+        bool clearTransientAbBypass = false)
     {
         if (string.IsNullOrWhiteSpace(json)) return new Dictionary<string, DesktopDspChainConfig>(StringComparer.OrdinalIgnoreCase);
         try
         {
             var parsed = JsonSerializer.Deserialize<Dictionary<string, DesktopDspChainConfig>>(json);
-            return parsed is null
-                ? new Dictionary<string, DesktopDspChainConfig>(StringComparer.OrdinalIgnoreCase)
-                : new Dictionary<string, DesktopDspChainConfig>(parsed, StringComparer.OrdinalIgnoreCase);
+            if (parsed is null)
+            {
+                return new Dictionary<string, DesktopDspChainConfig>(StringComparer.OrdinalIgnoreCase);
+            }
+            var map = new Dictionary<string, DesktopDspChainConfig>(parsed.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, v) in parsed)
+            {
+                if (v is null) continue;
+                map[k] = clearTransientAbBypass && v.GainMatchedBypass
+                    ? v with { GainMatchedBypass = false }
+                    : v;
+            }
+            return map;
         }
         catch
         {

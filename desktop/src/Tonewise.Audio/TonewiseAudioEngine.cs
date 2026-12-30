@@ -98,6 +98,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     private int _lastOutputSampleRateHz;
     private int _lastOutputBitsPerSample;
     private bool _useHardwareEndpointVolume;
+    private bool _isVolumeLockedAtUnity;
     private HardwareEndpointVolumeController? _hwVolumeController;
     private bool _isDoPActive;
     private volatile bool _isDsdSource;
@@ -131,6 +132,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         bool HasExtended);
 
     public event Action<DesktopSignalPathState>? SignalPathChanged;
+    public event Action<bool>? ExternalMuteChanged;
+    public event Action<double>? ExternalVolumeChanged;
     public event Action? PlaybackEnded;
     public event Action<string>? GaplessTrackAdvanced;
     public event Action<string>? PlaybackError;
@@ -183,7 +186,9 @@ public sealed class TonewiseAudioEngine : IDisposable
         try
         {
             using var dev = AudioDeviceRouter.ResolveDevice(deviceId);
-            return dev is not null && new HardwareEndpointVolumeController(dev).IsSupported;
+            if (dev is null) return false;
+            var ep = dev.AudioEndpointVolume;
+            return ep is not null && (((int)ep.HardwareSupport & HardwareEndpointVolumeController.EndpointHardwareSupportVolume) != 0);
         }
         catch
         {
@@ -296,13 +301,16 @@ public sealed class TonewiseAudioEngine : IDisposable
             {
                 double safeVol = double.IsFinite(value) ? value : -80.0;
                 _volumeAttenuationDb = Math.Clamp(safeVol, -80.0, 0.0);
-                changed = ApplyVolumeAndIso226Locked();
+                changed = ApplyVolumeAndIso226Locked(writeHardwareVolume: !_isVolumeLockedAtUnity);
             }
             if (changed is not null) SignalPathChanged?.Invoke(changed);
         }
     }
 
     private bool _isMuted;
+    private bool _explicitUnmutePendingForNextOpen;
+    private float? _savedPreDopHardwareDb;
+    private string? _savedPreDopDeviceId;
     private double _sleepFadeLinear = 1.0;
 
     public void SetSleepFadeLinear(double linear)
@@ -334,17 +342,30 @@ public sealed class TonewiseAudioEngine : IDisposable
                 return _isMuted;
             }
         }
-        set
+        set => SetMuted(value, explicitUserAction: true);
+    }
+
+    public void SetMuted(bool muted, bool explicitUserAction)
+    {
+        DesktopSignalPathState? changed;
+        lock (_engineLock)
         {
-            DesktopSignalPathState? changed;
-            lock (_engineLock)
+            bool explicitUnmute = explicitUserAction && (_isMuted || _hwVolumeController is null) && !muted;
+            if (_isMuted == muted && !explicitUnmute) return;
+            _isMuted = muted;
+            if (muted)
             {
-                if (_isMuted == value) return;
-                _isMuted = value;
-                changed = ApplyRuntimeDspConfigLocked();
+                _explicitUnmutePendingForNextOpen = false;
             }
-            if (changed is not null) SignalPathChanged?.Invoke(changed);
+            else if (explicitUserAction && _useHardwareEndpointVolume && _hwVolumeController is null)
+            {
+                _explicitUnmutePendingForNextOpen = true;
+            }
+            changed = ApplyRuntimeDspConfigLocked(
+                allowUnmute: explicitUnmute,
+                writeHardwareVolume: explicitUserAction && !_isVolumeLockedAtUnity);
         }
+        if (changed is not null) SignalPathChanged?.Invoke(changed);
     }
 
     public DesktopSignalPathState CurrentSignalPath { get; private set; } =
@@ -389,7 +410,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         double referenceSplDb,
         double volumeAttenuationDb,
         bool tpdfDitherEnabled,
-        double firDryWetMix = 1.0)
+        double firDryWetMix = 1.0,
+        bool writeHardwareVolume = true)
     {
         DesktopSignalPathState? changed;
         lock (_engineLock)
@@ -402,7 +424,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             _volumeAttenuationDb = Math.Clamp(safeVol, -80.0, 0.0);
             _tpdfDitherEnabled = tpdfDitherEnabled;
             _firDryWetMix = Math.Clamp(safeMix, 0.0, 1.0);
-            changed = ApplyRuntimeDspConfigLocked();
+            changed = ApplyRuntimeDspConfigLocked(writeHardwareVolume: writeHardwareVolume && !_isVolumeLockedAtUnity);
         }
         if (changed is not null) SignalPathChanged?.Invoke(changed);
     }
@@ -437,7 +459,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         NoiseShapingMode? noiseShapingMode = null,
         int? sampleRateResyncDelayMs = null,
         bool? useHardwareEndpointVolume = null,
-        bool? includeLfeInDownmix = null)
+        bool? includeLfeInDownmix = null,
+        bool? isVolumeLockedAtUnity = null)
     {
         double safeRg = double.IsFinite(replayGainDb) ? Math.Clamp(replayGainDb, -48.0, 24.0) : 0.0;
         double safeRef = double.IsFinite(referenceSplDb) ? referenceSplDb : 80.0;
@@ -445,6 +468,8 @@ public sealed class TonewiseAudioEngine : IDisposable
         double safeMix = double.IsFinite(firDryWetMix) ? firDryWetMix : 1.0;
 
         DesktopSignalPathState? changed = null;
+        bool? syncedExternalMute = null;
+        double? syncedExternalVolume = null;
         lock (_engineLock)
         {
             _preferExclusive = preferExclusive;
@@ -457,6 +482,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             _volumeAttenuationDb = Math.Clamp(safeVol, -80.0, 0.0);
             _tpdfDitherEnabled = tpdfDitherEnabled;
             _firDryWetMix = Math.Clamp(safeMix, 0.0, 1.0);
+            if (isVolumeLockedAtUnity.HasValue) _isVolumeLockedAtUnity = isVolumeLockedAtUnity.Value;
             if (resamplerPhaseMode.HasValue) _resamplerPhaseMode = resamplerPhaseMode.Value;
             if (upsamplingMode.HasValue) _upsamplingMode = upsamplingMode.Value;
             if (dsdPlaybackMode.HasValue) _dsdPlaybackMode = dsdPlaybackMode.Value;
@@ -465,9 +491,21 @@ public sealed class TonewiseAudioEngine : IDisposable
             if (sampleRateResyncDelayMs.HasValue) _sampleRateResyncDelayMs = Math.Clamp(sampleRateResyncDelayMs.Value, 0, 500);
             if (useHardwareEndpointVolume.HasValue)
             {
-                if (!useHardwareEndpointVolume.Value && _useHardwareEndpointVolume)
+                if (useHardwareEndpointVolume.Value && !_useHardwareEndpointVolume && _hwVolumeController is { } hwCtl)
                 {
-                    _hwVolumeController?.TryResetToUnityDb();
+                    if (hwCtl.IsMuteSupported && hwCtl.TryGetMute(out bool osMuted) && osMuted != _isMuted)
+                    {
+                        _isMuted = osMuted;
+                        syncedExternalMute = osMuted;
+                    }
+                    if (!_isVolumeLockedAtUnity
+                        && hwCtl.IsSupported
+                        && hwCtl.TryGetAttenuationDb(out double osAttenDb)
+                        && Math.Abs(_volumeAttenuationDb - osAttenDb) > 0.05)
+                    {
+                        _volumeAttenuationDb = osAttenDb;
+                        syncedExternalVolume = osAttenDb;
+                    }
                 }
                 _useHardwareEndpointVolume = useHardwareEndpointVolume.Value;
             }
@@ -493,9 +531,11 @@ public sealed class TonewiseAudioEngine : IDisposable
 
             if (applyToActiveStream)
             {
-                changed = ApplyRuntimeDspConfigLocked(reloadFir);
+                changed = ApplyRuntimeDspConfigLocked(reloadFir, allowUnmute: false, writeHardwareVolume: false);
             }
         }
+        if (syncedExternalMute.HasValue) ExternalMuteChanged?.Invoke(syncedExternalMute.Value);
+        if (syncedExternalVolume.HasValue) ExternalVolumeChanged?.Invoke(syncedExternalVolume.Value);
         if (changed is not null) SignalPathChanged?.Invoke(changed);
     }
 
@@ -702,40 +742,55 @@ public sealed class TonewiseAudioEngine : IDisposable
             {
                 preResolvedDevice = AudioDeviceRouter.ResolveDevice(peekDeviceId);
             }
-            if (!isDsdSource && openedSourceSamples is not null)
+            if (openedSourceSamples is not null && preResolvedDevice is not null)
             {
                 int inRate = openedSourceSamples.WaveFormat.SampleRate;
                 int ch = openedSourceSamples.WaveFormat.Channels;
-                if (allowExclusive && peekPreferExclusive && peekUpsamplingMode != UpsamplingMode.Off && preResolvedDevice is not null)
+                if (allowExclusive && peekPreferExclusive)
                 {
                     try
                     {
-                        int targetUpRate = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
-                            inRate,
-                            peekUpsamplingMode,
-                            rate => ZeroAllocPcmSampleToWaveProvider.SelectNativeExclusiveFormat(
+                        bool SupportsPrewarmRate(int rate) =>
+                            ZeroAllocPcmSampleToWaveProvider.SelectNativeExclusiveFormat(
                                 rate,
                                 ch,
+                                fmt => preResolvedDevice.AudioClient.IsFormatSupported(AudioClientShareMode.Exclusive, fmt)) is not null
+                            || (ch > 2 && ZeroAllocPcmSampleToWaveProvider.SelectNativeExclusiveFormat(
+                                rate,
+                                2,
                                 fmt => preResolvedDevice.AudioClient.IsFormatSupported(AudioClientShareMode.Exclusive, fmt)) is not null);
-                        if (targetUpRate > inRate)
+
+                        int targetExclRate = inRate;
+                        if (!isDsdSource && peekUpsamplingMode != UpsamplingMode.Off)
                         {
-                            HighPrecisionResamplerProvider.PrewarmPolyphaseTable(inRate, targetUpRate, peekPhaseMode);
+                            int upRate = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
+                                inRate,
+                                peekUpsamplingMode,
+                                SupportsPrewarmRate);
+                            if (upRate > inRate) targetExclRate = upRate;
+                        }
+                        if (targetExclRate == inRate && !SupportsPrewarmRate(inRate))
+                        {
+                            targetExclRate = HighPrecisionResamplerProvider.ResolveExclusiveFallbackRate(
+                                inRate,
+                                SupportsPrewarmRate);
+                        }
+                        if (targetExclRate != inRate)
+                        {
+                            HighPrecisionResamplerProvider.PrewarmPolyphaseTable(inRate, targetExclRate, peekPhaseMode);
                         }
                     }
                     catch { }
                 }
-                if (preResolvedDevice is not null)
+                try
                 {
-                    try
+                    int mixRate = preResolvedDevice.AudioClient?.MixFormat?.SampleRate ?? 0;
+                    if (mixRate >= 8000 && mixRate != inRate)
                     {
-                        int mixRate = preResolvedDevice.AudioClient?.MixFormat?.SampleRate ?? 0;
-                        if (mixRate >= 8000 && mixRate != inRate)
-                        {
-                            HighPrecisionResamplerProvider.PrewarmPolyphaseTable(inRate, mixRate, peekPhaseMode);
-                        }
+                        HighPrecisionResamplerProvider.PrewarmPolyphaseTable(inRate, mixRate, peekPhaseMode);
                     }
-                    catch { }
                 }
+                catch { }
             }
         }
         catch
@@ -753,6 +808,9 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
 
         DesktopSignalPathState? signalSnapshotToNotify = null;
+        bool? syncedExternalMuteOnOpen = null;
+        double? syncedExternalVolumeOnOpen = null;
+        HardwareEndpointVolumeController? replacedHwCtlToDispose = null;
         DetachedPlaybackHandles failedHandles = default;
         ExceptionDispatchInfo? capturedException = null;
         bool shouldAcquirePower = false;
@@ -803,7 +861,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                     try { devFriendly = device.DeviceFriendlyName; } catch { }
                     try { resolvedDeviceId = device.ID; } catch { }
                     _isBluetoothRoute = AudioDeviceRouter.IsBluetoothEndpoint(resolvedDeviceId, resolvedDeviceName, devFriendly);
-                    _hwVolumeController = new HardwareEndpointVolumeController(device);
+                    AttachHardwareVolumeControllerLocked(device, out syncedExternalMuteOnOpen, out syncedExternalVolumeOnOpen, out replacedHwCtlToDispose);
                 }
                 else
                 {
@@ -875,8 +933,17 @@ public sealed class TonewiseAudioEngine : IDisposable
                             doPProvider = candidateDop;
                             exclusiveOk = true;
                             doPOk = true;
-                            // Reset hardware endpoint volume to unity 0 dB on DoP entry so bitstream markers are uncorrupted.
-                            _hwVolumeController?.TryResetToUnityDb();
+                            // Save pre-DoP hardware attenuation when user has not opted into Tonewise HW volume control,
+                            // then set unity 0 dB for DoP markers without clearing OS-level mute.
+                            if (!_useHardwareEndpointVolume
+                                && _hwVolumeController is { IsSupported: true } dopHw1
+                                && dopHw1.TryGetMasterVolumeDb(out float preDopDb1)
+                                && preDopDb1 < -0.05f)
+                            {
+                                _savedPreDopHardwareDb ??= preDopDb1;
+                                _savedPreDopDeviceId ??= resolvedDeviceId;
+                            }
+                            _hwVolumeController?.TryResetToUnityDb(allowUnmute: false);
                         }
                         catch
                         {
@@ -900,7 +967,15 @@ public sealed class TonewiseAudioEngine : IDisposable
                                 doPProvider = candidateDop;
                                 exclusiveOk = true;
                                 doPOk = true;
-                                _hwVolumeController?.TryResetToUnityDb();
+                                if (!_useHardwareEndpointVolume
+                                    && _hwVolumeController is { IsSupported: true } dopHw2
+                                    && dopHw2.TryGetMasterVolumeDb(out float preDopDb2)
+                                    && preDopDb2 < -0.05f)
+                                {
+                                    _savedPreDopHardwareDb ??= preDopDb2;
+                                    _savedPreDopDeviceId ??= resolvedDeviceId;
+                                }
+                                _hwVolumeController?.TryResetToUnityDb(allowUnmute: false);
                             }
                             catch
                             {
@@ -913,6 +988,15 @@ public sealed class TonewiseAudioEngine : IDisposable
 
                 if (!doPOk && !_isAsioNativeDsdActive)
                 {
+                    if (!_useHardwareEndpointVolume && _savedPreDopHardwareDb is float restorePreDopDb)
+                    {
+                        if (string.Equals(resolvedDeviceId, _savedPreDopDeviceId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _hwVolumeController?.TrySetMasterVolumeDb(restorePreDopDb, _isMuted, out _, allowUnmute: false);
+                        }
+                        _savedPreDopHardwareDb = null;
+                        _savedPreDopDeviceId = null;
+                    }
                     if (sourceSamples is null)
                     {
                         throw new InvalidOperationException("Failed to open audio sample stream.");
@@ -920,6 +1004,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                     readAhead = new DecodeReadAheadSampleProvider(sourceWaveStream, sourceSamples, sourceDisposable);
                     sourceDisposable = readAhead;
 
+                    GaplessSampleProvider? capturedGaplessForTransition = null;
                     gapless = new GaplessSampleProvider(
                         filePath,
                         sourceWaveStream,
@@ -932,6 +1017,10 @@ public sealed class TonewiseAudioEngine : IDisposable
                             double newRgDb = double.IsFinite(transition.ReplayGainDb) ? transition.ReplayGainDb : 0.0;
                             lock (_engineLock)
                             {
+                                if (capturedGaplessForTransition is null || !ReferenceEquals(_gapless, capturedGaplessForTransition))
+                                {
+                                    return;
+                                }
                                 CurrentFilePath = newPath;
                                 _isDsdSource = nextIsDsd;
                                 _activeReplayGainDb = newRgDb;
@@ -943,6 +1032,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                                         Volatile.Write(ref _sourceSamples, nextSamples);
                                     }
                                 }
+                                var activeDsp = _dsp;
                                 bool dspChanged = false;
                                 if (transition.HasProfileOverride)
                                 {
@@ -954,28 +1044,34 @@ public sealed class TonewiseAudioEngine : IDisposable
                                     _extendedDsp = _extendedDsp with { CrossfeedEnabled = transition.CrossfeedEnabled.Value };
                                     dspChanged = true;
                                 }
-                                if (dspChanged && dsp is not null)
+                                double effectiveRgDb = ResolveEffectiveReplayGainDb(newRgDb);
+                                bool hasLufsOffset = Math.Abs(effectiveRgDb - newRgDb) > 1e-4;
+                                if (dspChanged && activeDsp is not null)
                                 {
-                                    dsp.Configure(
+                                    activeDsp.Configure(
                                         _activeProfile,
-                                        newRgDb,
-                                        transition.PrecomputedEffectivePreampDb,
+                                        effectiveRgDb,
+                                        hasLufsOffset ? null : transition.PrecomputedEffectivePreampDb,
                                         transition.PrecomputedRmsShiftDb);
-                                    ConfigureExtendedDspForCurrentStateLocked(dsp, newRgDb);
+                                    ConfigureExtendedDspForCurrentStateLocked(activeDsp, newRgDb);
                                     UpdateBypassSnapshotLocked();
                                 }
                                 else
                                 {
+                                    if (activeDsp is not null)
+                                    {
+                                        activeDsp.SetReplayGainDb(effectiveRgDb);
+                                        ConfigureExtendedDspForCurrentStateLocked(activeDsp, newRgDb);
+                                    }
                                     UpdateBypassSnapshotLocked();
-                                    dsp?.SetReplayGainDb(newRgDb);
                                 }
-                                if (dsp is not null)
+                                if (activeDsp is not null)
                                 {
-                                    dsp.IsBypassed = ShouldBypassDspLocked(exclusiveOk);
+                                    activeDsp.IsBypassed = ShouldBypassDspLocked(exclusiveOk);
                                 }
                             }
                         });
-                    var capturedGaplessForTransition = gapless;
+                    capturedGaplessForTransition = gapless;
                     gapless.TrackTransitioned += nextPath =>
                     {
                         try
@@ -1014,20 +1110,29 @@ public sealed class TonewiseAudioEngine : IDisposable
                         try
                         {
                             asio = new TonewiseAsioOutput(driver);
+                            int inAsioRate = gapless.WaveFormat.SampleRate;
+                            int targetAsioRate = inAsioRate;
                             if (!_isDsdSource && _upsamplingMode != UpsamplingMode.Off)
                             {
-                                int targetAsioRate = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
-                                    gapless.WaveFormat.SampleRate,
+                                int upAsio = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
+                                    inAsioRate,
                                     _upsamplingMode,
                                     rate => asio.IsSampleRateSupported(rate));
-                                if (targetAsioRate > gapless.WaveFormat.SampleRate)
-                                {
-                                    exclusiveUpsampler = new HighPrecisionResamplerProvider(gapless, targetAsioRate, _resamplerPhaseMode);
-                                    dsp.Dispose();
-                                    dsp = new DspSampleProvider(exclusiveUpsampler);
-                                    _activeDitherBitDepth = 24;
-                                    ConfigureDspLocked(dsp, reloadFir: true);
-                                }
+                                if (upAsio > inAsioRate) targetAsioRate = upAsio;
+                            }
+                            if (targetAsioRate == inAsioRate && !asio.IsSampleRateSupported(inAsioRate))
+                            {
+                                targetAsioRate = HighPrecisionResamplerProvider.ResolveExclusiveFallbackRate(
+                                    inAsioRate,
+                                    rate => asio.IsSampleRateSupported(rate));
+                            }
+                            if (targetAsioRate != inAsioRate)
+                            {
+                                exclusiveUpsampler = new HighPrecisionResamplerProvider(gapless, targetAsioRate, _resamplerPhaseMode);
+                                dsp.Dispose();
+                                dsp = new DspSampleProvider(exclusiveUpsampler);
+                                _activeDitherBitDepth = 24;
+                                ConfigureDspLocked(dsp, reloadFir: true);
                             }
                             var asioFloatFmt = WaveFormat.CreateIeeeFloatWaveFormat(dsp.WaveFormat.SampleRate, dsp.WaveFormat.Channels);
                             var asioWaveProvider = new ZeroAllocPcmSampleToWaveProvider(dsp, asioFloatFmt, registerRenderThreadMmcss: false);
@@ -1065,9 +1170,14 @@ public sealed class TonewiseAudioEngine : IDisposable
                             device = AudioDeviceRouter.ResolveDevice(_selectedDeviceId);
                             if (device is not null)
                             {
+                                string? fallbackDevFriendly = null;
                                 try { resolvedDeviceName = device.FriendlyName; } catch { }
+                                try { fallbackDevFriendly = device.DeviceFriendlyName; } catch { }
                                 try { resolvedDeviceId = device.ID; } catch { }
-                                _hwVolumeController = new HardwareEndpointVolumeController(device);
+                                _isBluetoothRoute = AudioDeviceRouter.IsBluetoothEndpoint(resolvedDeviceId, resolvedDeviceName, fallbackDevFriendly);
+                                AttachHardwareVolumeControllerLocked(device, out syncedExternalMuteOnOpen, out syncedExternalVolumeOnOpen, out var prevHwFallback);
+                                replacedHwCtlToDispose ??= prevHwFallback;
+                                ConfigureExtendedDspForCurrentStateLocked(dsp, _activeReplayGainDb);
                             }
                         }
 
@@ -1077,23 +1187,53 @@ public sealed class TonewiseAudioEngine : IDisposable
                         int activeSharedPeriodMs = 10;
                         if (allowExclusive && device is not null && _preferExclusive)
                         {
+                            int inExclRate = gapless.WaveFormat.SampleRate;
+                            int inExclCh = gapless.WaveFormat.Channels;
+                            bool SupportsExclusiveAt(int rate, int ch) =>
+                                ZeroAllocPcmSampleToWaveProvider.SelectNativeExclusiveFormat(
+                                    rate,
+                                    ch,
+                                    fmt => device.AudioClient?.IsFormatSupported(AudioClientShareMode.Exclusive, fmt) ?? false) is not null;
+                            bool SupportsExclusiveRateAnyCh(int rate) =>
+                                SupportsExclusiveAt(rate, inExclCh) || (inExclCh > 2 && SupportsExclusiveAt(rate, 2));
+
+                            int targetExclusiveRate = inExclRate;
                             if (!_isDsdSource && _upsamplingMode != UpsamplingMode.Off)
                             {
-                                int targetUpsampleRate = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
-                                    gapless.WaveFormat.SampleRate,
+                                int upRate = HighPrecisionResamplerProvider.ResolveIntegerUpsampleTargetRate(
+                                    inExclRate,
                                     _upsamplingMode,
-                                    rate => ZeroAllocPcmSampleToWaveProvider.SelectNativeExclusiveFormat(
-                                        rate,
-                                        gapless.WaveFormat.Channels,
-                                        fmt => device.AudioClient?.IsFormatSupported(AudioClientShareMode.Exclusive, fmt) ?? false) is not null);
-                                if (targetUpsampleRate > gapless.WaveFormat.SampleRate)
-                                {
-                                    exclusiveUpsampler = new HighPrecisionResamplerProvider(gapless, targetUpsampleRate, _resamplerPhaseMode);
-                                    dsp.Dispose();
-                                    dsp = new DspSampleProvider(exclusiveUpsampler);
-                                    _activeDitherBitDepth = 24;
-                                    ConfigureDspLocked(dsp, reloadFir: true);
-                                }
+                                    SupportsExclusiveRateAnyCh);
+                                if (upRate > inExclRate) targetExclusiveRate = upRate;
+                            }
+                            if (targetExclusiveRate == inExclRate && !SupportsExclusiveRateAnyCh(inExclRate))
+                            {
+                                targetExclusiveRate = HighPrecisionResamplerProvider.ResolveExclusiveFallbackRate(
+                                    inExclRate,
+                                    SupportsExclusiveRateAnyCh);
+                            }
+
+                            ISampleProvider exclSource = gapless;
+                            ChannelCountSampleProvider? exclChannelAdapter = null;
+                            if (!SupportsExclusiveAt(targetExclusiveRate, inExclCh)
+                                && inExclCh > 2
+                                && SupportsExclusiveAt(targetExclusiveRate, 2))
+                            {
+                                exclChannelAdapter = new ChannelCountSampleProvider(exclSource, 2, _includeLfeInDownmix);
+                                exclSource = exclChannelAdapter;
+                            }
+                            if (targetExclusiveRate != inExclRate)
+                            {
+                                exclusiveUpsampler = new HighPrecisionResamplerProvider(exclSource, targetExclusiveRate, _resamplerPhaseMode);
+                                exclSource = exclusiveUpsampler;
+                            }
+                            if (!ReferenceEquals(exclSource, gapless))
+                            {
+                                dsp.Dispose();
+                                dsp = new DspSampleProvider(exclSource);
+                                _activeChannelAdapter = exclChannelAdapter;
+                                _activeDitherBitDepth = 24;
+                                ConfigureDspLocked(dsp, reloadFir: true);
                             }
 
                             var (exclEventLatencyMs, exclPollLatencyMs) = ResolveExclusiveLatencyMs(dsp.WaveFormat.SampleRate);
@@ -1151,9 +1291,10 @@ public sealed class TonewiseAudioEngine : IDisposable
 
                             if (player is null)
                             {
-                                if (exclusiveUpsampler is not null)
+                                if (exclusiveUpsampler is not null || _activeChannelAdapter is not null)
                                 {
                                     exclusiveUpsampler = null;
+                                    _activeChannelAdapter = null;
                                     dsp.Dispose();
                                     dsp = new DspSampleProvider(gapless);
                                     _activeDitherBitDepth = 24;
@@ -1212,7 +1353,8 @@ public sealed class TonewiseAudioEngine : IDisposable
                             TonewiseWasapiOut? shared = null;
                             try
                             {
-                                var sharedDevice = device ?? AudioDeviceRouter.ResolveDevice(null)
+                                device ??= AudioDeviceRouter.ResolveDevice(null);
+                                var sharedDevice = device
                                     ?? throw new InvalidOperationException("No active WASAPI audio render endpoint found.");
                                 shared = new TonewiseWasapiOut(sharedDevice, AudioClientShareMode.Shared, true, 120);
                                 _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(shared);
@@ -1234,7 +1376,8 @@ public sealed class TonewiseAudioEngine : IDisposable
                             {
                                 try
                                 {
-                                    var sharedDevice = device ?? AudioDeviceRouter.ResolveDevice(null)
+                                    device ??= AudioDeviceRouter.ResolveDevice(null);
+                                    var sharedDevice = device
                                         ?? throw new InvalidOperationException("No active WASAPI audio render endpoint found.");
                                     shared = new TonewiseWasapiOut(sharedDevice, AudioClientShareMode.Shared, false, 150);
                                     _ = WasapiMediaCategoryHelper.TryConfigureMediaCategory(shared);
@@ -1443,7 +1586,12 @@ public sealed class TonewiseAudioEngine : IDisposable
                 signalSnapshotToNotify = UpdateSignalPathSnapshotLocked(exclusiveOk);
 
                 // Route master volume to UAC2/endpoint hardware control if opted-in and supported
-                ApplyVolumeTargetLocked(dsp);
+                bool pendingOpenUnmute = _explicitUnmutePendingForNextOpen;
+                _explicitUnmutePendingForNextOpen = false;
+                ApplyVolumeTargetLocked(
+                    dsp,
+                    allowUnmute: pendingOpenUnmute && !_isMuted,
+                    writeHardwareVolume: pendingOpenUnmute && !_isMuted && !_isVolumeLockedAtUnity);
 
                 // Inject silent DAC PLL/relay lock buffer when hardware sample rate or bit depth switches
                 if ((exclusiveOk || asioOk) && _sampleRateResyncDelayMs > 0)
@@ -1496,7 +1644,9 @@ public sealed class TonewiseAudioEngine : IDisposable
             }
             catch (Exception ex)
             {
-                failedHandles = new DetachedPlaybackHandles(player, sourceDisposable, device, dsp, _timerGuard);
+                var failedHw = _hwVolumeController;
+                _hwVolumeController = null;
+                failedHandles = new DetachedPlaybackHandles(player, sourceDisposable, device, dsp, _timerGuard, failedHw);
                 _timerGuard = null;
                 CurrentFilePath = null;
                 _gapless = null;
@@ -1527,6 +1677,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             }
         }
 
+        try { replacedHwCtlToDispose?.Dispose(); } catch { }
         if (failedHandles.HasAny)
         {
             DisposeDetachedHandles(failedHandles);
@@ -1538,6 +1689,14 @@ public sealed class TonewiseAudioEngine : IDisposable
         else if (shouldReleasePower)
         {
             _powerGuard.ReleaseImmediate();
+        }
+        if (syncedExternalMuteOnOpen.HasValue)
+        {
+            ExternalMuteChanged?.Invoke(syncedExternalMuteOnOpen.Value);
+        }
+        if (syncedExternalVolumeOnOpen.HasValue)
+        {
+            ExternalVolumeChanged?.Invoke(syncedExternalVolumeOnOpen.Value);
         }
         if (signalSnapshotToNotify is not null)
         {
@@ -1610,9 +1769,14 @@ public sealed class TonewiseAudioEngine : IDisposable
                 double safeNextRg = double.IsFinite(effectiveTransition.ReplayGainDb)
                     ? Math.Clamp(effectiveTransition.ReplayGainDb, -48.0, 24.0)
                     : 0.0;
+                double effectiveNextRg;
+                lock (_engineLock)
+                {
+                    effectiveNextRg = ResolveEffectiveReplayGainDb(safeNextRg);
+                }
                 double precomputedPreamp = effectiveTransition.ComposedProfile is not null
-                    ? effectiveTransition.ComposedProfile.ComputeEffectivePreampDb(safeNextRg, sp.WaveFormat.SampleRate)
-                    : safeNextRg;
+                    ? effectiveTransition.ComposedProfile.ComputeEffectivePreampDb(effectiveNextRg, sp.WaveFormat.SampleRate)
+                    : effectiveNextRg;
                 double precomputedRms = DesktopDspChainConfig.EstimateRmsLoudnessShiftDb(
                     effectiveTransition.ComposedProfile,
                     sp.WaveFormat.SampleRate);
@@ -1735,22 +1899,22 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
     }
 
-    private DesktopSignalPathState? ApplyVolumeAndIso226Locked()
+    private DesktopSignalPathState? ApplyVolumeAndIso226Locked(bool writeHardwareVolume = false)
     {
         UpdateBypassSnapshotLocked();
         if (_dsp is null) return null;
         _dsp.ConfigureIso226(_iso226Enabled, _iso226RefSplDb, _volumeAttenuationDb);
-        ApplyVolumeTargetLocked(_dsp);
+        ApplyVolumeTargetLocked(_dsp, allowUnmute: false, writeHardwareVolume: writeHardwareVolume);
         _dsp.IsBypassed = !_isDoPActive && ShouldBypassDspLocked(CurrentSignalPath.IsExclusive);
         return UpdateSignalPathSnapshotLocked(CurrentSignalPath.IsExclusive);
     }
 
-    private DesktopSignalPathState? ApplyRuntimeDspConfigLocked(bool reloadFir = false)
+    private DesktopSignalPathState? ApplyRuntimeDspConfigLocked(bool reloadFir = false, bool allowUnmute = false, bool writeHardwareVolume = false)
     {
         UpdateBypassSnapshotLocked();
         _activeWaveProvider?.ConfigureDither(_tpdfDitherEnabled, _noiseShapingMode);
         if (_dsp is null) return null;
-        ConfigureDspLocked(_dsp, reloadFir);
+        ConfigureDspLocked(_dsp, reloadFir, allowUnmute, writeHardwareVolume);
         _dsp.IsBypassed = ShouldBypassDspLocked(CurrentSignalPath.IsExclusive);
         return UpdateSignalPathSnapshotLocked(CurrentSignalPath.IsExclusive);
     }
@@ -1758,14 +1922,158 @@ public sealed class TonewiseAudioEngine : IDisposable
     private static bool HasNonIdentityFilter(BiquadSpec f) =>
         Math.Abs(f.GainDb) > 1e-4 || f.Kind is BiquadKind.LowPass or BiquadKind.HighPass or BiquadKind.Notch;
 
-    private void ApplyVolumeTargetLocked(DspSampleProvider? dsp)
+    private void AttachHardwareVolumeControllerLocked(
+        MMDevice device,
+        out bool? syncedExternalMute,
+        out double? syncedExternalVolume,
+        out HardwareEndpointVolumeController? previousToDispose)
+    {
+        var ctl = new HardwareEndpointVolumeController(device);
+        AttachHardwareVolumeControllerCoreLocked(ctl, out syncedExternalMute, out syncedExternalVolume, out previousToDispose);
+    }
+
+    internal void AttachHardwareVolumeControllerForTesting(
+        HardwareEndpointVolumeController ctl,
+        out bool? syncedExternalMute,
+        out double? syncedExternalVolume)
+    {
+        HardwareEndpointVolumeController? prev;
+        lock (_engineLock)
+        {
+            AttachHardwareVolumeControllerCoreLocked(ctl, out syncedExternalMute, out syncedExternalVolume, out prev);
+        }
+        prev?.Dispose();
+    }
+
+    internal void ApplyVolumeTargetForTesting(DspSampleProvider dsp, bool allowUnmute = false, bool writeHardwareVolume = false)
+    {
+        lock (_engineLock)
+        {
+            ApplyVolumeTargetLocked(dsp, allowUnmute, writeHardwareVolume);
+        }
+    }
+
+    internal void SetDspForTesting(DspSampleProvider? dsp)
+    {
+        lock (_engineLock)
+        {
+            _dsp = dsp;
+        }
+    }
+
+    private void AttachHardwareVolumeControllerCoreLocked(
+        HardwareEndpointVolumeController ctl,
+        out bool? syncedExternalMute,
+        out double? syncedExternalVolume,
+        out HardwareEndpointVolumeController? previousToDispose)
+    {
+        syncedExternalMute = null;
+        syncedExternalVolume = null;
+        previousToDispose = _hwVolumeController;
+        _hwVolumeController = ctl;
+        if (!ctl.IsSupported && !ctl.IsMuteSupported) return;
+
+        if (_useHardwareEndpointVolume
+            && ctl.IsMuteSupported
+            && ctl.TryGetMute(out bool initialOsMuted))
+        {
+            if (_explicitUnmutePendingForNextOpen && !_isMuted && initialOsMuted)
+            {
+                // User explicitly clicked unmute during the async open window; preserve their explicit unmute intent.
+            }
+            else if (initialOsMuted != _isMuted)
+            {
+                _isMuted = initialOsMuted;
+                syncedExternalMute = initialOsMuted;
+            }
+        }
+
+        if (_useHardwareEndpointVolume
+            && ctl.IsSupported
+            && !_isVolumeLockedAtUnity
+            && ctl.TryGetAttenuationDb(out double initialOsAttenDb)
+            && Math.Abs(_volumeAttenuationDb - initialOsAttenDb) > 0.05)
+        {
+            _volumeAttenuationDb = initialOsAttenDb;
+            syncedExternalVolume = initialOsAttenDb;
+        }
+
+        ctl.ExternalVolumeOrMuteChanged += (osMuted, osMasterDb) =>
+        {
+            DesktopSignalPathState? changedSnap = null;
+            bool notifyMute = false;
+            bool notifyVolume = false;
+            double osAttenDb = 0.0;
+            lock (_engineLock)
+            {
+                if (!ReferenceEquals(_hwVolumeController, ctl) || !_useHardwareEndpointVolume) return;
+                if (_isMuted != osMuted)
+                {
+                    _isMuted = osMuted;
+                    notifyMute = true;
+                }
+                if (ctl.IsSupported)
+                {
+                    osAttenDb = ctl.ConvertMasterDbToAttenuationDb(osMasterDb);
+                    if (!_isVolumeLockedAtUnity && Math.Abs(_volumeAttenuationDb - osAttenDb) > 0.05)
+                    {
+                        _volumeAttenuationDb = osAttenDb;
+                        notifyVolume = true;
+                    }
+                }
+                if (notifyMute || notifyVolume)
+                {
+                    UpdateBypassSnapshotLocked();
+                    if (_dsp is not null)
+                    {
+                        if (ctl.IsSupported && !_isAsioActive)
+                        {
+                            _dsp.ConfigureHardwareVolumeAttenuation(osAttenDb);
+                            _dsp.ConfigureIso226(_iso226Enabled, _iso226RefSplDb, osAttenDb);
+                            _dsp.ConfigureMasterVolume(0.0, muted: _isMuted || osAttenDb <= -79.5);
+                        }
+                        else
+                        {
+                            ApplyVolumeTargetLocked(_dsp, allowUnmute: false, writeHardwareVolume: false);
+                        }
+                        _dsp.IsBypassed = !_isDoPActive && ShouldBypassDspLocked(CurrentSignalPath.IsExclusive);
+                        changedSnap = UpdateSignalPathSnapshotLocked(CurrentSignalPath.IsExclusive);
+                    }
+                }
+            }
+            if (notifyMute) ExternalMuteChanged?.Invoke(osMuted);
+            if (notifyVolume) ExternalVolumeChanged?.Invoke(osAttenDb);
+            if (changedSnap is not null) SignalPathChanged?.Invoke(changedSnap);
+        };
+    }
+
+    private void ApplyVolumeTargetLocked(DspSampleProvider? dsp, bool allowUnmute = false, bool writeHardwareVolume = false)
     {
         if (dsp is null) return;
         bool useHw = _useHardwareEndpointVolume && !_isAsioActive && _hwVolumeController is { IsSupported: true };
-        if (useHw && _hwVolumeController!.TrySetMasterVolumeDb(_volumeAttenuationDb, _isMuted, out _))
+        if (useHw)
         {
-            dsp.ConfigureHardwareVolumeAttenuation(_volumeAttenuationDb);
-            dsp.ConfigureMasterVolume(0.0, muted: _isMuted || _volumeAttenuationDb <= -79.5);
+            if (writeHardwareVolume && !_isVolumeLockedAtUnity)
+            {
+                if (_hwVolumeController!.TrySetMasterVolumeDb(_volumeAttenuationDb, _isMuted, out _, allowUnmute))
+                {
+                    dsp.ConfigureHardwareVolumeAttenuation(_volumeAttenuationDb);
+                    dsp.ConfigureMasterVolume(0.0, muted: _isMuted || _volumeAttenuationDb <= -79.5);
+                }
+                else
+                {
+                    dsp.ConfigureHardwareVolumeAttenuation(0.0);
+                    dsp.ConfigureMasterVolume(_volumeAttenuationDb, _isMuted);
+                }
+            }
+            else
+            {
+                double liveHwDb = _hwVolumeController!.TryGetAttenuationDb(out double osAttenDb)
+                    ? osAttenDb
+                    : _volumeAttenuationDb;
+                dsp.ConfigureHardwareVolumeAttenuation(liveHwDb);
+                dsp.ConfigureMasterVolume(0.0, muted: _isMuted || liveHwDb <= -79.5);
+            }
         }
         else
         {
@@ -1818,13 +2126,13 @@ public sealed class TonewiseAudioEngine : IDisposable
             nightDrcStrength: _extendedDsp.NightDrcStrength);
     }
 
-    private void ConfigureDspLocked(DspSampleProvider dsp, bool reloadFir)
+    private void ConfigureDspLocked(DspSampleProvider dsp, bool reloadFir, bool allowUnmute = false, bool writeHardwareVolume = false)
     {
         UpdateBypassSnapshotLocked();
         double effectiveRgDb = ResolveEffectiveReplayGainDb(_activeReplayGainDb);
         dsp.Configure(_activeProfile, effectiveRgDb);
         dsp.ConfigureIso226(_iso226Enabled, _iso226RefSplDb, _volumeAttenuationDb);
-        ApplyVolumeTargetLocked(dsp);
+        ApplyVolumeTargetLocked(dsp, allowUnmute, writeHardwareVolume);
         dsp.SetSleepFadeLinear(_sleepFadeLinear);
         // Final-stage TPDF + Noise Shaping is applied on double samples inside ZeroAllocPcmSampleToWaveProvider
         // immediately before integer quantization so Float32/Shared/ASIO never double-dither.
@@ -1863,7 +2171,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     }
 
     private bool ShouldBypassDspLocked(bool exclusiveOk) =>
-        ShouldBypassDspFromSnapshot(_bypassSnapshot, exclusiveOk, _isDsdSource, _activeReplayGainDb);
+        ShouldBypassDspFromSnapshot(_bypassSnapshot, exclusiveOk, _isDsdSource, ResolveEffectiveReplayGainDb(_activeReplayGainDb));
 
     public void TogglePlayPause()
     {
@@ -2155,6 +2463,15 @@ public sealed class TonewiseAudioEngine : IDisposable
         lock (_engineLock)
         {
             _playSessionGen++;
+            if (_isDoPActive
+                && !_useHardwareEndpointVolume
+                && _savedPreDopHardwareDb is float restoreOnStopDb
+                && string.Equals(_cachedDeviceId, _savedPreDopDeviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                _hwVolumeController?.TrySetMasterVolumeDb(restoreOnStopDb, _isMuted, out _, allowUnmute: false);
+            }
+            _savedPreDopHardwareDb = null;
+            _savedPreDopDeviceId = null;
             detached = DetachPlaybackHandlesLocked();
             pendingTeardown = _pendingErrorTeardown;
             _pendingErrorTeardown = null;
@@ -2302,7 +2619,9 @@ public sealed class TonewiseAudioEngine : IDisposable
             else if (_isAsioActive)
                 badge = $"DSD → 352.8kHz DXD ({_dsdLowPassCutoffKhz}kHz LPF · ASIO)";
             else if (isExclusive)
-                badge = $"DSD → 352.8kHz DXD ({_dsdLowPassCutoffKhz}kHz LPF · WASAPI Exclusive)";
+                badge = _exclusiveUpsampler is not null
+                    ? $"DSD → {_exclusiveUpsampler.OutputSampleRateHz / 1000.0:0.#}kHz PCM ({_dsdLowPassCutoffKhz}kHz LPF · WASAPI Exclusive · Sinc)"
+                    : $"DSD → 352.8kHz DXD ({_dsdLowPassCutoffKhz}kHz LPF · WASAPI Exclusive)";
             else
             {
                 string outRateLabel = outFmt is { SampleRate: > 0 }
@@ -2319,7 +2638,10 @@ public sealed class TonewiseAudioEngine : IDisposable
         }
         else if (isExclusive && _exclusiveUpsampler is not null)
         {
-            badge = $"WASAPI Exclusive · Integer {_exclusiveUpsampler.InputSampleRateHz / 1000.0:0.#}→{_exclusiveUpsampler.OutputSampleRateHz / 1000.0:0.#} kHz ({_exclusiveUpsampler.PhaseMode})";
+            bool isIntRatio = (_exclusiveUpsampler.OutputSampleRateHz % Math.Max(1, _exclusiveUpsampler.InputSampleRateHz) == 0)
+                || (_exclusiveUpsampler.InputSampleRateHz % Math.Max(1, _exclusiveUpsampler.OutputSampleRateHz) == 0);
+            string ratioKind = isIntRatio ? "Integer" : "Sinc";
+            badge = $"WASAPI Exclusive · {ratioKind} {_exclusiveUpsampler.InputSampleRateHz / 1000.0:0.#}→{_exclusiveUpsampler.OutputSampleRateHz / 1000.0:0.#} kHz ({_exclusiveUpsampler.PhaseMode})";
         }
         else if (isExclusive && bypassed)
         {
@@ -2348,12 +2670,10 @@ public sealed class TonewiseAudioEngine : IDisposable
                     : "WASAPI Shared · 64-Bit DSP");
         }
 
-        int bitsPerSample = _isDoPActive ? 24 : (_isDsdSource ? 32 : (outFmt?.BitsPerSample ?? source?.WaveFormat.BitsPerSample ?? 0));
+        int bitsPerSample = _isDoPActive ? 24 : (outFmt?.BitsPerSample ?? (_isDsdSource ? 32 : (source?.WaveFormat.BitsPerSample ?? 0)));
         int sampleRate = _isDoPActive
             ? (outFmt?.SampleRate ?? Math.Max(44100, sourceRate / 16))
-            : (_isDsdSource
-                ? 352_800
-                : (outFmt?.SampleRate ?? _exclusiveUpsampler?.OutputSampleRateHz ?? _sharedResampler?.OutputSampleRateHz ?? sourceRate));
+            : (outFmt?.SampleRate ?? _exclusiveUpsampler?.OutputSampleRateHz ?? _sharedResampler?.OutputSampleRateHz ?? (_isDsdSource ? 352_800 : sourceRate));
 
         bool isBitPerfect = _isDoPActive || ((_isAsioActive || isExclusive) && bypassed && !sincResampled && !_isDsdSource);
         string? combinedWarning = !string.IsNullOrWhiteSpace(_asioFallbackWarning)
@@ -2392,9 +2712,10 @@ public sealed class TonewiseAudioEngine : IDisposable
         IDisposable? SourceDisposable,
         MMDevice? Device,
         DspSampleProvider? Dsp = null,
-        HighResolutionTimerGuard? TimerGuard = null)
+        HighResolutionTimerGuard? TimerGuard = null,
+        HardwareEndpointVolumeController? HwVolumeController = null)
     {
-        public bool HasAny => Output is not null || SourceDisposable is not null || Device is not null || Dsp is not null || TimerGuard is not null;
+        public bool HasAny => Output is not null || SourceDisposable is not null || Device is not null || Dsp is not null || TimerGuard is not null || HwVolumeController is not null;
     }
 
     private DetachedPlaybackHandles DetachPlaybackHandlesLocked()
@@ -2403,7 +2724,7 @@ public sealed class TonewiseAudioEngine : IDisposable
         _pausePending = false;
         _pauseRequested = false;
         CurrentFilePath = null;
-        var detached = new DetachedPlaybackHandles(_output, _sourceDisposable, _device, _dsp, _timerGuard);
+        var detached = new DetachedPlaybackHandles(_output, _sourceDisposable, _device, _dsp, _timerGuard, _hwVolumeController);
         _timerGuard = null;
         _activeWaveProvider = null;
         Volatile.Write(ref _output, null);
@@ -2434,6 +2755,7 @@ public sealed class TonewiseAudioEngine : IDisposable
         try { detached.Output?.Dispose(); } catch { }
         try { detached.Dsp?.Dispose(); } catch { }
         try { detached.SourceDisposable?.Dispose(); } catch { }
+        try { detached.HwVolumeController?.Dispose(); } catch { }
         try { detached.Device?.Dispose(); } catch { }
         try { detached.TimerGuard?.Dispose(); } catch { }
     }

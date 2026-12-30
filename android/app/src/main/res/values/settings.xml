@@ -37,6 +37,13 @@
     <string name="set_key_headset_autoplay" translatable="false">auxio_headset_autoplay</string>
     <string name="set_key_float_output" translatable="false">tonewise_float_output</string>
     <string name="set_key_usb_bit_perfect" translatable="false">tonewise_usb_bit_perfect</string>
+    <string name="set_key_usb_uac2_direct" translatable="false">tonewise_usb_uac2_direct</string>
+    <string name="set_key_internal_resampler_enabled" translatable="false">tonewise_internal_resampler_enabled</string>
+    <string name="set_key_resampler_phase_mode" translatable="false">tonewise_resampler_phase_mode</string>
+    <string name="set_key_upsampling_mode" translatable="false">tonewise_upsampling_mode</string>
+    <string name="set_key_sample_rate_resync_delay_ms" translatable="false">tonewise_sample_rate_resync_delay_ms</string>
+    <string name="set_key_dsd_lowpass_cutoff_khz" translatable="false">tonewise_dsd_lowpass_cutoff_khz</string>
+    <string name="set_key_dsd_target_pcm_rate_hz" translatable="false">tonewise_dsd_target_pcm_rate_hz</string>
     <string name="set_key_replay_gain" translatable="false">auxio_replay_gain</string>
     <string name="set_key_pre_amp" translatable="false">auxio_pre_amp</string>
     <string name="set_key_pre_amp_with" translatable="false">auxio_pre_amp_with</string>
@@ -209,4 +216,65 @@
     <integer name="vinyl_style_classic">0</integer>
     <integer name="vinyl_style_pearl">1</integer>
     <integer name="vinyl_style_diffraction">2</integer>
+
+    <string-array name="entries_resampler_phase_mode">
+        <item>@string/set_resampler_phase_linear</item>
+        <item>@string/set_resampler_phase_apodizing</item>
+        <item>@string/set_resampler_phase_minimum</item>
+    </string-array>
+    <integer-array name="values_resampler_phase_mode">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
+    <string-array name="entries_upsampling_mode">
+        <item>@string/set_upsampling_off</item>
+        <item>@string/set_upsampling_2x</item>
+        <item>@string/set_upsampling_4x</item>
+        <item>@string/set_upsampling_max</item>
+    </string-array>
+    <integer-array name="values_upsampling_mode">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+    </integer-array>
+
+    <string-array name="entries_resync_delay_ms">
+        <item>@string/set_resync_delay_0</item>
+        <item>50 ms</item>
+        <item>100 ms</item>
+        <item>200 ms</item>
+        <item>300 ms</item>
+        <item>500 ms</item>
+    </string-array>
+    <integer-array name="values_resync_delay_ms">
+        <item>0</item>
+        <item>50</item>
+        <item>100</item>
+        <item>200</item>
+        <item>300</item>
+        <item>500</item>
+    </integer-array>
+
+    <string-array name="entries_dsd_lowpass_khz">
+        <item>30 kHz (Standard)</item>
+        <item>50 kHz (Extended)</item>
+    </string-array>
+    <integer-array name="values_dsd_lowpass_khz">
+        <item>30</item>
+        <item>50</item>
+    </integer-array>
+
+    <string-array name="entries_dsd_target_rate">
+        <item>88.2 kHz (Low Power)</item>
+        <item>176.4 kHz (Balanced)</item>
+        <item>352.8 kHz (DXD Studio)</item>
+    </string-array>
+    <integer-array name="values_dsd_target_rate">
+        <item>88200</item>
+        <item>176400</item>
+        <item>352800</item>
+    </integer-array>
 </resources>

@@ -5,14 +5,18 @@
 
 package com.shawnshi.tonewise.playback.audio.uac2
 
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.os.Build
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.roundToInt
 import org.oxycblt.musikr.core.TonewiseCore
 import timber.log.Timber as L
 
@@ -26,15 +30,53 @@ class Uac2UsbSession(private val context: Context) {
     private var claimedAc: UsbInterface? = null
     private var claimedAs: UsbInterface? = null
     private var nativeHandle: Long = 0L
+    private var activeProfile: Uac2DeviceProfile? = null
     private var activeAlt: Uac2FormatAltSetting? = null
     private var activeSampleRateHz: Int = 0
     private var directPcmBuf: ByteBuffer? = null
+    @Volatile private var currentHardwareAttenuationDb: Double = 0.0
 
     val isOpen: Boolean
         get() = synchronized(sessionLock) { nativeHandle != 0L && connection != null }
 
     val currentSampleRateHz: Int
         get() = activeSampleRateHz
+
+    val supportsHardwareVolume: Boolean
+        get() = synchronized(sessionLock) { activeProfile?.hasHardwareVolume == true }
+
+    fun findAnyUac2Device(): UsbDevice? {
+        val mgr = usbManager ?: return null
+        val devices = runCatching { mgr.deviceList.values }.getOrNull() ?: return null
+        for (device in devices) {
+            for (i in 0 until device.interfaceCount) {
+                val iface = device.getInterface(i)
+                if (iface.interfaceClass == UsbConstants.USB_CLASS_AUDIO &&
+                    iface.interfaceProtocol == 0x20
+                ) {
+                    return device
+                }
+            }
+        }
+        return null
+    }
+
+    fun requestPermissionIfNeeded(ctx: Context = context): Boolean {
+        val mgr = usbManager ?: return false
+        val device = findAnyUac2Device() ?: return false
+        if (mgr.hasPermission(device)) return true
+        val intent = Intent(ACTION_USB_PERMISSION).setPackage(ctx.packageName)
+        val flags =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+        val pi = PendingIntent.getBroadcast(ctx, 0, intent, flags)
+        runCatching { mgr.requestPermission(device, pi) }
+            .onFailure { L.w(it, "Failed to request UAC2 USB permission") }
+        return false
+    }
 
     fun findCompatibleUac2Device(): Pair<UsbDevice, Uac2DeviceProfile>? {
         val mgr = usbManager ?: return null
@@ -73,6 +115,9 @@ class Uac2UsbSession(private val context: Context) {
             if (clockId > 0) {
                 setClockSampleRate(conn, clockId, sampleRateHz)
             }
+            if (profile.hasHardwareVolume && profile.featureUnitId > 0) {
+                applyFeatureUnitVolumeDb(conn, profile.audioControlInterface, profile.featureUnitId, currentHardwareAttenuationDb)
+            }
             val fd = conn.fileDescriptor
             val handle =
                 runCatching {
@@ -93,6 +138,7 @@ class Uac2UsbSession(private val context: Context) {
             claimedAc = acIf
             claimedAs = asIf
             nativeHandle = handle
+            activeProfile = profile
             activeAlt = alt
             activeSampleRateHz = sampleRateHz
             true
@@ -135,9 +181,38 @@ class Uac2UsbSession(private val context: Context) {
         claimedAc?.let { runCatching { conn?.releaseInterface(it) } }
         claimedAs = null
         claimedAc = null
+        activeProfile = null
         activeAlt = null
         activeSampleRateHz = 0
         runCatching { conn?.close() }
+    }
+
+    fun setHardwareVolumeDb(attenuationDb: Double): Boolean {
+        val clamped = if (attenuationDb.isFinite()) attenuationDb.coerceIn(-80.0, 0.0) else -80.0
+        currentHardwareAttenuationDb = clamped
+        return synchronized(sessionLock) {
+            val conn = connection ?: return@synchronized false
+            val profile = activeProfile ?: return@synchronized false
+            if (!profile.hasHardwareVolume || profile.featureUnitId <= 0) return@synchronized false
+            applyFeatureUnitVolumeDb(conn, profile.audioControlInterface, profile.featureUnitId, clamped)
+        }
+    }
+
+    private fun applyFeatureUnitVolumeDb(
+        conn: UsbDeviceConnection,
+        acInterface: Int,
+        featureUnitId: Int,
+        attenuationDb: Double,
+    ): Boolean {
+        val rawQ8 = (attenuationDb.coerceIn(-80.0, 0.0) * 256.0).roundToInt().coerceIn(-32767, 0)
+        val payload = ByteArray(2)
+        payload[0] = (rawQ8 and 0xFF).toByte()
+        payload[1] = ((rawQ8 ushr 8) and 0xFF).toByte()
+        val reqType = UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_CLASS or 0x01 // RECIP_INTERFACE
+        val wValue = (0x02 shl 8) or 0 // FU_VOLUME_CONTROL, master channel 0
+        val wIndex = (featureUnitId shl 8) or (acInterface and 0xFF)
+        val sent = conn.controlTransfer(reqType, 0x01 /* SET_CUR */, wValue, wIndex, payload, payload.size, 250)
+        return sent == payload.size
     }
 
     private fun closeAndFail(conn: UsbDeviceConnection): Boolean {
@@ -164,5 +239,9 @@ class Uac2UsbSession(private val context: Context) {
         val wIndex = (clockId shl 8)
         val sent = conn.controlTransfer(reqType, 0x01 /* CUR */, wValue, wIndex, payload, payload.size, 250)
         return sent == payload.size
+    }
+
+    companion object {
+        const val ACTION_USB_PERMISSION = "com.shawnshi.tonewise.action.UAC2_USB_PERMISSION"
     }
 }

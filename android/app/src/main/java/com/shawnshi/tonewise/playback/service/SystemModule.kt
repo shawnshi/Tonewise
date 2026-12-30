@@ -35,6 +35,8 @@ import androidx.media3.extractor.ogg.OggExtractor
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.ts.AdtsExtractor
 import androidx.media3.extractor.wav.WavExtractor
+import com.shawnshi.tonewise.playback.PlaybackSettings
+import com.shawnshi.tonewise.playback.audio.dsd.DsdPcmExtractor
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -57,7 +59,7 @@ class SystemModule {
         DataSource.Factory { ContentDataSource(context) }
 
     @Provides
-    fun extractorsFactory() = ExtractorsFactory {
+    fun extractorsFactory(playbackSettings: PlaybackSettings) = ExtractorsFactory {
         // Define our own extractors so we can exclude non-audio parsers.
         // Ordering is derived from the DefaultExtractorsFactory's optimized ordering:
         // https://docs.google.com/document/d/1w2mKaWMxfz2Ei8-LdxqbPs1VLe_oudB-eryXXw9OvQQ.
@@ -71,6 +73,7 @@ class SystemModule {
             // Enable constant bitrate seeking so that certain MP3s/AACs are seekable
             AdtsExtractor(AdtsExtractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING),
             Mp3Extractor(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING),
+            DsdPcmExtractor(playbackSettings),
         )
     }
 }

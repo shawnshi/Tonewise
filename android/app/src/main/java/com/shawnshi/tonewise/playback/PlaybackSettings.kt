@@ -96,6 +96,41 @@ interface PlaybackSettings : Settings<PlaybackSettings.Listener> {
     /** Update whether Tier-1 user-space UAC2 direct streaming is enabled. */
     fun setUsbUac2Direct(enabled: Boolean) {}
 
+    /** Resampler filter phase mode: 0 = LinearPhase, 1 = Apodizing, 2 = MinimumPhase. */
+    val resamplerPhaseMode: Int
+        get() = 0
+
+    /** Update internal Rust resampler filter phase mode (clamped 0..2). */
+    fun setResamplerPhaseMode(mode: Int) {}
+
+    /** USB DAC integer-multiple upsampling mode: 0 = Off, 1 = 2x, 2 = 4x, 3 = Max. */
+    val upsamplingMode: Int
+        get() = 0
+
+    /** Update USB DAC integer-multiple upsampling mode (clamped 0..3). */
+    fun setUpsamplingMode(mode: Int) {}
+
+    /** Leading silence delay (ms) inserted when output sample rate changes (0..500). */
+    val sampleRateResyncDelayMs: Int
+        get() = 0
+
+    /** Update leading silence delay (ms) on sample-rate switch (clamped 0..500). */
+    fun setSampleRateResyncDelayMs(ms: Int) {}
+
+    /** DSD-to-PCM low-pass decimation filter cutoff in kHz (30 or 50). */
+    val dsdLowPassCutoffKhz: Int
+        get() = 30
+
+    /** Update DSD low-pass cutoff (30 or 50 kHz). */
+    fun setDsdLowPassCutoffKhz(khz: Int) {}
+
+    /** DSD-to-PCM target output sample rate in Hz (88200, 176400, or 352800). */
+    val dsdTargetPcmRateHz: Int
+        get() = 176_400
+
+    /** Update DSD-to-PCM target output sample rate in Hz. */
+    fun setDsdTargetPcmRateHz(rateHz: Int) {}
+
     interface Listener {
         /** Called when one of the ReplayGain configurations have changed. */
         fun onReplayGainSettingsChanged() {}
@@ -197,7 +232,17 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
     }
 
     override val replayGainTargetLufs: Float
-        get() = sharedPreferences.getFloat(KEY_REPLAY_GAIN_TARGET_LUFS, -18f).coerceIn(-23f, -10f)
+        get() {
+            val raw = sharedPreferences.all[KEY_REPLAY_GAIN_TARGET_LUFS]
+            val f =
+                when (raw) {
+                    is Float -> raw
+                    is Number -> raw.toFloat()
+                    is String -> raw.toFloatOrNull() ?: -18f
+                    else -> -18f
+                }
+            return (if (f.isFinite()) f else -18f).coerceIn(-23f, -10f)
+        }
 
     override fun setReplayGainTargetLufs(lufs: Float) {
         val safe = if (lufs.isFinite()) lufs.coerceIn(-23f, -10f) else -18f
@@ -221,6 +266,76 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
     override fun setUsbUac2Direct(enabled: Boolean) {
         sharedPreferences.edit {
             putBoolean(KEY_USB_UAC2_DIRECT, enabled)
+        }
+    }
+
+    override val resamplerPhaseMode: Int
+        get() = readIntPrefCompat(KEY_RESAMPLER_PHASE_MODE, 0).coerceIn(0, 2)
+
+    override fun setResamplerPhaseMode(mode: Int) {
+        sharedPreferences.edit {
+            putInt(KEY_RESAMPLER_PHASE_MODE, mode.coerceIn(0, 2))
+        }
+    }
+
+    override val upsamplingMode: Int
+        get() = readIntPrefCompat(KEY_UPSAMPLING_MODE, 0).coerceIn(0, 3)
+
+    override fun setUpsamplingMode(mode: Int) {
+        sharedPreferences.edit {
+            putInt(KEY_UPSAMPLING_MODE, mode.coerceIn(0, 3))
+        }
+    }
+
+    override val sampleRateResyncDelayMs: Int
+        get() = readIntPrefCompat(KEY_SAMPLE_RATE_RESYNC_DELAY_MS, 0).coerceIn(0, 500)
+
+    override fun setSampleRateResyncDelayMs(ms: Int) {
+        sharedPreferences.edit {
+            putInt(KEY_SAMPLE_RATE_RESYNC_DELAY_MS, ms.coerceIn(0, 500))
+        }
+    }
+
+    override val dsdLowPassCutoffKhz: Int
+        get() {
+            val raw = readIntPrefCompat(KEY_DSD_LOWPASS_CUTOFF_KHZ, 30)
+            return if (raw >= 45) 50 else 30
+        }
+
+    override fun setDsdLowPassCutoffKhz(khz: Int) {
+        sharedPreferences.edit {
+            putInt(KEY_DSD_LOWPASS_CUTOFF_KHZ, if (khz >= 45) 50 else 30)
+        }
+    }
+
+    override val dsdTargetPcmRateHz: Int
+        get() {
+            val raw = readIntPrefCompat(KEY_DSD_TARGET_PCM_RATE_HZ, 176_400)
+            return when {
+                raw >= 300_000 -> 352_800
+                raw >= 120_000 -> 176_400
+                else -> 88_200
+            }
+        }
+
+    override fun setDsdTargetPcmRateHz(rateHz: Int) {
+        val safe =
+            when {
+                rateHz >= 300_000 -> 352_800
+                rateHz >= 120_000 -> 176_400
+                else -> 88_200
+            }
+        sharedPreferences.edit {
+            putInt(KEY_DSD_TARGET_PCM_RATE_HZ, safe)
+        }
+    }
+
+    private fun readIntPrefCompat(key: String, defaultValue: Int): Int {
+        return when (val raw = sharedPreferences.all[key]) {
+            is Int -> raw
+            is Number -> raw.toInt()
+            is String -> raw.toIntOrNull() ?: defaultValue
+            else -> defaultValue
         }
     }
 
@@ -293,7 +408,12 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
             getString(R.string.set_key_float_output),
             getString(R.string.set_key_usb_bit_perfect),
             KEY_INTERNAL_RESAMPLER_ENABLED,
-            KEY_USB_UAC2_DIRECT -> {
+            KEY_RESAMPLER_PHASE_MODE,
+            KEY_UPSAMPLING_MODE,
+            KEY_SAMPLE_RATE_RESYNC_DELAY_MS,
+            KEY_USB_UAC2_DIRECT,
+            KEY_DSD_LOWPASS_CUTOFF_KHZ,
+            KEY_DSD_TARGET_PCM_RATE_HZ -> {
                 L.d("Dispatching audio output setting change")
                 listener.onAudioOutputSettingsChanged()
             }
@@ -304,7 +424,12 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
         const val KEY_REPLAY_GAIN_PREVENT_CLIPPING = "tonewise_replay_gain_prevent_clipping"
         const val KEY_REPLAY_GAIN_TARGET_LUFS = "tonewise_replay_gain_target_lufs"
         const val KEY_INTERNAL_RESAMPLER_ENABLED = "tonewise_internal_resampler_enabled"
+        const val KEY_RESAMPLER_PHASE_MODE = "tonewise_resampler_phase_mode"
+        const val KEY_UPSAMPLING_MODE = "tonewise_upsampling_mode"
+        const val KEY_SAMPLE_RATE_RESYNC_DELAY_MS = "tonewise_sample_rate_resync_delay_ms"
         const val KEY_USB_UAC2_DIRECT = "tonewise_usb_uac2_direct"
+        const val KEY_DSD_LOWPASS_CUTOFF_KHZ = "tonewise_dsd_lowpass_cutoff_khz"
+        const val KEY_DSD_TARGET_PCM_RATE_HZ = "tonewise_dsd_target_pcm_rate_hz"
         const val OLD_KEY_LIB_MUSIC_PLAYBACK_MODE = "auxio_library_playback_mode"
         const val OLD_KEY_DETAIL_MUSIC_PLAYBACK_MODE = "auxio_detail_playback_mode"
     }

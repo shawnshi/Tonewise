@@ -184,7 +184,15 @@ public sealed partial class MainViewModel
             ReplayGainTargetLufs = clamped;
             return;
         }
-        _engine.ReplayGainTargetLufs = clamped;
+        // Resolve TargetLufs inside ReplayGainResolver so "off" mode stays strictly 0.0 dB Bit-Perfect
+        // and peak clipping guards apply after target LUFS shift; keep engine Lufs offset neutral (-18.0).
+        _engine.ReplayGainTargetLufs = -18.0;
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PushEnginePreferences();
+            PreloadNextGaplessTrack();
+            SaveUserSettings();
+        }
     }
 
     [RelayCommand]
@@ -611,19 +619,13 @@ public sealed partial class MainViewModel
                 break;
             }
         }
-        string? currentWorkKey = WorkAwareShuffleEngine.BuildWorkBlockKey(
-            track.WorkName,
-            track.Album,
-            WorkAwareShuffleEngine.BuildAlbumScope(track.Album, track.ConductorsDisplay));
+        string? currentWorkKey = BuildTrackWorkKey(track);
         return ReplayGainResolver.ShouldUseAlbumReplayGain(
             IsShuffleEnabled,
             q.Count,
             idx,
             i => q[i].Album,
-            i => WorkAwareShuffleEngine.BuildWorkBlockKey(
-                q[i].WorkName,
-                q[i].Album,
-                WorkAwareShuffleEngine.BuildAlbumScope(q[i].Album, q[i].ConductorsDisplay)),
+            i => BuildTrackWorkKey(q[i]),
             track.Album,
             currentWorkKey);
     }
@@ -639,7 +641,8 @@ public sealed partial class MainViewModel
             ReplayGainPreAmpWithTagDb,
             ReplayGainPreAmpWithoutTagDb,
             track.ReplayGainPeak,
-            ReplayGainPreventClipping);
+            ReplayGainPreventClipping,
+            ReplayGainTargetLufs);
     }
 
     private void PushEnginePreferences(bool applyToActiveStream = true)
@@ -683,21 +686,23 @@ public sealed partial class MainViewModel
             noiseShapingMode: noiseShaping,
             sampleRateResyncDelayMs: SampleRateResyncDelayMs,
             useHardwareEndpointVolume: UseHardwareEndpointVolume,
-            includeLfeInDownmix: IncludeLfeInDownmix
+            includeLfeInDownmix: IncludeLfeInDownmix,
+            isVolumeLockedAtUnity: IsVolumeLockedByBitPerfect
         );
         UpdateAutoEqBadge();
         RefreshSignalPathGraph();
         DspCurveChanged?.Invoke();
     }
 
-    private void PushAcousticPipeline()
+    private void PushAcousticPipeline(bool writeHardwareVolume = true)
     {
         _engine.SetAcousticPipeline(
             iso226Enabled: IsIso226Enabled,
             referenceSplDb: _eqProfile?.ReferenceSplDb ?? 80.0,
             volumeAttenuationDb: VolumeAttenuationDb,
             tpdfDitherEnabled: IsTpdfDitherEnabled,
-            firDryWetMix: FirDryWetMix
+            firDryWetMix: FirDryWetMix,
+            writeHardwareVolume: writeHardwareVolume && !IsVolumeLockedByBitPerfect
         );
         RefreshSignalPathGraph();
     }
