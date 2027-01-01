@@ -12,7 +12,8 @@ public sealed record PairedDeviceRecord(
     [property: JsonPropertyName("device_name")] string DeviceName,
     [property: JsonPropertyName("token_hash_sha256")] string TokenHashSha256,
     [property: JsonPropertyName("paired_at_ms")] long PairedAtMs,
-    [property: JsonPropertyName("last_sync_ms")] long LastSyncMs
+    [property: JsonPropertyName("last_sync_ms")] long LastSyncMs,
+    [property: JsonPropertyName("last_usb_serial")] string? LastUsbSerial = null
 );
 
 public sealed record SyncOutboxItem(
@@ -58,8 +59,16 @@ public sealed record SyncPolicyConfig(
     [property: JsonPropertyName("target_root")] string TargetRoot = "Music",
     [property: JsonPropertyName("allow_adb_foreign_delete_fallback")] bool AllowAdbForeignDeleteFallback = false,
     [property: JsonPropertyName("large_prune_confirm_threshold_count")] int LargePruneConfirmThresholdCount = 20,
-    [property: JsonPropertyName("large_prune_confirm_threshold_ratio")] double LargePruneConfirmThresholdRatio = 0.30
+    [property: JsonPropertyName("large_prune_confirm_threshold_ratio")] double LargePruneConfirmThresholdRatio = 0.30,
+    [property: JsonPropertyName("usb_auto_sync_enabled")] bool UsbAutoSyncEnabled = true
 );
+
+public enum DeviceOutboxRemoveResult
+{
+    Removed,
+    NotFound,
+    SharedReadOnly
+}
 
 public sealed record ResolvedSyncPolicy(
     [property: JsonPropertyName("mirror_prune_enabled")] bool MirrorPruneEnabled,
@@ -121,6 +130,7 @@ public sealed partial class SyncOutboxAndPairingStore
     private readonly string _outboxPath;
     private readonly string _identityPath;
     private readonly string _syncPolicyPath;
+    private readonly string _deviceSyncPoliciesPath;
     private readonly Lock _gate = new();
     private readonly Lock _resolveCacheLock = new();
     private readonly record struct ManifestFileStamp(bool Exists, long DbTicks, long DbLength, long WalTicks, long WalLength);
@@ -135,6 +145,8 @@ public sealed partial class SyncOutboxAndPairingStore
     private string? _cachedHostId;
     private SyncPolicyConfig? _cachedSyncPolicy;
     private (long WriteTicks, long Length, string Sha256Hex)? _cachedSyncPolicyStamp;
+    private Dictionary<string, SyncPolicyConfig>? _cachedDeviceSyncPolicies;
+    private (long WriteTicks, long Length, string Sha256Hex)? _cachedDeviceSyncPoliciesStamp;
     private Dictionary<string, ManifestTrackRow>? _cachedRowsByUid;
     private sealed record CachedResolvedOutbox(
         ManifestFileStamp ManifestStamp,
@@ -166,6 +178,7 @@ public sealed partial class SyncOutboxAndPairingStore
         _outboxPath = Path.Combine(_tonewiseDir, "sync_outbox.json");
         _identityPath = Path.Combine(_tonewiseDir, "host_identity.json");
         _syncPolicyPath = Path.Combine(_tonewiseDir, "sync_policy.json");
+        _deviceSyncPoliciesPath = Path.Combine(_tonewiseDir, "device_sync_policies.json");
         _pairingCode = GenerateSixDigitCode();
         _pairingCodeIssuedAtUtc = DateTimeOffset.UtcNow;
     }
@@ -219,48 +232,38 @@ public sealed partial class SyncOutboxAndPairingStore
         return (fi.LastWriteTimeUtc.Ticks, fi.Length, hex);
     }
 
-    public SyncPolicyConfig GetSyncPolicy()
+    public SyncPolicyConfig GetSyncPolicy(string? deviceId = null)
     {
         lock (_gate)
         {
-            if (File.Exists(_syncPolicyPath))
+            string? cleanDevice = NormalizePolicyDeviceKey(deviceId);
+            if (cleanDevice is not null)
             {
-                try
+                var perDevice = LoadDeviceSyncPoliciesUnlocked();
+                if (perDevice.TryGetValue(cleanDevice, out var overridePolicy))
                 {
-                    var stamp = ReadFileStamp(_syncPolicyPath);
-                    if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp == stamp)
-                    {
-                        return _cachedSyncPolicy;
-                    }
-                    var loaded = JsonSerializer.Deserialize<SyncPolicyConfig>(File.ReadAllText(_syncPolicyPath, Encoding.UTF8));
-                    if (loaded is not null)
-                    {
-                        _cachedSyncPolicy = NormalizeSyncPolicy(loaded);
-                        _cachedSyncPolicyStamp = stamp;
-                        return _cachedSyncPolicy;
-                    }
-                }
-                catch
-                {
-                    // Fall back to default policy if corrupt
+                    return overridePolicy;
                 }
             }
-            else if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp is null)
-            {
-                return _cachedSyncPolicy;
-            }
-
-            _cachedSyncPolicy = new SyncPolicyConfig();
-            _cachedSyncPolicyStamp = null;
-            return _cachedSyncPolicy;
+            return LoadGlobalSyncPolicyUnlocked();
         }
     }
 
-    public SyncPolicyConfig SetSyncPolicy(SyncPolicyConfig policy)
+    public SyncPolicyConfig SetSyncPolicy(SyncPolicyConfig policy, string? deviceId = null)
     {
         var normalized = NormalizeSyncPolicy(policy ?? new SyncPolicyConfig());
         lock (_gate)
         {
+            string? cleanDevice = NormalizePolicyDeviceKey(deviceId);
+            if (cleanDevice is not null)
+            {
+                var perDevice = LoadDeviceSyncPoliciesUnlocked();
+                perDevice[cleanDevice] = normalized;
+                SaveDeviceSyncPoliciesUnlocked(perDevice);
+                Interlocked.Increment(ref _syncPolicyVersion);
+                return normalized;
+            }
+
             Directory.CreateDirectory(_tonewiseDir);
             string json = JsonSerializer.Serialize(normalized, JsonWriteOptions);
             WriteTextAtomic(_syncPolicyPath, json + "\n");
@@ -269,6 +272,168 @@ public sealed partial class SyncOutboxAndPairingStore
             Interlocked.Increment(ref _syncPolicyVersion);
             return normalized;
         }
+    }
+
+    public bool HasCustomSyncPolicy(string? deviceId)
+    {
+        string? cleanDevice = NormalizePolicyDeviceKey(deviceId);
+        if (cleanDevice is null) return false;
+        lock (_gate)
+        {
+            return LoadDeviceSyncPoliciesUnlocked().ContainsKey(cleanDevice);
+        }
+    }
+
+    public bool ResetDeviceSyncPolicy(string deviceId)
+    {
+        string? cleanDevice = NormalizePolicyDeviceKey(deviceId);
+        if (cleanDevice is null) return false;
+        lock (_gate)
+        {
+            var perDevice = LoadDeviceSyncPoliciesUnlocked();
+            if (!perDevice.Remove(cleanDevice)) return false;
+            SaveDeviceSyncPoliciesUnlocked(perDevice);
+            Interlocked.Increment(ref _syncPolicyVersion);
+            return true;
+        }
+    }
+
+    public void UpdateDeviceUsbSerial(string deviceId, string? usbSerial)
+    {
+        string cleanDevice = (deviceId ?? "").Trim();
+        string? cleanSerial = string.IsNullOrWhiteSpace(usbSerial) ? null : usbSerial.Trim();
+        if (cleanDevice.Length == 0) return;
+        lock (_gate)
+        {
+            var devices = LoadDevicesUnlocked();
+            bool changed = false;
+            for (int i = 0; i < devices.Count; i++)
+            {
+                var d = devices[i];
+                if (string.Equals(d.DeviceId, cleanDevice, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(d.LastUsbSerial, cleanSerial, StringComparison.Ordinal))
+                    {
+                        devices[i] = d with { LastUsbSerial = cleanSerial };
+                        changed = true;
+                    }
+                }
+                else if (cleanSerial is not null
+                    && string.Equals(d.LastUsbSerial, cleanSerial, StringComparison.OrdinalIgnoreCase))
+                {
+                    devices[i] = d with { LastUsbSerial = null };
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                SaveDevicesUnlocked(devices);
+            }
+        }
+    }
+
+    public PairedDeviceRecord? FindDeviceByUsbSerial(string? usbSerial)
+    {
+        if (string.IsNullOrWhiteSpace(usbSerial)) return null;
+        string cleanSerial = usbSerial.Trim();
+        lock (_gate)
+        {
+            return LoadDevicesUnlocked().FirstOrDefault(d =>
+                !string.IsNullOrWhiteSpace(d.LastUsbSerial)
+                && string.Equals(d.LastUsbSerial.Trim(), cleanSerial, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public SyncPolicyConfig GetSyncPolicyForUsbSerial(string? usbSerial)
+    {
+        var dev = FindDeviceByUsbSerial(usbSerial);
+        return GetSyncPolicy(dev?.DeviceId);
+    }
+
+    private SyncPolicyConfig LoadGlobalSyncPolicyUnlocked()
+    {
+        if (File.Exists(_syncPolicyPath))
+        {
+            try
+            {
+                var stamp = ReadFileStamp(_syncPolicyPath);
+                if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp == stamp)
+                {
+                    return _cachedSyncPolicy;
+                }
+                var loaded = JsonSerializer.Deserialize<SyncPolicyConfig>(File.ReadAllText(_syncPolicyPath, Encoding.UTF8));
+                if (loaded is not null)
+                {
+                    _cachedSyncPolicy = NormalizeSyncPolicy(loaded);
+                    _cachedSyncPolicyStamp = stamp;
+                    return _cachedSyncPolicy;
+                }
+            }
+            catch
+            {
+                // Fall back to default policy if corrupt
+            }
+        }
+        else if (_cachedSyncPolicy is not null && _cachedSyncPolicyStamp is null)
+        {
+            return _cachedSyncPolicy;
+        }
+
+        _cachedSyncPolicy = new SyncPolicyConfig();
+        _cachedSyncPolicyStamp = null;
+        return _cachedSyncPolicy;
+    }
+
+    private Dictionary<string, SyncPolicyConfig> LoadDeviceSyncPoliciesUnlocked()
+    {
+        if (!File.Exists(_deviceSyncPoliciesPath))
+        {
+            _cachedDeviceSyncPolicies = new Dictionary<string, SyncPolicyConfig>(StringComparer.OrdinalIgnoreCase);
+            _cachedDeviceSyncPoliciesStamp = null;
+            return new Dictionary<string, SyncPolicyConfig>(StringComparer.OrdinalIgnoreCase);
+        }
+        try
+        {
+            var stamp = ReadFileStamp(_deviceSyncPoliciesPath);
+            if (_cachedDeviceSyncPolicies is not null && _cachedDeviceSyncPoliciesStamp == stamp)
+            {
+                return new Dictionary<string, SyncPolicyConfig>(_cachedDeviceSyncPolicies, StringComparer.OrdinalIgnoreCase);
+            }
+            var raw = JsonSerializer.Deserialize<Dictionary<string, SyncPolicyConfig>>(File.ReadAllText(_deviceSyncPoliciesPath, Encoding.UTF8)) ?? [];
+            var normalized = new Dictionary<string, SyncPolicyConfig>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in raw)
+            {
+                string? key = NormalizePolicyDeviceKey(kv.Key);
+                if (key is not null && kv.Value is not null)
+                {
+                    normalized[key] = NormalizeSyncPolicy(kv.Value);
+                }
+            }
+            _cachedDeviceSyncPolicies = normalized;
+            _cachedDeviceSyncPoliciesStamp = stamp;
+            return new Dictionary<string, SyncPolicyConfig>(normalized, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, SyncPolicyConfig>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private void SaveDeviceSyncPoliciesUnlocked(Dictionary<string, SyncPolicyConfig> policies)
+    {
+        Directory.CreateDirectory(_tonewiseDir);
+        string json = JsonSerializer.Serialize(policies, JsonWriteOptions);
+        WriteTextAtomic(_deviceSyncPoliciesPath, json + "\n");
+        _cachedDeviceSyncPolicies = new Dictionary<string, SyncPolicyConfig>(policies, StringComparer.OrdinalIgnoreCase);
+        try { _cachedDeviceSyncPoliciesStamp = ReadFileStamp(_deviceSyncPoliciesPath); } catch { _cachedDeviceSyncPoliciesStamp = null; }
+    }
+
+    private static string? NormalizePolicyDeviceKey(string? deviceId)
+    {
+        string clean = (deviceId ?? "").Trim();
+        if (clean.Length == 0 || string.Equals(clean, "*", StringComparison.Ordinal))
+            return null;
+        return clean;
     }
 
     private static SyncPolicyConfig NormalizeSyncPolicy(SyncPolicyConfig raw)
@@ -410,8 +575,10 @@ public sealed partial class SyncOutboxAndPairingStore
             long now = nowUtc.ToUnixTimeMilliseconds();
 
             var devices = LoadDevicesUnlocked();
+            int existingIdx = devices.FindIndex(d => string.Equals(d.DeviceId, cleanDeviceId, StringComparison.OrdinalIgnoreCase));
+            string? prevSerial = existingIdx >= 0 ? devices[existingIdx].LastUsbSerial : null;
             devices.RemoveAll(d => string.Equals(d.DeviceId, cleanDeviceId, StringComparison.OrdinalIgnoreCase));
-            var record = new PairedDeviceRecord(cleanDeviceId, cleanName, tokenHash, now, 0);
+            var record = new PairedDeviceRecord(cleanDeviceId, cleanName, tokenHash, now, 0, prevSerial);
             devices.Add(record);
             SaveDevicesUnlocked(devices);
 
@@ -446,8 +613,10 @@ public sealed partial class SyncOutboxAndPairingStore
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
             var devices = LoadDevicesUnlocked();
+            int existingIdx = devices.FindIndex(d => string.Equals(d.DeviceId, cleanDeviceId, StringComparison.OrdinalIgnoreCase));
+            string? prevSerial = existingIdx >= 0 ? devices[existingIdx].LastUsbSerial : null;
             devices.RemoveAll(d => string.Equals(d.DeviceId, cleanDeviceId, StringComparison.OrdinalIgnoreCase));
-            var record = new PairedDeviceRecord(cleanDeviceId, cleanName, tokenHash, now, 0);
+            var record = new PairedDeviceRecord(cleanDeviceId, cleanName, tokenHash, now, 0, prevSerial);
             devices.Add(record);
             SaveDevicesUnlocked(devices);
 
@@ -564,7 +733,15 @@ public sealed partial class SyncOutboxAndPairingStore
                 SaveOutboxUnlocked(items);
             }
 
-            return removed > 0 || removedOutbox > 0;
+            var perDevicePolicies = LoadDeviceSyncPoliciesUnlocked();
+            bool removedPolicy = perDevicePolicies.Remove(cleanDevice);
+            if (removedPolicy)
+            {
+                SaveDeviceSyncPoliciesUnlocked(perDevicePolicies);
+                Interlocked.Increment(ref _syncPolicyVersion);
+            }
+
+            return removed > 0 || removedOutbox > 0 || removedPolicy;
         }
     }
 
@@ -573,6 +750,23 @@ public sealed partial class SyncOutboxAndPairingStore
         lock (_gate)
         {
             return FilterOutboxForDevice(LoadOutboxUnlocked(), deviceId);
+        }
+    }
+
+    public IReadOnlyList<SyncOutboxItem> GetOutboxItemsExactScope(string scopeDeviceId)
+    {
+        string clean = string.IsNullOrWhiteSpace(scopeDeviceId) ? "*" : scopeDeviceId.Trim();
+        lock (_gate)
+        {
+            var all = LoadOutboxUnlocked();
+            if (string.Equals(clean, "*", StringComparison.Ordinal))
+            {
+                return all
+                    .Where(i => string.Equals(i.DeviceId, "*", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(i => i.CreatedAtMs)
+                    .ToList();
+            }
+            return FilterOutboxForDevice(all, clean);
         }
     }
 
@@ -614,6 +808,9 @@ public sealed partial class SyncOutboxAndPairingStore
 
     public SyncOutboxItem EnqueueArtist(string artist, string deviceId = "*", string mode = "subscribe") =>
         UpsertEntityOutboxItem("artist", artist, $"艺人：{artist}", NormalizeMode(mode, "subscribe"), deviceId);
+
+    public SyncOutboxItem EnqueueAlbum(string album, string deviceId = "*", string mode = "subscribe") =>
+        UpsertEntityOutboxItem("album", album, $"专辑：{album}", NormalizeMode(mode, "subscribe"), deviceId);
 
     public SyncOutboxItem EnqueueTracks(
         IReadOnlyList<string> trackUids,
@@ -996,15 +1193,60 @@ public sealed partial class SyncOutboxAndPairingStore
         }
     }
 
-    public int PromoteCopyItemsToSubscribe()
+    public int ClearOutboxForDevice(string deviceId)
     {
+        string cleanDevice = string.IsNullOrWhiteSpace(deviceId) ? "*" : deviceId.Trim();
+        lock (_gate)
+        {
+            var items = LoadOutboxUnlocked();
+            int removed = items.RemoveAll(i =>
+                string.Equals((i.DeviceId ?? "*").Trim(), cleanDevice, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0)
+            {
+                SaveOutboxUnlocked(items);
+            }
+            return removed;
+        }
+    }
+
+    public DeviceOutboxRemoveResult RemoveOutboxItemForDevice(string id, string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return DeviceOutboxRemoveResult.NotFound;
+        string cleanId = id.Trim();
+        string cleanDevice = string.IsNullOrWhiteSpace(deviceId) ? "*" : deviceId.Trim();
+        lock (_gate)
+        {
+            var items = LoadOutboxUnlocked();
+            int idx = items.FindIndex(i => string.Equals(i.Id, cleanId, StringComparison.OrdinalIgnoreCase));
+            if (idx < 0) return DeviceOutboxRemoveResult.NotFound;
+            string owner = string.IsNullOrWhiteSpace(items[idx].DeviceId) ? "*" : items[idx].DeviceId.Trim();
+            if (string.Equals(owner, "*", StringComparison.Ordinal)
+                && !string.Equals(cleanDevice, "*", StringComparison.Ordinal))
+            {
+                return DeviceOutboxRemoveResult.SharedReadOnly;
+            }
+            if (!string.Equals(owner, cleanDevice, StringComparison.OrdinalIgnoreCase))
+            {
+                return DeviceOutboxRemoveResult.NotFound;
+            }
+            items.RemoveAt(idx);
+            SaveOutboxUnlocked(items);
+            return DeviceOutboxRemoveResult.Removed;
+        }
+    }
+
+    public int PromoteCopyItemsToSubscribe(string? deviceId = null)
+    {
+        string? cleanFilter = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId.Trim();
         lock (_gate)
         {
             var items = LoadOutboxUnlocked();
             int converted = 0;
             for (int i = 0; i < items.Count; i++)
             {
-                if (string.Equals(items[i].Mode, "copy", StringComparison.OrdinalIgnoreCase))
+                bool deviceMatch = cleanFilter is null
+                    || string.Equals((items[i].DeviceId ?? "*").Trim(), cleanFilter, StringComparison.OrdinalIgnoreCase);
+                if (deviceMatch && string.Equals(items[i].Mode, "copy", StringComparison.OrdinalIgnoreCase))
                 {
                     items[i] = items[i] with { Mode = "subscribe" };
                     converted++;

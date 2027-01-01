@@ -69,6 +69,10 @@ import com.shawnshi.tonewise.music.MusicRepository
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackSettings
 import com.shawnshi.tonewise.playback.audio.AudioOutputManager
+import com.shawnshi.tonewise.playback.audio.EndpointSettingsRepository
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayConnectionState
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayDelegatingAudioSink
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayDiscoveryManager
 import com.shawnshi.tonewise.playback.audio.uac2.Uac2DelegatingAudioSink
 import com.shawnshi.tonewise.playback.audio.uac2.Uac2UsbSession
 import com.shawnshi.tonewise.playback.audio.OutputPipelineTarget
@@ -116,6 +120,8 @@ class ExoPlaybackStateHolder(
     private val ffmpegSink: DefaultAudioSink? = null,
     private val mediaCodecSink: DefaultAudioSink? = null,
     private val uac2Session: Uac2UsbSession? = null,
+    private val airPlayDiscoveryManager: AirPlayDiscoveryManager? = null,
+    private val endpointSettingsRepository: EndpointSettingsRepository? = null,
 ) :
     PlaybackStateHolder,
     Player.Listener,
@@ -235,6 +241,25 @@ class ExoPlaybackStateHolder(
             mediaCodecReplayGainProcessor.setIso226VolumeAttenuationDb(attenDb)
             if (uac2Session?.isOpen == true) {
                 uac2Session.setHardwareVolumeDb(attenDb)
+            }
+            if (airPlayDiscoveryManager?.activeDevice?.value != null) {
+                airPlayDiscoveryManager.setVolumeAttenuationDb(attenDb)
+            }
+        }
+        if (airPlayDiscoveryManager != null) {
+            mainScope.launch {
+                airPlayDiscoveryManager.connectionState.collect { st ->
+                    when (st) {
+                        is AirPlayConnectionState.Connected -> {
+                            audioOutputManager.setActiveAirPlayDevice(st.device, st.timingProtocol)
+                        }
+                        is AirPlayConnectionState.Disconnected,
+                        is AirPlayConnectionState.Error -> {
+                            audioOutputManager.setActiveAirPlayDevice(null, null)
+                        }
+                        is AirPlayConnectionState.Connecting -> {}
+                    }
+                }
             }
         }
         if (!usbPermissionReceiverRegistered) {
@@ -420,6 +445,7 @@ class ExoPlaybackStateHolder(
         player.release()
         audioOutputManager.stop()
         uac2Session?.close()
+        airPlayDiscoveryManager?.disconnect()
         ffmpegReplayGainProcessor.setResamplerStateListener(null)
         mediaCodecReplayGainProcessor.setResamplerStateListener(null)
         ffmpegReplayGainProcessor.release()
@@ -1334,6 +1360,9 @@ class ExoPlaybackStateHolder(
     }
 
     override fun onAudioOutputSettingsChanged() {
+        if (endpointSettingsRepository?.isRestoring != true) {
+            endpointSettingsRepository?.saveFromPlaybackSettings(playbackSettings)
+        }
         if (playbackSettings.usbUac2Direct) {
             uac2Session?.requestPermissionIfNeeded(context)
         } else if (uac2Session?.isOpen == true) {
@@ -1506,6 +1535,8 @@ class ExoPlaybackStateHolder(
         private val lastFmRepository: LastFmRepository,
         private val sleepTimerController: SleepTimerController,
         private val lanSyncRepository: LanSyncRepository,
+        private val airPlayDiscoveryManager: AirPlayDiscoveryManager,
+        private val endpointSettingsRepository: EndpointSettingsRepository,
     ) {
         fun create(): ExoPlaybackStateHolder {
             val target = audioOutputManager.resolveCurrentPipelineTarget()
@@ -1534,7 +1565,7 @@ class ExoPlaybackStateHolder(
             )
             // Always wrap with Uac2DelegatingAudioSink so toggling usbUac2Direct takes effect without restart.
             val uac2Session = Uac2UsbSession(context)
-            val ffmpegAudioSink: AudioSink =
+            val uac2FfmpegSink: AudioSink =
                 Uac2DelegatingAudioSink(
                     delegate = ffmpegSink,
                     isUac2Enabled = { playbackSettings.usbUac2Direct },
@@ -1546,7 +1577,7 @@ class ExoPlaybackStateHolder(
                     closeUac2 = { uac2Session.close() },
                     onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
                 )
-            val mediaCodecAudioSink: AudioSink =
+            val uac2MediaCodecSink: AudioSink =
                 Uac2DelegatingAudioSink(
                     delegate = mediaCodecSink,
                     isUac2Enabled = { playbackSettings.usbUac2Direct },
@@ -1557,6 +1588,22 @@ class ExoPlaybackStateHolder(
                     writeUac2 = { buf -> uac2Session.writePcmBytes(buf) },
                     closeUac2 = { uac2Session.close() },
                     onUac2StateChanged = { active -> audioOutputManager.setUac2DirectActive(active) },
+                )
+            val ffmpegAudioSink: AudioSink =
+                AirPlayDelegatingAudioSink(
+                    delegate = uac2FfmpegSink,
+                    processor = ffmpegProcessor,
+                    isAirPlaySelected = { airPlayDiscoveryManager.activeDevice.value != null },
+                    session = airPlayDiscoveryManager.session,
+                    onAirPlayError = { msg -> airPlayDiscoveryManager.onSessionError(msg) },
+                )
+            val mediaCodecAudioSink: AudioSink =
+                AirPlayDelegatingAudioSink(
+                    delegate = uac2MediaCodecSink,
+                    processor = mediaCodecProcessor,
+                    isAirPlaySelected = { airPlayDiscoveryManager.activeDevice.value != null },
+                    session = airPlayDiscoveryManager.session,
+                    onAirPlayError = { msg -> airPlayDiscoveryManager.onSessionError(msg) },
                 )
             // Since Auxio is a music player, only specify an audio renderer to save
             // battery/apk size/cache size]
@@ -1576,8 +1623,8 @@ class ExoPlaybackStateHolder(
             val exoPlayer =
                 ExoPlayer.Builder(context, audioRenderer)
                     .setMediaSourceFactory(mediaSourceFactory)
-                    // Enable automatic WakeLock support
-                    .setWakeMode(C.WAKE_MODE_LOCAL)
+                    // Enable automatic WakeLock + WifiLock support (prevents HyperOS Wi-Fi sleep jitter on AirPlay 2)
+                    .setWakeMode(C.WAKE_MODE_NETWORK)
                     .setAudioAttributes(
                         // Signal that we are a music player without Android Spatial Audio coloration.
                         AudioAttributes.Builder()
@@ -1609,6 +1656,8 @@ class ExoPlaybackStateHolder(
                 ffmpegSink,
                 mediaCodecSink,
                 uac2Session,
+                airPlayDiscoveryManager,
+                endpointSettingsRepository,
             )
         }
     }

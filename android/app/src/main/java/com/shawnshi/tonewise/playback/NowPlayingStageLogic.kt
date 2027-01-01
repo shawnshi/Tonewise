@@ -153,6 +153,7 @@ object NowPlayingStageLogic {
         val isBitPerfect = state.qualityTier == SignalQualityTier.BIT_PERFECT
         val routeLabel =
             when {
+                state.outputRouteType == OutputRouteType.AIRPLAY -> "AirPlay 2"
                 isBitPerfect && state.outputRouteType == OutputRouteType.USB_DAC -> "USB BIT-PERFECT"
                 state.outputRouteType == OutputRouteType.USB_DAC -> "USB DAC"
                 state.outputRouteType == OutputRouteType.BLUETOOTH -> "BT"

@@ -85,6 +85,11 @@ public sealed partial class MainWindow : Window
             badge.IsHitTestVisible = highlighted;
             ZuneMotionHelper.AnimateOpacity(badge, highlighted ? 1.0f : 0.0f, durationMs: 120);
         }
+        if (card.FindName("QuickplayUnpinBadge") is UIElement unpinBadge)
+        {
+            unpinBadge.IsHitTestVisible = highlighted;
+            ZuneMotionHelper.AnimateOpacity(unpinBadge, highlighted ? 1.0f : 0.0f, durationMs: 120);
+        }
         if (card.FindName("QuickplayHoverScrim") is UIElement scrim)
         {
             ZuneMotionHelper.AnimateOpacity(scrim, highlighted ? 1.0f : 0.0f, durationMs: 120);
@@ -713,7 +718,7 @@ public sealed partial class MainWindow : Window
             "播控与舞台",
             ("Space / Ctrl + P", "播放 / 暂停当前曲目"),
             ("Ctrl + ← / →", "上一首 / 下一首"),
-            ("V / Shift + V", "切换黑胶舞台 / 循环唱盘材质")
+            ("V / Shift + V", "切换唱片舞台 / 循环碟面材质")
         );
         AddSection(
             "曲库与五维整理",

@@ -113,6 +113,43 @@ data class OutboxResponse(
     val syncPolicy: SyncPolicyDto? = null,
 )
 
+data class DeviceSyncPolicyDto(
+    val mirrorPruneEnabled: Boolean = false,
+    val pruneScope: String = "managed_only",
+    val targetRoot: String = "Music",
+    val allowAdbForeignDeleteFallback: Boolean = false,
+    val usbAutoSyncEnabled: Boolean = true,
+    val largePruneConfirmThresholdCount: Int = 20,
+    val largePruneConfirmThresholdRatio: Double = 0.30,
+)
+
+data class DeviceOutboxSummaryDto(
+    val itemCount: Int = 0,
+    val trackCount: Int = 0,
+    val totalBytes: Long = 0L,
+    val duplicateTrackCount: Int = 0,
+    val missingSourceCount: Int = 0,
+)
+
+data class DeviceProfileResponse(
+    val hostId: String = "",
+    val hostName: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val hasCustomPolicy: Boolean = false,
+    val syncPolicy: DeviceSyncPolicyDto = DeviceSyncPolicyDto(),
+    val outboxItems: List<OutboxItemDto> = emptyList(),
+    val summary: DeviceOutboxSummaryDto = DeviceOutboxSummaryDto(),
+)
+
+data class CatalogEntryDto(
+    val kind: String,
+    val key: String,
+    val name: String,
+    val trackCount: Int = 0,
+    val totalBytes: Long = 0L,
+)
+
 data class SyncSessionProgressPayload(
     val deviceId: String,
     val transport: String,
@@ -469,6 +506,237 @@ object LanSyncV2Client {
             duplicateTrackCount = asInt(root["duplicate_track_count"]),
             syncPolicy = syncPolicy,
         )
+    }
+
+    fun fetchDeviceProfile(
+        baseUrl: String,
+        token: String,
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): DeviceProfileResponse {
+        val clean = baseUrl.trim().trimEnd('/')
+        val respText =
+            LanHttpClient.getString(
+                url = "$clean/api/v2/device/profile",
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+            )
+        return parseDeviceProfileResponse(respText)
+    }
+
+    fun parseDeviceProfileResponse(jsonText: String): DeviceProfileResponse {
+        @Suppress("UNCHECKED_CAST")
+        val root =
+            TonewiseCore.parseJson(jsonText) as? Map<String, Any?>
+                ?: throw IOException("设备同步配置格式无效")
+        @Suppress("UNCHECKED_CAST")
+        val rawPolicy = root["sync_policy"] as? Map<String, Any?>
+        val policy = parseDeviceSyncPolicy(rawPolicy)
+        @Suppress("UNCHECKED_CAST")
+        val rawItems = (root["outbox_items"] as? List<Any?>).orEmpty()
+        val items =
+            rawItems.mapNotNull { entry ->
+                @Suppress("UNCHECKED_CAST")
+                val m = entry as? Map<String, Any?> ?: return@mapNotNull null
+                OutboxItemDto(
+                    id = m["id"]?.toString() ?: return@mapNotNull null,
+                    deviceId = m["device_id"]?.toString() ?: "*",
+                    kind = m["kind"]?.toString() ?: "tracks",
+                    targetKey = m["target_key"]?.toString() ?: "",
+                    displayName = m["display_name"]?.toString() ?: "",
+                    mode = m["mode"]?.toString() ?: "subscribe",
+                    trackUids = asStringList(m["track_uids"]),
+                    createdAtMs = asLong(m["created_at_ms"]),
+                )
+            }
+        @Suppress("UNCHECKED_CAST")
+        val s = root["summary"] as? Map<String, Any?>
+        val summary =
+            if (s != null) {
+                DeviceOutboxSummaryDto(
+                    itemCount = asInt(s["item_count"]),
+                    trackCount = asInt(s["track_count"]),
+                    totalBytes = asLong(s["total_bytes"]),
+                    duplicateTrackCount = asInt(s["duplicate_track_count"]),
+                    missingSourceCount = asInt(s["missing_source_count"]),
+                )
+            } else {
+                DeviceOutboxSummaryDto(itemCount = items.size)
+            }
+        return DeviceProfileResponse(
+            hostId = root["host_id"]?.toString().orEmpty(),
+            hostName = root["host_name"]?.toString().orEmpty(),
+            deviceId = root["device_id"]?.toString().orEmpty(),
+            deviceName = root["device_name"]?.toString().orEmpty(),
+            hasCustomPolicy = root["has_custom_policy"] == true,
+            syncPolicy = policy,
+            outboxItems = items,
+            summary = summary,
+        )
+    }
+
+    private fun parseDeviceSyncPolicy(p: Map<String, Any?>?): DeviceSyncPolicyDto {
+        if (p == null) return DeviceSyncPolicyDto()
+        return DeviceSyncPolicyDto(
+            mirrorPruneEnabled = p["mirror_prune_enabled"] == true,
+            pruneScope =
+                p["prune_scope"]?.toString()?.takeIf { it.isNotBlank() } ?: "managed_only",
+            targetRoot = p["target_root"]?.toString()?.takeIf { it.isNotBlank() } ?: "Music",
+            allowAdbForeignDeleteFallback = p["allow_adb_foreign_delete_fallback"] == true,
+            usbAutoSyncEnabled = p["usb_auto_sync_enabled"] as? Boolean ?: true,
+            largePruneConfirmThresholdCount =
+                asInt(p["large_prune_confirm_threshold_count"]).let { if (it > 0) it else 20 },
+            largePruneConfirmThresholdRatio =
+                asDouble(p["large_prune_confirm_threshold_ratio"], 0.30),
+        )
+    }
+
+    fun updateDevicePolicy(
+        baseUrl: String,
+        token: String,
+        policy: DeviceSyncPolicyDto,
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): DeviceSyncPolicyDto {
+        val clean = baseUrl.trim().trimEnd('/')
+        val body =
+            TonewiseCore.stringifyJson(
+                linkedMapOf(
+                    "mirror_prune_enabled" to policy.mirrorPruneEnabled,
+                    "prune_scope" to policy.pruneScope,
+                    "target_root" to policy.targetRoot,
+                    "allow_adb_foreign_delete_fallback" to policy.allowAdbForeignDeleteFallback,
+                    "usb_auto_sync_enabled" to policy.usbAutoSyncEnabled,
+                    "large_prune_confirm_threshold_count" to policy.largePruneConfirmThresholdCount,
+                    "large_prune_confirm_threshold_ratio" to policy.largePruneConfirmThresholdRatio,
+                )
+            )
+        val respText =
+            LanHttpClient.postJson(
+                url = "$clean/api/v2/device/policy",
+                body = body,
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+            )
+        @Suppress("UNCHECKED_CAST")
+        val root = TonewiseCore.parseJson(respText) as? Map<String, Any?>
+        @Suppress("UNCHECKED_CAST")
+        return parseDeviceSyncPolicy(root?.get("sync_policy") as? Map<String, Any?>)
+    }
+
+    fun fetchCatalog(
+        baseUrl: String,
+        token: String,
+        kind: String,
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): List<CatalogEntryDto> {
+        val clean = baseUrl.trim().trimEnd('/')
+        val encKind = URLEncoder.encode(kind, "UTF-8")
+        val respText =
+            LanHttpClient.getString(
+                url = "$clean/api/v2/catalog?kind=$encKind",
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 20_000,
+            )
+        return parseCatalogResponse(respText)
+    }
+
+    fun parseCatalogResponse(jsonText: String): List<CatalogEntryDto> {
+        @Suppress("UNCHECKED_CAST")
+        val root =
+            TonewiseCore.parseJson(jsonText) as? Map<String, Any?>
+                ?: throw IOException("曲库目录格式无效")
+        val defaultKind = root["kind"]?.toString().orEmpty()
+        @Suppress("UNCHECKED_CAST")
+        val items = (root["items"] as? List<Any?>).orEmpty()
+        return items.mapNotNull { entry ->
+            @Suppress("UNCHECKED_CAST")
+            val m = entry as? Map<String, Any?> ?: return@mapNotNull null
+            val key = m["key"]?.toString() ?: return@mapNotNull null
+            CatalogEntryDto(
+                kind = m["kind"]?.toString()?.takeIf { it.isNotBlank() } ?: defaultKind,
+                key = key,
+                name = m["name"]?.toString()?.takeIf { it.isNotBlank() } ?: key,
+                trackCount = asInt(m["track_count"]),
+                totalBytes = asLong(m["total_bytes"]),
+            )
+        }
+    }
+
+    fun addDeviceOutboxItem(
+        baseUrl: String,
+        token: String,
+        kind: String,
+        targetKey: String,
+        displayName: String = "",
+        mode: String = "subscribe",
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): Boolean {
+        val clean = baseUrl.trim().trimEnd('/')
+        val body =
+            TonewiseCore.stringifyJson(
+                linkedMapOf(
+                    "kind" to kind,
+                    "target_key" to targetKey,
+                    "display_name" to displayName,
+                    "mode" to mode,
+                )
+            )
+        val respText =
+            LanHttpClient.postJson(
+                url = "$clean/api/v2/device/outbox/add",
+                body = body,
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+            )
+        val root = TonewiseCore.parseJson(respText) as? Map<*, *>
+        return (root?.get("ok") as? Boolean) ?: true
+    }
+
+    fun removeDeviceOutboxItem(
+        baseUrl: String,
+        token: String,
+        id: String,
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): Boolean {
+        val clean = baseUrl.trim().trimEnd('/')
+        val body = TonewiseCore.stringifyJson(linkedMapOf("id" to id))
+        val respText =
+            LanHttpClient.postJson(
+                url = "$clean/api/v2/device/outbox/remove",
+                body = body,
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+            )
+        val root = TonewiseCore.parseJson(respText) as? Map<*, *>
+        return (root?.get("ok") as? Boolean) ?: true
+    }
+
+    fun clearDeviceOutbox(
+        baseUrl: String,
+        token: String,
+        cancelToken: LanHttpClient.CancelToken? = null,
+    ): Int {
+        val clean = baseUrl.trim().trimEnd('/')
+        val respText =
+            LanHttpClient.postJson(
+                url = "$clean/api/v2/device/outbox/clear",
+                body = "{}",
+                bearerToken = token,
+                cancelToken = cancelToken,
+                connectTimeoutMs = 5_000,
+                readTimeoutMs = 15_000,
+            )
+        val root = TonewiseCore.parseJson(respText) as? Map<*, *>
+        return asInt(root?.get("removed_count"))
     }
 
     fun buildTrackFileUrl(baseUrl: String, trackUid: String): String {

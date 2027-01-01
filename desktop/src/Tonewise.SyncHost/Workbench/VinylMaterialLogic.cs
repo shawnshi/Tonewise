@@ -68,9 +68,9 @@ public static class DesktopVinylStyleCodec
     public static string DisplayName(DesktopVinylStyle style) =>
         style switch
         {
-            DesktopVinylStyle.CoverPearl => "封面珠光彩胶",
-            DesktopVinylStyle.GrooveDiffraction => "沟槽微衍射黑胶",
-            _ => "经典哑光黑胶",
+            DesktopVinylStyle.CoverPearl => "封面珠光碟面",
+            DesktopVinylStyle.GrooveDiffraction => "微沟槽衍射碟面",
+            _ => "经典哑光碟面",
         };
 }
 

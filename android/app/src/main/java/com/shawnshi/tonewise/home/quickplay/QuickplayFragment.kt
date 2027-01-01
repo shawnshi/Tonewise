@@ -42,6 +42,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,8 +52,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -66,6 +68,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
@@ -250,12 +254,26 @@ class QuickplayFragment : Fragment() {
                         }
                     }
 
+                var roundMode by remember { mutableStateOf(uiSettings.roundMode) }
+                DisposableEffect(uiSettings) {
+                    val listener =
+                        object : UISettings.Listener {
+                            override fun onRoundModeChanged() {
+                                roundMode = uiSettings.roundMode
+                            }
+                        }
+                    uiSettings.registerListener(listener)
+                    roundMode = uiSettings.roundMode
+                    onDispose { uiSettings.unregisterListener(listener) }
+                }
+
                 TonewiseComposeTheme(
-                    roundMode = uiSettings.roundMode,
+                    roundMode = roundMode,
                     dynamicAccentArgb = if (uiSettings.enableDynamicCoverAccent) activeAccent else null,
                 ) {
                     CompositionLocalProvider(LocalQuickplayImageLoader provides imageLoader) {
                         QuickplayContent(
+                        roundMode = roundMode,
                         pins = pins,
                         slots = slots,
                         presetScenes = presetScenes,
@@ -351,7 +369,11 @@ class QuickplayFragment : Fragment() {
         return when (pin.kind) {
             QuickplayPinKind.ALBUM -> Music.UID.fromString(pin.id)?.let(lib::findAlbum)
             QuickplayPinKind.ARTIST -> Music.UID.fromString(pin.id)?.let(musicRepository::findArtist)
-            QuickplayPinKind.PLAYLIST -> Music.UID.fromString(pin.id)?.let(lib::findPlaylist)
+            QuickplayPinKind.PLAYLIST ->
+                Music.UID.fromString(pin.id)?.let(lib::findPlaylist)
+                    ?: lib.playlists.firstOrNull {
+                        it.name.resolve(requireContext()).equals(pin.title, ignoreCase = true)
+                    }
             QuickplayPinKind.SONG -> Music.UID.fromString(pin.id)?.let(lib::findSong)
             QuickplayPinKind.WORK ->
                 musicRepository.classicalWorks.firstOrNull { it.key == pin.id }?.recordings?.firstOrNull()?.album
@@ -374,7 +396,11 @@ class QuickplayFragment : Fragment() {
                 if (artist != null) playbackModel.play(artist)
             }
             QuickplayPinKind.PLAYLIST -> {
-                val playlist = Music.UID.fromString(pin.id)?.let(lib::findPlaylist)
+                val playlist =
+                    Music.UID.fromString(pin.id)?.let(lib::findPlaylist)
+                        ?: lib.playlists.firstOrNull {
+                            it.name.resolve(requireContext()).equals(pin.title, ignoreCase = true)
+                        }
                 if (playlist != null) playbackModel.play(playlist)
             }
             QuickplayPinKind.SONG -> {
@@ -572,6 +598,7 @@ class QuickplayFragment : Fragment() {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun QuickplayContent(
+    roundMode: Boolean,
     pins: List<QuickplayPinRecord>,
     slots: List<SessionSlotItem>,
     presetScenes: List<SceneBanner>,
@@ -1023,12 +1050,14 @@ private fun QuickplayContent(
                                     Box(
                                         modifier =
                                             Modifier.size(48.dp)
+                                                .clip(MaterialTheme.shapes.small)
                                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     ) {
                                         ZuneBoundCoverTile(
                                             target = openerSong.album,
                                             cachedCoverId = "",
                                             fallbackLabel = openerTitle,
+                                            shape = MaterialTheme.shapes.small,
                                         )
                                     }
                                     Column(
@@ -1141,12 +1170,14 @@ private fun QuickplayContent(
                                     Box(
                                         modifier =
                                             Modifier.size(34.dp)
+                                                .clip(MaterialTheme.shapes.small)
                                                 .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                     ) {
                                         ZuneBoundCoverTile(
                                             target = currentSong.album,
                                             cachedCoverId = "",
                                             fallbackLabel = curTitle,
+                                            shape = MaterialTheme.shapes.small,
                                         )
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1215,7 +1246,12 @@ private fun QuickplayContent(
                                 remember(libraryRevision, pin.kind, pin.id) {
                                     resolvePinCoverTarget(pin)
                                 }
-                            val tileShape = MaterialTheme.shapes.extraSmall
+                            val isCompositePin =
+                                pin.kind == QuickplayPinKind.PLAYLIST ||
+                                    pin.kind == QuickplayPinKind.ARTIST
+                            val tileShape: Shape =
+                                if (roundMode && pin.kind == QuickplayPinKind.ARTIST) CircleShape
+                                else MaterialTheme.shapes.large
                             Column(
                                 modifier =
                                     Modifier.weight(1f)
@@ -1228,20 +1264,29 @@ private fun QuickplayContent(
                                     modifier =
                                         Modifier.fillMaxWidth()
                                             .aspectRatio(1f)
-                                            .border(
-                                                1.dp,
-                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                                tileShape,
-                                            )
+                                            .clip(tileShape)
                                             .background(
                                                 MaterialTheme.colorScheme.surfaceContainer,
                                                 tileShape,
                                             )
+                                            .let { base ->
+                                                if (roundMode && isCompositePin) {
+                                                    base
+                                                } else {
+                                                    base.border(
+                                                        1.dp,
+                                                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                                        tileShape,
+                                                    )
+                                                }
+                                            }
                                 ) {
                                     ZuneBoundCoverTile(
                                         target = target,
                                         cachedCoverId = pin.coverId,
                                         fallbackLabel = pin.title,
+                                        shape = tileShape,
+                                        roundMode = roundMode,
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -1346,12 +1391,14 @@ private fun QuickplayContent(
                                             Box(
                                                 modifier =
                                                     Modifier.size(38.dp)
+                                                        .clip(MaterialTheme.shapes.small)
                                                         .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                                             ) {
                                                 ZuneBoundCoverTile(
                                                     target = slotAlbum,
                                                     cachedCoverId = "",
                                                     fallbackLabel = existing?.name.orEmpty(),
+                                                    shape = MaterialTheme.shapes.small,
                                                 )
                                             }
                                         }
@@ -1623,16 +1670,18 @@ private fun QuickplayAlbumTile(
                 )
                 .semantics { contentDescription = inspectDesc }
     ) {
+        val coverShape = MaterialTheme.shapes.large
         Box(
             modifier =
                 Modifier.size(tileSize)
-                    .clip(MaterialTheme.shapes.extraSmall)
-                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .clip(coverShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainer, coverShape)
         ) {
             ZuneBoundCoverTile(
                 target = album,
                 cachedCoverId = summary.coverId,
                 fallbackLabel = summary.albumTitle,
+                shape = coverShape,
             )
             Box(
                 modifier =
@@ -1697,15 +1746,18 @@ private fun ZuneBoundCoverTile(
     target: Any?,
     cachedCoverId: String = "",
     fallbackLabel: String,
+    shape: Shape = RectangleShape,
+    roundMode: Boolean = false,
 ) {
     val context = LocalContext.current
     val loader = LocalQuickplayImageLoader.current
     val bgColor = MaterialTheme.colorScheme.surfaceContainer.toArgb()
+    val compositionCornerRatio = if (roundMode) 0.15f else 0f
     val sizePx = with(LocalDensity.current) { 160.dp.roundToPx().coerceIn(96, 384) }
     val cachedCover =
         remember(cachedCoverId) { QuickplayCoverResolver.fromId(context, cachedCoverId) }
     val coverData =
-        remember(target, cachedCover, bgColor) {
+        remember(target, cachedCover, bgColor, compositionCornerRatio) {
             when (target) {
                 is Album -> {
                     val covers = target.covers.covers
@@ -1732,14 +1784,14 @@ private fun ZuneBoundCoverTile(
                 is Artist ->
                     SmatteringCoverComposition(
                         target.covers,
-                        0f,
+                        compositionCornerRatio,
                         target.uid.toString().hashCode(),
                         bgColor,
                     )
                 is Playlist ->
                     StackCoverComposition(
                         target.covers,
-                        0f,
+                        compositionCornerRatio,
                         target.uid.toString().hashCode(),
                         bgColor,
                     )
@@ -1750,6 +1802,7 @@ private fun ZuneBoundCoverTile(
         Box(
             modifier =
                 Modifier.fillMaxSize()
+                    .clip(shape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             contentAlignment = Alignment.Center,
         ) {
@@ -1777,12 +1830,13 @@ private fun ZuneBoundCoverTile(
             bitmap = bmp,
             contentDescription = fallbackLabel,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().clip(shape),
         )
     } else {
         Box(
             modifier =
                 Modifier.fillMaxSize()
+                    .clip(shape)
                     .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             contentAlignment = Alignment.Center,
         ) {

@@ -60,6 +60,7 @@ internal class LwwMutationStore(
     @Volatile private var loaded = false
     @Volatile private var cachedSceneOrderIds: List<String>? = null
     @Volatile private var cachedPairedHost: PairedHostInfo? = null
+    @Volatile private var cachedPairedHosts: List<PairedHostInfo> = emptyList()
     @Volatile private var pairedHostLoaded = false
     @Volatile private var cachedStableDeviceId: String? = null
 
@@ -96,9 +97,11 @@ internal class LwwMutationStore(
             val dbPending = loadPendingMutationsFromDb()
             val loadedSceneOrder =
                 if (cachedSceneOrderIds == null) readSceneOrderIdsFromDb() else null
+            var loadedPairedHosts: List<PairedHostInfo> = emptyList()
             var loadedPairedHost: PairedHostInfo? = null
             if (!pairedHostLoaded) {
-                loadedPairedHost = loadPairedHostFromDb()
+                loadedPairedHosts = loadPairedHostsFromDb()
+                loadedPairedHost = resolveActiveHostFromDb(loadedPairedHosts)
             }
             if (cachedStableDeviceId == null) {
                 cachedStableDeviceId = runCatching { getOrCreateStableDeviceId() }.getOrNull()
@@ -128,6 +131,7 @@ internal class LwwMutationStore(
                 cachedSceneOrderIds = loadedSceneOrder
             }
             if (!pairedHostLoaded) {
+                cachedPairedHosts = loadedPairedHosts
                 cachedPairedHost = loadedPairedHost
                 pairedHostLoaded = true
             }
@@ -297,13 +301,51 @@ internal class LwwMutationStore(
             warmUpAsync()
             return cachedPairedHost
         }
-        return loadPairedHostFromDb().also {
+        val hosts = loadPairedHostsFromDb()
+        return resolveActiveHostFromDb(hosts).also {
+            cachedPairedHosts = hosts
             cachedPairedHost = it
             pairedHostLoaded = true
         }
     }
 
-    private fun loadPairedHostFromDb(): PairedHostInfo? {
+    fun loadPairedHosts(): List<PairedHostInfo> {
+        if (isMainThread()) {
+            warmUpAsync()
+            return cachedPairedHosts
+        }
+        return loadPairedHostsFromDb().also {
+            cachedPairedHosts = it
+            cachedPairedHost = resolveActiveHostFromDb(it)
+            pairedHostLoaded = true
+        }
+    }
+
+    private fun loadPairedHostsFromDb(): List<PairedHostInfo> {
+        val kv = syncDb.syncKvDao()
+        val rawList = kv.getValue(KEY_PAIRED_HOSTS_JSON)
+        if (!rawList.isNullOrBlank()) {
+            val decoded = decodePairedHostsJson(rawList) { SecretBox.decrypt(it) }
+            if (decoded.isNotEmpty()) {
+                return decoded
+            }
+        }
+        val legacy = loadLegacyPairedHostFromDb() ?: return emptyList()
+        return listOf(legacy)
+    }
+
+    private fun resolveActiveHostFromDb(hosts: List<PairedHostInfo>): PairedHostInfo? {
+        if (hosts.isEmpty()) return null
+        val activeKey = syncDb.syncKvDao().getValue(KEY_ACTIVE_HOST_KEY).orEmpty().trim()
+        if (activeKey.isNotEmpty()) {
+            hosts.firstOrNull { hostKeyFor(it).equals(activeKey, ignoreCase = true) }?.let {
+                return it
+            }
+        }
+        return hosts.first()
+    }
+
+    private fun loadLegacyPairedHostFromDb(): PairedHostInfo? {
         val kv = syncDb.syncKvDao()
         val url = kv.getValue(KEY_PAIRED_HOST_URL)?.takeIf { it.isNotBlank() } ?: return null
         val storedToken = kv.getValue(KEY_PAIRED_TOKEN)?.takeIf { it.isNotBlank() } ?: return null
@@ -321,12 +363,18 @@ internal class LwwMutationStore(
     }
 
     fun savePairedHost(info: PairedHostInfo) {
+        val nextHosts = upsertPairedHost(cachedPairedHosts, info)
+        val activeKey = hostKeyFor(info)
+        cachedPairedHosts = nextHosts
         cachedPairedHost = info
         pairedHostLoaded = true
         ioScope.launch {
+            val encodedHosts = encodePairedHostsJson(nextHosts) { SecretBox.encrypt(it) }
             val encryptedToken = SecretBox.encrypt(info.token)
             syncDb.runInTransaction {
                 val kv = syncDb.syncKvDao()
+                kv.putValue(SyncKvEntity(KEY_PAIRED_HOSTS_JSON, encodedHosts))
+                kv.putValue(SyncKvEntity(KEY_ACTIVE_HOST_KEY, activeKey))
                 kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_URL, info.baseUrl))
                 kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_NAME, info.hostName))
                 kv.putValue(SyncKvEntity(KEY_PAIRED_DEVICE_ID, info.deviceId))
@@ -336,16 +384,75 @@ internal class LwwMutationStore(
         }
     }
 
-    fun clearPairedHost() {
-        cachedPairedHost = null
+    fun selectActiveHost(hostKey: String): PairedHostInfo? {
+        val cleanKey = hostKey.trim()
+        val target =
+            cachedPairedHosts.firstOrNull { hostKeyFor(it).equals(cleanKey, ignoreCase = true) }
+                ?: if (!isMainThread()) {
+                    loadPairedHostsFromDb().firstOrNull { hostKeyFor(it).equals(cleanKey, ignoreCase = true) }
+                } else {
+                    null
+                }
+                ?: return null
+        cachedPairedHost = target
         pairedHostLoaded = true
         ioScope.launch {
+            val encryptedToken = SecretBox.encrypt(target.token)
             syncDb.runInTransaction {
                 val kv = syncDb.syncKvDao()
-                kv.putValue(SyncKvEntity(KEY_PAIRED_TOKEN, ""))
-                kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_ID, ""))
+                kv.putValue(SyncKvEntity(KEY_ACTIVE_HOST_KEY, hostKeyFor(target)))
+                kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_URL, target.baseUrl))
+                kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_NAME, target.hostName))
+                kv.putValue(SyncKvEntity(KEY_PAIRED_DEVICE_ID, target.deviceId))
+                kv.putValue(SyncKvEntity(KEY_PAIRED_TOKEN, encryptedToken))
+                kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_ID, target.hostId))
             }
         }
+        return target
+    }
+
+    fun removePairedHost(hostKey: String? = null): Pair<PairedHostInfo?, List<PairedHostInfo>> {
+        val currentList = cachedPairedHosts
+        val removeKey = hostKey?.trim()?.takeIf { it.isNotEmpty() } ?: cachedPairedHost?.let { hostKeyFor(it) }
+        val remaining =
+            if (removeKey != null) {
+                currentList.filterNot { hostKeyFor(it).equals(removeKey, ignoreCase = true) }
+            } else {
+                emptyList()
+            }
+        val nextActive =
+            if (cachedPairedHost != null && remaining.any { hostKeyFor(it).equals(hostKeyFor(cachedPairedHost!!), ignoreCase = true) }) {
+                cachedPairedHost
+            } else {
+                remaining.firstOrNull()
+            }
+        cachedPairedHosts = remaining
+        cachedPairedHost = nextActive
+        pairedHostLoaded = true
+        ioScope.launch {
+            val encodedHosts = encodePairedHostsJson(remaining) { SecretBox.encrypt(it) }
+            syncDb.runInTransaction {
+                val kv = syncDb.syncKvDao()
+                kv.putValue(SyncKvEntity(KEY_PAIRED_HOSTS_JSON, encodedHosts))
+                if (nextActive != null) {
+                    kv.putValue(SyncKvEntity(KEY_ACTIVE_HOST_KEY, hostKeyFor(nextActive)))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_URL, nextActive.baseUrl))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_NAME, nextActive.hostName))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_DEVICE_ID, nextActive.deviceId))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_TOKEN, SecretBox.encrypt(nextActive.token)))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_ID, nextActive.hostId))
+                } else {
+                    kv.putValue(SyncKvEntity(KEY_ACTIVE_HOST_KEY, ""))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_TOKEN, ""))
+                    kv.putValue(SyncKvEntity(KEY_PAIRED_HOST_ID, ""))
+                }
+            }
+        }
+        return nextActive to remaining
+    }
+
+    fun clearPairedHost() {
+        removePairedHost(null)
     }
 
     fun getCachedStableDeviceId(): String {
@@ -494,8 +601,10 @@ internal class LwwMutationStore(
             )
         }
 
-    private companion object {
+    internal companion object {
         const val KEY_SCENE_ORDER = "scene_order_ids"
+        const val KEY_PAIRED_HOSTS_JSON = "lan_v2_paired_hosts_v2"
+        const val KEY_ACTIVE_HOST_KEY = "lan_v2_active_host_key"
         const val KEY_PAIRED_HOST_URL = "lan_v2_host_url"
         const val KEY_PAIRED_HOST_NAME = "lan_v2_host_name"
         const val KEY_PAIRED_DEVICE_ID = "lan_v2_device_id"
@@ -503,5 +612,66 @@ internal class LwwMutationStore(
         const val KEY_PAIRED_HOST_ID = "lan_v2_host_id"
         const val KEY_STABLE_DEVICE_ID = "lan_v2_stable_device_id"
         const val KEY_MANAGED_PLAYLISTS = "managed_outbox_playlists"
+
+        internal fun hostKeyFor(info: PairedHostInfo): String =
+            info.hostId.trim().ifBlank { info.baseUrl.trim().trimEnd('/').lowercase() }
+
+        internal fun upsertPairedHost(
+            existing: List<PairedHostInfo>,
+            incoming: PairedHostInfo,
+        ): List<PairedHostInfo> {
+            val targetKey = hostKeyFor(incoming)
+            val normUrl = incoming.baseUrl.trim().trimEnd('/').lowercase()
+            val next =
+                existing.filterNot { prev ->
+                    hostKeyFor(prev).equals(targetKey, ignoreCase = true) ||
+                        (incoming.hostId.isNotBlank() && prev.hostId.equals(incoming.hostId, ignoreCase = true)) ||
+                        prev.baseUrl.trim().trimEnd('/').lowercase() == normUrl
+                }.toMutableList()
+            next.add(0, incoming)
+            return next
+        }
+
+        internal fun encodePairedHostsJson(
+            hosts: List<PairedHostInfo>,
+            encryptToken: (String) -> String = { it },
+        ): String {
+            val arr =
+                hosts.map { h ->
+                    linkedMapOf<String, Any?>(
+                        "base_url" to h.baseUrl,
+                        "host_name" to h.hostName,
+                        "device_id" to h.deviceId,
+                        "token" to encryptToken(h.token),
+                        "host_id" to h.hostId,
+                    )
+                }
+            return TonewiseCore.stringifyJson(arr)
+        }
+
+        internal fun decodePairedHostsJson(
+            raw: String?,
+            decryptToken: (String) -> String = { it },
+        ): List<PairedHostInfo> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return runCatching {
+                    @Suppress("UNCHECKED_CAST")
+                    val list = TonewiseCore.parseJson(raw) as? List<Any?> ?: return emptyList()
+                    list.mapNotNull { entry ->
+                        @Suppress("UNCHECKED_CAST")
+                        val m = entry as? Map<String, Any?> ?: return@mapNotNull null
+                        val url = m["base_url"]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: return@mapNotNull null
+                        val rawTok = m["token"]?.toString().orEmpty()
+                        val token = decryptToken(rawTok).trim()
+                        if (token.isEmpty()) return@mapNotNull null
+                        val hostName = m["host_name"]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: url
+                        val deviceId = m["device_id"]?.toString()?.trim().orEmpty()
+                        val hostId = m["host_id"]?.toString()?.trim().orEmpty()
+                        PairedHostInfo(url, hostName, deviceId, token, hostId)
+                    }
+                }
+                .getOrDefault(emptyList())
+        }
     }
 }

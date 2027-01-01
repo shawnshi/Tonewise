@@ -966,9 +966,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnQuickplayPinFlyoutOpening(object sender, object e)
+    {
+        if (sender is MenuFlyout flyout)
+        {
+            AttachFlyoutBaseThemeSync(flyout);
+            _rightClickedQuickplayTile = (flyout.Target as FrameworkElement)?.DataContext as QuickplayTileItem
+                ?? _rightClickedQuickplayTile;
+        }
+    }
+
     private void OnContextInspectQuickplayTileClick(object sender, RoutedEventArgs e)
     {
-        var tile = _rightClickedQuickplayTile ?? (sender as FrameworkElement)?.DataContext as QuickplayTileItem;
+        var tile = ResolveQuickplayTileFromMenuSender(sender);
         _rightClickedQuickplayTile = null;
         if (tile is not null) ViewModel.InspectOrOpenQuickplayTile(tile);
     }
@@ -985,16 +995,37 @@ public sealed partial class MainWindow : Window
 
     private void OnContextPlayQuickplayTileClick(object sender, RoutedEventArgs e)
     {
-        var tile = _rightClickedQuickplayTile ?? (sender as FrameworkElement)?.DataContext as QuickplayTileItem;
+        var tile = ResolveQuickplayTileFromMenuSender(sender);
         _rightClickedQuickplayTile = null;
         if (tile is not null) ViewModel.PlayQuickplayTile(tile);
     }
 
     private void OnContextUnpinQuickplayTileClick(object sender, RoutedEventArgs e)
     {
-        var tile = _rightClickedQuickplayTile ?? (sender as FrameworkElement)?.DataContext as QuickplayTileItem;
+        string? pinId = (sender as FrameworkElement)?.Tag as string
+            ?? _rightClickedQuickplayTile?.TileId
+            ?? ((sender as FrameworkElement)?.DataContext as QuickplayTileItem)?.TileId;
         _rightClickedQuickplayTile = null;
-        if (tile is not null) ViewModel.UnpinQuickplayItem(tile.TileId);
+        if (!string.IsNullOrWhiteSpace(pinId)) ViewModel.UnpinQuickplayItem(pinId);
+    }
+
+    private void OnQuickplayTileDirectUnpinClick(object sender, RoutedEventArgs e)
+    {
+        string? pinId = (sender as FrameworkElement)?.Tag as string
+            ?? ((sender as FrameworkElement)?.DataContext as QuickplayTileItem)?.TileId;
+        if (!string.IsNullOrWhiteSpace(pinId)) ViewModel.UnpinQuickplayItem(pinId);
+    }
+
+    private QuickplayTileItem? ResolveQuickplayTileFromMenuSender(object sender)
+    {
+        if (_rightClickedQuickplayTile is not null) return _rightClickedQuickplayTile;
+        if ((sender as FrameworkElement)?.DataContext is QuickplayTileItem ctxTile) return ctxTile;
+        if ((sender as FrameworkElement)?.Tag is string tileId && !string.IsNullOrWhiteSpace(tileId))
+        {
+            return ViewModel.QuickplayPins.FirstOrDefault(p =>
+                string.Equals(p.TileId, tileId, StringComparison.OrdinalIgnoreCase));
+        }
+        return null;
     }
 
     private void OnPinSelectedEntityGroupToQuickplayClick(object sender, RoutedEventArgs e)

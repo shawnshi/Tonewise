@@ -206,4 +206,62 @@ public sealed class QuickplayPerformanceTests(ITestOutputHelper output)
         Assert.True(p50Ms < 4.0, $"Expected p50 < 4.0 ms, got {p50Ms:F3} ms");
         Assert.True(p95Ms < 10.0, $"Expected p95 < 10.0 ms, got {p95Ms:F3} ms");
     }
+
+    [Fact]
+    public void QuickplayPins_UnpinWiringAndForceRefreshContracts_Hold()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "desktop", "src", "Tonewise.Desktop", "MainWindow.xaml")))
+        {
+            dir = dir.Parent;
+        }
+        Assert.NotNull(dir);
+        string desktopRoot = Path.Combine(dir!.FullName, "desktop", "src", "Tonewise.Desktop");
+        string mainXaml = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.xaml"));
+        string mediaCs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.PlaybackAndMedia.cs"));
+        string polishCs = File.ReadAllText(Path.Combine(desktopRoot, "MainWindow.PolishAndMotion.cs"));
+        string vmLibCs = File.ReadAllText(Path.Combine(desktopRoot, "ViewModels", "MainViewModel.Library.cs"));
+
+        Assert.Contains("Opening=\"OnQuickplayPinFlyoutOpening\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("x:Name=\"QuickplayUnpinBadge\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Click=\"OnQuickplayTileDirectUnpinClick\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("Tag=\"{x:Bind TileId}\"", mainXaml, StringComparison.Ordinal);
+        Assert.Contains("OnQuickplayPinFlyoutOpening", mediaCs, StringComparison.Ordinal);
+        Assert.Contains("OnQuickplayTileDirectUnpinClick", mediaCs, StringComparison.Ordinal);
+        Assert.Contains("QuickplayUnpinBadge", polishCs, StringComparison.Ordinal);
+
+        // UnpinQuickplayItem must force-refresh even when already viewing Quickplay and _quickplayDirty is false.
+        int unpinIdx = vmLibCs.IndexOf("public void UnpinQuickplayItem(", StringComparison.Ordinal);
+        Assert.True(unpinIdx > 0);
+        string unpinBody = vmLibCs.Substring(unpinIdx, Math.Min(500, vmLibCs.Length - unpinIdx));
+        Assert.Contains("RefreshQuickplayCollections(force: true);", unpinBody, StringComparison.Ordinal);
+
+        // Verify SQLite roundtrip: upsert then remove returns true and leaves zero pins.
+        string tempDir = Path.Combine(Path.GetTempPath(), $"tonewise_qp_unpin_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string stateDb = Path.Combine(tempDir, "state.db");
+            DesktopStateStore.UpsertQuickplayPin(stateDb, new QuickplayPinRecord(
+                PinId: "album::test-album",
+                Kind: "album",
+                TargetKey: "Test Album",
+                Title: "Test Album",
+                Subtitle: "Test Artist",
+                CoverPath: null,
+                SortOrder: 0,
+                PinnedAtMs: 123456L));
+            Assert.Single(DesktopStateStore.ListQuickplayPins(stateDb));
+            Assert.True(DesktopStateStore.RemoveQuickplayPin(stateDb, "album::test-album"));
+            Assert.Empty(DesktopStateStore.ListQuickplayPins(stateDb));
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { }
+            }
+        }
+    }
 }

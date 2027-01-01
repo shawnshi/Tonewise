@@ -98,6 +98,18 @@ public sealed record SyncSessionProgressReport(
     [property: JsonPropertyName("completed")] bool Completed = false
 );
 
+public sealed record DeviceOutboxAddApiRequest(
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("target_key")] string? TargetKey = null,
+    [property: JsonPropertyName("display_name")] string? DisplayName = null,
+    [property: JsonPropertyName("mode")] string? Mode = null,
+    [property: JsonPropertyName("track_uids")] IReadOnlyList<string>? TrackUids = null
+);
+
+public sealed record DeviceOutboxRemoveApiRequest(
+    [property: JsonPropertyName("id")] string Id
+);
+
 public sealed class SyncHostServer : IAsyncDisposable
 {
     private sealed record ManifestSnapshotCache(
@@ -869,6 +881,14 @@ public sealed class SyncHostServer : IAsyncDisposable
                 ConfirmLargePruneForDevice(device.DeviceId);
             }
 
+            string? boundSerial = !string.IsNullOrWhiteSpace(body.Serial)
+                ? body.Serial.Trim()
+                : consumedNonce?.Serial;
+            if (!string.IsNullOrWhiteSpace(boundSerial))
+            {
+                Store.UpdateDeviceUsbSerial(device.DeviceId, boundSerial);
+            }
+
             SyncStateChanged?.Invoke();
             return Results.Json(new
             {
@@ -900,6 +920,188 @@ public sealed class SyncHostServer : IAsyncDisposable
             var payload = Store.ResolveOutbox(device.DeviceId, _deviceId, pruneConfirmedForSession: pruneConfirmed);
             return Results.Json(payload);
         });
+
+        app.MapGet("/api/v2/device/profile", (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out var device, out var errorResult))
+                return errorResult!;
+
+            string devId = device!.DeviceId;
+            var policy = Store.GetSyncPolicy(devId);
+            bool hasCustom = Store.HasCustomSyncPolicy(devId);
+            var items = Store.GetOutboxItems(devId);
+            var summary = Store.GetOutboxSummary(devId);
+            return Results.Json(new
+            {
+                host_id = Store.HostId,
+                host_name = _deviceId,
+                device_id = devId,
+                device_name = device.DeviceName,
+                has_custom_policy = hasCustom,
+                sync_policy = policy,
+                outbox_items = items,
+                summary = new
+                {
+                    item_count = summary.ItemCount,
+                    track_count = summary.TrackCount,
+                    total_bytes = summary.TotalBytes,
+                    duplicate_track_count = summary.DuplicateTrackCount,
+                    missing_source_count = summary.MissingSourceCount,
+                },
+            });
+        });
+
+        app.MapPost("/api/v2/device/policy", async (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out var device, out var errorResult))
+                return errorResult!;
+            if (!RequireJsonContentType(request, out var ctErr))
+                return ctErr!;
+
+            SyncPolicyConfig? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<SyncPolicyConfig>(request.Body);
+            }
+            catch
+            {
+                return Results.BadRequest(new { error = "invalid sync policy payload" });
+            }
+            if (body is null)
+                return Results.BadRequest(new { error = "empty sync policy payload" });
+
+            string devId = device!.DeviceId;
+            var saved = Store.SetSyncPolicy(body, devId);
+            if (saved.MirrorPruneEnabled)
+            {
+                Store.PromoteCopyItemsToSubscribe(devId);
+            }
+            SyncStateChanged?.Invoke();
+            return Results.Json(new
+            {
+                ok = true,
+                device_id = devId,
+                has_custom_policy = true,
+                sync_policy = saved,
+            });
+        });
+
+        app.MapPost("/api/v2/device/outbox/add", async (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out var device, out var errorResult))
+                return errorResult!;
+            if (!RequireJsonContentType(request, out var ctErr))
+                return ctErr!;
+
+            DeviceOutboxAddApiRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<DeviceOutboxAddApiRequest>(request.Body);
+            }
+            catch
+            {
+                return Results.BadRequest(new { error = "invalid outbox add payload" });
+            }
+            if (body is null || string.IsNullOrWhiteSpace(body.Kind))
+                return Results.BadRequest(new { error = "kind is required" });
+
+            string devId = device!.DeviceId;
+            string kind = body.Kind.Trim().ToLowerInvariant();
+            string mode = string.IsNullOrWhiteSpace(body.Mode) ? "subscribe" : body.Mode.Trim();
+            string key = (body.TargetKey ?? "").Trim();
+
+            SyncOutboxItem created;
+            switch (kind)
+            {
+                case "playlist":
+                    if (string.IsNullOrWhiteSpace(key)) return Results.BadRequest(new { error = "target_key is required" });
+                    created = Store.EnqueuePlaylist(key, devId, mode);
+                    break;
+                case "genre":
+                    if (string.IsNullOrWhiteSpace(key)) return Results.BadRequest(new { error = "target_key is required" });
+                    created = Store.EnqueueGenre(key, devId, mode);
+                    break;
+                case "artist":
+                    if (string.IsNullOrWhiteSpace(key)) return Results.BadRequest(new { error = "target_key is required" });
+                    created = Store.EnqueueArtist(key, devId, mode);
+                    break;
+                case "album":
+                    if (string.IsNullOrWhiteSpace(key)) return Results.BadRequest(new { error = "target_key is required" });
+                    created = Store.EnqueueAlbum(key, devId, mode);
+                    break;
+                case "tracks":
+                    var uids = body.TrackUids ?? [];
+                    if (uids.Count == 0) return Results.BadRequest(new { error = "track_uids is required" });
+                    created = Store.EnqueueTracks(uids, body.DisplayName ?? "", devId, string.IsNullOrWhiteSpace(body.Mode) ? "copy" : mode);
+                    break;
+                default:
+                    return Results.BadRequest(new { error = $"unsupported kind: {kind}" });
+            }
+
+            var summary = Store.GetOutboxSummary(devId);
+            SyncStateChanged?.Invoke();
+            return Results.Json(new
+            {
+                ok = true,
+                item = created,
+                summary = new
+                {
+                    item_count = summary.ItemCount,
+                    track_count = summary.TrackCount,
+                    total_bytes = summary.TotalBytes,
+                    duplicate_track_count = summary.DuplicateTrackCount,
+                    missing_source_count = summary.MissingSourceCount,
+                },
+            });
+        });
+
+        app.MapPost("/api/v2/device/outbox/remove", async (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out var device, out var errorResult))
+                return errorResult!;
+            if (!RequireJsonContentType(request, out var ctErr))
+                return ctErr!;
+
+            DeviceOutboxRemoveApiRequest? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<DeviceOutboxRemoveApiRequest>(request.Body);
+            }
+            catch
+            {
+                return Results.BadRequest(new { error = "invalid outbox remove payload" });
+            }
+            if (body is null || string.IsNullOrWhiteSpace(body.Id))
+                return Results.BadRequest(new { error = "id is required" });
+
+            var outcome = Store.RemoveOutboxItemForDevice(body.Id, device!.DeviceId);
+            return outcome switch
+            {
+                DeviceOutboxRemoveResult.SharedReadOnly => Results.Json(
+                    new { error = "shared_item_managed_on_host" },
+                    statusCode: StatusCodes.Status409Conflict),
+                DeviceOutboxRemoveResult.NotFound => Results.Json(
+                    new { error = "outbox_item_not_found" },
+                    statusCode: StatusCodes.Status404NotFound),
+                _ => NotifyAndReturnRemoved(body.Id),
+            };
+        });
+
+        app.MapPost("/api/v2/device/outbox/clear", (HttpRequest request) =>
+        {
+            if (!TryAuthenticateV2(request, out var device, out var errorResult))
+                return errorResult!;
+
+            int removed = Store.ClearOutboxForDevice(device!.DeviceId);
+            SyncStateChanged?.Invoke();
+            return Results.Json(new { ok = true, removed_count = removed });
+        });
+
+        IResult NotifyAndReturnRemoved(string removedId)
+        {
+            SyncStateChanged?.Invoke();
+            return Results.Json(new { ok = true, removed_id = removedId });
+        }
 
         app.MapPost("/api/v2/sync-session/progress", async (HttpRequest request) =>
         {

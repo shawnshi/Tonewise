@@ -62,6 +62,8 @@ interface PlaybackSettings : Settings<PlaybackSettings.Listener> {
     val exitOnTaskRemoval: Boolean
     /** Whether to enable 32-bit float PCM output pipeline in Media3 AudioSink. */
     val floatOutput: Boolean
+    /** Update whether 32-bit float PCM output pipeline is enabled. */
+    fun setFloatOutput(enabled: Boolean) {}
     /** Whether to request Android 14+ MIXER_BEHAVIOR_BIT_PERFECT when a USB DAC is attached. */
     val usbBitPerfect: Boolean
 
@@ -130,6 +132,37 @@ interface PlaybackSettings : Settings<PlaybackSettings.Listener> {
 
     /** Update DSD-to-PCM target output sample rate in Hz. */
     fun setDsdTargetPcmRateHz(rateHz: Int) {}
+
+    /** Snapshot the 9 audio-output settings for per-device memory persistence. */
+    fun snapshotEndpointOutputSettings(friendlyName: String?):
+        com.shawnshi.tonewise.playback.audio.EndpointOutputSettings =
+        com.shawnshi.tonewise.playback.audio.EndpointOutputSettings(
+            friendlyName = friendlyName,
+            floatOutput = floatOutput,
+            usbBitPerfect = usbBitPerfect,
+            usbUac2Direct = usbUac2Direct,
+            internalResamplerEnabled = internalResamplerEnabled,
+            resamplerPhaseMode = resamplerPhaseMode,
+            upsamplingMode = upsamplingMode,
+            sampleRateResyncDelayMs = sampleRateResyncDelayMs,
+            dsdLowPassCutoffKhz = dsdLowPassCutoffKhz,
+            dsdTargetPcmRateHz = dsdTargetPcmRateHz,
+        )
+
+    /** Atomically apply a restored per-device audio-output settings snapshot. */
+    fun applyEndpointOutputSettings(
+        settings: com.shawnshi.tonewise.playback.audio.EndpointOutputSettings
+    ) {
+        setFloatOutput(settings.floatOutput)
+        setUsbBitPerfect(settings.usbBitPerfect)
+        setUsbUac2Direct(settings.usbUac2Direct)
+        setInternalResamplerEnabled(settings.internalResamplerEnabled)
+        setResamplerPhaseMode(settings.resamplerPhaseMode)
+        setUpsamplingMode(settings.upsamplingMode)
+        setSampleRateResyncDelayMs(settings.sampleRateResyncDelayMs)
+        setDsdLowPassCutoffKhz(settings.dsdLowPassCutoffKhz)
+        setDsdTargetPcmRateHz(settings.dsdTargetPcmRateHz)
+    }
 
     interface Listener {
         /** Called when one of the ReplayGain configurations have changed. */
@@ -212,6 +245,12 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
 
     override val floatOutput: Boolean
         get() = sharedPreferences.getBoolean(getString(R.string.set_key_float_output), true)
+
+    override fun setFloatOutput(enabled: Boolean) {
+        sharedPreferences.edit {
+            putBoolean(getString(R.string.set_key_float_output), enabled)
+        }
+    }
 
     override val usbBitPerfect: Boolean
         get() = sharedPreferences.getBoolean(getString(R.string.set_key_usb_bit_perfect), true)
@@ -327,6 +366,28 @@ class PlaybackSettingsImpl @Inject constructor(@ApplicationContext context: Cont
             }
         sharedPreferences.edit {
             putInt(KEY_DSD_TARGET_PCM_RATE_HZ, safe)
+        }
+    }
+
+    override fun applyEndpointOutputSettings(
+        settings: com.shawnshi.tonewise.playback.audio.EndpointOutputSettings
+    ) {
+        val safeDsdRate =
+            when {
+                settings.dsdTargetPcmRateHz >= 300_000 -> 352_800
+                settings.dsdTargetPcmRateHz >= 120_000 -> 176_400
+                else -> 88_200
+            }
+        sharedPreferences.edit {
+            putBoolean(getString(R.string.set_key_float_output), settings.floatOutput)
+            putBoolean(getString(R.string.set_key_usb_bit_perfect), settings.usbBitPerfect)
+            putBoolean(KEY_USB_UAC2_DIRECT, settings.usbUac2Direct)
+            putBoolean(KEY_INTERNAL_RESAMPLER_ENABLED, settings.internalResamplerEnabled)
+            putInt(KEY_RESAMPLER_PHASE_MODE, settings.resamplerPhaseMode.coerceIn(0, 2))
+            putInt(KEY_UPSAMPLING_MODE, settings.upsamplingMode.coerceIn(0, 3))
+            putInt(KEY_SAMPLE_RATE_RESYNC_DELAY_MS, settings.sampleRateResyncDelayMs.coerceIn(0, 500))
+            putInt(KEY_DSD_LOWPASS_CUTOFF_KHZ, if (settings.dsdLowPassCutoffKhz >= 45) 50 else 30)
+            putInt(KEY_DSD_TARGET_PCM_RATE_HZ, safeDsdRate)
         }
     }
 

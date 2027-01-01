@@ -1191,7 +1191,27 @@ public sealed record DesktopUserSettings(
     string TrackRowDensity = "standard",
     bool UseStudioSlateDark = false,
     string VolumeDisplayUnit = "percent",
-    double ReplayGainTargetLufs = -18.0
+    double ReplayGainTargetLufs = -18.0,
+    string? DeviceOutputSettingsJson = null
+);
+
+public sealed record EndpointAudioSettings(
+    string? FriendlyName = null,
+    bool PreferWasapiExclusive = true,
+    bool LockVolumeOnBitPerfect = true,
+    bool UseHardwareEndpointVolume = false,
+    bool IsIso226Enabled = false,
+    bool IsTpdfDitherEnabled = true,
+    string NoiseShapingMode = "Ath5th",
+    string UpsamplingMode = "Off",
+    string ResamplerPhaseMode = "LinearPhase",
+    string DsdPlaybackMode = "PcmDxd",
+    int DsdLowPassCutoffKhz = 30,
+    int SampleRateResyncDelayMs = 0,
+    bool IncludeLfeInDownmix = false,
+    string? ActiveEqFilePath = null,
+    string? FirImpulseFilePath = null,
+    double FirDryWetMix = 1.0
 );
 
 public static class DesktopSettingsStore
@@ -1288,6 +1308,81 @@ public static class DesktopSettingsStore
         }
         return result;
     }
+
+    public static string SerializeDeviceOutputSettings(IReadOnlyDictionary<string, EndpointAudioSettings> settings)
+    {
+        var sanitized = new Dictionary<string, EndpointAudioSettings>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, cfg) in settings)
+        {
+            if (string.IsNullOrWhiteSpace(key) || cfg is null) continue;
+            sanitized[key.Trim()] = SanitizeEndpointAudioSettings(cfg);
+        }
+        return JsonSerializer.Serialize(sanitized, JsonOptions);
+    }
+
+    public static Dictionary<string, EndpointAudioSettings> DeserializeDeviceOutputSettings(string? json)
+    {
+        var result = new Dictionary<string, EndpointAudioSettings>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(json)) return result;
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, EndpointAudioSettings>>(json, JsonOptions);
+            if (parsed is null) return result;
+            foreach (var (key, cfg) in parsed)
+            {
+                if (string.IsNullOrWhiteSpace(key) || cfg is null) continue;
+                result[key.Trim()] = SanitizeEndpointAudioSettings(cfg);
+            }
+        }
+        catch
+        {
+            // Return empty map on corrupt JSON
+        }
+        return result;
+    }
+
+    public static bool TryResolveDeviceOutputSettings(
+        IReadOnlyDictionary<string, EndpointAudioSettings> map,
+        string? endpointId,
+        string? friendlyName,
+        out EndpointAudioSettings? settings)
+    {
+        if (!string.IsNullOrWhiteSpace(endpointId) && map.TryGetValue(endpointId.Trim(), out var exact))
+        {
+            settings = exact;
+            return true;
+        }
+        if (!string.IsNullOrWhiteSpace(friendlyName))
+        {
+            string targetName = friendlyName.Trim();
+            foreach (var cfg in map.Values)
+            {
+                if (!string.IsNullOrWhiteSpace(cfg.FriendlyName)
+                    && string.Equals(cfg.FriendlyName.Trim(), targetName, StringComparison.OrdinalIgnoreCase))
+                {
+                    settings = cfg;
+                    return true;
+                }
+            }
+        }
+        settings = null;
+        return false;
+    }
+
+    private static EndpointAudioSettings SanitizeEndpointAudioSettings(EndpointAudioSettings cfg) =>
+        cfg with
+        {
+            FriendlyName = string.IsNullOrWhiteSpace(cfg.FriendlyName) ? null : cfg.FriendlyName.Trim(),
+            NoiseShapingMode = string.IsNullOrWhiteSpace(cfg.NoiseShapingMode) ? "Ath5th" : cfg.NoiseShapingMode.Trim(),
+            UpsamplingMode = string.IsNullOrWhiteSpace(cfg.UpsamplingMode) ? "Off" : cfg.UpsamplingMode.Trim(),
+            ResamplerPhaseMode = string.IsNullOrWhiteSpace(cfg.ResamplerPhaseMode) ? "LinearPhase" : cfg.ResamplerPhaseMode.Trim(),
+            DsdPlaybackMode = string.IsNullOrWhiteSpace(cfg.DsdPlaybackMode) ? "PcmDxd" : cfg.DsdPlaybackMode.Trim(),
+            DsdLowPassCutoffKhz = cfg.DsdLowPassCutoffKhz >= 45 ? 50 : 30,
+            SampleRateResyncDelayMs = Math.Clamp(cfg.SampleRateResyncDelayMs, 0, 500),
+            FirDryWetMix = double.IsFinite(cfg.FirDryWetMix) ? Math.Clamp(cfg.FirDryWetMix, 0.0, 1.0) : 1.0,
+            ActiveEqFilePath = string.IsNullOrWhiteSpace(cfg.ActiveEqFilePath) ? null : cfg.ActiveEqFilePath,
+            FirImpulseFilePath = string.IsNullOrWhiteSpace(cfg.FirImpulseFilePath) ? null : cfg.FirImpulseFilePath,
+        };
 }
 
 public sealed record AutoDjTrackCandidate(

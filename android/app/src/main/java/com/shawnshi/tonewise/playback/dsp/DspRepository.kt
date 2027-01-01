@@ -122,9 +122,16 @@ internal constructor(
         }
     }
 
-    fun onDeviceRouteChanged(routeTypeName: String, deviceName: String) {
+    fun onDeviceRouteChanged(
+        routeTypeName: String,
+        deviceName: String,
+        stableId: String? = null,
+    ) {
         val cleanName = deviceName.trim().ifEmpty { "System Output" }
-        val fp = "$routeTypeName:${cleanName.lowercase()}"
+        val keyPart =
+            stableId?.trim()?.takeIf { it.isNotEmpty() }?.lowercase()
+                ?: cleanName.lowercase()
+        val fp = "$routeTypeName:$keyPart"
         if (fp == _activeDeviceFingerprint.value) return
         _activeDeviceFingerprint.value = fp
         _activeProfileLabel.value = "$cleanName ($routeTypeName)"
@@ -133,7 +140,17 @@ internal constructor(
             if (hasUserOverride) {
                 loadConfigForFingerprint(fp)
             } else {
-                tryAutoLoadSyncedProfileForDevice(cleanName) ?: DspChainConfig()
+                tryAutoLoadSyncedProfileForDevice(cleanName)
+                    ?: if (routeTypeName == "AIRPLAY") {
+                        DspChainConfig(
+                            enabled = false,
+                            crossfeedEnabled = false,
+                            iso226Enabled = false,
+                            limiterEnabled = true,
+                        )
+                    } else {
+                        DspChainConfig()
+                    }
             }
         recomputeEffectiveConfig()
     }

@@ -865,15 +865,15 @@
                                                         ToolTipService.ToolTip="单击查看详情 · 右下角 ▶ 或双击立即起播"
                                                         AutomationProperties.Name="{x:Bind Title}">
                                                         <Button.ContextFlyout>
-                                                            <MenuFlyout>
-                                                                <MenuFlyoutItem Text="立即播放" Click="OnContextPlayQuickplayTileClick">
+                                                            <MenuFlyout Opening="OnQuickplayPinFlyoutOpening">
+                                                                <MenuFlyoutItem Text="立即播放" Tag="{x:Bind TileId}" Click="OnContextPlayQuickplayTileClick">
                                                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE768;" /></MenuFlyoutItem.Icon>
                                                                 </MenuFlyoutItem>
-                                                                <MenuFlyoutItem Text="查看专辑 / 作品详情" Click="OnContextInspectQuickplayTileClick">
+                                                                <MenuFlyoutItem Text="查看专辑 / 作品详情" Tag="{x:Bind TileId}" Click="OnContextInspectQuickplayTileClick">
                                                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE8FD;" /></MenuFlyoutItem.Icon>
                                                                 </MenuFlyoutItem>
                                                                 <MenuFlyoutSeparator />
-                                                                <MenuFlyoutItem Text="取消固定" Click="OnContextUnpinQuickplayTileClick">
+                                                                <MenuFlyoutItem Text="取消固定" Tag="{x:Bind TileId}" Click="OnContextUnpinQuickplayTileClick">
                                                                     <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE77A;" /></MenuFlyoutItem.Icon>
                                                                 </MenuFlyoutItem>
                                                             </MenuFlyout>
@@ -889,6 +889,25 @@
                                                             <TextBlock Text="{x:Bind Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             <TextBlock Text="{x:Bind EditorialSubline}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayUnpinBadge"
+                                                        Width="26"
+                                                        Height="26"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,6,6,0"
+                                                        Background="#B8000000"
+                                                        BorderThickness="0"
+                                                        CornerRadius="0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Tag="{x:Bind TileId}"
+                                                        Click="OnQuickplayTileDirectUnpinClick"
+                                                        ToolTipService.ToolTip="取消固定"
+                                                        AutomationProperties.Name="取消固定该典藏">
+                                                        <FontIcon Glyph="&#xE711;" FontSize="11" Foreground="#FFFFFF" />
                                                     </Button>
                                                     <Button
                                                         x:Name="QuickplayHoverBadge"
@@ -980,6 +999,25 @@
                                                             <TextBlock Text="{x:Bind Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             <TextBlock Text="{x:Bind Subtitle}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayUnpinBadge"
+                                                        Width="26"
+                                                        Height="26"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,6,6,0"
+                                                        Background="#B8000000"
+                                                        BorderThickness="0"
+                                                        CornerRadius="0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Tag="{x:Bind TileId}"
+                                                        Click="OnQuickplayTileDirectUnpinClick"
+                                                        ToolTipService.ToolTip="取消固定"
+                                                        AutomationProperties.Name="取消固定该典藏">
+                                                        <FontIcon Glyph="&#xE711;" FontSize="11" Foreground="#FFFFFF" />
                                                     </Button>
                                                     <Button
                                                         x:Name="QuickplayHoverBadge"
@@ -1142,6 +1180,25 @@
                                                             <TextBlock Text="{x:Bind Title}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                                                             <TextBlock Text="{x:Bind BadgeText}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11.5" Foreground="{ThemeResource ZuneAccentInkBrush}" TextTrimming="CharacterEllipsis" />
                                                         </StackPanel>
+                                                    </Button>
+                                                    <Button
+                                                        x:Name="QuickplayUnpinBadge"
+                                                        Width="26"
+                                                        Height="26"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Right"
+                                                        VerticalAlignment="Top"
+                                                        Margin="0,6,6,0"
+                                                        Background="#B8000000"
+                                                        BorderThickness="0"
+                                                        CornerRadius="0"
+                                                        Opacity="0"
+                                                        IsHitTestVisible="False"
+                                                        Tag="{x:Bind TileId}"
+                                                        Click="OnQuickplayTileDirectUnpinClick"
+                                                        ToolTipService.ToolTip="取消固定"
+                                                        AutomationProperties.Name="取消固定该典藏">
+                                                        <FontIcon Glyph="&#xE711;" FontSize="11" Foreground="#FFFFFF" />
                                                     </Button>
                                                     <Button
                                                         x:Name="QuickplayHoverBadge"
@@ -2214,19 +2271,19 @@
                                     PointerEntered="OnNowPlayingCoverPointerEntered"
                                     PointerExited="OnNowPlayingCoverPointerExited"
                                     AutomationProperties.Name="专辑封面舞台（单击播放/暂停，右键更多操作）"
-                                    ToolTipService.ToolTip="单击播放/暂停 · 右键菜单 · V 切换黑胶唱片舞台"
+                                    ToolTipService.ToolTip="单击播放/暂停 · 右键菜单 · V 切换唱片舞台"
                                     Visibility="{x:Bind ViewModel.IsNowPlayingGalleryMode, Mode=OneWay}">
                                     <Border.ContextFlyout>
                                         <MenuFlyout x:Name="NowPlayingCoverFlyout">
                                             <MenuFlyoutItem
-                                                Text="切换黑胶唱片舞台 (V)"
+                                                Text="切换唱片舞台 (V)"
                                                 Command="{x:Bind ViewModel.ToggleNowPlayingStageModeCommand}" />
                                             <MenuFlyoutItem
                                                 Text="切换背景氛围：光晕 / 拼贴 / 纯色 (M)"
                                                 Command="{x:Bind ViewModel.CycleNowPlayingBackdropModeCommand}" />
                                             <MenuFlyoutSeparator />
                                             <MenuFlyoutItem
-                                                Text="打开 OLED 黑胶壁挂钟 (F11)"
+                                                Text="打开 OLED 壁挂钟 (F11)"
                                                 Click="OnOpenOledWidgetClick" />
                                             <MenuFlyoutItem
                                                 Text="检视与编辑属性 (Ctrl+I)"
@@ -2272,7 +2329,7 @@
                                     Background="Transparent"
                                     Visibility="{x:Bind ViewModel.IsNowPlayingVinylMode, Mode=OneWay}"
                                     Tapped="OnNowPlayingVinylTapped"
-                                    AutomationProperties.Name="黑胶唱片唱盘舞台（单击播放/暂停，右键选择材质）"
+                                    AutomationProperties.Name="旋转唱片舞台（单击播放/暂停，右键选择材质）"
                                     ToolTipService.ToolTip="单击播放/暂停 · 右键选择材质 · V 切换封套 · Shift+V 循环材质">
                                     <Border.ContextFlyout>
                                         <MenuFlyout x:Name="NowPlayingVinylFlyout">
@@ -2285,19 +2342,19 @@
                                             <MenuFlyoutSeparator />
                                             <RadioMenuFlyoutItem
                                                 GroupName="DesktopVinylFinish"
-                                                Text="经典哑光黑胶"
+                                                Text="经典哑光碟面"
                                                 Tag="classic"
                                                 IsChecked="{x:Bind ViewModel.IsVinylClassicSelected, Mode=OneWay}"
                                                 Click="OnSelectVinylFinishClick" />
                                             <RadioMenuFlyoutItem
                                                 GroupName="DesktopVinylFinish"
-                                                Text="封面珠光彩胶"
+                                                Text="封面珠光碟面"
                                                 Tag="pearl"
                                                 IsChecked="{x:Bind ViewModel.IsVinylPearlSelected, Mode=OneWay}"
                                                 Click="OnSelectVinylFinishClick" />
                                             <RadioMenuFlyoutItem
                                                 GroupName="DesktopVinylFinish"
-                                                Text="沟槽微衍射黑胶"
+                                                Text="微沟槽衍射碟面"
                                                 Tag="diffraction"
                                                 IsChecked="{x:Bind ViewModel.IsVinylDiffractionSelected, Mode=OneWay}"
                                                 Click="OnSelectVinylFinishClick" />
@@ -2608,25 +2665,25 @@
                                                         BorderThickness="0"
                                                         Padding="4,4,10,4"
                                                         Visibility="{x:Bind ViewModel.IsNowPlayingVinylMode, Mode=OneWay}"
-                                                        AutomationProperties.Name="选择黑胶唱盘材质"
-                                                        ToolTipService.ToolTip="切换黑胶唱盘材质与氛围背景 (Shift+V)">
+                                                        AutomationProperties.Name="选择唱片碟面材质"
+                                                        ToolTipService.ToolTip="切换唱片碟面材质与氛围背景 (Shift+V)">
                                                         <Button.Flyout>
                                                             <MenuFlyout x:Name="NowPlayingVinylFinishPickerFlyout">
                                                                 <RadioMenuFlyoutItem
                                                                     GroupName="DesktopVinylFinishBar"
-                                                                    Text="经典哑光黑胶"
+                                                                    Text="经典哑光碟面"
                                                                     Tag="classic"
                                                                     IsChecked="{x:Bind ViewModel.IsVinylClassicSelected, Mode=OneWay}"
                                                                     Click="OnSelectVinylFinishClick" />
                                                                 <RadioMenuFlyoutItem
                                                                     GroupName="DesktopVinylFinishBar"
-                                                                    Text="封面珠光彩胶"
+                                                                    Text="封面珠光碟面"
                                                                     Tag="pearl"
                                                                     IsChecked="{x:Bind ViewModel.IsVinylPearlSelected, Mode=OneWay}"
                                                                     Click="OnSelectVinylFinishClick" />
                                                                 <RadioMenuFlyoutItem
                                                                     GroupName="DesktopVinylFinishBar"
-                                                                    Text="沟槽微衍射黑胶"
+                                                                    Text="微沟槽衍射碟面"
                                                                     Tag="diffraction"
                                                                     IsChecked="{x:Bind ViewModel.IsVinylDiffractionSelected, Mode=OneWay}"
                                                                     Click="OnSelectVinylFinishClick" />
@@ -2662,8 +2719,8 @@
                                                         BorderThickness="0"
                                                         Padding="4,4,6,4"
                                                         Click="OnOpenOledWidgetClick"
-                                                        AutomationProperties.Name="打开 OLED 黑胶壁挂钟"
-                                                        ToolTipService.ToolTip="打开 OLED 黑胶壁挂钟 (F11 全屏)">
+                                                        AutomationProperties.Name="打开 OLED 壁挂钟"
+                                                        ToolTipService.ToolTip="打开 OLED 壁挂钟 (F11 全屏)">
                                                         <StackPanel Orientation="Horizontal" Spacing="5">
                                                             <FontIcon Glyph="&#xE917;" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                                             <TextBlock Text="壁挂钟" FontSize="12" />

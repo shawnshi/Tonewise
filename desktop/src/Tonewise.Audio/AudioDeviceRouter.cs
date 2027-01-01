@@ -1,6 +1,7 @@
 using NAudio.CoreAudioApi;
 using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
+using Tonewise.Interop;
 
 namespace Tonewise.Audio;
 
@@ -10,12 +11,28 @@ public sealed record AudioOutputEndpoint(
     bool IsUsbDevice,
     bool IsDefault,
     bool IsAsio = false,
-    bool IsBluetooth = false
+    bool IsBluetooth = false,
+    bool IsAirPlay = false
 );
 
 public static class AudioDeviceRouter
 {
     public const string AsioIdPrefix = "asio:";
+    public const string AirPlayIdPrefix = "airplay:";
+
+    public static bool IsAirPlayEndpoint(string? id) =>
+        !string.IsNullOrWhiteSpace(id)
+        && id.StartsWith(AirPlayIdPrefix, StringComparison.OrdinalIgnoreCase);
+
+    public static AirPlayDeviceInfo? ResolveAirPlayDevice(string? endpointId)
+    {
+        if (!IsAirPlayEndpoint(endpointId)) return null;
+        string targetId = endpointId![AirPlayIdPrefix.Length..];
+        var devices = TonewiseAirPlayDiscoveryClient.ListDevices();
+        return devices.FirstOrDefault(d =>
+            string.Equals(d.Id, targetId, StringComparison.OrdinalIgnoreCase)
+        );
+    }
 
     private static readonly string[] BluetoothMarkers =
     [
@@ -101,6 +118,27 @@ public static class AudioDeviceRouter
         catch
         {
             // No ASIO drivers registered on host
+        }
+
+        try
+        {
+            foreach (var ap in TonewiseAirPlayDiscoveryClient.ListDevices())
+            {
+                if (string.IsNullOrWhiteSpace(ap.Id) || string.IsNullOrWhiteSpace(ap.Host)) continue;
+                list.Add(new AudioOutputEndpoint(
+                    Id: AirPlayIdPrefix + ap.Id,
+                    FriendlyName: $"AirPlay: {ap.Name}",
+                    IsUsbDevice: false,
+                    IsDefault: false,
+                    IsAsio: false,
+                    IsBluetooth: false,
+                    IsAirPlay: true
+                ));
+            }
+        }
+        catch
+        {
+            // AirPlay native discovery unavailable in minimal/test environments
         }
 
         return list;

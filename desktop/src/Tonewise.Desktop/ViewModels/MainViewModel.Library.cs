@@ -1670,7 +1670,7 @@ public sealed partial class MainViewModel
             SettingsSectionSubtitle = SecondarySubTab switch
             {
                 "storage" => "本地无损曲库目录、格式资产分布与实时文件监测",
-                "apis_ui" => "双场纸墨色板、播放舞台黑胶材质与全局键盘速查",
+                "apis_ui" => "双场纸墨色板、播放舞台碟面材质与全局键盘速查",
                 _ => "64-bit 浮点声学信号机架、独占传输与响度校准",
             };
             RefreshSettingsRackAndStorageTelemetry();
@@ -3001,7 +3001,8 @@ public sealed partial class MainViewModel
             CoverPath: cover,
             SortOrder: 0,
             PinnedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-        RefreshQuickplayCollections();
+        _quickplayDirty = true;
+        RefreshQuickplayCollections(force: PrimaryNavId == "quickplay");
         Notify($"已将「{group.Title}」固定到 quickplay。", "success");
     }
 
@@ -3023,7 +3024,8 @@ public sealed partial class MainViewModel
             CoverPath: null,
             SortOrder: 0,
             PinnedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-        RefreshQuickplayCollections();
+        _quickplayDirty = true;
+        RefreshQuickplayCollections(force: PrimaryNavId == "quickplay");
         Notify($"已将歌单「{playlist.Name}」固定到 quickplay。", "success");
     }
 
@@ -3058,7 +3060,8 @@ public sealed partial class MainViewModel
             CoverPath: track.CoverArtPath,
             SortOrder: 0,
             PinnedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
-        RefreshQuickplayCollections();
+        _quickplayDirty = true;
+        RefreshQuickplayCollections(force: PrimaryNavId == "quickplay");
         Notify($"已将「{title}」固定到 quickplay。", "success");
     }
 
@@ -3068,7 +3071,8 @@ public sealed partial class MainViewModel
         string stateDbPath = DesktopStateStore.ResolveStateDbPath(_store.ManifestDbPath);
         if (DesktopStateStore.RemoveQuickplayPin(stateDbPath, pinId))
         {
-            RefreshQuickplayCollections();
+            _quickplayDirty = true;
+            RefreshQuickplayCollections(force: true);
             Notify("已从 quickplay 取消固定。", "info");
         }
     }

@@ -117,6 +117,18 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "airplay-probe" => {
+            if let Err(e) = cmd_airplay_probe() {
+                eprintln!("airplay-probe error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "airplay-test" => {
+            if let Err(e) = cmd_airplay_test(&args[2..]) {
+                eprintln!("airplay-test error: {e}");
+                std::process::exit(1);
+            }
+        }
         "--help" | "-h" | "help" => print_usage(),
         other => {
             eprintln!("Unknown command: {other}");
@@ -141,9 +153,67 @@ fn print_usage() {
 
 USAGE:
   tonewise-cli scan <MUSIC_DIR> [--out <TONEWISE_DIR>] [--threads <N>] [--write-tags] [--fast]
-  tonewise-cli export-usb <PLAYLIST_OR_DIR> <DEST_DIR> [--music-root <SRC_ROOT>]",
+  tonewise-cli export-usb <PLAYLIST_OR_DIR> <DEST_DIR> [--music-root <SRC_ROOT>]
+  tonewise-cli airplay-probe
+  tonewise-cli airplay-test <HOST> [PORT] [SECONDS] [--ntp]",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn cmd_airplay_probe() -> Result<(), String> {
+    let mut disc = tonewise_airplay::AirPlayDiscovery::start()?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let devs = disc.snapshot();
+    println!("{}", serde_json::to_string_pretty(&devs).unwrap_or_else(|_| "[]".to_string()));
+    disc.stop();
+    Ok(())
+}
+
+fn cmd_airplay_test(args: &[String]) -> Result<(), String> {
+    let force_ntp = args.iter().any(|a| a == "--ntp");
+    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let host = positional.first().ok_or("missing HOST argument")?.to_string();
+    let port: u16 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(7000);
+    let secs: u64 = positional.get(2).and_then(|s| s.parse().ok()).unwrap_or(2).clamp(1, 10);
+    println!("Opening AirPlay 2 ALAC session to {host}:{port} (force_ntp={force_ntp})...");
+    let mut cfg = tonewise_airplay::AirPlaySessionConfig::new(host.clone(), port, host, 300);
+    cfg.force_ntp = force_ntp;
+    let mut session = tonewise_airplay::AirPlaySession::open(cfg)?;
+    let _ = session.set_volume_db(-10.0);
+    println!("Session opened: {:?}", session.status());
+
+    let sr = tonewise_airplay::WIRE_SAMPLE_RATE as f64;
+    let total_frames = (secs as usize) * (tonewise_airplay::WIRE_SAMPLE_RATE as usize);
+    let chunk_frames = tonewise_airplay::FRAMES_PER_PACKET;
+    let mut buf = vec![0i16; chunk_frames * 2];
+    let mut phase = 0.0f64;
+    let inc = 2.0 * std::f64::consts::PI * 440.0 / sr;
+    let amp = 0.25 * i16::MAX as f64; // clearly audible ~ -12 dBFS sine
+
+    let mut written = 0usize;
+    while written < total_frames {
+        let take = (total_frames - written).min(chunk_frames);
+        for f in 0..take {
+            let fade = if written + f < 2205 {
+                (written + f) as f64 / 2205.0
+            } else if total_frames - (written + f) < 2205 {
+                (total_frames - (written + f)) as f64 / 2205.0
+            } else {
+                1.0
+            };
+            let s = (phase.sin() * amp * fade) as i16;
+            buf[f * 2] = s;
+            buf[f * 2 + 1] = s;
+            phase += inc;
+        }
+        let n = session.write_pcm16(&buf[..take * 2])?;
+        written += n;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    println!("Status before close: {:?}", session.status());
+    session.close();
+    println!("Closed cleanly.");
+    Ok(())
 }
 
 fn cmd_scan(args: &[String]) -> Result<(), String> {

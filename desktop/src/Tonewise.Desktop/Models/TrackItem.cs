@@ -678,10 +678,24 @@ public sealed record SubTabOption(
     bool IsActive
 );
 
+public sealed record SyncTargetDeviceOption(
+    string DeviceId,
+    string DisplayName,
+    string BadgeText,
+    bool IsShared,
+    bool IsSelected
+)
+{
+    public override string ToString() => $"{DisplayName} ({BadgeText})";
+}
+
 public sealed record PairedDeviceViewItem(
     string DeviceId,
     string DeviceName,
-    string LastSyncDisplay
+    string LastSyncDisplay,
+    string PolicySummary = "沿用默认",
+    string QueueSummary = "",
+    bool IsSelected = false
 )
 {
     public override string ToString() => $"{DeviceName} · {LastSyncDisplay}";
@@ -692,7 +706,9 @@ public sealed record SyncOutboxViewItem(
     string KindLabel,
     string DisplayName,
     string ModeBadge,
-    string DetailText
+    string DetailText,
+    string DeviceId = "*",
+    string ScopeBadge = "共享"
 )
 {
     public override string ToString() => $"{KindLabel}: {DisplayName} · {DetailText}";

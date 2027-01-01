@@ -5,12 +5,13 @@ members = [
     "crates/tonewise-rules",
     "crates/tonewise-dsp-core",
     "crates/tonewise-sync",
+    "crates/tonewise-airplay",
     "crates/tonewise-ffi",
     "crates/tonewise-cli",
 ]
 
 [workspace.package]
-version = "1.0.13"
+version = "1.0.15"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

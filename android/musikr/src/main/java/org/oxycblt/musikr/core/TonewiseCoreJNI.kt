@@ -240,4 +240,31 @@ internal object TonewiseCoreJNI {
     external fun nativeUac2Close(handle: Long)
 
     external fun nativeUac2GetStats(handle: Long, outLongs: LongArray): Int
+
+    external fun nativeAirplayOpen(
+        host: String,
+        port: Int,
+        name: String,
+        latencyMs: Int,
+    ): Long
+
+    external fun nativeAirplayLastError(): String
+
+    external fun nativeAirplayWritePcm16Direct(
+        handle: Long,
+        directBuf: ByteBuffer,
+        frames: Int,
+    ): Int
+
+    external fun nativeAirplaySetVolumeDb(handle: Long, db: Float): Int
+
+    external fun nativeAirplaySetPaused(handle: Long, paused: Boolean): Int
+
+    external fun nativeAirplayFlush(handle: Long): Int
+
+    external fun nativeAirplayGetStatusJson(handle: Long): String
+
+    external fun nativeAirplayQueuedFrames(handle: Long): Long
+
+    external fun nativeAirplayClose(handle: Long)
 }

@@ -415,6 +415,62 @@ object TonewiseCore {
             -1
         }
 
+    fun airplayOpen(host: String, port: Int, name: String, latencyMs: Int = 350): Long {
+        TonewiseCoreJNI.ensureLoaded()
+        return TonewiseCoreJNI.nativeAirplayOpen(host, port, name, latencyMs)
+    }
+
+    fun airplayLastError(): String =
+        if (TonewiseCoreJNI.isLoaded) TonewiseCoreJNI.nativeAirplayLastError() else ""
+
+    fun airplayWritePcm16Direct(handle: Long, directBuf: ByteBuffer, frames: Int): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplayWritePcm16Direct(handle, directBuf, frames)
+        } else {
+            -1
+        }
+
+    fun airplaySetVolumeDb(handle: Long, db: Float): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplaySetVolumeDb(handle, db)
+        } else {
+            -1
+        }
+
+    fun airplaySetPaused(handle: Long, paused: Boolean): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplaySetPaused(handle, paused)
+        } else {
+            -1
+        }
+
+    fun airplayFlush(handle: Long): Int =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplayFlush(handle)
+        } else {
+            -1
+        }
+
+    fun airplayGetStatusJson(handle: Long): String =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplayGetStatusJson(handle)
+        } else {
+            "{\"connected\":false,\"last_error\":\"not loaded\"}"
+        }
+
+    fun airplayQueuedFrames(handle: Long): Long =
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplayQueuedFrames(handle)
+        } else {
+            0L
+        }
+
+    fun airplayClose(handle: Long) {
+        if (handle != 0L && TonewiseCoreJNI.isLoaded) {
+            TonewiseCoreJNI.nativeAirplayClose(handle)
+        }
+    }
+
     private fun decodeWaveformBytes(bytes: ByteArray): FloatArray? {
         if (bytes.isEmpty()) return null
         return FloatArray(bytes.size) { i -> ((bytes[i].toInt() and 0xFF) / 255f).coerceIn(0f, 1f) }

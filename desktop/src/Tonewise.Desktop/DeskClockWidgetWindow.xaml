@@ -51,15 +51,15 @@
                     <Button
                         x:Name="VinylToggleButton"
                         Grid.Column="1"
-                        Content="黑胶"
+                        Content="唱片"
                         MinHeight="28"
                         Padding="8,4"
                         FontSize="12"
                         Background="#0D0D0D"
                         Foreground="#A3A3A3"
                         Click="OnToggleVinylModeClick"
-                        AutomationProperties.Name="切换全屏挂钟黑胶唱片模式"
-                        ToolTipService.ToolTip="切换全屏挂钟黑胶唱片模式 (V · Shift+V 换材质)" />
+                        AutomationProperties.Name="切换全屏挂钟唱片模式"
+                        ToolTipService.ToolTip="切换全屏挂钟唱片模式 (V · Shift+V 换材质)" />
                     <Button
                         x:Name="SleepTimerButton"
                         Grid.Column="2"

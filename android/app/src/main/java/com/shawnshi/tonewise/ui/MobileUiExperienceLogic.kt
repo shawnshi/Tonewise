@@ -264,6 +264,7 @@ object MobileUiExperienceLogic {
         isBitPerfect: Boolean,
         isFloatPipeline: Boolean,
         internalResamplerActive: Boolean,
+        airPlayActive: Boolean = false,
     ): List<SignalPathNodeModel> {
         val srText =
             if (sourceSampleRateHz >= 1000) {
@@ -298,6 +299,7 @@ object MobileUiExperienceLogic {
         val transportTier =
             when {
                 uac2DirectActive || isBitPerfect -> SignalPathPurityTier.BIT_PERFECT
+                airPlayActive -> if (dspBypassed) SignalPathPurityTier.LOSSLESS else SignalPathPurityTier.DSP_ENHANCED
                 internalResamplerActive -> SignalPathPurityTier.OS_MIXER
                 else -> SignalPathPurityTier.OS_MIXER
             }
@@ -331,9 +333,15 @@ object MobileUiExperienceLogic {
             SignalPathNodeModel(
                 stepNumber = 4,
                 stageTitle = "TRANSPORT PIPELINE",
-                headline = if (uac2DirectActive) "USB UAC2 Exclusive" else mixerBehaviorLabel,
+                headline =
+                    when {
+                        airPlayActive -> "AirPlay 2 ALAC · 16-bit / 44.1 kHz"
+                        uac2DirectActive -> "USB UAC2 Exclusive"
+                        else -> mixerBehaviorLabel
+                    },
                 detail =
                     when {
+                        airPlayActive -> "Lossless Wi-Fi AirPlay 2 stream"
                         uac2DirectActive || isBitPerfect -> "Direct hardware clock · bypasses AudioFlinger"
                         internalResamplerActive -> "Internal resampler active"
                         else -> "Android system audio mixer"

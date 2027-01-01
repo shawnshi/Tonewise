@@ -30,6 +30,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private string? _customAdbPath;
     private System.Threading.Timer? _pairingCodeRefreshTimer;
     private System.Threading.Timer? _endpointDebounceTimer;
+    private System.Threading.Timer? _airPlayPollTimer;
+    private ulong _lastAirPlayGeneration;
     private readonly object _settingsSaveLock = new();
     private System.Threading.Timer? _settingsDebounceTimer;
     private DesktopUserSettings? _pendingSettingsSnapshot;
@@ -69,6 +71,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _isLanSyncTransferring;
+    public ObservableCollection<SyncTargetDeviceOption> SyncTargetDevices { get; } = [];
     public ObservableCollection<PairedDeviceViewItem> PairedDevices { get; } = [];
     public ObservableCollection<SyncOutboxViewItem> SyncOutboxItems { get; } = [];
     public ObservableCollection<QuickplayTileItem> QuickplayPins { get; } = [];
@@ -554,6 +557,23 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _allowAdbForeignDeleteFallback = false;
+
+    [ObservableProperty]
+    private string _selectedSyncDeviceId = "*";
+
+    [ObservableProperty]
+    private string _selectedSyncDeviceDisplayName = "全部设备（共享默认）";
+
+    [ObservableProperty]
+    private string _selectedSyncDeviceScopeSubtitle = "当前配置：全部设备（共享默认基线）";
+
+    [ObservableProperty]
+    private string _selectedSyncDeviceOutboxTitle = "待推送同步清单 · 全部设备（共享）";
+
+    [ObservableProperty]
+    private bool _canResetSelectedSyncDevicePolicy;
+
+    public bool IsLoadingSyncDevicePolicy { get; private set; }
 
     [ObservableProperty]
     private string _usbAdbStatusText = "正在检测 ADB 环境...";
@@ -1396,6 +1416,18 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 ApplyExternalVolume();
         };
         _deviceChangeWatcher.EndpointsChanged += ScheduleEndpointRefresh;
+        Tonewise.Interop.TonewiseAirPlayDiscoveryClient.Start();
+        _lastAirPlayGeneration = Tonewise.Interop.TonewiseAirPlayDiscoveryClient.GetGeneration();
+        _airPlayPollTimer = new System.Threading.Timer(_ =>
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            ulong gen = Tonewise.Interop.TonewiseAirPlayDiscoveryClient.GetGeneration();
+            if (gen != _lastAirPlayGeneration)
+            {
+                _lastAirPlayGeneration = gen;
+                ScheduleEndpointRefresh();
+            }
+        }, null, TimeSpan.FromMilliseconds(1500), TimeSpan.FromSeconds(3));
         PlaybackQueue.CollectionChanged += (_, _) =>
         {
             _queueRevision++;
@@ -1491,6 +1523,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _deviceDspProfiles = DesktopDspChainConfig.DeserializeDeviceProfileMap(
                 saved.DeviceDspProfilesJson,
                 clearTransientAbBypass: true);
+            _deviceOutputSettings = DesktopSettingsStore.DeserializeDeviceOutputSettings(saved.DeviceOutputSettingsJson);
+            _cachedDeviceOutputSettingsJson = null;
             ApplyAutoEqPolicyToViewModel(SyncHostServer.DeserializeAutoEqPolicy(saved.AutoEqPolicyJson));
             _deskClockX = saved.DeskClockX;
             _deskClockY = saved.DeskClockY;
@@ -1522,6 +1556,28 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
             IsDacHardwareLocked = saved.IsDacHardwareLocked;
 
+            bool hasSavedEndpointSettings = SelectedEndpoint is not null
+                && DesktopSettingsStore.TryResolveDeviceOutputSettings(
+                    _deviceOutputSettings,
+                    SelectedEndpoint.Id,
+                    SelectedEndpoint.FriendlyName,
+                    out _);
+            if (hasSavedEndpointSettings)
+            {
+                LoadOutputSettingsForCurrentEndpoint();
+            }
+            else if (SelectedEndpoint is not null)
+            {
+                // Seed memory for the active legacy endpoint from global fields without changing existing behavior.
+                if (SelectedEndpoint.IsAirPlay)
+                {
+                    LoadOutputSettingsForCurrentEndpoint();
+                }
+                else
+                {
+                    PersistCurrentEndpointOutputSettings(SelectedEndpoint.Id, SelectedEndpoint.FriendlyName);
+                }
+            }
             LoadDspConfigForCurrentEndpoint(fallbackAutoFileRoot: null);
 
             if (RememberVolumePerEndpoint)
@@ -1534,27 +1590,30 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             }
             RefreshBitPerfectVolumeLockState();
 
-            if (!string.IsNullOrWhiteSpace(saved.ActiveEqFilePath) && File.Exists(saved.ActiveEqFilePath))
+            if (!hasSavedEndpointSettings)
             {
-                try
+                if (!string.IsNullOrWhiteSpace(saved.ActiveEqFilePath) && File.Exists(saved.ActiveEqFilePath))
                 {
-                    LoadEqualizerApoFile(saved.ActiveEqFilePath);
+                    try
+                    {
+                        LoadEqualizerApoFile(saved.ActiveEqFilePath);
+                    }
+                    catch
+                    {
+                        // Non-fatal fallback if saved EQ profile is invalid or removed
+                    }
                 }
-                catch
-                {
-                    // Non-fatal fallback if saved EQ profile is invalid or removed
-                }
-            }
 
-            if (!string.IsNullOrWhiteSpace(saved.FirImpulseFilePath) && File.Exists(saved.FirImpulseFilePath))
-            {
-                try
+                if (!string.IsNullOrWhiteSpace(saved.FirImpulseFilePath) && File.Exists(saved.FirImpulseFilePath))
                 {
-                    LoadFirImpulseFile(saved.FirImpulseFilePath);
-                }
-                catch
-                {
-                    // Non-fatal fallback if saved FIR impulse is missing or invalid
+                    try
+                    {
+                        LoadFirImpulseFile(saved.FirImpulseFilePath);
+                    }
+                    catch
+                    {
+                        // Non-fatal fallback if saved FIR impulse is missing or invalid
+                    }
                 }
             }
         }
@@ -1600,6 +1659,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         }
     }
 
+    private Dictionary<string, EndpointAudioSettings> _deviceOutputSettings = new(StringComparer.OrdinalIgnoreCase);
+    private string? _cachedDeviceOutputSettingsJson;
     private string? _cachedDeviceDspProfilesJson;
     private string? _cachedAutoEqPolicyJson;
     private string? _cachedEndpointVolumesJson;
@@ -1617,6 +1678,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         string endpointVolJson = placementOnly && _cachedEndpointVolumesJson is not null
             ? _cachedEndpointVolumesJson
             : (_cachedEndpointVolumesJson = DesktopSettingsStore.SerializeEndpointVolumes(_endpointVolumesDb));
+        string deviceOutputSettingsJson = placementOnly && _cachedDeviceOutputSettingsJson is not null
+            ? _cachedDeviceOutputSettingsJson
+            : (_cachedDeviceOutputSettingsJson = DesktopSettingsStore.SerializeDeviceOutputSettings(_deviceOutputSettings));
 
         var snapshot = new DesktopUserSettings(
             LastMusicRoot: string.IsNullOrWhiteSpace(_store.MusicRoot) ? null : _store.MusicRoot,
@@ -1689,7 +1753,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             TrackRowDensity: TrackRowDensity,
             UseStudioSlateDark: UseStudioSlateDark,
             VolumeDisplayUnit: VolumeDisplayUnit,
-            ReplayGainTargetLufs: ReplayGainTargetLufs);
+            ReplayGainTargetLufs: ReplayGainTargetLufs,
+            DeviceOutputSettingsJson: deviceOutputSettingsJson);
 
         lock (_settingsSaveLock)
         {
@@ -1855,6 +1920,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!_suppressSettingsSave && !_suppressDspSync)
         {
+            PersistCurrentEndpointOutputSettings();
             RefreshBitPerfectVolumeLockState();
             IsHardwareVolumeSupported = TonewiseAudioEngine.ProbeHardwareVolumeSupport(SelectedEndpoint?.Id);
             PushEnginePreferences();
@@ -1867,6 +1933,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         RefreshBitPerfectVolumeLockState();
         if (!_suppressSettingsSave && !_suppressDspSync)
         {
+            PersistCurrentEndpointOutputSettings();
             PushEnginePreferences();
         }
         SaveUserSettings();
@@ -1891,11 +1958,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             string prevKey = string.IsNullOrWhiteSpace(_appliedEngineEndpointId) ? "__default__" : _appliedEngineEndpointId!;
             double prevDb = VolumeAttenuationDb;
             bool endpointChanged = !string.Equals(_appliedEngineEndpointId, value?.Id, StringComparison.Ordinal);
-            if (endpointChanged && RememberVolumePerEndpoint && !IsVolumeLockedByBitPerfect)
+            if (endpointChanged)
             {
-                _endpointVolumesDb[prevKey] = Math.Round(Math.Clamp(prevDb, -80.0, 0.0), 1);
+                if (!string.IsNullOrWhiteSpace(_appliedEngineEndpointId))
+                {
+                    string? prevName = OutputEndpoints.FirstOrDefault(e =>
+                        string.Equals(e.Id, _appliedEngineEndpointId, StringComparison.OrdinalIgnoreCase))?.FriendlyName;
+                    PersistCurrentEndpointOutputSettings(_appliedEngineEndpointId, prevName);
+                }
+                if (RememberVolumePerEndpoint && !IsVolumeLockedByBitPerfect)
+                {
+                    _endpointVolumesDb[prevKey] = Math.Round(Math.Clamp(prevDb, -80.0, 0.0), 1);
+                }
             }
 
+            LoadOutputSettingsForCurrentEndpoint();
             LoadDspConfigForCurrentEndpoint(_store.MusicRoot);
             if (endpointChanged)
             {
@@ -1904,6 +1981,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             RefreshBitPerfectVolumeLockState();
             IsHardwareVolumeSupported = TonewiseAudioEngine.ProbeHardwareVolumeSupport(value?.Id);
             PushEnginePreferences();
+            PushAcousticPipeline();
             if (endpointChanged)
             {
                 ReopenCurrentOutputAtCurrentPosition();
@@ -2154,6 +2232,10 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     partial void OnIsIso226EnabledChanged(bool value)
     {
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         PushAcousticPipeline();
         SaveUserSettings();
     }
@@ -2352,7 +2434,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             NowPlayingStageMode = DesktopVinylStyleCodec.StageVinyl;
         }
-        Notify($"黑胶材质：{VinylFinishDisplayLabel}", "info");
+        Notify($"唱片材质：{VinylFinishDisplayLabel}", "info");
     }
 
     [RelayCommand]
@@ -2364,7 +2446,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         {
             NowPlayingStageMode = DesktopVinylStyleCodec.StageVinyl;
         }
-        Notify($"黑胶材质：{VinylFinishDisplayLabel}", "info");
+        Notify($"唱片材质：{VinylFinishDisplayLabel}", "info");
     }
 
     partial void OnStatusMessageChanged(string value)
@@ -2520,12 +2602,20 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             .ToList();
     partial void OnIsTpdfDitherEnabledChanged(bool value)
     {
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         PushAcousticPipeline();
         SaveUserSettings();
     }
     partial void OnFirDryWetMixChanged(double value)
     {
         OnPropertyChanged(nameof(FirDryWetPercentDisplay));
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         PushAcousticPipeline();
         SaveUserSettings();
     }
@@ -2580,18 +2670,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnResamplerPhaseModeChanged(string value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
     partial void OnUpsamplingModeChanged(string value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
     partial void OnDsdPlaybackModeChanged(string value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
@@ -2599,12 +2692,14 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(DsdLowPassCutoffKhzTag));
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
     partial void OnNoiseShapingModeChanged(string value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
@@ -2612,18 +2707,21 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         OnPropertyChanged(nameof(SampleRateResyncDelayMsDisplay));
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
     partial void OnUseHardwareEndpointVolumeChanged(bool value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
     partial void OnIncludeLfeInDownmixChanged(bool value)
     {
         if (_suppressSettingsSave || _suppressDspSync) return;
+        PersistCurrentEndpointOutputSettings();
         PushEnginePreferences();
         SaveUserSettings();
     }
@@ -2691,6 +2789,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         FlushPendingUserSettings();
         _deviceChangeWatcher.EndpointsChanged -= ScheduleEndpointRefresh;
         _deviceChangeWatcher.Dispose();
+        Interlocked.Exchange(ref _airPlayPollTimer, null)?.Dispose();
+        Tonewise.Interop.TonewiseAirPlayDiscoveryClient.Stop();
         AccumulateListeningTime();
         EvaluateAndCommitPlayCountIfQualified(completedNaturally: false, synchronousLocalPersist: true);
         PersistPlaybackSessionSnapshot(force: true, synchronous: true);

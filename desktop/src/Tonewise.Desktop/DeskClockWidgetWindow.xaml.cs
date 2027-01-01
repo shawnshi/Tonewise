@@ -241,7 +241,7 @@ public sealed partial class DeskClockWidgetWindow : Window
         PinToggleButton.Foreground = _alwaysOnTop ? _activeAccentBrush : MutedInkBrush;
         PinToggleButton.Content = _alwaysOnTop ? "置顶 ✓" : "置顶";
         VinylToggleButton.Foreground = ViewModel.IsNowPlayingVinylMode ? _activeAccentBrush : MutedInkBrush;
-        VinylToggleButton.Content = ViewModel.IsNowPlayingVinylMode ? "黑胶 ✓" : "黑胶";
+        VinylToggleButton.Content = ViewModel.IsNowPlayingVinylMode ? "唱片 ✓" : "唱片";
 
         string activeScene = (ViewModel.FilterScene ?? "").Trim().ToLowerInvariant();
         void StyleSceneButton(Microsoft.UI.Xaml.Controls.Button? btn, string id)

@@ -570,17 +570,67 @@ public sealed partial class MainViewModel
 
         PairedDevices.Clear();
         var devices = store.GetPairedDevices();
+        if (!string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal)
+            && !devices.Any(d => string.Equals(d.DeviceId, SelectedSyncDeviceId, StringComparison.OrdinalIgnoreCase)))
+        {
+            SelectedSyncDeviceId = "*";
+            LoadPolicyForSelectedSyncDevice(store);
+        }
+
+        string activeScopeId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
+        bool isSharedScope = string.Equals(activeScopeId, "*", StringComparison.Ordinal);
+
+        var sharedItems = store.GetOutboxItemsExactScope("*");
+        SyncTargetDevices.Clear();
+        SyncTargetDevices.Add(new SyncTargetDeviceOption(
+            DeviceId: "*",
+            DisplayName: "全部设备（共享）",
+            BadgeText: sharedItems.Count > 0 ? $"{sharedItems.Count} 项" : "默认基线",
+            IsShared: true,
+            IsSelected: isSharedScope));
+
+        PairedDeviceRecord? activeDevice = null;
         foreach (var d in devices)
         {
+            bool isSelected = string.Equals(d.DeviceId, activeScopeId, StringComparison.OrdinalIgnoreCase);
+            if (isSelected) activeDevice = d;
+            bool hasCustom = store.HasCustomSyncPolicy(d.DeviceId);
+            var devPolicy = store.GetSyncPolicy(d.DeviceId);
+            var devOwnCount = store.GetOutboxItems(d.DeviceId)
+                .Count(i => string.Equals(i.DeviceId, d.DeviceId, StringComparison.OrdinalIgnoreCase));
+            string policySummary = hasCustom
+                ? (devPolicy.MirrorPruneEnabled ? "独立配置 · 镜像清理开" : "独立配置 · 安全只增")
+                : "沿用默认";
+            string queueSummary = devOwnCount > 0 ? $"专属 {devOwnCount} 项" : "仅共享清单";
             string syncText = d.LastSyncMs > 0
                 ? $"最近同步：{DateTimeOffset.FromUnixTimeMilliseconds(d.LastSyncMs).LocalDateTime:MM-dd HH:mm}"
                 : $"已配对（{DateTimeOffset.FromUnixTimeMilliseconds(d.PairedAtMs).LocalDateTime:MM-dd HH:mm} · 尚未同步）";
-            PairedDevices.Add(new PairedDeviceViewItem(d.DeviceId, d.DeviceName, syncText));
+            PairedDevices.Add(new PairedDeviceViewItem(d.DeviceId, d.DeviceName, syncText, policySummary, queueSummary, isSelected));
+            SyncTargetDevices.Add(new SyncTargetDeviceOption(
+                DeviceId: d.DeviceId,
+                DisplayName: d.DeviceName,
+                BadgeText: hasCustom ? $"独立 · 专属 {devOwnCount} 项" : $"专属 {devOwnCount} 项",
+                IsShared: false,
+                IsSelected: isSelected));
         }
         HasPairedDevices = PairedDevices.Count > 0;
 
+        bool activeHasCustom = !isSharedScope && store.HasCustomSyncPolicy(activeScopeId);
+        SelectedSyncDeviceDisplayName = isSharedScope
+            ? "全部设备（共享默认）"
+            : (activeDevice?.DeviceName ?? activeScopeId);
+        SelectedSyncDeviceScopeSubtitle = isSharedScope
+            ? "当前配置：全部设备（共享默认基线）"
+            : (activeHasCustom
+                ? $"当前配置：{SelectedSyncDeviceDisplayName}（独立覆盖）"
+                : $"当前配置：{SelectedSyncDeviceDisplayName}（沿用默认 · 修改即生成独立配置）");
+        SelectedSyncDeviceOutboxTitle = isSharedScope
+            ? "待推送同步清单 · 全部设备（共享）"
+            : $"待推送同步清单 · {SelectedSyncDeviceDisplayName}（专属 + 共享）";
+        CanResetSelectedSyncDevicePolicy = activeHasCustom;
+
         SyncOutboxItems.Clear();
-        var items = store.GetOutboxItems();
+        var items = store.GetOutboxItemsExactScope(activeScopeId);
         foreach (var item in items)
         {
             string kindLabel = item.Kind.ToLowerInvariant() switch
@@ -588,21 +638,25 @@ public sealed partial class MainViewModel
                 "playlist" => "歌单",
                 "genre" => "流派",
                 "artist" => "艺人",
+                "album" => "专辑",
                 "tracks" => "曲目",
                 _ => item.Kind,
             };
             string modeBadge = string.Equals(item.Mode, "subscribe", StringComparison.OrdinalIgnoreCase) ? "订阅" : "单次";
+            string scopeBadge = string.Equals(item.DeviceId, "*", StringComparison.OrdinalIgnoreCase) ? "共享" : "专属";
             string detail = item.TrackUids.Count > 0
                 ? $"{item.TrackUids.Count} 首 · 添加于 {DateTimeOffset.FromUnixTimeMilliseconds(item.CreatedAtMs).LocalDateTime:MM-dd HH:mm}"
                 : $"添加于 {DateTimeOffset.FromUnixTimeMilliseconds(item.CreatedAtMs).LocalDateTime:MM-dd HH:mm}";
-            SyncOutboxItems.Add(new SyncOutboxViewItem(item.Id, kindLabel, item.DisplayName, modeBadge, detail));
+            SyncOutboxItems.Add(new SyncOutboxViewItem(item.Id, kindLabel, item.DisplayName, modeBadge, detail, item.DeviceId, scopeBadge));
         }
         HasLanOutboxItems = SyncOutboxItems.Count > 0;
 
         if (items.Count == 0)
         {
             OutboxMissingSourceCount = 0;
-            LanOutboxSummaryText = "发送队列为空（可在曲目表、歌单或流派/艺人卡片右键「发送到手机」）";
+            LanOutboxSummaryText = isSharedScope
+                ? "共享发送队列为空（可在曲目表、歌单或流派/艺人卡片右键「发送到手机」）"
+                : $"{SelectedSyncDeviceDisplayName} 当前无待同步项（切换到该设备后添加的内容仅推送至此设备）";
             return;
         }
 
@@ -611,11 +665,14 @@ public sealed partial class MainViewModel
             LanOutboxSummaryText = $"已订阅 {items.Count} 项同步清单 · 正在核算曲目体积...";
         }
 
+        string summaryDeviceId = activeScopeId;
         _ = Task.Run(() =>
         {
             try
             {
-                var summary = store.GetOutboxSummary();
+                var summary = string.Equals(summaryDeviceId, "*", StringComparison.Ordinal)
+                    ? store.GetOutboxSummary("*")
+                    : store.GetOutboxSummary(summaryDeviceId);
                 string mbText = $"{summary.TotalBytes / (1024.0 * 1024.0):F1} MB";
                 string dupText = summary.DuplicateTrackCount > 0 ? $"（已去重 {summary.DuplicateTrackCount} 首）" : "";
                 string missingText = summary.MissingSourceCount > 0
@@ -627,6 +684,7 @@ public sealed partial class MainViewModel
                 {
                     _uiContext.Post(_ =>
                     {
+                        if (!string.Equals(SelectedSyncDeviceId, summaryDeviceId, StringComparison.OrdinalIgnoreCase)) return;
                         OutboxMissingSourceCount = missingCount;
                         LanOutboxSummaryText = text;
                     }, null);
@@ -642,6 +700,49 @@ public sealed partial class MainViewModel
                 // Ignore background outbox summary errors
             }
         });
+    }
+
+    public void SelectSyncTargetDevice(string? deviceId)
+    {
+        var store = EnsureSyncStore();
+        SelectedSyncDeviceId = string.IsNullOrWhiteSpace(deviceId) ? "*" : deviceId.Trim();
+        if (store is not null)
+        {
+            LoadPolicyForSelectedSyncDevice(store);
+        }
+        RefreshLanSyncUiState();
+    }
+
+    private void LoadPolicyForSelectedSyncDevice(SyncOutboxAndPairingStore store)
+    {
+        var policy = store.GetSyncPolicy(SelectedSyncDeviceId);
+        IsLoadingSyncDevicePolicy = true;
+        try
+        {
+            IsUsbAutoSyncEnabled = policy.UsbAutoSyncEnabled;
+            IsMirrorPruneEnabled = policy.MirrorPruneEnabled;
+            MirrorPruneScope = string.Equals(policy.PruneScope, "managed_only", StringComparison.OrdinalIgnoreCase)
+                ? "managed_only"
+                : "music_folder_all";
+            AllowAdbForeignDeleteFallback = policy.AllowAdbForeignDeleteFallback;
+        }
+        finally
+        {
+            IsLoadingSyncDevicePolicy = false;
+        }
+    }
+
+    [RelayCommand]
+    private void ResetSelectedSyncDevicePolicy()
+    {
+        var store = EnsureSyncStore();
+        if (store is null || string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal)) return;
+        if (store.ResetDeviceSyncPolicy(SelectedSyncDeviceId))
+        {
+            LoadPolicyForSelectedSyncDevice(store);
+            RefreshLanSyncUiState();
+            Notify($"已将「{SelectedSyncDeviceDisplayName}」恢复为沿用默认同步设置。", "info");
+        }
     }
 
     [RelayCommand]
@@ -681,9 +782,15 @@ public sealed partial class MainViewModel
     {
         var store = EnsureSyncStore();
         if (store is null) return;
-        store.ClearOutbox();
+        string targetId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
+        int removed = store.ClearOutboxForDevice(targetId);
         RefreshLanSyncUiState();
-        Notify("已清空手机同步发送队列。", "info");
+        string targetName = SelectedSyncDeviceDisplayName;
+        Notify(
+            string.Equals(targetId, "*", StringComparison.Ordinal)
+                ? $"已清空全部设备共享同步队列（{removed} 项）。"
+                : $"已清空「{targetName}」的专属同步队列（{removed} 项，不影响共享条目）。",
+            "info");
     }
 
     public async Task SendTracksToPhoneAsync(IReadOnlyList<TrackItem> tracks)
@@ -700,14 +807,15 @@ public sealed partial class MainViewModel
             Notify("请先打开曲库。", "warning");
             return;
         }
+        string targetId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
         string label = tracks.Count == 1 ? $"{tracks[0].ArtistsDisplay} - {tracks[0].Title}".Trim(' ', '-') : $"自选 {uids.Count} 首曲目";
         string mode = IsMirrorPruneEnabled ? "subscribe" : "copy";
         string modeBadge = IsMirrorPruneEnabled ? "持久同步" : "单次";
-        store.EnqueueTracks(uids, label, mode: mode);
+        store.EnqueueTracks(uids, label, deviceId: targetId, mode: mode);
         await EnsureLanSyncHostRunningAsync();
-        var summary = await Task.Run(() => store.GetOutboxSummary());
+        var summary = await Task.Run(() => store.GetOutboxSummary(targetId));
         RefreshLanSyncUiState();
-        Notify($"已将「{label}」加入手机同步队列（{modeBadge} · 共 {summary.TrackCount} 首 · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
+        Notify($"已将「{label}」加入「{SelectedSyncDeviceDisplayName}」同步队列（{modeBadge} · 共 {summary.TrackCount} 首 · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
     }
 
     public Task SendPlaylistToPhoneAsync(PlaylistSummary? playlist) =>
@@ -738,16 +846,17 @@ public sealed partial class MainViewModel
             return;
         }
 
-        store.EnqueuePlaylists(targets.Select(p => p.Name), mode: "subscribe");
+        string targetId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
+        store.EnqueuePlaylists(targets.Select(p => p.Name), deviceId: targetId, mode: "subscribe");
         await EnsureLanSyncHostRunningAsync();
-        var summary = await Task.Run(() => store.GetOutboxSummary());
+        var summary = await Task.Run(() => store.GetOutboxSummary(targetId));
         RefreshLanSyncUiState();
 
         string dedupNote = summary.DuplicateTrackCount > 0 ? $" · 已合并重复 {summary.DuplicateTrackCount} 首" : "";
         string label = targets.Count == 1
             ? $"歌单「{targets[0].Name}」"
             : $"{targets.Count} 个歌单（{string.Join("、", targets.Take(3).Select(p => p.Name))}{(targets.Count > 3 ? " 等" : "")}）";
-        Notify($"已将{label}加入手机同步队列（订阅 · 共 {summary.TrackCount} 首{dedupNote} · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
+        Notify($"已将{label}加入「{SelectedSyncDeviceDisplayName}」同步队列（订阅 · 共 {summary.TrackCount} 首{dedupNote} · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
     }
 
     public async Task SendEntityGroupToPhoneAsync(EntityGroupItem? group)
@@ -764,39 +873,40 @@ public sealed partial class MainViewModel
             return;
         }
 
+        string targetId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
         string modeBadge;
         if ((PrimaryNavId, SecondarySubTab) == ("collection", "genres"))
         {
-            store.EnqueueGenre(group.Key, mode: "subscribe");
+            store.EnqueueGenre(group.Key, deviceId: targetId, mode: "subscribe");
             modeBadge = "订阅流派";
         }
         else if (PrimaryNavId == "collection" && SecondarySubTab is "artists" or "composers" or "conductors")
         {
-            store.EnqueueArtist(group.Key, mode: "subscribe");
+            store.EnqueueArtist(group.Key, deviceId: targetId, mode: "subscribe");
             modeBadge = "订阅艺人";
         }
         else if ((PrimaryNavId, SecondarySubTab) == ("collection", "classical") && ShowClassicalEnsembles)
         {
-            store.EnqueueArtist(group.Key, mode: "subscribe");
+            store.EnqueueArtist(group.Key, deviceId: targetId, mode: "subscribe");
             modeBadge = "订阅艺人";
         }
         else
         {
             var uids = group.Tracks.Select(t => t.TrackUid).Where(u => !string.IsNullOrWhiteSpace(u)).Distinct().ToList();
             string mode = IsMirrorPruneEnabled ? "subscribe" : "copy";
-            store.EnqueueTracks(uids, $"{group.Subtitle}：{group.Title}", mode: mode);
+            store.EnqueueTracks(uids, $"{group.Subtitle}：{group.Title}", deviceId: targetId, mode: mode);
             modeBadge = IsMirrorPruneEnabled ? "持久订阅专辑/分组" : "单次专辑/分组";
         }
 
         await EnsureLanSyncHostRunningAsync();
-        var summary = await Task.Run(() => store.GetOutboxSummary());
+        var summary = await Task.Run(() => store.GetOutboxSummary(targetId));
         RefreshLanSyncUiState();
-        Notify($"已将「{group.Title}」加入手机同步队列（{modeBadge} · 队列共 {summary.TrackCount} 首 · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
+        Notify($"已将「{group.Title}」加入「{SelectedSyncDeviceDisplayName}」同步队列（{modeBadge} · 队列共 {summary.TrackCount} 首 · {summary.TotalBytes / (1024.0 * 1024.0):F1} MB）", "success");
     }
 
     private SyncPolicyConfig BuildCurrentSyncPolicyConfig()
     {
-        var existing = (_syncStore ?? EnsureSyncStore())?.GetSyncPolicy() ?? new SyncPolicyConfig();
+        var existing = (_syncStore ?? EnsureSyncStore())?.GetSyncPolicy(SelectedSyncDeviceId) ?? new SyncPolicyConfig();
         return existing with
         {
             MirrorPruneEnabled = IsMirrorPruneEnabled,
@@ -805,6 +915,7 @@ public sealed partial class MainViewModel
                 : "music_folder_all",
             TargetRoot = "Music",
             AllowAdbForeignDeleteFallback = AllowAdbForeignDeleteFallback,
+            UsbAutoSyncEnabled = IsUsbAutoSyncEnabled,
         };
     }
 
@@ -839,10 +950,11 @@ public sealed partial class MainViewModel
     {
         var store = _syncStore ?? EnsureSyncStore();
         if (store is null) return;
-        store.SetSyncPolicy(BuildCurrentSyncPolicyConfig());
+        string targetId = string.IsNullOrWhiteSpace(SelectedSyncDeviceId) ? "*" : SelectedSyncDeviceId.Trim();
+        store.SetSyncPolicy(BuildCurrentSyncPolicyConfig(), targetId);
         if (IsMirrorPruneEnabled)
         {
-            store.PromoteCopyItemsToSubscribe();
+            store.PromoteCopyItemsToSubscribe(targetId);
         }
     }
 
@@ -934,44 +1046,56 @@ public sealed partial class MainViewModel
 
     partial void OnIsUsbAutoSyncEnabledChanged(bool value)
     {
-        if (_usbCoordinator is not null)
+        if (IsLoadingSyncDevicePolicy) return;
+        bool isShared = string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal);
+        if (isShared && _usbCoordinator is not null)
         {
             _usbCoordinator.AutoSyncEnabled = value;
         }
-        if (!_suppressSettingsSave) SaveUserSettings();
+        ApplySyncPolicyToStore();
+        RefreshLanSyncUiState();
+        if (isShared && !_suppressSettingsSave) SaveUserSettings();
     }
 
     partial void OnIsMirrorPruneEnabledChanged(bool value)
     {
-        if (_usbCoordinator is not null)
+        if (IsLoadingSyncDevicePolicy) return;
+        bool isShared = string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal);
+        if (isShared && _usbCoordinator is not null)
         {
             _usbCoordinator.MirrorPruneEnabled = value;
         }
         ApplySyncPolicyToStore();
         RefreshLanSyncUiState();
-        if (!_suppressSettingsSave) SaveUserSettings();
+        if (isShared && !_suppressSettingsSave) SaveUserSettings();
     }
 
     partial void OnMirrorPruneScopeChanged(string value)
     {
         OnPropertyChanged(nameof(IsMirrorPruneScopeAllMusic));
         OnPropertyChanged(nameof(MirrorPruneScopeDescription));
-        if (_usbCoordinator is not null)
+        if (IsLoadingSyncDevicePolicy) return;
+        bool isShared = string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal);
+        if (isShared && _usbCoordinator is not null)
         {
             _usbCoordinator.PruneScope = value;
         }
         ApplySyncPolicyToStore();
-        if (!_suppressSettingsSave) SaveUserSettings();
+        RefreshLanSyncUiState();
+        if (isShared && !_suppressSettingsSave) SaveUserSettings();
     }
 
     partial void OnAllowAdbForeignDeleteFallbackChanged(bool value)
     {
-        if (_usbCoordinator is not null)
+        if (IsLoadingSyncDevicePolicy) return;
+        bool isShared = string.Equals(SelectedSyncDeviceId, "*", StringComparison.Ordinal);
+        if (isShared && _usbCoordinator is not null)
         {
             _usbCoordinator.AllowAdbForeignDeleteFallback = value;
         }
         ApplySyncPolicyToStore();
-        if (!_suppressSettingsSave) SaveUserSettings();
+        RefreshLanSyncUiState();
+        if (isShared && !_suppressSettingsSave) SaveUserSettings();
     }
 
     [RelayCommand]

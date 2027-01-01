@@ -1875,6 +1875,7 @@ private fun DspInlineSignalChainRibbon(
         (0.2126f * surfaceColor.red + 0.7152f * surfaceColor.green + 0.0722f * surfaceColor.blue) < 0.5f
     val routeStr =
         when (state.outputRouteType) {
+            OutputRouteType.AIRPLAY -> "AirPlay 2"
             OutputRouteType.USB_DAC -> "USB DAC"
             OutputRouteType.BLUETOOTH -> "Bluetooth"
             OutputRouteType.WIRED -> "Wired"
@@ -1902,6 +1903,7 @@ private fun DspInlineSignalChainRibbon(
                 isBitPerfect = state.qualityTier == SignalQualityTier.BIT_PERFECT,
                 isFloatPipeline = state.floatPipelineEnabled,
                 internalResamplerActive = state.internalResamplerActive,
+                airPlayActive = state.airPlayActive,
             )
         }
     Column(

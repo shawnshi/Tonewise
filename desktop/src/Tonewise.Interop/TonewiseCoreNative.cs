@@ -309,6 +309,57 @@ internal static class TonewiseCoreNative
         double* outRmsShiftDb
     );
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_airplay_start_discovery();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_airplay_stop_discovery();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ulong tonewise_airplay_discovery_generation();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_airplay_list_devices_json();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_airplay_add_manual_device_json(
+        IntPtr nameUtf8,
+        IntPtr hostUtf8,
+        ushort port
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe IntPtr tonewise_airplay_open(
+        IntPtr hostUtf8,
+        ushort port,
+        IntPtr nameUtf8,
+        uint latencyMs,
+        byte* errBuf,
+        nuint errBufLen
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern unsafe int tonewise_airplay_write_pcm16(
+        IntPtr handle,
+        short* pcmPtr,
+        nuint frames
+    );
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_airplay_set_volume_db(IntPtr handle, float db);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_airplay_set_paused(IntPtr handle, int paused);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int tonewise_airplay_flush(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_airplay_get_status_json(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void tonewise_airplay_close(IntPtr handle);
+
     internal static IntPtr AllocUtf8(string value)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(value);

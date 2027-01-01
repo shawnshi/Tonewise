@@ -75,6 +75,7 @@ import javax.inject.Inject
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.shawnshi.tonewise.R
 import com.shawnshi.tonewise.playback.PlaybackViewModel
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayPickerDialog
 import com.shawnshi.tonewise.playback.dsp.DspControlDialog
 import com.shawnshi.tonewise.playback.dsp.DspRepository
 import com.shawnshi.tonewise.ui.DynamicAccentController
@@ -165,6 +166,11 @@ class SignalPathDialog : BackportBottomSheetDialogFragment() {
                             DspControlDialog.newInstance()
                                 .show(parentFragmentManager, DspControlDialog.TAG)
                         },
+                        onOpenAirPlay = {
+                            dismiss()
+                            AirPlayPickerDialog.newInstance()
+                                .show(parentFragmentManager, AirPlayPickerDialog.TAG)
+                        },
                         onConfirmUsbVolume = {
                             dspRepository.confirmUsbBitPerfectVolume()
                             audioOutputManager.refreshRoute()
@@ -196,6 +202,7 @@ private fun SignalPathSheet(
     onToggleCrossfeed: () -> Unit,
     onToggleLimiter: () -> Unit,
     onOpenDsp: () -> Unit,
+    onOpenAirPlay: () -> Unit,
     onConfirmUsbVolume: () -> Unit,
     onResetClipCount: () -> Unit,
 ) {
@@ -224,6 +231,7 @@ private fun SignalPathSheet(
                 isBitPerfect = state.qualityTier == SignalQualityTier.BIT_PERFECT,
                 isFloatPipeline = state.floatPipelineEnabled,
                 internalResamplerActive = state.internalResamplerActive,
+                airPlayActive = state.airPlayActive,
             )
         }
     Surface(
@@ -261,10 +269,13 @@ private fun SignalPathSheet(
 
             Column(modifier = Modifier.fillMaxWidth()) {
                 nodes.forEachIndexed { idx, node ->
+                    val isLast = idx == nodes.lastIndex
                     SignalTopologyNodeRow(
                         node = node,
                         isDark = isDark,
-                        isLast = idx == nodes.lastIndex,
+                        isLast = isLast,
+                        actionLabel = if (isLast) "${stringResource(R.string.lbl_airplay_short)} ▸" else null,
+                        onClick = if (isLast) onOpenAirPlay else null,
                     )
                 }
             }
@@ -397,6 +408,8 @@ private fun SignalTopologyNodeRow(
     node: SignalPathNodeModel,
     isDark: Boolean,
     isLast: Boolean,
+    actionLabel: String? = null,
+    onClick: (() -> Unit)? = null,
 ) {
     val nodeColor =
         when (node.tier) {
@@ -448,6 +461,7 @@ private fun SignalTopologyNodeRow(
                 Modifier.weight(1f)
                     .padding(bottom = if (isLast) 0.dp else 8.dp)
                     .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                    .let { base -> if (onClick != null) base.clickable(onClick = onClick) else base }
                     .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
@@ -462,6 +476,14 @@ private fun SignalTopologyNodeRow(
                     fontFamily = FontFamily.Monospace,
                     color = nodeColor,
                 )
+                if (!actionLabel.isNullOrBlank()) {
+                    Text(
+                        text = actionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = LocalTonewiseAccentInk.current,
+                    )
+                }
             }
             Text(
                 text = node.headline,
@@ -661,6 +683,7 @@ private fun formatPcmEncoding(encoding: Int, floatEnabled: Boolean): String =
 @Composable
 private fun routeLabel(type: OutputRouteType): String =
     when (type) {
+        OutputRouteType.AIRPLAY -> stringResource(R.string.lbl_route_airplay)
         OutputRouteType.USB_DAC -> "USB Audio Class"
         OutputRouteType.BLUETOOTH -> stringResource(R.string.lbl_route_bluetooth)
         OutputRouteType.WIRED -> stringResource(R.string.lbl_route_wired)

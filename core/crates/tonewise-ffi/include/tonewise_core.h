@@ -174,6 +174,32 @@ int32_t tonewise_dsp_compute_preamp_and_rms(
     double* out_max_boost_db,
     double* out_rms_shift_db);
 
+/* AirPlay 2 native streaming (non-Android targets) */
+int32_t tonewise_airplay_start_discovery(void);
+void tonewise_airplay_stop_discovery(void);
+uint64_t tonewise_airplay_discovery_generation(void);
+char* tonewise_airplay_list_devices_json(void);
+char* tonewise_airplay_add_manual_device_json(
+    const char* name_utf8,
+    const char* host_utf8,
+    uint16_t port);
+void* tonewise_airplay_open(
+    const char* host_utf8,
+    uint16_t port,
+    const char* name_utf8,
+    uint32_t latency_ms,
+    uint8_t* err_buf,
+    size_t err_buf_len);
+int32_t tonewise_airplay_write_pcm16(
+    void* handle,
+    const int16_t* pcm_ptr,
+    size_t frames);
+int32_t tonewise_airplay_set_volume_db(void* handle, float db);
+int32_t tonewise_airplay_set_paused(void* handle, int32_t paused);
+int32_t tonewise_airplay_flush(void* handle);
+char* tonewise_airplay_get_status_json(void* handle);
+void tonewise_airplay_close(void* handle);
+
 #ifdef __cplusplus
 }
 #endif

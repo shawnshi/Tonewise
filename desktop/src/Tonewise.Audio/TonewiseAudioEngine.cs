@@ -103,6 +103,9 @@ public sealed class TonewiseAudioEngine : IDisposable
     private bool _isDoPActive;
     private volatile bool _isDsdSource;
     private bool _isAsioActive;
+    private bool _isAirPlayActive;
+    private string? _airPlayDeviceName;
+    private TonewiseAirPlayOutput? _airPlayOutput;
     private volatile bool _pausePending;
     private volatile bool _pauseRequested;
     private long _transportOpGen;
@@ -178,6 +181,10 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     public static bool ProbeHardwareVolumeSupport(string? deviceId)
     {
+        if (AudioDeviceRouter.IsAirPlayEndpoint(deviceId))
+        {
+            return true;
+        }
         if (!string.IsNullOrWhiteSpace(deviceId)
             && deviceId.StartsWith(AudioDeviceRouter.AsioIdPrefix, StringComparison.OrdinalIgnoreCase))
         {
@@ -738,7 +745,8 @@ public sealed class TonewiseAudioEngine : IDisposable
             // synthesis never blocks transport/DSP setters inside the audio lock.
             bool isAsioSelectedPeek = !string.IsNullOrWhiteSpace(peekDeviceId)
                 && peekDeviceId.StartsWith(AudioDeviceRouter.AsioIdPrefix, StringComparison.OrdinalIgnoreCase);
-            if (!isAsioSelectedPeek)
+            bool isAirPlaySelectedPeek = AudioDeviceRouter.IsAirPlayEndpoint(peekDeviceId);
+            if (!isAsioSelectedPeek && !isAirPlaySelectedPeek)
             {
                 preResolvedDevice = AudioDeviceRouter.ResolveDevice(peekDeviceId);
             }
@@ -842,15 +850,20 @@ public sealed class TonewiseAudioEngine : IDisposable
             ApoConflictStatus resolvedApoStatus = new(false, null);
             bool exclusiveOk = false;
             bool asioOk = false;
+            bool airPlayOk = false;
             bool doPOk = false;
+            TonewiseAirPlayOutput? activeAirPlay = null;
+            string? activeAirPlayName = null;
 
             try
             {
+                bool isAirPlaySelected = AudioDeviceRouter.IsAirPlayEndpoint(_selectedDeviceId);
                 bool isAsioSelected = allowExclusive
+                    && !isAirPlaySelected
                     && !string.IsNullOrWhiteSpace(_selectedDeviceId)
                     && _selectedDeviceId.StartsWith(AudioDeviceRouter.AsioIdPrefix, StringComparison.OrdinalIgnoreCase);
 
-                if (device is null && !isAsioSelected)
+                if (device is null && !isAsioSelected && !isAirPlaySelected)
                 {
                     device = AudioDeviceRouter.ResolveDevice(_selectedDeviceId);
                 }
@@ -1103,7 +1116,53 @@ public sealed class TonewiseAudioEngine : IDisposable
 
                     _asioDriverName = null;
 
-                    if (isAsioSelected)
+                    if (isAirPlaySelected)
+                    {
+                        var apDev = AudioDeviceRouter.ResolveAirPlayDevice(_selectedDeviceId)
+                            ?? throw new InvalidOperationException("所选 AirPlay 2 设备当前离线或未在局域网发现，请确认音箱已开机并连接同一 Wi-Fi。");
+                        TonewiseAirPlayOutput? ap = null;
+                        try
+                        {
+                            ap = new TonewiseAirPlayOutput(apDev.Host, apDev.Port, apDev.Name, latencyMs: 250);
+                            ISampleProvider apSource = gapless;
+                            if (apSource.WaveFormat.Channels != 2)
+                            {
+                                var adapter = new ChannelCountSampleProvider(apSource, 2, _includeLfeInDownmix);
+                                _activeChannelAdapter = adapter;
+                                apSource = adapter;
+                            }
+                            if (apSource.WaveFormat.SampleRate != 44_100)
+                            {
+                                sharedResampler = new HighPrecisionResamplerProvider(apSource, 44_100, _resamplerPhaseMode);
+                                apSource = sharedResampler;
+                            }
+                            if (!ReferenceEquals(apSource, gapless))
+                            {
+                                dsp.Dispose();
+                                dsp = new DspSampleProvider(apSource);
+                            }
+                            _activeDitherBitDepth = 16;
+                            ConfigureDspLocked(dsp, reloadFir: true);
+                            var apFmt = new WaveFormat(44_100, 16, 2);
+                            var apWaveProvider = new ZeroAllocPcmSampleToWaveProvider(dsp, apFmt, registerRenderThreadMmcss: false);
+                            apWaveProvider.ConfigureDither(_tpdfDitherEnabled, _noiseShapingMode);
+                            ap.Init(apWaveProvider);
+                            player = ap;
+                            activeWaveProvider = apWaveProvider;
+                            activeAirPlay = ap;
+                            activeAirPlayName = apDev.Name;
+                            resolvedDeviceName = $"AirPlay: {apDev.Name}";
+                            resolvedDeviceId = _selectedDeviceId;
+                            ap = null;
+                            airPlayOk = true;
+                        }
+                        catch
+                        {
+                            try { ap?.Dispose(); } catch { }
+                            throw;
+                        }
+                    }
+                    else if (isAsioSelected)
                     {
                         string driver = _selectedDeviceId![AudioDeviceRouter.AsioIdPrefix.Length..];
                         TonewiseAsioOutput? asio = null;
@@ -1407,17 +1466,20 @@ public sealed class TonewiseAudioEngine : IDisposable
                     }
                 }
 
-                resolvedApoStatus = (asioOk || doPOk || exclusiveOk)
+                resolvedApoStatus = (airPlayOk || asioOk || doPOk || exclusiveOk)
                     ? new ApoConflictStatus(false, null)
                     : SystemApoConflictDetector.CheckEndpointConflict(
                         resolvedDeviceId ?? _selectedDeviceId,
                         AudioOutputMode.WasapiShared);
 
+                _isAirPlayActive = airPlayOk;
+                _airPlayDeviceName = activeAirPlayName;
+                _airPlayOutput = activeAirPlay;
                 _isAsioActive = asioOk;
                 _isDoPActive = doPOk;
                 if (dsp is not null)
                 {
-                    dsp.IsBypassed = !doPOk && ShouldBypassDspLocked(exclusiveOk);
+                    dsp.IsBypassed = !doPOk && ShouldBypassDspLocked(exclusiveOk || airPlayOk);
                 }
 
                 if (player is null)
@@ -1665,6 +1727,9 @@ public sealed class TonewiseAudioEngine : IDisposable
                 _cachedApoStatus = new(false, null);
                 _activeWaveProvider = null;
                 _output = null;
+                _isAirPlayActive = false;
+                _airPlayDeviceName = null;
+                _airPlayOutput = null;
                 _isAsioActive = false;
                 _isDoPActive = false;
                 _pausePending = false;
@@ -2050,6 +2115,35 @@ public sealed class TonewiseAudioEngine : IDisposable
     private void ApplyVolumeTargetLocked(DspSampleProvider? dsp, bool allowUnmute = false, bool writeHardwareVolume = false)
     {
         if (dsp is null) return;
+        if (_isAirPlayActive && _airPlayOutput is { } ap)
+        {
+            if (_useHardwareEndpointVolume)
+            {
+                if (!writeHardwareVolume && !_isMuted && _volumeAttenuationDb >= -0.05)
+                {
+                    // Avoid blasting 0 dB (100% speaker volume) on initial connect before user moves the slider.
+                    dsp.ConfigureHardwareVolumeAttenuation(0.0);
+                    dsp.ConfigureMasterVolume(0.0, muted: false);
+                }
+                else if (ap.TrySetVolumeDb(_volumeAttenuationDb, _isMuted))
+                {
+                    dsp.ConfigureHardwareVolumeAttenuation(_volumeAttenuationDb);
+                    dsp.ConfigureMasterVolume(0.0, muted: _isMuted || _volumeAttenuationDb <= -79.5);
+                }
+                else
+                {
+                    dsp.ConfigureHardwareVolumeAttenuation(0.0);
+                    dsp.ConfigureMasterVolume(_volumeAttenuationDb, _isMuted);
+                }
+            }
+            else
+            {
+                _ = ap.TrySetVolumeDb(0.0, muted: false);
+                dsp.ConfigureHardwareVolumeAttenuation(0.0);
+                dsp.ConfigureMasterVolume(_volumeAttenuationDb, _isMuted);
+            }
+            return;
+        }
         bool useHw = _useHardwareEndpointVolume && !_isAsioActive && _hwVolumeController is { IsSupported: true };
         if (useHw)
         {
@@ -2084,7 +2178,8 @@ public sealed class TonewiseAudioEngine : IDisposable
 
     private void UpdateBypassSnapshotLocked()
     {
-        bool useHw = _useHardwareEndpointVolume && !_isAsioActive && _hwVolumeController is { IsSupported: true };
+        bool useHw = (_isAirPlayActive && _airPlayOutput is not null && _useHardwareEndpointVolume)
+            || (_useHardwareEndpointVolume && !_isAsioActive && _hwVolumeController is { IsSupported: true });
         bool hasAlwaysOnPro = Math.Abs(_extendedDsp.HeadroomDb) > 1e-4
             || _extendedDsp.LeftDelayUs > 0.1
             || _extendedDsp.RightDelayUs > 0.1
@@ -2397,6 +2492,7 @@ public sealed class TonewiseAudioEngine : IDisposable
                 _exclusiveUpsampler?.Reset();
                 _activeChannelAdapter?.Reset();
                 _activeWaveProvider?.ResetDither();
+                _airPlayOutput?.Flush();
             }
             finally
             {
@@ -2427,7 +2523,8 @@ public sealed class TonewiseAudioEngine : IDisposable
             resampler,
             inputRate,
             outputRate);
-        _isHardwareVolumeSupportedSnapshot = !_isAsioActive && _hwVolumeController is { IsSupported: true };
+        _isHardwareVolumeSupportedSnapshot = (_isAirPlayActive && _airPlayOutput is not null)
+            || (!_isAsioActive && _hwVolumeController is { IsSupported: true });
     }
 
     public long TruePeakClipCount => _healthTargets.Dsp?.TruePeakClipCount ?? 0;
@@ -2589,12 +2686,16 @@ public sealed class TonewiseAudioEngine : IDisposable
             outFmt = null;
         }
 
-        string devName = _isAsioActive && !string.IsNullOrWhiteSpace(_asioDriverName)
-            ? $"ASIO: {_asioDriverName}"
-            : (_cachedDeviceName ?? "System Default");
-        string shareMode = _isAsioActive
-            ? "ASIO Direct Hardware"
-            : (isExclusive ? "WASAPI Exclusive" : "WASAPI Shared");
+        string devName = _isAirPlayActive && !string.IsNullOrWhiteSpace(_airPlayDeviceName)
+            ? $"AirPlay: {_airPlayDeviceName}"
+            : (_isAsioActive && !string.IsNullOrWhiteSpace(_asioDriverName)
+                ? $"ASIO: {_asioDriverName}"
+                : (_cachedDeviceName ?? "System Default"));
+        string shareMode = _isAirPlayActive
+            ? "AirPlay 2 · ALAC Lossless"
+            : (_isAsioActive
+                ? "ASIO Direct Hardware"
+                : (isExclusive ? "WASAPI Exclusive" : "WASAPI Shared"));
         bool bypassed = _isDoPActive || (dsp?.IsBypassed ?? false);
         bool identityPassthrough = _isDoPActive || (dsp?.IsIdentityPassthrough ?? false);
         var waveProvider = _activeWaveProvider;
@@ -2603,7 +2704,7 @@ public sealed class TonewiseAudioEngine : IDisposable
             && !identityPassthrough
             && waveProvider is { IsIeeeFloatOutput: false }
             && _tpdfDitherEnabled;
-        var apoStatus = _isAsioActive ? new ApoConflictStatus(false, null) : _cachedApoStatus;
+        var apoStatus = (_isAirPlayActive || _isAsioActive) ? new ApoConflictStatus(false, null) : _cachedApoStatus;
 
         int sourceRate = source is DsdStreamReader dsdReader
             ? dsdReader.DsdSampleRateHz
@@ -2612,7 +2713,20 @@ public sealed class TonewiseAudioEngine : IDisposable
         bool sharedResampled = _sharedResampler is not null || (!_isDsdSource && !isExclusive && !_isAsioActive && outFmt is not null && source is not null && outFmt.SampleRate != source.WaveFormat.SampleRate);
 
         string badge;
-        if (_isDsdSource)
+        if (_isAirPlayActive)
+        {
+            if (_isDsdSource)
+                badge = $"DSD → 44.1kHz ALAC (AirPlay 2 · {_dsdLowPassCutoffKhz}kHz LPF)";
+            else if (bypassed && !sincResampled)
+                badge = "AirPlay 2 · ALAC Lossless (44.1kHz)";
+            else if (sincResampled)
+                badge = "AirPlay 2 · ALAC + 64-Bit DSP (Sinc → 44.1kHz)";
+            else
+                badge = tpdfDitherOnInt
+                    ? "AirPlay 2 · ALAC + 64-Bit DSP (16-Bit TPDF)"
+                    : "AirPlay 2 · ALAC + 64-Bit DSP";
+        }
+        else if (_isDsdSource)
         {
             if (_isDoPActive)
                 badge = "DoP v1.1 DSD Native · WASAPI Exclusive";
@@ -2744,6 +2858,9 @@ public sealed class TonewiseAudioEngine : IDisposable
         _cachedDeviceId = null;
         _cachedApoStatus = new(false, null);
         _asioFallbackWarning = null;
+        _isAirPlayActive = false;
+        _airPlayDeviceName = null;
+        _airPlayOutput = null;
         _isAsioActive = false;
         _isDoPActive = false;
         return detached;

@@ -283,6 +283,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal void OnSelectSyncTargetDeviceClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string deviceId })
+        {
+            ViewModel.SelectSyncTargetDevice(deviceId);
+        }
+    }
+
     internal async void OnUnpairLanDeviceClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: string deviceId })
@@ -307,9 +315,13 @@ public sealed partial class MainWindow : Window
         {
             int count = ViewModel.SyncOutboxItems.Count;
             if (count == 0) return;
+            string targetLabel = ViewModel.SelectedSyncDeviceDisplayName;
+            string scopeHint = string.Equals(ViewModel.SelectedSyncDeviceId, "*", StringComparison.Ordinal)
+                ? $"确认清空「{targetLabel}」中的全部 {count} 项共享待同步条目？"
+                : $"确认清空「{targetLabel}」的专属同步条目？（共享条目不会受影响）";
             if (!await ConfirmDestructiveActionAsync(
                     "清空发送队列",
-                    $"确认清空全部 {count} 项待同步条目？若已开启镜像删除，清空清单可能会影响后续镜像比对。",
+                    $"{scopeHint}若已开启镜像删除，清空清单可能会影响后续镜像比对。",
                     "清空队列"))
             {
                 return;
@@ -332,7 +344,7 @@ public sealed partial class MainWindow : Window
 
     internal async void OnMirrorPruneSwitchToggled(object sender, RoutedEventArgs e)
     {
-        if (!_mirrorPruneConfirmArmed || _suppressMirrorPruneConfirm) return;
+        if (!_mirrorPruneConfirmArmed || _suppressMirrorPruneConfirm || ViewModel.IsLoadingSyncDevicePolicy) return;
         if (sender is not ToggleSwitch sw || !sw.IsLoaded || !sw.IsOn) return;
 
         await RunSafeUiActionAsync(async () =>
@@ -342,7 +354,7 @@ public sealed partial class MainWindow : Window
                 : "当前范围为 music_folder_all（将清理手机 Music 目录内未在同步清单中的文件）";
             bool confirmed = await ConfirmDestructiveActionAsync(
                 "开启手机端镜像删除",
-                $"开启后，同步时会删除手机上不在长期订阅列表中的曲目。{scopeHint}。确认开启？",
+                $"正在为「{ViewModel.SelectedSyncDeviceDisplayName}」开启镜像删除。开启后，同步时会删除该设备上不在长期订阅列表中的曲目。{scopeHint}。确认开启？",
                 "确认开启");
             if (!confirmed)
             {

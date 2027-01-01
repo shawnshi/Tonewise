@@ -323,6 +323,15 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
                     return;
             }
 
+            var activeHost = _getActiveSyncHost();
+            var pairedForSerial = activeHost?.Store.FindDeviceByUsbSerial(serial);
+            bool autoEnabled =
+                pairedForSerial is not null && activeHost!.Store.HasCustomSyncPolicy(pairedForSerial.DeviceId)
+                    ? activeHost.Store.GetSyncPolicy(pairedForSerial.DeviceId).UsbAutoSyncEnabled
+                    : AutoSyncEnabled;
+            if (!autoEnabled)
+                return;
+
             await TriggerSyncAsync(serial, isAuto: true, pruneConfirmed: false, CancellationToken.None).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -379,18 +388,30 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
 
             AttachHostEvents(host);
 
-            var existingPolicy = host.Store.GetSyncPolicy();
-            host.Store.SetSyncPolicy(existingPolicy with
+            var pairedDevice = host.Store.FindDeviceByUsbSerial(targetSerial);
+            if (pairedDevice is not null && host.Store.HasCustomSyncPolicy(pairedDevice.DeviceId))
             {
-                MirrorPruneEnabled = MirrorPruneEnabled,
-                PruneScope = PruneScope,
-                TargetRoot = "Music",
-                AllowAdbForeignDeleteFallback = AllowAdbForeignDeleteFallback,
-            });
+                var devPolicy = host.Store.GetSyncPolicy(pairedDevice.DeviceId);
+                if (devPolicy.MirrorPruneEnabled)
+                {
+                    host.Store.PromoteCopyItemsToSubscribe(pairedDevice.DeviceId);
+                }
+            }
+            else
+            {
+                var existingPolicy = host.Store.GetSyncPolicy();
+                host.Store.SetSyncPolicy(existingPolicy with
+                {
+                    MirrorPruneEnabled = MirrorPruneEnabled,
+                    PruneScope = PruneScope,
+                    TargetRoot = "Music",
+                    AllowAdbForeignDeleteFallback = AllowAdbForeignDeleteFallback,
+                });
 
-            if (MirrorPruneEnabled)
-            {
-                host.Store.PromoteCopyItemsToSubscribe();
+                if (MirrorPruneEnabled)
+                {
+                    host.Store.PromoteCopyItemsToSubscribe();
+                }
             }
 
             bool pruneConfirmationSet = false;
@@ -562,8 +583,15 @@ public sealed class UsbAutoSyncCoordinator : IAsyncDisposable
             PendingLargePruneRatio = 0.0,
         });
 
+        var hostForPolicy = _getActiveSyncHost();
+        bool allowFallback =
+            hostForPolicy is not null
+            && !string.IsNullOrWhiteSpace(report.DeviceId)
+            && hostForPolicy.Store.HasCustomSyncPolicy(report.DeviceId)
+                ? hostForPolicy.Store.GetSyncPolicy(report.DeviceId).AllowAdbForeignDeleteFallback
+                : AllowAdbForeignDeleteFallback;
         if (report.BlockedForeignPaths is { Count: > 0 }
-            && AllowAdbForeignDeleteFallback
+            && allowFallback
             && string.Equals(report.Transport, "usb", StringComparison.OrdinalIgnoreCase))
         {
             var t = RunAdbForeignFallbackAsync(report);

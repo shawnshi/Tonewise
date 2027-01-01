@@ -564,7 +564,7 @@
                                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" Spacing="2">
                                             <TextBlock Text="单声道相位折叠监听 (Mono Fold)" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                            <TextBlock Text="用于历史单声道黑胶转录碟核验或左右相位抵消检查" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            <TextBlock Text="用于历史单声道录音核验或左右相位抵消检查" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                         </StackPanel>
                                         <ToggleSwitch Grid.Column="1" OnContent="单声道" OffContent="立体声" MinWidth="0" IsOn="{x:Bind ViewModel.IsMonoFoldEnabled, Mode=TwoWay}" VerticalAlignment="Center" />
                                     </Grid>
@@ -944,7 +944,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="240" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="Now Playing 音乐厅主视觉形态" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                    <TextBlock Text="播放页按 V 键可即时在封套画廊与可摆臂黑胶唱盘间无闪烁切换" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                    <TextBlock Text="播放页按 V 键可即时在封套画廊与旋转唱片舞台间无闪烁切换" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                 </StackPanel>
                                 <ComboBox
                                     x:Name="NowPlayingStageModeCombo"
@@ -954,7 +954,7 @@
                                     SelectedValue="{x:Bind ViewModel.NowPlayingStageMode, Mode=TwoWay}"
                                     VerticalAlignment="Center">
                                     <ComboBoxItem Content="封套画廊（Zune 默认）" Tag="gallery" />
-                                    <ComboBoxItem Content="实体黑胶唱片舞台" Tag="vinyl" />
+                                    <ComboBoxItem Content="旋转唱片舞台" Tag="vinyl" />
                                 </ComboBox>
                             </Grid>
                         </Border>
@@ -963,8 +963,8 @@
                             <Grid ColumnSpacing="20">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="240" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                                    <TextBlock Text="黑胶唱片光学材质（Shift+V 循环切换）" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
-                                    <TextBlock Text="支持经典哑光黑胶、随封面染色的珠光彩胶及物理微沟槽各向异性衍射" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                    <TextBlock Text="唱片碟面光学材质（Shift+V 循环切换）" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                    <TextBlock Text="支持经典哑光、随封面染色的珠光碟面及物理微沟槽各向异性衍射" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                 </StackPanel>
                                 <ComboBox
                                     x:Name="VinylFinishStyleCombo"
@@ -973,9 +973,9 @@
                                     SelectedValuePath="Tag"
                                     SelectedValue="{x:Bind ViewModel.VinylFinishStyle, Mode=TwoWay}"
                                     VerticalAlignment="Center">
-                                    <ComboBoxItem Content="经典哑光黑胶" Tag="classic" />
-                                    <ComboBoxItem Content="封面珠光彩胶" Tag="pearl" />
-                                    <ComboBoxItem Content="沟槽微衍射黑胶" Tag="diffraction" />
+                                    <ComboBoxItem Content="经典哑光碟面" Tag="classic" />
+                                    <ComboBoxItem Content="封面珠光碟面" Tag="pearl" />
+                                    <ComboBoxItem Content="微沟槽衍射碟面" Tag="diffraction" />
                                 </ComboBox>
                             </Grid>
                         </Border>
@@ -983,7 +983,7 @@
                         <Grid ColumnSpacing="20" Padding="0,6,0,0">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
-                                <TextBlock Text="唱盘模式下默认采用封面双焦点氛围光晕背景" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                <TextBlock Text="唱片模式下默认采用封面双焦点氛围光晕背景" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                 <TextBlock Text="{x:Bind ViewModel.ClassicalRatioText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                             </StackPanel>
                             <ToggleSwitch Grid.Column="1" OnContent="氛围光晕" OffContent="封面马赛克" MinWidth="0" IsOn="{x:Bind ViewModel.VinylUseAmbientBackdrop, Mode=TwoWay}" VerticalAlignment="Center" />
@@ -1025,7 +1025,7 @@
                                 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="播放 / 暂停切换" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="Ctrl + P  /  Space" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
                                 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="上一曲 / 下一曲" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="Ctrl + ← / →" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
                                 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="定位当前在播曲目" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="Ctrl + L" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
-                                <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="封套画廊 / 黑胶唱盘切态" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="V  /  Shift + V" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
+                                <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="封套画廊 / 唱片舞台切态" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="V  /  Shift + V" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
                                 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="纯净音乐厅全屏" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="F11" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
                                 <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions><TextBlock Grid.Column="0" Text="OLED 副屏壁挂钟" FontSize="12.5" Foreground="{ThemeResource ZuneInkPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" /><Border Grid.Column="1" Style="{StaticResource ZuneKeycapStyle}"><TextBlock Text="Ctrl + Alt + M" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" /></Border></Grid>
                             </StackPanel>

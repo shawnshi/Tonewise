@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
@@ -220,6 +221,15 @@ class UIPreferenceFragment : BasePreferenceFragment(R.xml.preferences_ui) {
                         true
                     }
             }
+            getString(R.string.set_key_round_mode) -> {
+                L.d("Configuring round mode setting")
+                preference.onPreferenceChangeListener =
+                    Preference.OnPreferenceChangeListener { _, _ ->
+                        L.d("Round mode changed, recreating")
+                        view?.post { activity?.recreate() }
+                        true
+                    }
+            }
             getString(R.string.set_key_dynamic_cover_accent) -> {
                 preference.onPreferenceChangeListener =
                     Preference.OnPreferenceChangeListener { _, newValue ->
@@ -253,10 +263,12 @@ private fun ThemeSwatchCard(
     Column(
         modifier =
             modifier
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .clip(MaterialTheme.shapes.small)
+                .background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.small)
                 .border(
                     width = if (isSelected) 1.5.dp else 1.dp,
                     color = if (isSelected) accentInk else MaterialTheme.colorScheme.outlineVariant,
+                    shape = MaterialTheme.shapes.small,
                 )
                 .clickable(onClick = onClick)
                 .padding(8.dp),

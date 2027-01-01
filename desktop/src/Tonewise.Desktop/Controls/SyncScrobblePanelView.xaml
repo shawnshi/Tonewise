@@ -15,6 +15,50 @@
             <!-- ==================== SUB-TAB 1: NEAR-FIELD SYNC CONSOLE (LAN v2 + USB ADB + OUTBOX + 5 RELAY SLOTS) ==================== -->
             <StackPanel Spacing="24" Visibility="{x:Bind ViewModel.IsSyncLanSubTab, Mode=OneWay}">
 
+                <!-- TARGET DEVICE SCOPE BAR (Per-Device Sync Settings & Outbox Queue Selector) -->
+                <Border Style="{StaticResource ZuneTonalSurfaceStyle}" Padding="18,12">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="同步设备" Style="{StaticResource ZuneSectionLabelStyle}" VerticalAlignment="Center" />
+                        <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                            <ItemsRepeater ItemsSource="{x:Bind ViewModel.SyncTargetDevices, Mode=OneWay}">
+                                <ItemsRepeater.Layout>
+                                    <StackLayout Orientation="Horizontal" Spacing="6" />
+                                </ItemsRepeater.Layout>
+                                <ItemsRepeater.ItemTemplate>
+                                    <DataTemplate x:DataType="models:SyncTargetDeviceOption">
+                                        <Button
+                                            Style="{StaticResource StudioChipButtonStyle}"
+                                            Tag="{x:Bind DeviceId}"
+                                            Click="OnSelectSyncTargetDeviceClick"
+                                            Padding="12,6"
+                                            BorderThickness="1">
+                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                <Border Width="3" Height="14" Background="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind IsSelected}" />
+                                                <TextBlock Text="{x:Bind DisplayName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
+                                                <TextBlock Text="{x:Bind BadgeText}" Style="{StaticResource ZuneMonoMetricStyle}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsRepeater.ItemTemplate>
+                            </ItemsRepeater>
+                        </ScrollViewer>
+                        <Button
+                            Grid.Column="2"
+                            Style="{StaticResource ZuneGhostButtonStyle}"
+                            Content="恢复默认设置"
+                            Command="{x:Bind ViewModel.ResetSelectedSyncDevicePolicyCommand}"
+                            Visibility="{x:Bind ViewModel.CanResetSelectedSyncDevicePolicy, Mode=OneWay}"
+                            Padding="10,5"
+                            FontSize="12"
+                            VerticalAlignment="Center" />
+                    </Grid>
+                </Border>
+
                 <!-- TOP BAND: Dual-Channel Hardware Link Topology (1* : 1* Symmetric Instrument Planes) -->
                 <Grid x:Name="SyncTopChannelsGrid" ColumnSpacing="20" RowSpacing="16">
                     <Grid.ColumnDefinitions>
@@ -98,6 +142,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Spacing="3">
                                     <TextBlock Text="USB 数据线双向隧道 (ADB Reverse)" Style="{StaticResource ZuneEditorialSectionTitleStyle}" FontSize="20" />
+                                    <TextBlock Text="{x:Bind ViewModel.SelectedSyncDeviceScopeSubtitle, Mode=OneWay}" FontSize="11.5" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" TextWrapping="Wrap" />
                                     <TextBlock Text="{x:Bind ViewModel.UsbAdbStatusText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
@@ -217,7 +262,7 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Spacing="3">
-                                    <TextBlock Text="待推送同步清单 (Outbox)" Style="{StaticResource ZuneEditorialSectionTitleStyle}" FontSize="20" />
+                                    <TextBlock Text="{x:Bind ViewModel.SelectedSyncDeviceOutboxTitle, Mode=OneWay}" Style="{StaticResource ZuneEditorialSectionTitleStyle}" FontSize="20" TextTrimming="CharacterEllipsis" />
                                     <TextBlock Text="{x:Bind ViewModel.LanOutboxSummaryText, Mode=OneWay}" FontSize="12" Foreground="{ThemeResource ZuneInkSecondaryBrush}" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Top">
@@ -254,6 +299,7 @@
                                                     <ColumnDefinition Width="*" />
                                                     <ColumnDefinition Width="Auto" />
                                                     <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
                                                 <Border Grid.Column="0" Background="{ThemeResource ZuneSurfaceElevatedBrush}" Padding="7,2" VerticalAlignment="Center">
                                                     <TextBlock Text="{x:Bind KindLabel}" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource ZuneAccentInkBrush}" />
@@ -262,8 +308,11 @@
                                                     <TextBlock Text="{x:Bind DisplayName}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                                                     <TextBlock Text="{x:Bind DetailText}" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
                                                 </StackPanel>
-                                                <TextBlock Grid.Column="2" Text="{x:Bind ModeBadge}" FontSize="11.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" />
-                                                <Button Grid.Column="3" Style="{StaticResource ZuneGhostButtonStyle}" Content="移除" MinWidth="28" MinHeight="28" Padding="8,4" FontSize="12" Tag="{x:Bind Id}" Click="OnRemoveLanOutboxItemClick" AutomationProperties.Name="移除发送队列项" />
+                                                <Border Grid.Column="2" Background="{ThemeResource ZuneCanvasBrush}" BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="1" Padding="6,2" VerticalAlignment="Center">
+                                                    <TextBlock Text="{x:Bind ScopeBadge}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                </Border>
+                                                <TextBlock Grid.Column="3" Text="{x:Bind ModeBadge}" FontSize="11.5" Foreground="{ThemeResource ZuneInkTertiaryBrush}" VerticalAlignment="Center" />
+                                                <Button Grid.Column="4" Style="{StaticResource ZuneGhostButtonStyle}" Content="移除" MinWidth="28" MinHeight="28" Padding="8,4" FontSize="12" Tag="{x:Bind Id}" Click="OnRemoveLanOutboxItemClick" AutomationProperties.Name="移除发送队列项" />
                                             </Grid>
                                         </Border>
                                     </DataTemplate>
@@ -283,16 +332,25 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate x:DataType="models:PairedDeviceViewItem">
                                             <Border BorderBrush="{ThemeResource ZuneHairlineSubtleBrush}" BorderThickness="0,0,0,1" Padding="4,8">
-                                                <Grid ColumnSpacing="10">
+                                                <Grid ColumnSpacing="8">
                                                     <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
+                                                        <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="1">
+                                                    <Border Grid.Column="0" Width="3" Background="{ThemeResource ZuneAccentBrush}" Visibility="{x:Bind IsSelected}" />
+                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                                                         <TextBlock Text="{x:Bind DeviceName}" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource ZuneInkPrimaryBrush}" />
                                                         <TextBlock Text="{x:Bind LastSyncDisplay}" FontSize="11.5" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                        <StackPanel Orientation="Horizontal" Spacing="6">
+                                                            <TextBlock Text="{x:Bind PolicySummary}" FontSize="11" Foreground="{ThemeResource ZuneAccentInkBrush}" />
+                                                            <TextBlock Text="·" FontSize="11" Foreground="{ThemeResource ZuneInkTertiaryBrush}" />
+                                                            <TextBlock Text="{x:Bind QueueSummary}" FontSize="11" Foreground="{ThemeResource ZuneInkSecondaryBrush}" />
+                                                        </StackPanel>
                                                     </StackPanel>
-                                                    <Button Grid.Column="1" Style="{StaticResource ZuneGhostButtonStyle}" Content="解除配对" Padding="8,4" FontSize="12" Tag="{x:Bind DeviceId}" Click="OnUnpairLanDeviceClick" AutomationProperties.Name="解除设备配对" />
+                                                    <Button Grid.Column="2" Style="{StaticResource StudioChipButtonStyle}" Content="配置" Padding="10,4" FontSize="12" Tag="{x:Bind DeviceId}" Click="OnSelectSyncTargetDeviceClick" VerticalAlignment="Center" />
+                                                    <Button Grid.Column="3" Style="{StaticResource ZuneGhostButtonStyle}" Content="解除配对" Padding="8,4" FontSize="12" Tag="{x:Bind DeviceId}" Click="OnUnpairLanDeviceClick" VerticalAlignment="Center" AutomationProperties.Name="解除设备配对" />
                                                 </Grid>
                                             </Border>
                                         </DataTemplate>

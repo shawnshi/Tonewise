@@ -75,6 +75,7 @@ import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.music.resolveNames
 import com.shawnshi.tonewise.playback.audio.SignalPathDialog
 import com.shawnshi.tonewise.playback.audio.SignalPathState
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayPickerDialog
 import com.shawnshi.tonewise.playback.dsp.DspControlDialog
 import com.shawnshi.tonewise.playback.persist.PlayCountRepository
 import com.shawnshi.tonewise.playback.queue.QueueViewModel
@@ -504,6 +505,13 @@ class PlaybackPanelFragment :
     }
 
     override fun onMenuItemClick(item: MenuItem): Boolean {
+        if (item.itemId == R.id.action_airplay_output) {
+            if (parentFragmentManager.findFragmentByTag(AirPlayPickerDialog.TAG) == null) {
+                AirPlayPickerDialog.newInstance()
+                    .show(parentFragmentManager, AirPlayPickerDialog.TAG)
+            }
+            return true
+        }
         if (item.itemId == R.id.action_toggle_backdrop) {
             binding?.playbackToolbar?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             val nextAmbient = !uiSettings.useAmbientPlaybackBackdrop
@@ -1283,11 +1291,24 @@ class PlaybackPanelFragment :
     private fun updateSignalPathBadges(state: SignalPathState) {
         val b = binding ?: return
         val dspText = getString(R.string.lbl_now_playing_dsp)
-        val sig = "${state.dspBypassed}|${uiSettings.roundMode}|${b.playbackShuffleLockBadge?.isVisible == true}|${b.playbackActionRecordings?.isVisible == true}|$dspText"
+        val sig = "${state.dspBypassed}|${state.airPlayActive}|${uiSettings.roundMode}|${b.playbackShuffleLockBadge?.isVisible == true}|${b.playbackActionRecordings?.isVisible == true}|$dspText"
         if (sig == lastSignalPathBadgeSig) return
         lastSignalPathBadgeSig = sig
         b.playbackBitPerfectBadge?.isVisible = state.dspBypassed
         b.playbackActionDsp?.text = dspText
+        b.playbackToolbar.menu.findItem(R.id.action_airplay_output)?.icon?.mutate()?.let { icon ->
+            val tint =
+                if (state.airPlayActive) {
+                    resolveAccentInkColor()
+                } else {
+                    MaterialColors.getColor(
+                        b.playbackToolbar,
+                        MaterialR.attr.colorOnSurfaceVariant,
+                        if (requireContext().isNight) Color.WHITE else Color.BLACK,
+                    )
+                }
+            icon.setTint(tint)
+        }
         updateStatusBadgesVisibility()
     }
 

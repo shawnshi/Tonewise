@@ -33,8 +33,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -52,7 +54,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -67,6 +68,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -150,6 +152,11 @@ class ScenesAndSyncDialog : BackportBottomSheetDialogFragment() {
             setContent {
                 val hosts by lanSyncRepository.discoveredHosts.collectAsStateWithLifecycle()
                 val pairedHost by lanSyncRepository.pairedHost.collectAsStateWithLifecycle()
+                val pairedHosts by lanSyncRepository.pairedHosts.collectAsStateWithLifecycle()
+                val deviceProfile by lanSyncRepository.deviceProfile.collectAsStateWithLifecycle()
+                val deviceProfileLoading by lanSyncRepository.deviceProfileLoading.collectAsStateWithLifecycle()
+                val deviceConfigMessage by lanSyncRepository.deviceConfigMessage.collectAsStateWithLifecycle()
+                val remoteCatalog by lanSyncRepository.remoteCatalog.collectAsStateWithLifecycle()
                 val syncStatus by lanSyncRepository.syncStatus.collectAsStateWithLifecycle()
                 val syncProgress by lanSyncRepository.syncProgress.collectAsStateWithLifecycle()
                 val pendingLargePrune by lanSyncRepository.pendingLargePrune.collectAsStateWithLifecycle()
@@ -199,6 +206,11 @@ class ScenesAndSyncDialog : BackportBottomSheetDialogFragment() {
                     SyncHubSheet(
                         discoveredHosts = hosts,
                         pairedHost = pairedHost,
+                        pairedHosts = pairedHosts,
+                        deviceProfile = deviceProfile,
+                        deviceProfileLoading = deviceProfileLoading,
+                        deviceConfigMessage = deviceConfigMessage,
+                        remoteCatalog = remoteCatalog,
                         syncStatus = syncStatus,
                         syncProgress = syncProgress,
                         pendingLargePrune = pendingLargePrune,
@@ -216,7 +228,14 @@ class ScenesAndSyncDialog : BackportBottomSheetDialogFragment() {
                             }
                         },
                         onPairHost = { url, code -> lanSyncRepository.pairWithHost(url, code) },
-                        onUnpairHost = { lanSyncRepository.unpairHost() },
+                        onSelectPairedHost = { hostKey -> lanSyncRepository.selectPairedHost(hostKey) },
+                        onUnpairHost = { hostKey -> lanSyncRepository.unpairHost(hostKey) },
+                        onRefreshDeviceProfile = { lanSyncRepository.refreshDeviceProfile() },
+                        onUpdateDevicePolicy = { policy -> lanSyncRepository.updateRemoteDevicePolicy(policy) },
+                        onLoadRemoteCatalog = { kind -> lanSyncRepository.loadRemoteCatalog(kind) },
+                        onAddRemoteOutboxItem = { kind, entry -> lanSyncRepository.addRemoteOutboxItem(kind, entry) },
+                        onRemoveRemoteOutboxItem = { id -> lanSyncRepository.removeRemoteOutboxItem(id) },
+                        onClearRemoteOutbox = { lanSyncRepository.clearRemoteOutbox() },
                         onSyncUrl = { url -> lanSyncRepository.startSync(url) },
                         onCancelSync = { lanSyncRepository.cancelSync() },
                         onConfirmLargePrune = { lanSyncRepository.confirmLargePruneAndResync() },
@@ -305,6 +324,11 @@ class ScenesAndSyncDialog : BackportBottomSheetDialogFragment() {
 private fun SyncHubSheet(
     discoveredHosts: List<DiscoveredSyncHost>,
     pairedHost: PairedHostInfo?,
+    pairedHosts: List<PairedHostInfo>,
+    deviceProfile: DeviceProfileResponse?,
+    deviceProfileLoading: Boolean,
+    deviceConfigMessage: String,
+    remoteCatalog: Map<String, List<CatalogEntryDto>>,
     syncStatus: String,
     syncProgress: SyncProgressState,
     pendingLargePrune: PendingLargePruneState?,
@@ -315,7 +339,14 @@ private fun SyncHubSheet(
     slotNeedleTitles: Map<Int, String>,
     onCopyUrl: (String) -> Unit,
     onPairHost: suspend (String, String) -> Boolean,
-    onUnpairHost: () -> Unit,
+    onSelectPairedHost: (String) -> Unit,
+    onUnpairHost: (String?) -> Unit,
+    onRefreshDeviceProfile: suspend () -> Unit,
+    onUpdateDevicePolicy: suspend (DeviceSyncPolicyDto) -> Boolean,
+    onLoadRemoteCatalog: suspend (String) -> Unit,
+    onAddRemoteOutboxItem: suspend (String, CatalogEntryDto) -> Boolean,
+    onRemoveRemoteOutboxItem: suspend (String) -> Boolean,
+    onClearRemoteOutbox: suspend () -> Boolean,
     onSyncUrl: (String) -> Unit,
     onCancelSync: () -> Unit,
     onConfirmLargePrune: () -> Unit,
@@ -351,7 +382,10 @@ private fun SyncHubSheet(
         }
     var pairingCode by remember { mutableStateOf("") }
     var showRepairPanel by remember(pairedHost) { mutableStateOf(pairedHost == null) }
-    var showUnpairConfirm by remember { mutableStateOf(false) }
+    var showUnpairConfirmTarget by remember { mutableStateOf<PairedHostInfo?>(null) }
+    var showMirrorPruneConfirm by remember { mutableStateOf(false) }
+    var showCatalogBrowser by remember { mutableStateOf(false) }
+    var selectedCatalogTab by remember { mutableStateOf("playlists") }
     var apiEnabled by remember(lastFmState.apiEnabled) { mutableStateOf(lastFmState.apiEnabled) }
     var broadcastEnabled by remember(lastFmState.broadcastEnabled) {
         mutableStateOf(lastFmState.broadcastEnabled)
@@ -377,39 +411,95 @@ private fun SyncHubSheet(
             manualUrl = discoveredHosts.first().baseUrl
         }
     }
+    LaunchedEffect(pairedHost?.baseUrl, pairedHost?.token) {
+        if (pairedHost != null) {
+            onRefreshDeviceProfile()
+        }
+    }
+    LaunchedEffect(showCatalogBrowser, selectedCatalogTab, pairedHost?.baseUrl) {
+        if (showCatalogBrowser && pairedHost != null) {
+            onLoadRemoteCatalog(selectedCatalogTab)
+        }
+    }
 
-    if (showUnpairConfirm) {
+    if (showUnpairConfirmTarget != null) {
+        val target = showUnpairConfirmTarget!!
         AlertDialog(
-            onDismissRequest = { showUnpairConfirm = false },
+            onDismissRequest = { showUnpairConfirmTarget = null },
             title = { Text(stringResource(R.string.lbl_lan_sync_unpair)) },
-            text = { Text(pairedHost?.hostName ?: pairedHost?.baseUrl ?: "") },
+            text = { Text(target.hostName.ifBlank { target.baseUrl }) },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showUnpairConfirm = false
-                        onUnpairHost()
+                        showUnpairConfirmTarget = null
+                        onUnpairHost(LwwMutationStore.hostKeyFor(target))
                     }
                 ) {
                     Text(stringResource(android.R.string.ok))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUnpairConfirm = false }) {
+                TextButton(onClick = { showUnpairConfirmTarget = null }) {
                     Text(stringResource(android.R.string.cancel))
                 }
             },
         )
     }
 
-    Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surface) {
-        Column(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+    if (showMirrorPruneConfirm && deviceProfile != null) {
+        val nextPolicy = deviceProfile.syncPolicy.copy(mirrorPruneEnabled = true)
+        AlertDialog(
+            onDismissRequest = { showMirrorPruneConfirm = false },
+            title = { Text(stringResource(R.string.lbl_sync_mirror_prune)) },
+            text = {
+                Text(
+                    stringResource(
+                        if (nextPolicy.pruneScope.equals("managed_only", ignoreCase = true)) {
+                            R.string.lbl_sync_mirror_prune_confirm_managed
+                        } else {
+                            R.string.lbl_sync_mirror_prune_confirm_all
+                        }
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showMirrorPruneConfirm = false
+                        scope.launch { onUpdateDevicePolicy(nextPolicy) }
+                    }
+                ) {
+                    Text(stringResource(android.R.string.ok))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMirrorPruneConfirm = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 0.dp,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .height(2.dp)
+                        .background(MaterialTheme.colorScheme.primary)
+            )
+            Column(
+                modifier =
+                    Modifier.fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             Box(
                 modifier =
                     Modifier.align(Alignment.CenterHorizontally)
@@ -428,13 +518,15 @@ private fun SyncHubSheet(
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .clip(MaterialTheme.shapes.small)
                         .background(MaterialTheme.colorScheme.surfaceContainerLow),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier =
                         Modifier.width(3.dp)
-                            .height(78.dp)
+                            .fillMaxHeight()
                             .background(if (isPaired) accent else MaterialTheme.colorScheme.outlineVariant)
                 )
                 Column(
@@ -528,7 +620,7 @@ private fun SyncHubSheet(
                 }
             }
 
-            // Dual-Tab Rectilinear Segmented Switcher (48dp touch height)
+            // Dual-Tab Segmented Switcher (borderless tonal track, 48dp touch height)
             val tabs =
                 listOf(
                     stringResource(R.string.lbl_sync_tab_direct),
@@ -537,8 +629,8 @@ private fun SyncHubSheet(
             Row(
                 modifier =
                     Modifier.fillMaxWidth()
-                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainer),
             ) {
                 tabs.forEachIndexed { idx, label ->
                     val isSelected = selectedTab == idx
@@ -571,68 +663,492 @@ private fun SyncHubSheet(
             }
 
             if (selectedTab == 0) {
-                // ==================== TAB 0: NEAR-FIELD LAN & USB + 5 RELAY SLOTS ====================
+                // ==================== TAB 0: NEAR-FIELD LAN & USB + PER-DEVICE SETTINGS & QUEUE + 5 RELAY SLOTS ====================
+                val effectivePairedHosts =
+                    if (pairedHosts.isNotEmpty()) pairedHosts
+                    else listOfNotNull(pairedHost)
+                if (effectivePairedHosts.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        for (host in effectivePairedHosts) {
+                            val hostKey = LwwMutationStore.hostKeyFor(host)
+                            val isActiveHost =
+                                pairedHost != null &&
+                                    LwwMutationStore.hostKeyFor(pairedHost).equals(hostKey, ignoreCase = true)
+                            Row(
+                                modifier =
+                                    Modifier.fillMaxWidth()
+                                        .height(IntrinsicSize.Min)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                        .clickable {
+                                            if (!isActiveHost) {
+                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                onSelectPairedHost(hostKey)
+                                            }
+                                        },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier =
+                                        Modifier.width(3.dp)
+                                            .fillMaxHeight()
+                                            .background(if (isActiveHost) accent else Color.Transparent)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f).padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(
+                                                    text = host.hostName.ifBlank { host.baseUrl },
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (isActiveHost) {
+                                                    Text(
+                                                        text = stringResource(R.string.lbl_sync_active_host),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = accent,
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = host.baseUrl,
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                                fontFamily = FontFamily.Monospace,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        if (isActiveHost) {
+                                            Button(
+                                                enabled = !syncProgress.isRunning,
+                                                shape = MaterialTheme.shapes.small,
+                                                onClick = { onSyncUrl(host.baseUrl) },
+                                            ) {
+                                                Text(stringResource(R.string.lbl_sync_now), maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text =
+                                                if (isActiveHost && deviceProfile?.syncPolicy?.mirrorPruneEnabled == true) {
+                                                    stringResource(R.string.lbl_sync_mirror_prune)
+                                                } else {
+                                                    stringResource(R.string.lbl_sync_prune_calm)
+                                                },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color =
+                                                if (isActiveHost && deviceProfile?.syncPolicy?.mirrorPruneEnabled == true) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            TextButton(onClick = { showRepairPanel = !showRepairPanel }) {
+                                                Text(stringResource(R.string.lbl_sync_pair_new_pc), maxLines = 1, softWrap = false)
+                                            }
+                                            TextButton(
+                                                enabled = !syncProgress.isRunning,
+                                                onClick = { showUnpairConfirmTarget = host },
+                                            ) {
+                                                Text(stringResource(R.string.lbl_lan_sync_unpair), maxLines = 1, softWrap = false)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Per-Device Sync Settings Plane (borderless tonal surface, scoped to THIS phone)
                 if (pairedHost != null) {
+                    val activePolicy = deviceProfile?.syncPolicy ?: DeviceSyncPolicyDto()
                     Column(
                         modifier =
                             Modifier.fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.lbl_sync_device_settings_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = accent,
+                                )
+                                Text(
+                                    text =
+                                        if (deviceProfile?.hasCustomPolicy == true) {
+                                            stringResource(R.string.lbl_sync_device_policy_custom)
+                                        } else {
+                                            stringResource(R.string.lbl_sync_device_policy_inherited)
+                                        },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            SyncActionChip(
+                                label = stringResource(R.string.lbl_sync_refresh),
+                                active = false,
+                                enabled = !deviceProfileLoading,
+                                onClick = { scope.launch { onRefreshDeviceProfile() } },
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                        ZuneSyncToggleRow(
+                            title = stringResource(R.string.lbl_sync_usb_auto_sync),
+                            checked = activePolicy.usbAutoSyncEnabled,
+                            enabled = !deviceProfileLoading,
+                            onToggle = { enabled ->
+                                scope.launch {
+                                    onUpdateDevicePolicy(activePolicy.copy(usbAutoSyncEnabled = enabled))
+                                }
+                            },
+                        )
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                        ZuneSyncToggleRow(
+                            title = stringResource(R.string.lbl_sync_mirror_prune),
+                            checked = activePolicy.mirrorPruneEnabled,
+                            enabled = !deviceProfileLoading,
+                            isDanger = activePolicy.mirrorPruneEnabled,
+                            onToggle = { enabled ->
+                                if (enabled && deviceProfile != null) {
+                                    showMirrorPruneConfirm = true
+                                } else {
+                                    scope.launch {
+                                        onUpdateDevicePolicy(activePolicy.copy(mirrorPruneEnabled = false))
+                                    }
+                                }
+                            },
+                        )
+
+                        if (activePolicy.mirrorPruneEnabled) {
+                            Row(
+                                modifier =
+                                    Modifier.fillMaxWidth()
+                                        .height(IntrinsicSize.Min)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)),
+                            ) {
+                                Box(
+                                    modifier =
+                                        Modifier.width(3.dp)
+                                            .fillMaxHeight()
+                                            .background(MaterialTheme.colorScheme.error)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    ZuneSyncToggleRow(
+                                        title = stringResource(R.string.lbl_sync_prune_scope_all),
+                                        checked = !activePolicy.pruneScope.equals("managed_only", ignoreCase = true),
+                                        enabled = !deviceProfileLoading,
+                                        isDanger = true,
+                                        onToggle = { allMusic ->
+                                            scope.launch {
+                                                onUpdateDevicePolicy(
+                                                    activePolicy.copy(
+                                                        pruneScope = if (allMusic) "music_folder_all" else "managed_only"
+                                                    )
+                                                )
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.error.copy(alpha = 0.2f))
+                                    ZuneSyncToggleRow(
+                                        title = stringResource(R.string.lbl_sync_adb_foreign_fallback),
+                                        checked = activePolicy.allowAdbForeignDeleteFallback,
+                                        enabled = !deviceProfileLoading,
+                                        isDanger = true,
+                                        onToggle = { allow ->
+                                            scope.launch {
+                                                onUpdateDevicePolicy(
+                                                    activePolicy.copy(allowAdbForeignDeleteFallback = allow)
+                                                )
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (deviceConfigMessage.isNotBlank()) {
+                            Text(
+                                text = deviceConfigMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = accent,
+                            )
+                        }
+                    }
+
+                    // Per-Device Sync Queue Plane (borderless tonal surface; Own items editable)
+                    val profileItems = deviceProfile?.outboxItems.orEmpty()
+                    val summary = deviceProfile?.summary
+                    Column(
+                        modifier =
+                            Modifier.fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
                                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                 .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${stringResource(R.string.lbl_lan_sync_paired_host)} · ${pairedHost.hostName}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                    text = stringResource(R.string.lbl_sync_device_queue_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = accent,
                                 )
-                                Text(
-                                    text = pairedHost.baseUrl,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (summary != null) {
+                                    val mb = summary.totalBytes / (1024.0 * 1024.0)
+                                    Text(
+                                        text = String.format("%d 项 · %d 首 · %.1f MB", summary.itemCount, summary.trackCount, mb),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
-                            Button(
-                                enabled = !syncProgress.isRunning,
-                                shape = MaterialTheme.shapes.small,
-                                onClick = { onSyncUrl(pairedHost.baseUrl) },
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(stringResource(R.string.lbl_sync_now), maxLines = 1, softWrap = false)
+                                SyncActionChip(
+                                    label = stringResource(R.string.lbl_sync_queue_subscribe_pc),
+                                    active = showCatalogBrowser,
+                                    onClick = { showCatalogBrowser = !showCatalogBrowser },
+                                )
+                                if (profileItems.any { it.deviceId != "*" }) {
+                                    Text(
+                                        text = stringResource(R.string.lbl_sync_queue_clear_own),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier =
+                                            Modifier.clickable { scope.launch { onClearRemoteOutbox() } }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                                    )
+                                }
                             }
                         }
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
+
+                        if (profileItems.isEmpty()) {
                             Text(
-                                text = stringResource(R.string.lbl_sync_prune_calm),
-                                style = MaterialTheme.typography.labelSmall,
+                                text = stringResource(R.string.lbl_sync_queue_empty),
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.End,
-                            ) {
-                                TextButton(onClick = { showRepairPanel = !showRepairPanel }) {
-                                    Text(stringResource(R.string.lbl_lan_sync_re_pair), maxLines = 1, softWrap = false)
+                        } else {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                profileItems.forEachIndexed { idx, item ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                                    }
+                                    val isShared = item.deviceId == "*"
+                                    val kindText =
+                                        when (item.kind.lowercase()) {
+                                            "playlist" -> stringResource(R.string.lbl_sync_catalog_playlists)
+                                            "artist" -> stringResource(R.string.lbl_sync_catalog_artists)
+                                            "album" -> stringResource(R.string.lbl_sync_catalog_albums)
+                                            "genre" -> stringResource(R.string.lbl_sync_catalog_genres)
+                                            else -> stringResource(R.string.lbl_sync_kind_track)
+                                        }
+                                    Row(
+                                        modifier =
+                                            Modifier.fillMaxWidth()
+                                                .defaultMinSize(minHeight = 44.dp)
+                                                .padding(vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = kindText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = accent,
+                                        )
+                                        Text(
+                                            text = item.displayName.ifBlank { item.targetKey },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text =
+                                                stringResource(
+                                                    if (isShared) R.string.lbl_sync_queue_scope_shared
+                                                    else R.string.lbl_sync_queue_scope_own
+                                                ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        if (!isShared) {
+                                            Text(
+                                                text = stringResource(R.string.lbl_sync_remove),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = accent,
+                                                maxLines = 1,
+                                                modifier =
+                                                    Modifier.clickable {
+                                                            scope.launch { onRemoveRemoteOutboxItem(item.id) }
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
                                 }
-                                TextButton(
-                                    enabled = !syncProgress.isRunning,
-                                    onClick = { showUnpairConfirm = true },
-                                ) {
-                                    Text(stringResource(R.string.lbl_lan_sync_unpair), maxLines = 1, softWrap = false)
+                            }
+                        }
+
+                        if (showCatalogBrowser) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            val catTabs =
+                                listOf(
+                                    "playlists" to stringResource(R.string.lbl_sync_catalog_playlists),
+                                    "artists" to stringResource(R.string.lbl_sync_catalog_artists),
+                                    "albums" to stringResource(R.string.lbl_sync_catalog_albums),
+                                    "genres" to stringResource(R.string.lbl_sync_catalog_genres),
+                                )
+                            Row(
+                                modifier =
+                                    Modifier.fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(MaterialTheme.colorScheme.surfaceContainer),
+                            ) {
+                                catTabs.forEach { (kindKey, label) ->
+                                    val selected = selectedCatalogTab == kindKey
+                                    Box(
+                                        modifier =
+                                            Modifier.weight(1f)
+                                                .defaultMinSize(minHeight = 40.dp)
+                                                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                                .clickable { selectedCatalogTab = kindKey }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color =
+                                                if (selected) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                            val entries = remoteCatalog[selectedCatalogTab].orEmpty().take(30)
+                            val queuedKeys =
+                                profileItems
+                                    .filter {
+                                        val normKind =
+                                            when (it.kind.lowercase()) {
+                                                "playlist" -> "playlists"
+                                                "artist" -> "artists"
+                                                "album" -> "albums"
+                                                "genre" -> "genres"
+                                                else -> it.kind.lowercase()
+                                            }
+                                        normKind == selectedCatalogTab
+                                    }
+                                    .map { it.targetKey.lowercase() }
+                                    .toSet()
+                            if (entries.isEmpty()) {
+                                Text(
+                                    text = stringResource(R.string.lbl_sync_catalog_empty),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    entries.forEachIndexed { idx, entry ->
+                                        if (idx > 0) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                                        }
+                                        val alreadyQueued = entry.key.lowercase() in queuedKeys
+                                        Row(
+                                            modifier =
+                                                Modifier.fillMaxWidth()
+                                                    .defaultMinSize(minHeight = 46.dp)
+                                                    .padding(vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = entry.name,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                val sizeMb = entry.totalBytes / (1024.0 * 1024.0)
+                                                Text(
+                                                    text = String.format("%d 首 · %.1f MB", entry.trackCount, sizeMb),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            SyncActionChip(
+                                                label =
+                                                    stringResource(
+                                                        if (alreadyQueued) R.string.lbl_sync_catalog_added
+                                                        else R.string.lbl_sync_catalog_add
+                                                    ),
+                                                active = alreadyQueued,
+                                                enabled = !alreadyQueued,
+                                                onClick = {
+                                                    scope.launch { onAddRemoteOutboxItem(selectedCatalogTab, entry) }
+                                                },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1070,46 +1586,28 @@ private fun SyncHubSheet(
                     Column(
                         modifier =
                             Modifier.fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
                                 .background(MaterialTheme.colorScheme.surfaceContainerLow)
                                 .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.lbl_lastfm_api_enable),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = apiEnabled,
-                                onCheckedChange = { checked ->
-                                    apiEnabled = checked
-                                    onUpdateLastFmPreferences(checked, broadcastEnabled)
-                                },
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.lbl_lastfm_broadcast_enable),
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Switch(
-                                checked = broadcastEnabled,
-                                onCheckedChange = { checked ->
-                                    broadcastEnabled = checked
-                                    onUpdateLastFmPreferences(apiEnabled, checked)
-                                },
-                            )
-                        }
+                        ZuneSyncToggleRow(
+                            title = stringResource(R.string.lbl_lastfm_api_enable),
+                            checked = apiEnabled,
+                            onToggle = { checked ->
+                                apiEnabled = checked
+                                onUpdateLastFmPreferences(checked, broadcastEnabled)
+                            },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                        ZuneSyncToggleRow(
+                            title = stringResource(R.string.lbl_lastfm_broadcast_enable),
+                            checked = broadcastEnabled,
+                            onToggle = { checked ->
+                                broadcastEnabled = checked
+                                onUpdateLastFmPreferences(apiEnabled, checked)
+                            },
+                        )
                         Text(
                             text = stringResource(R.string.lbl_lastfm_advanced),
                             style = MaterialTheme.typography.labelMedium,
@@ -1200,6 +1698,7 @@ private fun SyncHubSheet(
                     }
                 }
             }
+            }
         }
     }
 }
@@ -1245,6 +1744,89 @@ private fun ProtocolSpecRow(
             text = detail,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun ZuneSyncToggleRow(
+    title: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    isDanger: Boolean = false,
+    onToggle: (Boolean) -> Unit,
+) {
+    val accent = if (isDanger) MaterialTheme.colorScheme.error else LocalTonewiseAccentInk.current
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier =
+            Modifier.fillMaxWidth()
+                .defaultMinSize(minHeight = 46.dp)
+                .clickable(enabled = enabled) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggle(!checked)
+                }
+                .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isDanger) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f).padding(end = 10.dp),
+        )
+        Box(
+            modifier =
+                Modifier.clip(MaterialTheme.shapes.small)
+                    .background(
+                        if (checked) accent.copy(alpha = 0.16f)
+                        else MaterialTheme.colorScheme.surfaceContainerHigh
+                    )
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = stringResource(if (checked) R.string.lbl_sync_toggle_on else R.string.lbl_sync_toggle_off),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = if (checked) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SyncActionChip(
+    label: String,
+    active: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val accent = LocalTonewiseAccentInk.current
+    val haptics = LocalHapticFeedback.current
+    Box(
+        modifier =
+            Modifier.clip(MaterialTheme.shapes.small)
+                .background(
+                    if (active) accent.copy(alpha = 0.14f)
+                    else MaterialTheme.colorScheme.surfaceContainer
+                )
+                .clickable(enabled = enabled) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (active) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }

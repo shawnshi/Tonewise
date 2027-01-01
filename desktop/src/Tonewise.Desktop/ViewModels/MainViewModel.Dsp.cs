@@ -66,7 +66,13 @@ public sealed partial class MainViewModel
             if (!string.IsNullOrWhiteSpace(_pendingSavedEndpointId) && SelectedEndpoint is not null)
             {
                 _pendingSavedEndpointId = null;
+                LoadOutputSettingsForCurrentEndpoint();
                 LoadDspConfigForCurrentEndpoint(_store.MusicRoot);
+                _appliedEngineEndpointId = SelectedEndpoint.Id;
+                RefreshBitPerfectVolumeLockState();
+                IsHardwareVolumeSupported = TonewiseAudioEngine.ProbeHardwareVolumeSupport(SelectedEndpoint.Id);
+                PushEnginePreferences();
+                PushAcousticPipeline();
             }
         }
         finally
@@ -78,8 +84,10 @@ public sealed partial class MainViewModel
 
         if (handleLostSelection && reconciled.LostPreviousSelection && SelectedEndpoint is not null)
         {
+            LoadOutputSettingsForCurrentEndpoint();
             LoadDspConfigForCurrentEndpoint(_store.MusicRoot);
             PushEnginePreferences();
+            PushAcousticPipeline();
             if (_engine.CurrentFilePath is not null)
             {
                 ReopenCurrentOutputAtCurrentPosition();
@@ -140,6 +148,10 @@ public sealed partial class MainViewModel
 
         ActiveEqSummary =
             $"EQ: {Path.GetFileName(filePath)} ({_eqProfile.Filters.Count} L/R bands, Preamp {_eqProfile.PreampDb:+0.0;-0.0;0.0} dB)";
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         PushEnginePreferences();
         SaveUserSettings();
     }
@@ -151,6 +163,10 @@ public sealed partial class MainViewModel
         _firImpulseFilePath = null;
         FirImpulseFileName = "FIR: 未加载";
         OnPropertyChanged(nameof(HasFirImpulse));
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         RefreshSignalPathGraph();
         DspCurveChanged?.Invoke();
         SaveUserSettings();
@@ -162,6 +178,10 @@ public sealed partial class MainViewModel
         _firImpulseFilePath = wavPath;
         FirImpulseFileName = $"FIR: {Path.GetFileName(wavPath)}";
         OnPropertyChanged(nameof(HasFirImpulse));
+        if (!_suppressSettingsSave && !_suppressDspSync)
+        {
+            PersistCurrentEndpointOutputSettings();
+        }
         RefreshSignalPathGraph();
         DspCurveChanged?.Invoke();
         SaveUserSettings();
@@ -361,6 +381,7 @@ public sealed partial class MainViewModel
                 _activeEqFilePath = null;
                 DspPresetId = "Custom";
                 if (!IsDspEnabled) IsDspEnabled = true;
+                PersistCurrentEndpointOutputSettings();
             }
             else if (autoEnableExtended && !IsDspEnabled)
             {
@@ -423,6 +444,7 @@ public sealed partial class MainViewModel
         {
             _usingExternalEqFile = false;
             _activeEqFilePath = null;
+            PersistCurrentEndpointOutputSettings();
             ApplyDspChainConfigToViewModel(cfg);
             _eqProfile = cfg.Enabled ? cfg.ToEqualizerApoProfile() : null;
             ActiveEqSummary = cfg.Enabled
@@ -447,6 +469,7 @@ public sealed partial class MainViewModel
         {
             _usingExternalEqFile = false;
             _activeEqFilePath = null;
+            PersistCurrentEndpointOutputSettings();
             _activeBandTemplates = null;
             EqBand0Db = 0; EqBand1Db = 0; EqBand2Db = 0; EqBand3Db = 0; EqBand4Db = 0;
             EqBand5Db = 0; EqBand6Db = 0; EqBand7Db = 0; EqBand8Db = 0; EqBand9Db = 0;
@@ -534,6 +557,136 @@ public sealed partial class MainViewModel
             NightDrcStrength: Math.Clamp(NightDrcStrength, 0, 3));
     }
 
+    private string GetCurrentOutputSettingsKey()
+    {
+        string raw = SelectedEndpoint?.Id ?? "__default__";
+        return string.IsNullOrWhiteSpace(raw) ? "__default__" : raw.Trim();
+    }
+
+    private EndpointAudioSettings BuildCurrentEndpointOutputSettings(string? friendlyName = null) =>
+        new(
+            FriendlyName: string.IsNullOrWhiteSpace(friendlyName) ? SelectedEndpoint?.FriendlyName : friendlyName,
+            PreferWasapiExclusive: PreferWasapiExclusive,
+            LockVolumeOnBitPerfect: LockVolumeOnBitPerfect,
+            UseHardwareEndpointVolume: UseHardwareEndpointVolume,
+            IsIso226Enabled: IsIso226Enabled,
+            IsTpdfDitherEnabled: IsTpdfDitherEnabled,
+            NoiseShapingMode: NoiseShapingMode,
+            UpsamplingMode: UpsamplingMode,
+            ResamplerPhaseMode: ResamplerPhaseMode,
+            DsdPlaybackMode: DsdPlaybackMode,
+            DsdLowPassCutoffKhz: DsdLowPassCutoffKhz,
+            SampleRateResyncDelayMs: SampleRateResyncDelayMs,
+            IncludeLfeInDownmix: IncludeLfeInDownmix,
+            ActiveEqFilePath: _usingExternalEqFile ? _activeEqFilePath : null,
+            FirImpulseFilePath: _firImpulseFilePath,
+            FirDryWetMix: FirDryWetMix);
+
+    private void PersistCurrentEndpointOutputSettings(string? overrideKey = null, string? overrideFriendlyName = null)
+    {
+        string key = string.IsNullOrWhiteSpace(overrideKey) ? GetCurrentOutputSettingsKey() : overrideKey.Trim();
+        _deviceOutputSettings[key] = BuildCurrentEndpointOutputSettings(overrideFriendlyName);
+        _cachedDeviceOutputSettingsJson = null;
+    }
+
+    private void LoadOutputSettingsForCurrentEndpoint()
+    {
+        bool prevSaveSup = _suppressSettingsSave;
+        bool prevDspSup = _suppressDspSync;
+        _suppressSettingsSave = true;
+        _suppressDspSync = true;
+        try
+        {
+            if (DesktopSettingsStore.TryResolveDeviceOutputSettings(
+                _deviceOutputSettings,
+                SelectedEndpoint?.Id,
+                SelectedEndpoint?.FriendlyName,
+                out var saved) && saved is not null)
+            {
+                PreferWasapiExclusive = saved.PreferWasapiExclusive;
+                LockVolumeOnBitPerfect = saved.LockVolumeOnBitPerfect;
+                UseHardwareEndpointVolume = saved.UseHardwareEndpointVolume;
+                IsIso226Enabled = saved.IsIso226Enabled;
+                IsTpdfDitherEnabled = saved.IsTpdfDitherEnabled;
+                NoiseShapingMode = Enum.TryParse<Tonewise.Audio.NoiseShapingMode>(saved.NoiseShapingMode, true, out var nsm) ? nsm.ToString() : "Ath5th";
+                UpsamplingMode = Enum.TryParse<Tonewise.Audio.UpsamplingMode>(saved.UpsamplingMode, true, out var um) ? um.ToString() : "Off";
+                ResamplerPhaseMode = Enum.TryParse<Tonewise.Audio.ResamplerPhaseMode>(saved.ResamplerPhaseMode, true, out var rpm) ? rpm.ToString() : "LinearPhase";
+                DsdPlaybackMode = Enum.TryParse<Tonewise.Audio.DsdPlaybackMode>(saved.DsdPlaybackMode, true, out var dpm) ? dpm.ToString() : "PcmDxd";
+                DsdLowPassCutoffKhz = saved.DsdLowPassCutoffKhz >= 45 ? 50 : 30;
+                SampleRateResyncDelayMs = Math.Clamp(saved.SampleRateResyncDelayMs, 0, 500);
+                IncludeLfeInDownmix = saved.IncludeLfeInDownmix;
+                FirDryWetMix = double.IsFinite(saved.FirDryWetMix) ? Math.Clamp(saved.FirDryWetMix, 0.0, 1.0) : 1.0;
+
+                if (!string.IsNullOrWhiteSpace(saved.ActiveEqFilePath) && File.Exists(saved.ActiveEqFilePath))
+                {
+                    try
+                    {
+                        string text = File.ReadAllText(saved.ActiveEqFilePath);
+                        _eqProfile = ParseApoWithRustParity(text);
+                        _activeEqFilePath = saved.ActiveEqFilePath;
+                        _usingExternalEqFile = true;
+                        ActiveEqSummary =
+                            $"EQ: {Path.GetFileName(saved.ActiveEqFilePath)} ({_eqProfile.Filters.Count} L/R bands, Preamp {_eqProfile.PreampDb:+0.0;-0.0;0.0} dB)";
+                    }
+                    catch
+                    {
+                        _usingExternalEqFile = false;
+                        _activeEqFilePath = null;
+                    }
+                }
+                else
+                {
+                    _usingExternalEqFile = false;
+                    _activeEqFilePath = null;
+                }
+
+                if (!string.IsNullOrWhiteSpace(saved.FirImpulseFilePath) && File.Exists(saved.FirImpulseFilePath))
+                {
+                    try
+                    {
+                        _engine.SetFirImpulseFile(saved.FirImpulseFilePath, FirDryWetMix);
+                        _firImpulseFilePath = saved.FirImpulseFilePath;
+                        FirImpulseFileName = $"FIR: {Path.GetFileName(saved.FirImpulseFilePath)}";
+                    }
+                    catch
+                    {
+                        _engine.SetFirImpulseFile(null);
+                        _firImpulseFilePath = null;
+                        FirImpulseFileName = "FIR: 未加载";
+                    }
+                }
+                else
+                {
+                    _engine.SetFirImpulseFile(null);
+                    _firImpulseFilePath = null;
+                    FirImpulseFileName = "FIR: 未加载";
+                }
+                OnPropertyChanged(nameof(HasFirImpulse));
+                return;
+            }
+
+            // First time seeing this endpoint: clear external EQ/FIR so prior device curves never bleed over.
+            _usingExternalEqFile = false;
+            _activeEqFilePath = null;
+            _engine.SetFirImpulseFile(null);
+            _firImpulseFilePath = null;
+            FirImpulseFileName = "FIR: 未加载";
+            OnPropertyChanged(nameof(HasFirImpulse));
+
+            if (SelectedEndpoint?.IsAirPlay == true)
+            {
+                UpsamplingMode = "Off";
+                IsIso226Enabled = false;
+                UseHardwareEndpointVolume = true;
+            }
+        }
+        finally
+        {
+            _suppressDspSync = prevDspSup;
+            _suppressSettingsSave = prevSaveSup;
+        }
+    }
+
     private void LoadDspConfigForCurrentEndpoint(string? fallbackAutoFileRoot)
     {
         string key = GetCurrentDspProfileKey();
@@ -559,7 +712,29 @@ public sealed partial class MainViewModel
             return;
         }
 
-        if (!string.IsNullOrWhiteSpace(fallbackAutoFileRoot)
+        // Unconfigured endpoint: start from a clean Flat profile instead of inheriting the previous device's EQ.
+        var flat = DesktopDspChainConfig.CreatePreset(DesktopDspPresetId.Flat) with
+        {
+            CrossfeedEnabled = SelectedEndpoint?.IsAirPlay != true,
+        };
+        bool prevSupNew = _suppressDspSync;
+        _suppressDspSync = true;
+        try
+        {
+            ApplyDspChainConfigToViewModel(flat);
+            if (!_usingExternalEqFile)
+            {
+                _eqProfile = null;
+                ActiveEqSummary = $"EQ: Flat ({key})";
+            }
+        }
+        finally
+        {
+            _suppressDspSync = prevSupNew;
+        }
+
+        if (!_usingExternalEqFile
+            && !string.IsNullOrWhiteSpace(fallbackAutoFileRoot)
             && !string.IsNullOrWhiteSpace(SelectedEndpoint?.FriendlyName))
         {
             string? autoEq = _engine.TryAutoLoadDeviceDspProfile(fallbackAutoFileRoot, SelectedEndpoint.FriendlyName);

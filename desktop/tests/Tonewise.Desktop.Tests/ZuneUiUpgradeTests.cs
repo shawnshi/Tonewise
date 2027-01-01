@@ -628,9 +628,9 @@ public sealed class ZuneUiUpgradeTests
 
             // D2 + D3 + D4: Version alignment, fail-closed Release guard, and Core+Desktop CI workflow
             string cargoToml = File.ReadAllText(Path.Combine(repoRoot, "core", "Cargo.toml"));
-            Assert.Contains("version = \"1.0.13\"", cargoToml, StringComparison.Ordinal);
+            Assert.Contains("version = \"1.0.15\"", cargoToml, StringComparison.Ordinal);
             string directoryProps = File.ReadAllText(Path.Combine(repoRoot, "desktop", "Directory.Build.props"));
-            Assert.Contains("<Version>1.0.13</Version>", directoryProps, StringComparison.Ordinal);
+            Assert.Contains("<Version>1.0.15</Version>", directoryProps, StringComparison.Ordinal);
             string desktopCsproj = File.ReadAllText(Path.Combine(repoRoot, "desktop", "src", "Tonewise.Desktop", "Tonewise.Desktop.csproj"));
             Assert.Contains("EnsureNativeCoreBinariesInRelease", desktopCsproj, StringComparison.Ordinal);
             Assert.Contains("tonewise-cli.exe", File.ReadAllText(Path.Combine(repoRoot, "scripts", "build-core-desktop.ps1")), StringComparison.Ordinal);

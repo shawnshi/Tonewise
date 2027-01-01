@@ -301,7 +301,7 @@ public sealed partial class SyncOutboxAndPairingStore
             outboxFileLength = obFi.Exists ? obFi.Length : -1L;
             relevantItems = FilterOutboxForDevice(LoadOutboxUnlocked(), deviceId);
         }
-        policyConfig = GetSyncPolicy();
+        policyConfig = GetSyncPolicy(deviceId);
 
         string effectiveHost = string.IsNullOrWhiteSpace(hostName) ? Environment.MachineName : hostName;
         long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

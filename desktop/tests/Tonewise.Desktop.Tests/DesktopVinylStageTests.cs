@@ -38,9 +38,9 @@ public sealed class DesktopVinylStageTests
         Assert.Equal(DesktopVinylStyle.GrooveDiffraction, DesktopVinylStyleCodec.Next(DesktopVinylStyle.CoverPearl));
         Assert.Equal(DesktopVinylStyle.ClassicBlack, DesktopVinylStyleCodec.Next(DesktopVinylStyle.GrooveDiffraction));
 
-        Assert.Equal("经典哑光黑胶", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.ClassicBlack));
-        Assert.Equal("封面珠光彩胶", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.CoverPearl));
-        Assert.Equal("沟槽微衍射黑胶", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.GrooveDiffraction));
+        Assert.Equal("经典哑光碟面", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.ClassicBlack));
+        Assert.Equal("封面珠光碟面", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.CoverPearl));
+        Assert.Equal("微沟槽衍射碟面", DesktopVinylStyleCodec.DisplayName(DesktopVinylStyle.GrooveDiffraction));
     }
 
     [Fact]

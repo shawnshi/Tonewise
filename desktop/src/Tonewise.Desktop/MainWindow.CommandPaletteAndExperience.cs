@@ -465,7 +465,7 @@ public sealed partial class MainWindow : Window
             new("nav.collection.albums", "导航视图", "前往 collection · albums 封面墙", "零圆角高清专辑封面画廊", "Alt+2", "\uE93C", "collection albums gallery 封面墙 专辑"),
             new("nav.collection.songs", "导航视图", "前往 collection · songs 曲目表", "8列无边框排序与五维筛选表", "Alt+2", "\uE8FD", "collection songs tracks 曲目表 歌曲"),
             new("nav.collection.classical", "导航视图", "前往 collection · classical 古典馆藏", "作曲家 -> 作品 -> 录音版本 -> 乐章", "Alt+2", "\uE8D6", "classical composer work movement 古典 作曲家"),
-            new("nav.now_playing", "导航视图", "前往 now playing 沉浸画廊", "黑胶唱盘 / 指挥笔记 / 乐章条", "Alt+3", "\uE93E", "now playing vinyl gallery 正在播放 黑胶"),
+            new("nav.now_playing", "导航视图", "前往 now playing 沉浸画廊", "唱片舞台 / 指挥笔记 / 乐章条", "Alt+3", "\uE93E", "now playing disc stage gallery 正在播放 唱片"),
             new("nav.studio.inbox", "导航视图", "前往 studio · inbox 入库审校", "缺口扫描 / 元数据补全 / 重复检测", "Alt+4", "\uE8F1", "studio inbox audit 入库 审校"),
             new("nav.studio.sync", "导航视图", "前往 studio · sync 跨端接力", "LAN/ADB 同步 / Last.fm / USB 导出", "Alt+4", "\uE895", "sync lan adb usb lastfm 同步"),
             new("nav.settings", "导航视图", "前往设置 · 音频输出与库维护", "WASAPI / DSP / 存储 / 外观主题", "Ctrl+,", "\uE713", "settings audio dsp storage theme 设置"),
@@ -475,7 +475,7 @@ public sealed partial class MainWindow : Window
             new("play.next", "播控与舞台", "下一首", "切至播放队列中的下一曲", "Ctrl+→", "\uE893", "next track skip 下一首"),
             new("play.prev", "播控与舞台", "上一首", "回到上一首曲目", "Ctrl+←", "\uE892", "previous track back 上一首"),
             new("play.love", "播控与舞台", "切换当前曲目喜爱状态", "红心收藏并实时推送 Last.fm", "", "\uEB52", "love heart favorite lastfm 喜爱 收藏"),
-            new("play.vinyl", "播控与舞台", "切换黑胶舞台 / 封面画框", "在黑胶唱盘与极简方封之间切换", "V", "\uE93E", "vinyl turntable cover 黑胶 唱盘"),
+            new("play.vinyl", "播控与舞台", "切换唱片舞台 / 封面画框", "在旋转唱片舞台与极简方封之间切换", "V", "\uE93E", "disc stage cover 唱片 舞台"),
 
             new("scene.autodj", "一键场景", "生成时段智能 AutoDJ 混音", "60% 常听 + 40% 唤醒 · 节奏平滑衔接", "", "\uE945", "autodj smart mix mixtape 智能 推荐"),
             new("scene.focus", "一键场景", "开启「深度专注」模式", "纯器乐 · 低能量 · 无歌词干扰", "", "\uE708", "focus instrumental calm 深度专注 器乐"),

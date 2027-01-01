@@ -557,9 +557,10 @@ constructor(
                     dspEngine.configure(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
                 }
                 val lockedRate = lockedMixerSampleRateHz
+                val forceResampleForAirPlay = activeRouteType == OutputRouteType.AIRPLAY && lockedRate != null
                 val shouldResample =
                     !isReleased &&
-                        playbackSettings.internalResamplerEnabled &&
+                        (playbackSettings.internalResamplerEnabled || forceResampleForAirPlay) &&
                         !isBypassed &&
                         lockedRate != null &&
                         lockedRate >= 8000 &&

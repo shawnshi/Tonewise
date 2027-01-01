@@ -1,0 +1,25 @@
+[package]
+name = "tonewise-airplay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["discovery"]
+discovery = ["dep:mdns-sd", "dep:if-addrs", "dep:flume"]
+
+[dependencies]
+alac-encoder = "0.3"
+chacha20poly1305 = "0.10"
+crossbeam-channel = "0.5"
+flume = { version = "0.11", default-features = false, features = ["select"], optional = true }
+hkdf = "0.12"
+if-addrs = { version = "0.13", optional = true }
+mdns-sd = { version = "0.13", default-features = false, optional = true }
+num-bigint = "0.4"
+plist = "1"
+rand = "0.8"
+serde = { workspace = true }
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+zeroize = "1"

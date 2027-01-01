@@ -17,6 +17,7 @@ use tonewise_dsp_core::{
     compute_effective_preamp_and_rms_shift, default_auto_eq_catalog, parse_equalizer_apo,
     resolve_auto_eq,
 };
+pub mod airplay;
 pub mod uac2_usb;
 use tonewise_rules::{RuleTrack, SceneCard, evaluate_scene, evaluate_scenes_batch};
 use tonewise_sync::{
@@ -2994,7 +2995,7 @@ fn clear_pending_jni_exception(env: &mut JNIEnv) -> bool {
     }
 }
 
-fn jstring_to_rust(env: &mut JNIEnv, input: &JString) -> Result<String, String> {
+pub(crate) fn jstring_to_rust(env: &mut JNIEnv, input: &JString) -> Result<String, String> {
     if clear_pending_jni_exception(env) {
         return Err("jni pending exception cleared".to_string());
     }
@@ -3026,7 +3027,7 @@ fn jbytes_to_rust(env: &mut JNIEnv, input: &JByteArray) -> Result<Vec<u8>, Strin
     }
 }
 
-fn rust_to_jstring(env: &mut JNIEnv, value: &str) -> jstring {
+pub(crate) fn rust_to_jstring(env: &mut JNIEnv, value: &str) -> jstring {
     clear_pending_jni_exception(env);
     match env.new_string(value) {
         Ok(s) => s.into_raw(),

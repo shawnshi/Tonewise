@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 jni.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tonewise-airplay = { path = "../tonewise-airplay", default-features = false }
 tonewise-dsp-core = { path = "../tonewise-dsp-core", default-features = false }
 tonewise-metadata = { path = "../tonewise-metadata" }
 tonewise-rules = { path = "../tonewise-rules" }
@@ -20,5 +21,6 @@ tonewise-sync = { path = "../tonewise-sync" }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 lofty.workspace = true
 rayon.workspace = true
+tonewise-airplay = { path = "../tonewise-airplay", features = ["discovery"] }
 tonewise-dsp-core = { path = "../tonewise-dsp-core" }
 tonewise-metadata = { path = "../tonewise-metadata", features = ["probe"] }

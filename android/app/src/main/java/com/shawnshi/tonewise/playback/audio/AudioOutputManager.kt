@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import com.shawnshi.tonewise.music.resolve
 import com.shawnshi.tonewise.playback.PlaybackSettings
+import com.shawnshi.tonewise.playback.audio.airplay.AirPlayDevice
 import com.shawnshi.tonewise.playback.dsp.CrossfeedModel
 import com.shawnshi.tonewise.playback.dsp.DspRepository
 import com.shawnshi.tonewise.playback.dsp.NoiseShapingMode
@@ -49,6 +50,7 @@ import org.oxycblt.musikr.Song
 import timber.log.Timber as L
 
 enum class OutputRouteType {
+    AIRPLAY,
     USB_DAC,
     BLUETOOTH,
     WIRED,
@@ -91,6 +93,10 @@ data class SignalPathState(
     val bluetoothLimiterGuardActive: Boolean = false,
     val internalResamplerActive: Boolean = false,
     val uac2DirectActive: Boolean = false,
+    val airPlayActive: Boolean = false,
+    val airPlayTimingProtocol: String? = null,
+    val activeEndpointKey: String = "",
+    val rememberedEndpointCount: Int = 0,
 )
 
 data class OutputPipelineTarget(
@@ -98,6 +104,7 @@ data class OutputPipelineTarget(
     val enableIntegerHighResPassthrough: Boolean,
     val preferredIntegerEncoding: Int,
     val sampleRateHz: Int = 0,
+    val airPlayDeviceId: String? = null,
 )
 
 @Singleton
@@ -107,6 +114,7 @@ constructor(
     @ApplicationContext private val context: Context,
     private val playbackSettings: PlaybackSettings,
     private val dspRepository: DspRepository,
+    private val endpointSettingsRepository: EndpointSettingsRepository,
 ) {
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -146,6 +154,18 @@ constructor(
     private var volumeReceiverRegistered: Boolean = false
     @Volatile private var uac2DirectActive: Boolean = false
     @Volatile private var internalResamplerActive: Boolean = false
+    @Volatile private var activeAirPlayDevice: AirPlayDevice? = null
+    @Volatile private var activeAirPlayTimingProtocol: String? = null
+
+    fun setActiveAirPlayDevice(device: AirPlayDevice?, timingProtocol: String? = null) {
+        val prev = activeAirPlayDevice
+        val changed = prev?.id != device?.id || activeAirPlayTimingProtocol != timingProtocol
+        activeAirPlayDevice = device
+        activeAirPlayTimingProtocol = if (device != null) timingProtocol ?: "NTP" else null
+        if (changed) {
+            refreshRoute()
+        }
+    }
 
     private val volumeChangeReceiver =
         object : BroadcastReceiver() {
@@ -211,6 +231,9 @@ constructor(
         isBitPerfectActive: Boolean,
         primaryDevice: AudioDeviceInfo?,
     ): Int? {
+        if (routeType == OutputRouteType.AIRPLAY) {
+            return 44_100
+        }
         if (!hardwareMixerVerified && !uac2DirectActive && routeType != OutputRouteType.UNKNOWN) {
             return 48_000
         }
@@ -263,6 +286,16 @@ constructor(
 
     @Synchronized
     fun resolveCurrentPipelineTarget(): OutputPipelineTarget {
+        val airPlay = activeAirPlayDevice
+        if (airPlay != null) {
+            return OutputPipelineTarget(
+                enableFloatOutput = playbackSettings.floatOutput,
+                enableIntegerHighResPassthrough = false,
+                preferredIntegerEncoding = C.ENCODING_INVALID,
+                sampleRateHz = 44_100,
+                airPlayDeviceId = airPlay.id,
+            )
+        }
         val manager = audioManager
         val outputs = manager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: emptyArray()
         val routedDevice =
@@ -396,9 +429,10 @@ constructor(
     @Synchronized
     fun refreshRoute(): Boolean {
         val manager = audioManager ?: return false
+        val airPlay = activeAirPlayDevice
         val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         val routedDevice =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (airPlay == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 try {
                     manager.getAudioDevicesForAttributes(mediaAttributes).firstOrNull()
                 } catch (_: Exception) {
@@ -407,20 +441,45 @@ constructor(
             } else {
                 null
             }
-        val primaryDevice = routedDevice ?: selectPrimaryDevice(outputs)
-        val routeType = primaryDevice?.let(::classifyDevice) ?: OutputRouteType.UNKNOWN
+        val primaryDevice = if (airPlay == null) (routedDevice ?: selectPrimaryDevice(outputs)) else null
+        val routeType =
+            if (airPlay != null) OutputRouteType.AIRPLAY
+            else primaryDevice?.let(::classifyDevice) ?: OutputRouteType.UNKNOWN
         val deviceName =
-            primaryDevice?.productName?.toString()?.takeIf { it.isNotBlank() }
+            if (airPlay != null) airPlay.name
+            else primaryDevice?.productName?.toString()?.takeIf { it.isNotBlank() }
                 ?: defaultDeviceLabel(routeType)
+        val endpointKey =
+            if (airPlay != null) airPlay.endpointKey
+            else "${routeType.name}:${deviceName.trim().lowercase()}"
+
+        // Restore per-endpoint settings BEFORE evaluating pipeline target & USB bit-perfect state.
+        endpointSettingsRepository.switchActiveEndpoint(
+            endpointKey = endpointKey,
+            routeType = routeType,
+            friendlyName = deviceName,
+            playbackSettings = playbackSettings,
+        )
 
         var isBitPerfectActive = false
         var hardwareMixerVerified = false
-        var mixerLabel = "AudioFlinger"
-        var outputSampleRateHz: Int? = lastAudioTrackSampleRateHz.takeIf { it > 0 }
+        var mixerLabel =
+            if (airPlay != null) {
+                "AirPlay 2 ALAC · 16-bit / 44.1 kHz (${activeAirPlayTimingProtocol ?: "NTP"})"
+            } else {
+                "AudioFlinger"
+            }
+        var outputSampleRateHz: Int? =
+            if (airPlay != null) 44_100 else lastAudioTrackSampleRateHz.takeIf { it > 0 }
         val target = resolveCurrentPipelineTarget()
         activeFloatPipeline = target.enableFloatOutput
         activeIntegerPassthrough = target.enableIntegerHighResPassthrough
         activePreferredIntEncoding = target.preferredIntegerEncoding
+        // Notify routeDetailListener BEFORE pipelineTargetListener so ReplayGainAudioProcessor
+        // knows AIRPLAY / 44_100 Hz before ExoPlayer re-prepares and calls configure().
+        val preTargetRate =
+            resolveTargetResampleRate(routeType, hardwareMixerVerified, isBitPerfectActive, primaryDevice)
+        routeDetailListener?.invoke(routeType, preTargetRate)
         pipelineTargetListener?.invoke(target)
 
         val groundTruthEncoding =
@@ -441,7 +500,11 @@ constructor(
         val usbEarConfirmed = dspRepository.usbBitPerfectConfirmed.value
         var usbVolumeProtectionNeeded = false
 
-        dspRepository.onDeviceRouteChanged(routeType.name, deviceName)
+        dspRepository.onDeviceRouteChanged(
+            routeTypeName = routeType.name,
+            deviceName = deviceName,
+            stableId = airPlay?.id,
+        )
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val usbDevice = if (routeType == OutputRouteType.USB_DAC) primaryDevice else null
@@ -507,6 +570,7 @@ constructor(
         val tier =
             when {
                 isBitPerfectActive -> SignalQualityTier.BIT_PERFECT
+                routeType == OutputRouteType.AIRPLAY -> SignalQualityTier.HIGH_RES_FLOAT
                 floatEnabled &&
                     (routeType == OutputRouteType.WIRED ||
                         routeType == OutputRouteType.USB_DAC ||
@@ -613,6 +677,10 @@ constructor(
                 bluetoothLimiterGuardActive = routeType == OutputRouteType.BLUETOOTH && !isBitPerfectActive,
                 internalResamplerActive = internalResamplerActive && !isBitPerfectActive && !uac2DirectActive,
                 uac2DirectActive = uac2DirectActive,
+                airPlayActive = airPlay != null,
+                airPlayTimingProtocol = if (airPlay != null) activeAirPlayTimingProtocol else null,
+                activeEndpointKey = endpointKey,
+                rememberedEndpointCount = endpointSettingsRepository.savedEndpointCount.value,
             )
 
         val detailListener = routeDetailListener
@@ -713,6 +781,7 @@ constructor(
 
     private fun devicePriority(type: OutputRouteType): Int =
         when (type) {
+            OutputRouteType.AIRPLAY -> 6
             OutputRouteType.USB_DAC -> 5
             OutputRouteType.WIRED -> 4
             OutputRouteType.BLUETOOTH -> 3
@@ -722,6 +791,7 @@ constructor(
 
     private fun defaultDeviceLabel(type: OutputRouteType): String =
         when (type) {
+            OutputRouteType.AIRPLAY -> "AirPlay 2 Speaker"
             OutputRouteType.USB_DAC -> "USB DAC"
             OutputRouteType.BLUETOOTH -> "Bluetooth Audio"
             OutputRouteType.WIRED -> "Wired Headphones"

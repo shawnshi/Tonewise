@@ -200,6 +200,21 @@ constructor(
     private val _pairedHost = MutableStateFlow<PairedHostInfo?>(null)
     val pairedHost: StateFlow<PairedHostInfo?> = _pairedHost
 
+    private val _pairedHosts = MutableStateFlow<List<PairedHostInfo>>(emptyList())
+    val pairedHosts: StateFlow<List<PairedHostInfo>> = _pairedHosts
+
+    private val _deviceProfile = MutableStateFlow<DeviceProfileResponse?>(null)
+    val deviceProfile: StateFlow<DeviceProfileResponse?> = _deviceProfile
+
+    private val _deviceProfileLoading = MutableStateFlow(false)
+    val deviceProfileLoading: StateFlow<Boolean> = _deviceProfileLoading
+
+    private val _deviceConfigMessage = MutableStateFlow("")
+    val deviceConfigMessage: StateFlow<String> = _deviceConfigMessage
+
+    private val _remoteCatalog = MutableStateFlow<Map<String, List<CatalogEntryDto>>>(emptyMap())
+    val remoteCatalog: StateFlow<Map<String, List<CatalogEntryDto>>> = _remoteCatalog
+
     private val _scenes = MutableStateFlow<List<SceneBanner>>(emptyList())
     val scenes: StateFlow<List<SceneBanner>> = _scenes
 
@@ -269,7 +284,11 @@ constructor(
         syncScope.launch {
             runCatching { syncDb.ensureLegacyMigrated(context) }
             runCatching { lwwStore.ensureLoadedOnBackground(context) }
+            val loadedHosts = runCatching { lwwStore.loadPairedHosts() }.getOrDefault(emptyList())
             val loadedHost = runCatching { lwwStore.loadPairedHost() }.getOrNull()
+            if (_pairedHosts.value.isEmpty() && loadedHosts.isNotEmpty()) {
+                _pairedHosts.value = loadedHosts
+            }
             if (_pairedHost.value == null && loadedHost != null) {
                 _pairedHost.value = loadedHost
             }
@@ -522,7 +541,10 @@ constructor(
                         hostId = pairResp.hostId,
                     )
                 lwwStore.savePairedHost(info)
+                _pairedHosts.value = lwwStore.loadPairedHosts()
                 _pairedHost.value = info
+                _deviceProfile.value = null
+                _remoteCatalog.value = emptyMap()
                 _syncStatus.value = "配对成功：已绑定「${pairResp.hostName}」，可以开始同步"
                 true
             } catch (e: LanSyncRateLimitException) {
@@ -538,17 +560,167 @@ constructor(
             }
         }
 
-    fun unpairHost(notifyRemote: Boolean = true) {
-        val previous = _pairedHost.value
-        lwwStore.clearPairedHost()
-        _pairedHost.value = null
-        _syncStatus.value = "已解除电脑配对"
-        if (notifyRemote && previous != null && previous.token.isNotBlank()) {
+    fun selectPairedHost(hostKey: String) {
+        val selected = lwwStore.selectActiveHost(hostKey) ?: return
+        _pairedHost.value = selected
+        _deviceProfile.value = null
+        _remoteCatalog.value = emptyMap()
+        _deviceConfigMessage.value = ""
+        _syncStatus.value = "已切换至「${selected.hostName}」"
+        syncScope.launch { refreshDeviceProfile() }
+    }
+
+    fun unpairHost(hostKey: String? = null, notifyRemote: Boolean = true) {
+        val target =
+            if (!hostKey.isNullOrBlank()) {
+                _pairedHosts.value.firstOrNull {
+                    LwwMutationStore.hostKeyFor(it).equals(hostKey.trim(), ignoreCase = true)
+                }
+            } else {
+                _pairedHost.value
+            }
+        val (nextActive, remaining) = lwwStore.removePairedHost(hostKey)
+        _pairedHosts.value = remaining
+        _pairedHost.value = nextActive
+        _deviceProfile.value = null
+        _remoteCatalog.value = emptyMap()
+        _deviceConfigMessage.value = ""
+        _syncStatus.value =
+            if (nextActive != null) "已解除配对，当前活跃电脑：${nextActive.hostName}"
+            else "已解除电脑配对"
+        if (notifyRemote && target != null && target.token.isNotBlank()) {
             syncScope.launch {
-                runCatching { LanSyncV2Client.unpair(previous.baseUrl, previous.token) }
+                runCatching { LanSyncV2Client.unpair(target.baseUrl, target.token) }
             }
         }
     }
+
+    suspend fun refreshDeviceProfile() =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext
+            _deviceProfileLoading.value = true
+            try {
+                val profile = LanSyncV2Client.fetchDeviceProfile(host.baseUrl, host.token)
+                _deviceProfile.value = profile
+                _deviceConfigMessage.value = ""
+            } catch (e: LanSyncAuthException) {
+                _deviceConfigMessage.value = "设备授权已失效，请重新配对 6 位配对码"
+            } catch (e: Exception) {
+                L.d(e, "Failed to fetch device profile from ${host.baseUrl}")
+                _deviceConfigMessage.value = "无法拉取本机同步配置（请确认电脑端 Tonewise 正在运行）"
+            } finally {
+                _deviceProfileLoading.value = false
+            }
+        }
+
+    suspend fun updateRemoteDevicePolicy(policy: DeviceSyncPolicyDto): Boolean =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext false
+            _deviceProfileLoading.value = true
+            try {
+                val saved = LanSyncV2Client.updateDevicePolicy(host.baseUrl, host.token, policy)
+                val prev = _deviceProfile.value
+                _deviceProfile.value =
+                    prev?.copy(hasCustomPolicy = true, syncPolicy = saved)
+                        ?: DeviceProfileResponse(
+                            hostId = host.hostId,
+                            hostName = host.hostName,
+                            deviceId = host.deviceId,
+                            hasCustomPolicy = true,
+                            syncPolicy = saved,
+                        )
+                _deviceConfigMessage.value = "已保存本机专属同步设置至「${host.hostName}」"
+                true
+            } catch (e: Exception) {
+                L.w(e, "Failed to update device policy")
+                _deviceConfigMessage.value = "保存同步设置失败：${e.message ?: "连接异常"}"
+                false
+            } finally {
+                _deviceProfileLoading.value = false
+            }
+        }
+
+    suspend fun loadRemoteCatalog(kind: String) =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext
+            val cleanKind = kind.trim().lowercase()
+            try {
+                val entries = LanSyncV2Client.fetchCatalog(host.baseUrl, host.token, cleanKind)
+                _remoteCatalog.value = _remoteCatalog.value + (cleanKind to entries)
+                _deviceConfigMessage.value = ""
+            } catch (e: Exception) {
+                L.w(e, "Failed to load remote catalog ($cleanKind)")
+                _deviceConfigMessage.value = "加载电脑曲库目录失败：${e.message ?: "连接异常"}"
+            }
+        }
+
+    suspend fun addRemoteOutboxItem(kind: String, entry: CatalogEntryDto): Boolean =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext false
+            val apiKind =
+                when (kind.lowercase()) {
+                    "playlists", "playlist" -> "playlist"
+                    "artists", "artist" -> "artist"
+                    "albums", "album" -> "album"
+                    "genres", "genre" -> "genre"
+                    else -> kind.lowercase()
+                }
+            val ok =
+                runCatching {
+                        LanSyncV2Client.addDeviceOutboxItem(
+                            baseUrl = host.baseUrl,
+                            token = host.token,
+                            kind = apiKind,
+                            targetKey = entry.key,
+                            displayName = entry.name,
+                            mode = "subscribe",
+                        )
+                    }
+                    .getOrElse { err ->
+                        _deviceConfigMessage.value = "添加失败：${err.message ?: "连接异常"}"
+                        false
+                    }
+            if (ok) {
+                _deviceConfigMessage.value = "已将「${entry.name}」加入本机同步队列"
+                refreshDeviceProfile()
+            }
+            ok
+        }
+
+    suspend fun removeRemoteOutboxItem(itemId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext false
+            try {
+                val ok = LanSyncV2Client.removeDeviceOutboxItem(host.baseUrl, host.token, itemId)
+                if (ok) {
+                    _deviceConfigMessage.value = "已移出本机同步队列"
+                    refreshDeviceProfile()
+                }
+                ok
+            } catch (http: LanSyncHttpException) {
+                _deviceConfigMessage.value =
+                    if (http.statusCode == 409) "共享清单条目请在电脑端管理"
+                    else "移除失败：${http.message}"
+                false
+            } catch (e: Exception) {
+                _deviceConfigMessage.value = "移除失败：${e.message ?: "连接异常"}"
+                false
+            }
+        }
+
+    suspend fun clearRemoteOutbox(): Boolean =
+        withContext(Dispatchers.IO) {
+            val host = _pairedHost.value ?: return@withContext false
+            try {
+                val count = LanSyncV2Client.clearDeviceOutbox(host.baseUrl, host.token)
+                _deviceConfigMessage.value = "已清空本机专属同步队列（$count 项，保留 PC 共享项）"
+                refreshDeviceProfile()
+                true
+            } catch (e: Exception) {
+                _deviceConfigMessage.value = "清空失败：${e.message ?: "连接异常"}"
+                false
+            }
+        }
 
     fun startSync(baseUrl: String) {
         val cleanBase = normalizeBaseUrl(baseUrl)
@@ -762,6 +934,7 @@ constructor(
                                 hostId = pairResp.hostId,
                             )
                         lwwStore.savePairedHost(info)
+                        _pairedHosts.value = lwwStore.loadPairedHosts()
                         _pairedHost.value = info
                         return info to pairResp.token
                     }

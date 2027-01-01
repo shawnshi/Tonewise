@@ -140,6 +140,18 @@ constructor(
         setValue(values[index])
     }
 
+    /**
+     * Updates the displayed value from an externally persisted preference change (e.g., per-device
+     * output profile restore) without re-triggering change listeners or redundant writes.
+     */
+    fun syncPersistedValue(value: Int) {
+        if (currentValue != value) {
+            currentValue = value
+            notifyDependencyChange(shouldDisableDependents())
+            notifyChanged()
+        }
+    }
+
     private fun setValue(value: Int) {
         if (value != currentValue) {
             if (!callChangeListener(value)) {
