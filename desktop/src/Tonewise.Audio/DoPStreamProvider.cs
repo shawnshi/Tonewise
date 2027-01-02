@@ -103,8 +103,8 @@ public sealed class DoPStreamProvider : IWaveProvider
         {
             _eofSilenceArmed = false;
             _eofSilenceFramesRemaining = 0;
+            _reader.SeekFraction(frac);
         }
-        _reader.SeekFraction(frac);
     }
 
     internal void FillDoPSilence(byte[] buffer, int offset, int frameCount)

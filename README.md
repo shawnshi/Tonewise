@@ -34,7 +34,7 @@
 ### 2. 古典与专辑一等公民索引
 
 * **多维度古典建模与 Schema v3 加速**：`manifest.db` 采用 Schema v3（内置 `tracks_fts` SQLite FTS5 全文检索触发器、`dj_scene_mask` / `mood_cluster_mask` 位掩码与复合索引）；Rust FFI 提供批处理场景求值与零 JSON 二进制波形查表；Android `:musikr` 启用 `JNI_OnLoad` 全局缓存与 `32 KB pread()` 文件描述符直读扫描。
-* **三栈一致的作品归并规则**：深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合姓氏规整；Rust / C# / Kotlin 统一以 `normalizedComposer::rawWork` 作为作品聚合主键（通过 `protocol/fixtures/classical_golden.json` 黄金用例校验），避免乐章级 ID 拆裂同部作品；播放与洗牌时自动按作品整部展开，并按指挥维度隔离合辑中的同作品录音。
+* **三栈一致的作品归并规则**：深度解析 `WORK`、`MOVEMENTNAME`、`MOVEMENTNUMBER`、`MUSICBRAINZ_WORKID` 与作曲家 / 指挥字段，支持罗马数字乐章序号（`I–XCIX`）与复合姓氏规整；`ClassicalMetadataEngine` 已下沉至统一 Rust `tonewise-ffi` 单一内核（`tonewise_classical_dispatch_json` / `nativeClassicalDispatchJson`，C# / Kotlin 退化为带有界缓存的薄门面，消除三栈规则漂移），统一以 `normalizedComposer::rawWork` 作为作品聚合主键（通过 `protocol/fixtures/classical_golden.json` 黄金用例校验），避免乐章级 ID 拆裂同部作品；播放与洗牌时自动按作品整部展开，并按指挥维度隔离合辑中的同作品录音。
 * **版本对比与数码画册**：同一作品的多版本演绎可一键对比、按比例进度切换；内置原生 `PdfRenderer` 专辑 `booklet.pdf` 阅读器（Android 支持 `1×–4×` 缩放平移与 Warm Paper 底色，桌面端支持播放态与编辑态解耦）。
 * **安全原子标签策展**：桌面端审校台基于 Rust `lofty` 原地事务写回标签（维持纯音频 `audio_frame_blake3` 指纹不变，规避 ID3v1 30 字节截断，并可将 FLAC 非标准前置 ID3v2 回填为 `VorbisComments` 后剥离），配合高性能批量目录整理（`LibraryFolderOrganizerService`，含写前日志事务 `organize_journal.json`）、曲库重复曲目审查清理（`LibraryDuplicateAuditService`）、OGG 转无损 FLAC 原地替换（`OggToFlacConversionService`）、多源基础元数据消歧、Rust 原生并行五维声学特征推理、多瀑布流高清专辑封面补齐与多语种共享词典同步。
 
@@ -74,10 +74,10 @@
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [tonewise-android-release.apk](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.15`（`versionCode 115`） | `21,326,683` bytes（~`20.34` MiB） | `72e31544183942c7cda6ce40abde72a55e05da6265954d2df41c1f071767567c` |
-| **Windows x64** | [tonewise-windows-x64-release.zip](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-windows-x64-release.zip) | `v1.0.15` · WinUI 3（`net11.0-windows10.0.26100.0`） | `53,911,215` bytes（~`51.41` MiB） | `aea13e051aa7e5ac2f0daea368c49902db3e7a0564f15389e1789a36069d4a58` |
+| **Android** | [tonewise-android-release.apk](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.15`（`versionCode 115`） | `21,934,619` bytes（~`20.92` MiB） | `ae6ef4025aeda0e81369720a920b2474ba1d54b263277dd53f99c598281a28ba` |
+| **Windows x64** | [tonewise-windows-x64-release.zip](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-windows-x64-release.zip) | `v1.0.15` · WinUI 3（`net11.0-windows10.0.26100.0`） | `53,949,326` bytes（~`51.45` MiB） | `7d727122876fc730498c5c6996d7663f669b0809e8267af7980c9fcefec13e3f` |
 
-* **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 自动迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
+* **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 与 `PersistenceDatabase v27–37 → v38` 自动无损迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
 * **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、SkiaSharp `4.159.0`（ANGLE GPU）、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
 
 ---

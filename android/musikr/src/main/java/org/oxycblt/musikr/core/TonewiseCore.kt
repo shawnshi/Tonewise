@@ -67,6 +67,13 @@ object TonewiseCore {
         return (parsed as List<Any?>).map { it.toString() }
     }
 
+    fun classicalDispatchJson(requestJson: String): String {
+        TonewiseCoreJNI.ensureLoaded()
+        val json = TonewiseCoreJNI.nativeClassicalDispatchJson(requestJson)
+        checkNoError(MiniJson.parse(json))
+        return json
+    }
+
     fun evaluateScene(sceneJson: String, tracksJson: String): List<String> {
         TonewiseCoreJNI.ensureLoaded()
         val json = TonewiseCoreJNI.nativeEvaluateSceneJson(sceneJson, tracksJson)

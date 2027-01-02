@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 
 namespace Tonewise.Interop;
 
@@ -123,20 +124,65 @@ public sealed class TonewiseNativeAirPlaySession : IDisposable
         PropertyNameCaseInsensitive = true,
     };
 
-    private IntPtr _handle;
+    private sealed class NativeAirPlaySafeHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public NativeAirPlaySafeHandle(IntPtr handle) : base(ownsHandle: true)
+        {
+            SetHandle(handle);
+        }
+
+        protected override bool ReleaseHandle()
+        {
+            if (handle != IntPtr.Zero)
+            {
+                try
+                {
+                    TonewiseCoreNative.tonewise_airplay_close(handle);
+                }
+                catch
+                {
+                    // Ignore native teardown faults during shutdown
+                }
+            }
+            return true;
+        }
+    }
+
+    private readonly NativeAirPlaySafeHandle _handle;
     private int _disposed;
 
     private TonewiseNativeAirPlaySession(IntPtr handle, string host, ushort port, string name)
     {
-        _handle = handle;
+        _handle = new NativeAirPlaySafeHandle(handle);
         Host = host;
         Port = port;
         Name = name;
     }
 
-    ~TonewiseNativeAirPlaySession()
+    private bool TryAcquireHandle(out IntPtr raw, out bool addedRef)
     {
-        Dispose(disposing: false);
+        raw = IntPtr.Zero;
+        addedRef = false;
+        if (Volatile.Read(ref _disposed) != 0 || _handle.IsInvalid || _handle.IsClosed)
+        {
+            return false;
+        }
+        try
+        {
+            _handle.DangerousAddRef(ref addedRef);
+            raw = _handle.DangerousGetHandle();
+            if (raw == IntPtr.Zero)
+            {
+                if (addedRef) { _handle.DangerousRelease(); addedRef = false; }
+                return false;
+            }
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            if (addedRef) { _handle.DangerousRelease(); addedRef = false; }
+            return false;
+        }
     }
 
     public string Host { get; }
@@ -194,46 +240,74 @@ public sealed class TonewiseNativeAirPlaySession : IDisposable
 
     public int WritePcm16(ReadOnlySpan<short> interleavedStereo)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return -1;
         int frames = interleavedStereo.Length / 2;
         if (frames <= 0) return 0;
-        unsafe
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return -1;
+        try
         {
-            fixed (short* p = interleavedStereo)
+            unsafe
             {
-                return TonewiseCoreNative.tonewise_airplay_write_pcm16(_handle, p, (nuint)frames);
+                fixed (short* p = interleavedStereo)
+                {
+                    return TonewiseCoreNative.tonewise_airplay_write_pcm16(raw, p, (nuint)frames);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public bool SetVolumeDb(float db)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return false;
-        return TonewiseCoreNative.tonewise_airplay_set_volume_db(_handle, db) == 0;
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return false;
+        try
+        {
+            return TonewiseCoreNative.tonewise_airplay_set_volume_db(raw, db) == 0;
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public bool SetPaused(bool paused)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return false;
-        return TonewiseCoreNative.tonewise_airplay_set_paused(_handle, paused ? 1 : 0) == 0;
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return false;
+        try
+        {
+            return TonewiseCoreNative.tonewise_airplay_set_paused(raw, paused ? 1 : 0) == 0;
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public bool Flush()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return false;
-        return TonewiseCoreNative.tonewise_airplay_flush(_handle) == 0;
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return false;
+        try
+        {
+            return TonewiseCoreNative.tonewise_airplay_flush(raw) == 0;
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public AirPlaySessionStatus GetStatus()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero)
+        if (!TryAcquireHandle(out IntPtr raw, out bool added))
         {
             return new AirPlaySessionStatus(Connected: false, LastError: "disposed");
         }
         try
         {
             string json = TonewiseCoreNative.ConsumeOwnedUtf8(
-                TonewiseCoreNative.tonewise_airplay_get_status_json(_handle)
+                TonewiseCoreNative.tonewise_airplay_get_status_json(raw)
             );
             return JsonSerializer.Deserialize<AirPlaySessionStatus>(json, JsonOpts)
                 ?? new AirPlaySessionStatus(Connected: false);
@@ -242,28 +316,15 @@ public sealed class TonewiseNativeAirPlaySession : IDisposable
         {
             return new AirPlaySessionStatus(Connected: false, LastError: ex.Message);
         }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public void Dispose()
     {
-        Dispose(disposing: true);
-        GC.SuppressFinalize(this);
-    }
-
-    private void Dispose(bool disposing)
-    {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
-        if (h != IntPtr.Zero)
-        {
-            try
-            {
-                TonewiseCoreNative.tonewise_airplay_close(h);
-            }
-            catch
-            {
-                // Ignore native teardown faults during shutdown
-            }
-        }
+        _handle.Dispose();
     }
 }

@@ -365,9 +365,18 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
         set => _dither.NoiseShapingEnabled = value;
     }
 
-    public long TruePeakClipCount => (long)_nativeDsp.GetTelemetry(resetPeak: false).TruePeakClipCount;
+    public long TruePeakClipCount
+    {
+        get
+        {
+            lock (_dspLock) return (long)_nativeDsp.GetTelemetry(resetPeak: false).TruePeakClipCount;
+        }
+    }
 
-    public void ResetTruePeakClipCount() => _nativeDsp.ResetClipCount();
+    public void ResetTruePeakClipCount()
+    {
+        lock (_dspLock) _nativeDsp.ResetClipCount();
+    }
 
     /// <summary>
     /// Primes silent output frames ahead of the audio stream (e.g. DAC PLL/relay lock on sample-rate switch).
@@ -384,7 +393,10 @@ public sealed class DspSampleProvider : IDoubleSampleProvider, IDisposable
     /// <summary>
     /// Returns the peak True Peak level (dBTP) observed since the last call and resets the accumulator.
     /// </summary>
-    public double ReadAndResetPeakTruePeakDb() => _nativeDsp.GetTelemetry(resetPeak: true).PeakTruePeakDb;
+    public double ReadAndResetPeakTruePeakDb()
+    {
+        lock (_dspLock) return _nativeDsp.GetTelemetry(resetPeak: true).PeakTruePeakDb;
+    }
 
     public int ActiveVst3Count
     {

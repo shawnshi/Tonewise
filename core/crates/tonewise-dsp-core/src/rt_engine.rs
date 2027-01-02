@@ -6,6 +6,11 @@ use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[inline]
+fn sanitize_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
 pub const RT_MAX_BIQUADS: usize = 64;
 pub const RT_MAX_CHANNELS: usize = 8;
 const TRUE_PEAK_TAPS: usize = 12;
@@ -725,9 +730,9 @@ impl CrossfeedBank {
     ) {
         let (eff_cutoff, eff_feed_db, eff_delay_ms, two_pole) = match model {
             CrossfeedModel::Bauer => (
-                cutoff_hz.clamp(300.0, 1500.0),
-                feed_db.clamp(1.0, 12.0),
-                delay_ms.clamp(0.05, 0.50),
+                sanitize_clamp(cutoff_hz, 300.0, 1500.0, 700.0),
+                sanitize_clamp(feed_db, 1.0, 12.0, 4.5),
+                sanitize_clamp(delay_ms, 0.05, 0.50, 0.28),
                 false,
             ),
             // BS2B canonical models rely on the 1-pole LPF natural ~0.22 ms group delay
@@ -1300,10 +1305,11 @@ impl TonewiseRtDspEngine {
         }
 
         // Limiter ceiling
-        self.limiter_ceiling_linear = 10.0_f64.powf(cfg.limiter_ceiling_db.clamp(-3.0, -0.05) / 20.0);
+        self.limiter_ceiling_linear =
+            10.0_f64.powf(sanitize_clamp(cfg.limiter_ceiling_db, -3.0, -0.05, -0.2) / 20.0);
 
         // Balance & polarity
-        let bal = cfg.balance_db.clamp(-6.0, 6.0);
+        let bal = sanitize_clamp(cfg.balance_db, -6.0, 6.0, 0.0);
         self.target_left_gain = (if bal > 0.0 {
             10.0_f64.powf(-bal / 20.0)
         } else {
@@ -1347,7 +1353,7 @@ impl TonewiseRtDspEngine {
         let headroom = if self.config.external_bridge_mode {
             0.0
         } else {
-            self.config.headroom_db.clamp(-6.0, 0.0)
+            sanitize_clamp(self.config.headroom_db, -6.0, 0.0, 0.0)
         };
         let wet_db = if !self.config.enabled || self.config.external_bridge_mode {
             rg + headroom
@@ -2028,8 +2034,10 @@ impl TonewiseRtDspEngine {
                 self.cross_switch_fade = 0.0;
                 continue;
             }
-            let in_l = interleaved[base];
-            let in_r = interleaved[base + 1];
+            let raw_l = interleaved[base];
+            let raw_r = interleaved[base + 1];
+            let in_l = if raw_l.is_finite() { raw_l } else { 0.0 };
+            let in_r = if raw_r.is_finite() { raw_r } else { 0.0 };
             let (mut wet_l, mut wet_r) = self.cross_primary.process_stereo(in_l, in_r);
             if self.cross_switch_fade > 1e-6 {
                 let (old_l, old_r) = self.cross_fade_old.process_stereo(in_l, in_r);
@@ -2101,7 +2109,8 @@ impl TonewiseRtDspEngine {
             let mut sc_sq = 0.0f64;
             let hp_c = self.drc_sc_hp_coeff;
             for c in 0..ch_count {
-                let x = interleaved[base + c];
+                let raw_x = interleaved[base + c];
+                let x = if raw_x.is_finite() { raw_x } else { 0.0 };
                 let y = hp_c * (self.drc_sc_hp_prev_y[c] + x - self.drc_sc_hp_prev_x[c]);
                 self.drc_sc_hp_prev_x[c] = x;
                 self.drc_sc_hp_prev_y[c] = if y.is_finite() && y.abs() >= 1e-25 { y } else { 0.0 };

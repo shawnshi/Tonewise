@@ -146,7 +146,7 @@ pub struct AirPlaySession {
     resend_thread: Option<JoinHandle<()>>,
     event_thread: Option<JoinHandle<()>>,
     ntp_thread: Option<JoinHandle<()>>,
-    remainder: Vec<i16>,
+    remainder: Mutex<Vec<i16>>,
     _last_seq: Arc<Mutex<(u16, u32)>>,
 }
 
@@ -202,7 +202,43 @@ impl AirPlaySession {
         let flush_gen = Arc::new(AtomicU64::new(0));
         let ntp_packets = Arc::new(AtomicU64::new(0));
         let ntp_clock = Arc::new(NtpClock::new());
-        let mut ntp_thread = None;
+        struct OpenGuard {
+            active: bool,
+            stop: Arc<AtomicBool>,
+            ntp_thread: Option<JoinHandle<()>>,
+            event_thread: Option<JoinHandle<()>>,
+            sync_thread: Option<JoinHandle<()>>,
+            resend_thread: Option<JoinHandle<()>>,
+            ctrl_thread: Option<JoinHandle<()>>,
+        }
+        impl Drop for OpenGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                self.stop.store(true, Ordering::Release);
+                for h in [
+                    self.ctrl_thread.take(),
+                    self.resend_thread.take(),
+                    self.sync_thread.take(),
+                    self.event_thread.take(),
+                    self.ntp_thread.take(),
+                ] {
+                    if let Some(handle) = h {
+                        let _ = handle.join();
+                    }
+                }
+            }
+        }
+        let mut open_guard = OpenGuard {
+            active: true,
+            stop: Arc::clone(&stop),
+            ntp_thread: None,
+            event_thread: None,
+            sync_thread: None,
+            resend_thread: None,
+            ctrl_thread: None,
+        };
         let timing_setup = if let Some(ptp) = &ptp_service {
             let cid = ptp.timeline().clock_id();
             let u: [u8; 16] = rng.r#gen();
@@ -219,7 +255,7 @@ impl AirPlaySession {
             let ntp_port = ntp_udp.local_addr().map_err(|e| e.to_string())?.port();
             // Spawn NTP responder BEFORE SETUP(timing) so initial 0xD2 probes are answered immediately
             // without queueing RTT skew while reading RTSP replies.
-            ntp_thread = Some(spawn_ntp_responder(
+            open_guard.ntp_thread = Some(spawn_ntp_responder(
                 ntp_udp,
                 Arc::clone(&stop),
                 Arc::clone(&ntp_packets),
@@ -230,46 +266,61 @@ impl AirPlaySession {
 
         // Connect AirPlay 2 TCP event channel before SETUP(stream) / RECORD so receivers
         // that gate playback on the event socket do not stall.
-        let event_thread = if timing_setup.event_port != 0 {
+        open_guard.event_thread = if timing_setup.event_port != 0 {
             let ev_addr = SocketAddr::new(IpAddr::V4(receiver_v4), timing_setup.event_port);
             if let Ok(mut ev_stream) = TcpStream::connect_timeout(&ev_addr, Duration::from_secs(3)) {
                 let _ = ev_stream.set_read_timeout(Some(Duration::from_millis(250)));
+                let _ = ev_stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let _ = ev_stream.set_nodelay(true);
                 let (mut ev_tx, mut ev_rx) = keys.event_ciphers();
                 let stop_ev = Arc::clone(&stop);
                 thread::Builder::new()
                     .name("tonewise-airplay-event".to_string())
                     .spawn(move || {
+                        const MAX_EVENT_PLAIN_BYTES: usize = 1024 * 1024;
                         let mut len_bytes = [0u8; 2];
+                        let mut len_read = 0usize;
                         let mut ct = Vec::new();
                         let mut plain = Vec::new();
                         while !stop_ev.load(Ordering::Acquire) {
-                            match ev_stream.read_exact(&mut len_bytes) {
-                                Ok(()) => {
-                                    let plen = u16::from_le_bytes(len_bytes) as usize;
-                                    ct.resize(plen + 16, 0);
-                                    if ev_stream.read_exact(&mut ct).is_err() {
-                                        break;
+                            while len_read < 2 && !stop_ev.load(Ordering::Acquire) {
+                                match ev_stream.read(&mut len_bytes[len_read..]) {
+                                    Ok(0) => return,
+                                    Ok(n) => len_read += n,
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::TimedOut
+                                            || e.kind() == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        continue;
                                     }
-                                    if let Ok(pt) = ev_rx.decrypt_block(len_bytes, &ct) {
-                                        plain.extend_from_slice(&pt);
-                                        while let Some(cseq) = try_pop_rtsp_cseq(&mut plain) {
-                                            let reply = format!(
-                                                "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
-                                            );
-                                            if let Ok(enc) = ev_tx.encrypt_message(reply.as_bytes()) {
-                                                let _ = ev_stream.write_all(&enc);
-                                            }
+                                    Err(_) => return,
+                                }
+                            }
+                            if stop_ev.load(Ordering::Acquire) || len_read < 2 {
+                                break;
+                            }
+                            len_read = 0;
+                            let plen = u16::from_le_bytes(len_bytes) as usize;
+                            ct.resize(plen + 16, 0);
+                            if ev_stream.read_exact(&mut ct).is_err() {
+                                break;
+                            }
+                            if let Ok(pt) = ev_rx.decrypt_block(len_bytes, &ct) {
+                                if plain.len().saturating_add(pt.len()) > MAX_EVENT_PLAIN_BYTES {
+                                    plain.clear();
+                                    break;
+                                }
+                                plain.extend_from_slice(&pt);
+                                while let Some(cseq) = try_pop_rtsp_cseq(&mut plain) {
+                                    let reply = format!(
+                                        "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n"
+                                    );
+                                    if let Ok(enc) = ev_tx.encrypt_message(reply.as_bytes()) {
+                                        if ev_stream.write_all(&enc).is_err() {
+                                            return;
                                         }
                                     }
                                 }
-                                Err(e)
-                                    if e.kind() == std::io::ErrorKind::TimedOut
-                                        || e.kind() == std::io::ErrorKind::WouldBlock =>
-                                {
-                                    continue;
-                                }
-                                Err(_) => break,
                             }
                         }
                     })
@@ -340,7 +391,7 @@ impl AirPlaySession {
         };
 
         // Spawn 1 Hz periodic sync sender thread (emits 0x80 sync only while actively streaming).
-        let sync_thread = if ports.control_port != 0 {
+        open_guard.sync_thread = if ports.control_port != 0 {
             let stop_sync = Arc::clone(&stop);
             let paused_sync = Arc::clone(&paused);
             let state_sync = Arc::clone(&state);
@@ -385,7 +436,7 @@ impl AirPlaySession {
         };
 
         // Spawn retransmit responder on control UDP socket (handles 0x80 0xD5).
-        let resend_thread = {
+        open_guard.resend_thread = {
             let stop_rx = Arc::clone(&stop);
             let ctrl_rx = ctrl_udp;
             let _ = ctrl_rx.set_read_timeout(Some(Duration::from_millis(150)));
@@ -403,13 +454,20 @@ impl AirPlaySession {
                                 if n >= 8 && buf[1] == 0xD5 {
                                     let start_seq = u16::from_be_bytes([buf[4], buf[5]]);
                                     let count = u16::from_be_bytes([buf[6], buf[7]]).min(32);
-                                    let guard = ring_rx.lock().unwrap_or_else(|e| e.into_inner());
-                                    for i in 0..count {
-                                        let want = start_seq.wrapping_add(i);
-                                        if let Some((_, bytes)) = guard.iter().find(|(s, _)| *s == want) {
-                                            if audio_resend.send_to(bytes, data_addr).is_ok() {
-                                                state_rx.retransmits_sent.fetch_add(1, Ordering::Relaxed);
+                                    let to_resend: Vec<Vec<u8>> = {
+                                        let guard = ring_rx.lock().unwrap_or_else(|e| e.into_inner());
+                                        let mut batch = Vec::with_capacity(count as usize);
+                                        for i in 0..count {
+                                            let want = start_seq.wrapping_add(i);
+                                            if let Some((_, bytes)) = guard.iter().find(|(s, _)| *s == want) {
+                                                batch.push(bytes.clone());
                                             }
+                                        }
+                                        batch
+                                    };
+                                    for bytes in to_resend {
+                                        if audio_resend.send_to(&bytes, data_addr).is_ok() {
+                                            state_rx.retransmits_sent.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -422,7 +480,7 @@ impl AirPlaySession {
 
         // Spawn RTSP control / feedback keepalive thread.
         let (ctrl_tx, ctrl_rx) = bounded::<ControlCmd>(64);
-        let ctrl_thread = {
+        open_guard.ctrl_thread = {
             let stop_ctrl = Arc::clone(&stop);
             let state_ctrl = Arc::clone(&state);
             Some(
@@ -477,6 +535,13 @@ impl AirPlaySession {
             )
         };
 
+        open_guard.active = false;
+        let ctrl_thread = open_guard.ctrl_thread.take();
+        let sync_thread = open_guard.sync_thread.take();
+        let resend_thread = open_guard.resend_thread.take();
+        let event_thread = open_guard.event_thread.take();
+        let ntp_thread = open_guard.ntp_thread.take();
+
         Ok(Self {
             audio_tx,
             ctrl_tx,
@@ -491,14 +556,14 @@ impl AirPlaySession {
             resend_thread,
             event_thread,
             ntp_thread,
-            remainder: Vec::with_capacity(SAMPLES_PER_PACKET * 2),
+            remainder: Mutex::new(Vec::with_capacity(SAMPLES_PER_PACKET * 2)),
             _last_seq: last_seq,
         })
     }
 
     /// Writes interleaved 16-bit stereo PCM frames at 44100 Hz.
     /// Returns the number of frames consumed, or a negative error if disconnected.
-    pub fn write_pcm16(&mut self, interleaved_pcm16: &[i16]) -> Result<usize, String> {
+    pub fn write_pcm16(&self, interleaved_pcm16: &[i16]) -> Result<usize, String> {
         if !self.state.connected.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             let err = self
                 .state
@@ -510,34 +575,41 @@ impl AirPlaySession {
             return Err(err);
         }
         let frames_in = interleaved_pcm16.len() / WIRE_CHANNELS;
-        self.remainder.extend_from_slice(&interleaved_pcm16[..frames_in * WIRE_CHANNELS]);
+        let mut remainder = self.remainder.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = self.audio_tx.capacity().unwrap_or(AUDIO_QUEUE_CAPACITY);
+        let free_slots = cap.saturating_sub(self.audio_tx.len());
+        let rem_frames = remainder.len() / WIRE_CHANNELS;
+        let max_accept = (free_slots.saturating_add(1) * FRAMES_PER_PACKET).saturating_sub(rem_frames);
+        let accept_frames = frames_in.min(max_accept);
+        if accept_frames > 0 {
+            remainder.extend_from_slice(&interleaved_pcm16[..accept_frames * WIRE_CHANNELS]);
+        }
 
-        while self.remainder.len() >= SAMPLES_PER_PACKET {
-            let pkt: Vec<i16> = self.remainder[..SAMPLES_PER_PACKET].to_vec();
+        while remainder.len() >= SAMPLES_PER_PACKET {
+            let pkt: Vec<i16> = remainder[..SAMPLES_PER_PACKET].to_vec();
             match self.audio_tx.send_timeout(pkt, Duration::from_millis(250)) {
                 Ok(()) => {
-                    self.remainder.drain(..SAMPLES_PER_PACKET);
+                    remainder.drain(..SAMPLES_PER_PACKET);
                 }
                 Err(_) => {
                     if self.stop.load(Ordering::Acquire)
                         || !self.state.connected.load(Ordering::Acquire)
                     {
-                        self.sync_remainder_frames();
+                        self.sync_remainder_frames(remainder.len());
                         return Err("AirPlay audio sender stopped".to_string());
                     }
-                    // Preserve buffered frames; drop the remainder of this write call wait.
                     break;
                 }
             }
         }
-        self.sync_remainder_frames();
-        Ok(frames_in)
+        self.sync_remainder_frames(remainder.len());
+        Ok(accept_frames)
     }
 
-    fn sync_remainder_frames(&self) {
+    fn sync_remainder_frames(&self, rem_samples: usize) {
         self.state
             .remainder_frames
-            .store((self.remainder.len() / WIRE_CHANNELS) as u64, Ordering::Release);
+            .store((rem_samples / WIRE_CHANNELS) as u64, Ordering::Release);
     }
 
     /// Returns total stereo frames currently buffered inside the Rust session
@@ -551,7 +623,7 @@ impl AirPlaySession {
     /// Non-blocking write for Media3/ExoPlayer audio sink callbacks.
     /// Drains any pending full packets first and bounds accepted frames to available queue
     /// capacity so `self.remainder` never bloats beyond `< 1` packet.
-    pub fn try_write_pcm16(&mut self, interleaved_pcm16: &[i16]) -> Result<usize, String> {
+    pub fn try_write_pcm16(&self, interleaved_pcm16: &[i16]) -> Result<usize, String> {
         if !self.state.connected.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
             let err = self
                 .state
@@ -562,8 +634,9 @@ impl AirPlaySession {
                 .unwrap_or_else(|| "AirPlay session disconnected".to_string());
             return Err(err);
         }
-        let res = enqueue_nonblocking(&self.audio_tx, &mut self.remainder, interleaved_pcm16);
-        self.sync_remainder_frames();
+        let mut remainder = self.remainder.lock().unwrap_or_else(|e| e.into_inner());
+        let res = enqueue_nonblocking(&self.audio_tx, &mut remainder, interleaved_pcm16);
+        self.sync_remainder_frames(remainder.len());
         res
     }
 
@@ -585,9 +658,12 @@ impl AirPlaySession {
         Ok(())
     }
 
-    pub fn flush(&mut self) -> Result<(), String> {
-        self.remainder.clear();
-        self.sync_remainder_frames();
+    pub fn flush(&self) -> Result<(), String> {
+        {
+            let mut remainder = self.remainder.lock().unwrap_or_else(|e| e.into_inner());
+            remainder.clear();
+            self.sync_remainder_frames(0);
+        }
         // Delegate RTSP FLUSH emission to `run_audio_sender` so it drains `audio_rx` first
         // and sends the exact next unsent (seq, rtptime) before re-arming 0x90 + 0xE0.
         self.flush_gen.fetch_add(1, Ordering::AcqRel);

@@ -47,6 +47,8 @@ void tonewise_free_string(char* ptr);
 
 char* tonewise_split_artists_json(const char* raw_utf8);
 
+char* tonewise_classical_dispatch_json(const char* request_json);
+
 char* tonewise_evaluate_scene_json(const char* scene_json, const char* tracks_json);
 
 char* tonewise_evaluate_scenes_batch_json(const char* scenes_json, const char* tracks_json);
@@ -113,6 +115,20 @@ int32_t tonewise_decoder_seek_ms(void* handle, uint64_t target_ms, uint64_t* out
 
 void tonewise_decoder_close(void* handle);
 
+void* tonewise_stream_open_range(
+    const char* path_utf8,
+    uint64_t start_ms,
+    uint64_t end_ms,
+    int32_t has_end,
+    uint32_t* out_sample_rate,
+    uint32_t* out_channels,
+    uint32_t* out_bits_per_sample,
+    uint64_t* out_duration_ms);
+
+char* tonewise_parse_cue_json(const char* cue_utf8);
+
+char* tonewise_probe_sacd_iso_json(const char* path_utf8);
+
 void* tonewise_dsp_create(uint32_t sample_rate_hz, uint32_t channels);
 
 void tonewise_dsp_destroy(void* handle);
@@ -165,6 +181,47 @@ void tonewise_dsp_reset_clip_count(void* handle);
 int32_t tonewise_dsp_is_settling(void* handle);
 
 void tonewise_dsp_mark_processed(void* handle);
+
+int32_t tonewise_dsp_set_iso226(
+    void* handle,
+    int32_t enabled,
+    double ref_spl_db,
+    double volume_atten_db);
+
+int32_t tonewise_dsp_load_fir_ir(
+    void* handle,
+    const double* left_ir,
+    size_t left_len,
+    const double* right_ir,
+    size_t right_len,
+    uint32_t ir_sample_rate_hz,
+    double dry_wet_mix);
+
+void tonewise_dsp_clear_fir_ir(void* handle);
+
+int32_t tonewise_dsp_set_fir_mix(void* handle, double dry_wet_mix);
+
+void* tonewise_resampler_create(
+    uint32_t in_rate_hz,
+    uint32_t out_rate_hz,
+    uint32_t channels,
+    uint8_t phase_mode);
+
+void tonewise_resampler_destroy(void* handle);
+
+void tonewise_resampler_reset(void* handle);
+
+size_t tonewise_resampler_process_f64(
+    void* handle,
+    const double* in_buf,
+    size_t in_frames,
+    double* out_buf,
+    size_t out_max_frames);
+
+size_t tonewise_resampler_flush_f64(
+    void* handle,
+    double* out_buf,
+    size_t out_max_frames);
 
 int32_t tonewise_dsp_compute_preamp_and_rms(
     const TonewiseBiquadBandC* bands,

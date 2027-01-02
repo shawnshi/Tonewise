@@ -2051,6 +2051,10 @@ public sealed partial class MainViewModel
             _pendingGroupSorts.Add(groupItem, new PendingGroupSort(subTabSnapshot, showEnsemblesSnapshot, entry.Tracks, sortAlphabetical));
             groups.Add(groupItem);
         }
+        if (_entityGroupsCache.Count >= 8)
+        {
+            _entityGroupsCache.Clear();
+        }
         _entityGroupsCache[entityCacheKey] = groups;
         CurrentEntityGroups.ReplaceAll(groups);
         HasZeroEntityGroups = groups.Count == 0;

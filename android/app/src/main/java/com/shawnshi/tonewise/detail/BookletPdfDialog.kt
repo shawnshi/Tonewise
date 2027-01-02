@@ -409,10 +409,8 @@ private fun BookletPdfSheet(
     DisposableEffect(resolved) {
         onDispose {
             renderedPage = null
-            while (retainedBitmaps.isNotEmpty()) {
-                val old = retainedBitmaps.removeFirst()
-                if (!old.isRecycled) old.recycle()
-            }
+            // Release references without calling Bitmap.recycle() so in-flight Compose draw frames cannot crash.
+            retainedBitmaps.clear()
         }
     }
 

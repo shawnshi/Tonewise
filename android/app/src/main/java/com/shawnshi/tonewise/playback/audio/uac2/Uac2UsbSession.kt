@@ -16,6 +16,9 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import org.oxycblt.musikr.core.TonewiseCore
 import timber.log.Timber as L
@@ -35,6 +38,12 @@ class Uac2UsbSession(private val context: Context) {
     private var activeSampleRateHz: Int = 0
     private var directPcmBuf: ByteBuffer? = null
     @Volatile private var currentHardwareAttenuationDb: Double = 0.0
+    private val pendingHardwareVolumeDb = AtomicReference<Double?>(null)
+    private val hwVolumeDrainScheduled = AtomicBoolean(false)
+    private val volumeExecutor =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "tonewise-uac2-vol").apply { isDaemon = true }
+        }
 
     val isOpen: Boolean
         get() = synchronized(sessionLock) { nativeHandle != 0L && connection != null }
@@ -113,12 +122,13 @@ class Uac2UsbSession(private val context: Context) {
             }
             val clockId = alt.clockSourceId
             if (clockId > 0) {
-                setClockSampleRate(conn, clockId, sampleRateHz)
+                setClockSampleRate(conn, profile.audioControlInterface, clockId, sampleRateHz)
             }
             if (profile.hasHardwareVolume && profile.featureUnitId > 0) {
                 applyFeatureUnitVolumeDb(conn, profile.audioControlInterface, profile.featureUnitId, currentHardwareAttenuationDb)
             }
             val fd = conn.fileDescriptor
+            val isHighSpeed = alt.isHighSpeed
             val handle =
                 runCatching {
                     TonewiseCore.uac2Open(
@@ -128,7 +138,7 @@ class Uac2UsbSession(private val context: Context) {
                         channels = alt.channels,
                         subslotBytes = alt.subslotBytes,
                         maxPacketBytes = alt.maxPacketSize.coerceAtLeast(alt.channels * alt.subslotBytes * 8),
-                        isHighSpeed = true,
+                        isHighSpeed = isHighSpeed,
                     )
                 }.getOrDefault(0L)
             if (handle == 0L) {
@@ -190,11 +200,39 @@ class Uac2UsbSession(private val context: Context) {
     fun setHardwareVolumeDb(attenuationDb: Double): Boolean {
         val clamped = if (attenuationDb.isFinite()) attenuationDb.coerceIn(-80.0, 0.0) else -80.0
         currentHardwareAttenuationDb = clamped
-        return synchronized(sessionLock) {
-            val conn = connection ?: return@synchronized false
-            val profile = activeProfile ?: return@synchronized false
-            if (!profile.hasHardwareVolume || profile.featureUnitId <= 0) return@synchronized false
-            applyFeatureUnitVolumeDb(conn, profile.audioControlInterface, profile.featureUnitId, clamped)
+        val supported = supportsHardwareVolume
+        if (!supported) return false
+        pendingHardwareVolumeDb.set(clamped)
+        scheduleHardwareVolumeDrain()
+        return true
+    }
+
+    private fun scheduleHardwareVolumeDrain() {
+        if (!hwVolumeDrainScheduled.compareAndSet(false, true)) return
+        volumeExecutor.execute {
+            try {
+                while (true) {
+                    val target = pendingHardwareVolumeDb.getAndSet(null) ?: break
+                    synchronized(sessionLock) {
+                        val conn = connection ?: return@synchronized
+                        val profile = activeProfile ?: return@synchronized
+                        if (!profile.hasHardwareVolume || profile.featureUnitId <= 0) {
+                            return@synchronized
+                        }
+                        applyFeatureUnitVolumeDb(
+                            conn,
+                            profile.audioControlInterface,
+                            profile.featureUnitId,
+                            target,
+                        )
+                    }
+                }
+            } finally {
+                hwVolumeDrainScheduled.set(false)
+                if (pendingHardwareVolumeDb.get() != null) {
+                    scheduleHardwareVolumeDrain()
+                }
+            }
         }
     }
 
@@ -228,7 +266,20 @@ class Uac2UsbSession(private val context: Context) {
         return null
     }
 
-    private fun setClockSampleRate(conn: UsbDeviceConnection, clockId: Int, sampleRateHz: Int): Boolean {
+    fun isActive(): Boolean = synchronized(sessionLock) {
+        val handle = nativeHandle
+        if (handle == 0L || connection == null) return@synchronized false
+        val stats = LongArray(4)
+        if (TonewiseCore.uac2GetStats(handle, stats) != 0) return@synchronized false
+        stats[3] != 0L
+    }
+
+    private fun setClockSampleRate(
+        conn: UsbDeviceConnection,
+        acInterface: Int,
+        clockId: Int,
+        sampleRateHz: Int,
+    ): Boolean {
         val payload = ByteArray(4)
         payload[0] = (sampleRateHz and 0xFF).toByte()
         payload[1] = ((sampleRateHz ushr 8) and 0xFF).toByte()
@@ -236,7 +287,7 @@ class Uac2UsbSession(private val context: Context) {
         payload[3] = ((sampleRateHz ushr 24) and 0xFF).toByte()
         val reqType = UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_CLASS or 0x01 // RECIP_INTERFACE
         val wValue = (0x01 shl 8) // CS_SAM_FREQ_CONTROL
-        val wIndex = (clockId shl 8)
+        val wIndex = (clockId shl 8) or (acInterface and 0xFF)
         val sent = conn.controlTransfer(reqType, 0x01 /* CUR */, wValue, wIndex, payload, payload.size, 250)
         return sent == payload.size
     }

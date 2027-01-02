@@ -124,10 +124,11 @@ pub fn parse_sacd_iso<R: Read + Seek>(reader: &mut R) -> Result<SacdIsoInfo, Str
     let sample_rate_hz = match raw_sf {
         2_822_400 | 5_644_800 | 11_289_600 => raw_sf,
         0x04 => 2_822_400,
-        _ => {
-            // Check single-byte Scarlet Book fs code at 0x0E (4 = 64*44100)
-            if atoc[0x0E] == 4 { 2_822_400 } else { 2_822_400 }
-        }
+        _ => match atoc[0x0E] {
+            5 => 5_644_800,
+            6 => 11_289_600,
+            _ => 2_822_400,
+        },
     };
     let frame_format_byte = atoc[0x40] & 0x0F;
     let frame_format = if frame_format_byte == 0 {
@@ -149,7 +150,10 @@ pub fn parse_sacd_iso<R: Read + Seek>(reader: &mut R) -> Result<SacdIsoInfo, Str
     let mut fttt_sector = None;
     let mut sact_sector = None;
     for delta in 1u32..=10 {
-        if read_sector(reader, twoch_toc_lsn + delta, sector_size, data_offset, &mut next_sector).is_err() {
+        let Some(lsn) = twoch_toc_lsn.checked_add(delta) else {
+            break;
+        };
+        if read_sector(reader, lsn, sector_size, data_offset, &mut next_sector).is_err() {
             break;
         }
         if &next_sector[0..4] == b"FTTT" || &next_sector[0..4] == b"SACDTRL1" {

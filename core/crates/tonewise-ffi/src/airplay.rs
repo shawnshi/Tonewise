@@ -76,8 +76,10 @@ pub extern "C" fn tonewise_airplay_list_devices_json() -> *mut c_char {
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `name_utf8` and `host_utf8` must be null or valid NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_add_manual_device_json(
+pub unsafe extern "C" fn tonewise_airplay_add_manual_device_json(
     name_utf8: *const c_char,
     host_utf8: *const c_char,
     port: u16,
@@ -98,8 +100,11 @@ pub extern "C" fn tonewise_airplay_add_manual_device_json(
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `host_utf8` and `name_utf8` must be null or valid NUL-terminated UTF-8 strings;
+/// `err_buf` must be writable for `err_buf_len` bytes when non-null.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_open(
+pub unsafe extern "C" fn tonewise_airplay_open(
     host_utf8: *const c_char,
     port: u16,
     name_utf8: *const c_char,
@@ -130,8 +135,11 @@ pub extern "C" fn tonewise_airplay_open(
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be a valid session handle from `tonewise_airplay_open`, and
+/// `pcm_ptr` must be aligned and readable for `frames * 2` `i16` samples when `frames > 0`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_write_pcm16(
+pub unsafe extern "C" fn tonewise_airplay_write_pcm16(
     handle: *mut c_void,
     pcm_ptr: *const i16,
     frames: usize,
@@ -142,9 +150,17 @@ pub extern "C" fn tonewise_airplay_write_pcm16(
     if frames == 0 {
         return 0;
     }
+    let Some(sample_count) = frames.checked_mul(WIRE_CHANNELS) else {
+        return -1;
+    };
+    if sample_count > (isize::MAX as usize) / std::mem::size_of::<i16>()
+        || !(pcm_ptr as usize).is_multiple_of(std::mem::align_of::<i16>())
+    {
+        return -1;
+    }
     catch_unwind(AssertUnwindSafe(|| {
-        let session = unsafe { &mut *(handle as *mut AirPlaySession) };
-        let samples = unsafe { slice::from_raw_parts(pcm_ptr, frames * WIRE_CHANNELS) };
+        let session = unsafe { &*(handle as *const AirPlaySession) };
+        let samples = unsafe { slice::from_raw_parts(pcm_ptr, sample_count) };
         match session.write_pcm16(samples) {
             Ok(written) => written.min(i32::MAX as usize) as i32,
             Err(_) => -2,
@@ -154,8 +170,10 @@ pub extern "C" fn tonewise_airplay_write_pcm16(
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be null or a valid session handle from `tonewise_airplay_open`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_set_volume_db(handle: *mut c_void, db: f32) -> i32 {
+pub unsafe extern "C" fn tonewise_airplay_set_volume_db(handle: *mut c_void, db: f32) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -170,8 +188,10 @@ pub extern "C" fn tonewise_airplay_set_volume_db(handle: *mut c_void, db: f32) -
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be null or a valid session handle from `tonewise_airplay_open`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_set_paused(handle: *mut c_void, paused: i32) -> i32 {
+pub unsafe extern "C" fn tonewise_airplay_set_paused(handle: *mut c_void, paused: i32) -> i32 {
     if handle.is_null() {
         return -1;
     }
@@ -186,13 +206,15 @@ pub extern "C" fn tonewise_airplay_set_paused(handle: *mut c_void, paused: i32) 
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be null or a valid session handle from `tonewise_airplay_open`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_flush(handle: *mut c_void) -> i32 {
+pub unsafe extern "C" fn tonewise_airplay_flush(handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        let session = unsafe { &mut *(handle as *mut AirPlaySession) };
+        let session = unsafe { &*(handle as *const AirPlaySession) };
         match session.flush() {
             Ok(()) => 0,
             Err(_) => -2,
@@ -202,8 +224,10 @@ pub extern "C" fn tonewise_airplay_flush(handle: *mut c_void) -> i32 {
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be null or a valid session handle from `tonewise_airplay_open`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_get_status_json(handle: *mut c_void) -> *mut c_char {
+pub unsafe extern "C" fn tonewise_airplay_get_status_json(handle: *mut c_void) -> *mut c_char {
     if handle.is_null() {
         return into_c_json("{\"connected\":false,\"last_error\":\"null handle\"}".to_string());
     }
@@ -217,8 +241,10 @@ pub extern "C" fn tonewise_airplay_get_status_json(handle: *mut c_void) -> *mut 
 }
 
 #[cfg(not(target_os = "android"))]
+/// # Safety
+/// `handle` must be null or a valid unclosed session handle from `tonewise_airplay_open`.
 #[unsafe(no_mangle)]
-pub extern "C" fn tonewise_airplay_close(handle: *mut c_void) {
+pub unsafe extern "C" fn tonewise_airplay_close(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -345,11 +371,11 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeAirpla
         Some(n) => n,
         None => return -1,
     };
-    if ptr.is_null() || (ptr as usize) % std::mem::align_of::<i16>() != 0 || needed_bytes > cap_bytes {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(std::mem::align_of::<i16>()) || needed_bytes > cap_bytes {
         return -1;
     }
     jni_catch_unwind(JniAssertUnwindSafe(|| {
-        let session = unsafe { &mut *(handle as usize as *mut JniAirPlaySession) };
+        let session = unsafe { &*(handle as usize as *const JniAirPlaySession) };
         let samples = unsafe { std::slice::from_raw_parts(ptr as *const i16, sample_count) };
         match session.try_write_pcm16(samples) {
             Ok(written) => written.min(i32::MAX as usize) as jint,
@@ -409,7 +435,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeAirpla
         return -1;
     }
     jni_catch_unwind(JniAssertUnwindSafe(|| {
-        let session = unsafe { &mut *(handle as usize as *mut JniAirPlaySession) };
+        let session = unsafe { &*(handle as usize as *const JniAirPlaySession) };
         match session.flush() {
             Ok(()) => 0,
             Err(_) => -2,

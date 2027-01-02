@@ -411,7 +411,9 @@ pub fn scan_library_with_options(
 
         let waveforms_bin = WaveformArchive::encode_prefixes(&merged_entries);
         let len = waveforms_bin.len();
-        let wf_tmp = tonewise_dir.join(format!("waveforms.bin.twtmp.{}", std::process::id()));
+        static WF_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let wf_seq = WF_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let wf_tmp = tonewise_dir.join(format!("waveforms.bin.twtmp.{}.{wf_seq}", std::process::id()));
         {
             use std::io::Write;
             let mut f = fs::File::create(&wf_tmp)
@@ -854,6 +856,39 @@ fn save_tagged_file_atomically(
     }
 }
 
+fn ensure_lww_device_columns(conn: &Connection) -> Result<(), String> {
+    let mut existing = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('tracks')")
+            .map_err(|e| format!("pragma_table_info failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("pragma query failed: {e}"))?;
+        for col in rows.flatten() {
+            existing.insert(col.to_ascii_lowercase());
+        }
+    }
+    if existing.is_empty() {
+        return Ok(());
+    }
+    let lww_cols: &[(&str, &str)] = &[
+        ("dj_scene_device", "ALTER TABLE tracks ADD COLUMN dj_scene_device TEXT NOT NULL DEFAULT ''"),
+        ("dj_vocals_device", "ALTER TABLE tracks ADD COLUMN dj_vocals_device TEXT NOT NULL DEFAULT ''"),
+        ("dj_energy_device", "ALTER TABLE tracks ADD COLUMN dj_energy_device TEXT NOT NULL DEFAULT ''"),
+        ("tempo_device", "ALTER TABLE tracks ADD COLUMN tempo_device TEXT NOT NULL DEFAULT ''"),
+        ("mood_device", "ALTER TABLE tracks ADD COLUMN mood_device TEXT NOT NULL DEFAULT ''"),
+        ("rating_device", "ALTER TABLE tracks ADD COLUMN rating_device TEXT NOT NULL DEFAULT ''"),
+    ];
+    for (col, sql) in lww_cols {
+        if !existing.contains(*col) {
+            conn.execute_batch(sql)
+                .map_err(|e| format!("manifest lww alter column {col} failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
     let current_ver: Option<String> = conn
         .query_row(
@@ -863,7 +898,7 @@ fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
         )
         .ok();
     if current_ver.as_deref() == Some("3") {
-        return Ok(());
+        return ensure_lww_device_columns(conn);
     }
 
     let mut existing = HashSet::new();
@@ -892,6 +927,12 @@ fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
         ("local_unsynced_expired_count", "ALTER TABLE tracks ADD COLUMN local_unsynced_expired_count INTEGER NOT NULL DEFAULT 0"),
         ("dj_scene_mask", "ALTER TABLE tracks ADD COLUMN dj_scene_mask INTEGER NOT NULL DEFAULT 0"),
         ("mood_cluster_mask", "ALTER TABLE tracks ADD COLUMN mood_cluster_mask INTEGER NOT NULL DEFAULT 0"),
+        ("dj_scene_device", "ALTER TABLE tracks ADD COLUMN dj_scene_device TEXT NOT NULL DEFAULT ''"),
+        ("dj_vocals_device", "ALTER TABLE tracks ADD COLUMN dj_vocals_device TEXT NOT NULL DEFAULT ''"),
+        ("dj_energy_device", "ALTER TABLE tracks ADD COLUMN dj_energy_device TEXT NOT NULL DEFAULT ''"),
+        ("tempo_device", "ALTER TABLE tracks ADD COLUMN tempo_device TEXT NOT NULL DEFAULT ''"),
+        ("mood_device", "ALTER TABLE tracks ADD COLUMN mood_device TEXT NOT NULL DEFAULT ''"),
+        ("rating_device", "ALTER TABLE tracks ADD COLUMN rating_device TEXT NOT NULL DEFAULT ''"),
     ];
     for (col, sql) in upgrade_cols {
         if !existing.contains(*col) {
@@ -945,7 +986,18 @@ fn ensure_manifest_v3_schema(conn: &Connection) -> Result<(), String> {
          CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF
              title, album, album_artist, artists_json, composers_json,
              conductors_json, work_name, movement_name, genre, publisher
-         ON tracks BEGIN
+         ON tracks
+         WHEN old.title IS NOT new.title
+           OR old.album IS NOT new.album
+           OR old.album_artist IS NOT new.album_artist
+           OR old.artists_json IS NOT new.artists_json
+           OR old.composers_json IS NOT new.composers_json
+           OR old.conductors_json IS NOT new.conductors_json
+           OR old.work_name IS NOT new.work_name
+           OR old.movement_name IS NOT new.movement_name
+           OR old.genre IS NOT new.genre
+           OR old.publisher IS NOT new.publisher
+         BEGIN
              INSERT INTO tracks_fts(
                  tracks_fts, rowid, title, album, album_artist, artists_json, composers_json,
                  conductors_json, work_name, movement_name, genre, publisher

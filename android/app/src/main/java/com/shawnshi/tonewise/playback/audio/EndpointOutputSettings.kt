@@ -193,6 +193,7 @@ internal constructor(
 
     @Volatile var isRestoring: Boolean = false
         private set
+    private var lastRestoredSnapshot: EndpointOutputSettings? = null
 
     private var initialized: Boolean = false
 
@@ -265,10 +266,12 @@ internal constructor(
         } finally {
             isRestoring = false
         }
+        val effectiveName = friendlyName.trim().ifEmpty { "System Output" }
         _activeEndpointKey.value = normalizedKey
-        _activeEndpointName.value = friendlyName.trim().ifEmpty { "System Output" }
+        _activeEndpointName.value = effectiveName
         _activeRouteType.value = routeType
         synchronized(mapLock) {
+            lastRestoredSnapshot = playbackSettings.snapshotEndpointOutputSettings(effectiveName)
             _savedEndpointCount.value = settingsByKey.size
         }
         return true
@@ -280,6 +283,8 @@ internal constructor(
         if (key.isBlank()) return
         val snapshot = playbackSettings.snapshotEndpointOutputSettings(_activeEndpointName.value)
         synchronized(mapLock) {
+            if (snapshot == lastRestoredSnapshot) return
+            lastRestoredSnapshot = null
             val existingKey = settingsByKey.keys.firstOrNull { it.equals(key, ignoreCase = true) }
             if (existingKey != null && existingKey != key) {
                 settingsByKey.remove(existingKey)
@@ -308,6 +313,9 @@ internal constructor(
             playbackSettings.applyEndpointOutputSettings(defaults)
         } finally {
             isRestoring = false
+        }
+        synchronized(mapLock) {
+            lastRestoredSnapshot = playbackSettings.snapshotEndpointOutputSettings(name)
         }
         return defaults
     }

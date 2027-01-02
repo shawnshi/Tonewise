@@ -210,6 +210,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                 break;
             }
 
+            long seekGenBefore = Volatile.Read(ref _seekGeneration);
             long r = Volatile.Read(ref _readTotal);
             long w = Volatile.Read(ref _writeTotal);
             long availLong = w - r;
@@ -227,8 +228,8 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                 {
                     CopyFloatSamples(_ringBuffer, 0, buffer, offset + totalRead + first, second);
                 }
-                // Guard against concurrent Seek resetting writeTotal mid-copy.
-                if (_seekInProgress)
+                // Guard against concurrent Seek resetting writeTotal mid-copy (including full Seek completion!).
+                if (_seekInProgress || Volatile.Read(ref _seekGeneration) != seekGenBefore)
                 {
                     EmitConcealmentFadeOut(buffer, offset + totalRead, toCopy);
                     totalRead += toCopy;
@@ -278,7 +279,11 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
                     Interlocked.Add(ref _consumedFrames, wholeFrames);
                 }
 
-                _spaceEvent.Set();
+                // Signal producer only when buffer drops below 75% watermark to avoid a syscall every audio block.
+                if (availLong - toCopy < (_capacity * 3) / 4)
+                {
+                    try { _spaceEvent.Set(); } catch (ObjectDisposedException) { }
+                }
                 continue;
             }
 
@@ -429,7 +434,7 @@ public sealed class DecodeReadAheadSampleProvider : ISampleProvider, IDisposable
         catch
         {
             _eof = true;
-            _dataReadyEvent.Set();
+            try { _dataReadyEvent.Set(); } catch (ObjectDisposedException) { }
         }
         finally
         {

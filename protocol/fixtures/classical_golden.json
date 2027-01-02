@@ -116,6 +116,46 @@
       "expected_mvt_num": null
     },
     {
+      "name": "protected_catalog_colon_hob_spaced",
+      "raw_title": "Piano Sonata in E-flat major, Hob. XVI: 52: I. Allegro",
+      "explicit_work": null,
+      "explicit_movement": null,
+      "explicit_mvt_num": null,
+      "expected_work": "Piano Sonata in E-flat major, Hob. XVI: 52",
+      "expected_movement": "Allegro",
+      "expected_mvt_num": 1
+    },
+    {
+      "name": "unprotected_catalog_colon_with_arabic_movement",
+      "raw_title": "Piano Sonata No. 14, Op. 27: 1. Adagio",
+      "explicit_work": null,
+      "explicit_movement": null,
+      "explicit_mvt_num": null,
+      "expected_work": "Piano Sonata No. 14, Op. 27",
+      "expected_movement": "Adagio",
+      "expected_mvt_num": 1
+    },
+    {
+      "name": "schubert_d960_split",
+      "raw_title": "Piano Sonata in B-flat major, D. 960: I. Molto moderato",
+      "explicit_work": null,
+      "explicit_movement": null,
+      "explicit_mvt_num": null,
+      "expected_work": "Piano Sonata in B-flat major, D. 960",
+      "expected_movement": "Molto moderato",
+      "expected_mvt_num": 1
+    },
+    {
+      "name": "chinese_movement_prefix_colon",
+      "raw_title": "第1乐章：快板",
+      "explicit_work": "黄河钢琴协奏曲",
+      "explicit_movement": null,
+      "explicit_mvt_num": null,
+      "expected_work": "黄河钢琴协奏曲",
+      "expected_movement": "快板",
+      "expected_mvt_num": 1
+    },
+    {
       "name": "single_movement_piece_no_separator",
       "raw_title": "Clair de lune",
       "explicit_work": null,

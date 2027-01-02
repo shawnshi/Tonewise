@@ -96,7 +96,18 @@ public sealed class MdnsAdvertiser : IAsyncDisposable
                     foreach (var b in bindings)
                     {
                         byte[] keepalive = BuildAnnouncementPacket(ttlSeconds: 120, overrideIp: b.LanIp);
-                        await b.Udp.SendAsync(keepalive.AsMemory(), target, ct);
+                        try
+                        {
+                            await b.Udp.SendAsync(keepalive.AsMemory(), target, ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            // Tolerate transient single-NIC disconnects without killing discovery loop.
+                        }
                     }
                     nextAnnounceUtc = DateTime.UtcNow.AddSeconds(15);
                     continue;
@@ -111,7 +122,18 @@ public sealed class MdnsAdvertiser : IAsyncDisposable
                     foreach (var b in bindings)
                     {
                         byte[] keepalive = BuildAnnouncementPacket(ttlSeconds: 120, overrideIp: b.LanIp);
-                        await b.Udp.SendAsync(keepalive.AsMemory(), target, ct);
+                        try
+                        {
+                            await b.Udp.SendAsync(keepalive.AsMemory(), target, ct);
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch
+                        {
+                            // Tolerate transient single-NIC disconnects without killing discovery loop.
+                        }
                     }
                     nextAnnounceUtc = DateTime.UtcNow.AddSeconds(15);
                     continue;

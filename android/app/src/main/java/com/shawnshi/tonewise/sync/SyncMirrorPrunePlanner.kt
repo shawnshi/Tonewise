@@ -69,7 +69,8 @@ object SyncMirrorPrunePlanner {
             return PrunePlan(PruneDecision.SKIP_EMPTY_OR_UNAUTHORITATIVE, emptyList(), localCount, 0.0)
         }
 
-        val managedOnly = policy.pruneScope.equals("managed_only", ignoreCase = true)
+        // Fail-closed: only explicit "music_folder_all" permits pruning outside Tonewise-managed paths.
+        val managedOnly = !policy.pruneScope.equals("music_folder_all", ignoreCase = true)
         val managedSet =
             if (managedOnly) {
                 managedRelPaths

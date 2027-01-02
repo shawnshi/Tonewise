@@ -315,6 +315,7 @@ class AirPlayDelegatingAudioSink(
         errorMessage: String?,
     ): Boolean {
         pendingProcessedBuf = null
+        processor.reset()
         setAirPlayActive(false)
         if (!errorMessage.isNullOrBlank()) {
             onAirPlayError?.invoke(errorMessage)
@@ -341,13 +342,37 @@ class AirPlayDelegatingAudioSink(
         }
     }
 
-    override fun isEnded(): Boolean =
-        if (isAirPlayActive) ended && pendingProcessedBuf == null && !session.hasBufferedAudio
-        else delegate.isEnded
+    override fun isEnded(): Boolean {
+        if (!isAirPlayActive) return delegate.isEnded
+        if (ended && pendingProcessedBuf != null) {
+            val res = drainPendingToSession()
+            if (res is AirPlayOutputSession.WriteResult.Error) {
+                pendingProcessedBuf = null
+                setAirPlayActive(false)
+                if (!res.message.isNullOrBlank()) {
+                    onAirPlayError?.invoke(res.message)
+                }
+                return true
+            }
+        }
+        return ended && pendingProcessedBuf == null && !session.hasBufferedAudio
+    }
 
-    override fun hasPendingData(): Boolean =
-        if (isAirPlayActive) pendingProcessedBuf != null || session.hasBufferedAudio
-        else delegate.hasPendingData()
+    override fun hasPendingData(): Boolean {
+        if (!isAirPlayActive) return delegate.hasPendingData()
+        if (ended && pendingProcessedBuf != null) {
+            val res = drainPendingToSession()
+            if (res is AirPlayOutputSession.WriteResult.Error) {
+                pendingProcessedBuf = null
+                setAirPlayActive(false)
+                if (!res.message.isNullOrBlank()) {
+                    onAirPlayError?.invoke(res.message)
+                }
+                return false
+            }
+        }
+        return pendingProcessedBuf != null || session.hasBufferedAudio
+    }
 
     override fun setPlaybackParameters(playbackParameters: PlaybackParameters) =
         delegate.setPlaybackParameters(playbackParameters)

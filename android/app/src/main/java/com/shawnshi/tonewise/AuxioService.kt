@@ -178,9 +178,9 @@ class AuxioService :
         setInstanceForeground(false)
         isServiceStarted = false
         localClientCount = 0
-        super.onDestroy()
         musicFragment.release()
         playbackFragment.release()
+        super.onDestroy()
     }
 
     override fun onGetRoot(

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Tonewise.Interop;
 
@@ -44,7 +45,24 @@ public readonly record struct NativeDspConfig(
 /// </summary>
 public sealed class TonewiseNativeDsp : IDisposable
 {
-    private IntPtr _handle;
+    private sealed class NativeDspSafeHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public NativeDspSafeHandle(IntPtr handle) : base(ownsHandle: true)
+        {
+            SetHandle(handle);
+        }
+
+        protected override bool ReleaseHandle()
+        {
+            if (handle != IntPtr.Zero)
+            {
+                TonewiseCoreNative.tonewise_dsp_destroy(handle);
+            }
+            return true;
+        }
+    }
+
+    private readonly NativeDspSafeHandle _handle;
     private int _disposed;
     private TonewiseCoreNative.TonewiseBiquadBandC[] _bandScratch = new TonewiseCoreNative.TonewiseBiquadBandC[64];
 
@@ -52,182 +70,312 @@ public sealed class TonewiseNativeDsp : IDisposable
     {
         SampleRateHz = Math.Max(sampleRateHz, 8000);
         Channels = Math.Clamp(channels, 1, 8);
-        _handle = TonewiseCoreNative.tonewise_dsp_create((uint)SampleRateHz, (uint)Channels);
-        if (_handle == IntPtr.Zero)
+        IntPtr raw = TonewiseCoreNative.tonewise_dsp_create((uint)SampleRateHz, (uint)Channels);
+        if (raw == IntPtr.Zero)
         {
             throw new InvalidOperationException("Failed to create native Rust DSP engine.");
         }
-    }
-
-    ~TonewiseNativeDsp()
-    {
-        Dispose(disposing: false);
+        _handle = new NativeDspSafeHandle(raw);
     }
 
     public int SampleRateHz { get; }
     public int Channels { get; }
 
+    private bool TryAcquireHandle(out IntPtr raw, out bool addedRef)
+    {
+        raw = IntPtr.Zero;
+        addedRef = false;
+        if (Volatile.Read(ref _disposed) != 0 || _handle.IsInvalid || _handle.IsClosed)
+        {
+            return false;
+        }
+        try
+        {
+            _handle.DangerousAddRef(ref addedRef);
+            raw = _handle.DangerousGetHandle();
+            if (raw == IntPtr.Zero)
+            {
+                if (addedRef) { _handle.DangerousRelease(); addedRef = false; }
+                return false;
+            }
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            if (addedRef) { _handle.DangerousRelease(); addedRef = false; }
+            return false;
+        }
+    }
+
+    private void ValidateFrameBuffer(double[] interleaved, int frames)
+    {
+        ArgumentNullException.ThrowIfNull(interleaved);
+        long required = (long)frames * Channels;
+        if (required > interleaved.Length)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(frames),
+                $"Buffer length {interleaved.Length} is smaller than required {required} samples ({frames} frames x {Channels} ch).");
+        }
+    }
+
     public void Reset()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return;
-        TonewiseCoreNative.tonewise_dsp_reset(_handle);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
+        {
+            TonewiseCoreNative.tonewise_dsp_reset(raw);
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public void MarkProcessed()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return;
-        TonewiseCoreNative.tonewise_dsp_mark_processed(_handle);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
+        {
+            TonewiseCoreNative.tonewise_dsp_mark_processed(raw);
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public bool IsSettling()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return false;
-        return TonewiseCoreNative.tonewise_dsp_is_settling(_handle) != 0;
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return false;
+        try
+        {
+            return TonewiseCoreNative.tonewise_dsp_is_settling(raw) != 0;
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public void ResetClipCount()
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return;
-        TonewiseCoreNative.tonewise_dsp_reset_clip_count(_handle);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
+        {
+            TonewiseCoreNative.tonewise_dsp_reset_clip_count(raw);
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
+        }
     }
 
     public void Configure(in NativeDspConfig cfg, ReadOnlySpan<NativeBiquadBand> bands)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero) return;
-        int count = Math.Min(bands.Length, _bandScratch.Length);
-        for (int i = 0; i < count; i++)
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            ref readonly var b = ref bands[i];
-            _bandScratch[i] = new TonewiseCoreNative.TonewiseBiquadBandC
+            int count = Math.Min(bands.Length, _bandScratch.Length);
+            for (int i = 0; i < count; i++)
             {
-                Kind = b.Kind,
-                Channel = b.Channel,
-                Enabled = b.Enabled ? (byte)1 : (byte)0,
-                Pad = 0,
-                FreqHz = b.FreqHz,
-                GainDb = b.GainDb,
-                Q = b.Q,
-            };
-        }
-
-        var nativeCfg = new TonewiseCoreNative.TonewiseDspConfigC
-        {
-            Enabled = cfg.Enabled ? (byte)1 : (byte)0,
-            ExternalBridgeMode = cfg.ExternalBridgeMode ? (byte)1 : (byte)0,
-            GainMatchedBypass = cfg.GainMatchedBypass ? (byte)1 : (byte)0,
-            CrossfeedEnabled = cfg.CrossfeedEnabled ? (byte)1 : (byte)0,
-            CrossfeedModel = cfg.CrossfeedModel,
-            InvertLeftPhase = cfg.InvertLeftPhase ? (byte)1 : (byte)0,
-            InvertRightPhase = cfg.InvertRightPhase ? (byte)1 : (byte)0,
-            MonoFold = cfg.MonoFold ? (byte)1 : (byte)0,
-            NightDrcStrength = cfg.NightDrcStrength,
-            LimiterEnabled = cfg.LimiterEnabled ? (byte)1 : (byte)0,
-            PreampDb = cfg.PreampDb,
-            HeadroomDb = cfg.HeadroomDb,
-            CrossfeedCutoffHz = cfg.CrossfeedCutoffHz,
-            CrossfeedFeedDb = cfg.CrossfeedFeedDb,
-            CrossfeedDelayMs = cfg.CrossfeedDelayMs,
-            BalanceDb = cfg.BalanceDb,
-            LimiterCeilingDb = cfg.LimiterCeilingDb,
-            PrecomputedMaxBoostDb = cfg.PrecomputedMaxBoostDb,
-            PrecomputedRmsShiftDb = cfg.PrecomputedRmsShiftDb,
-        };
-
-        unsafe
-        {
-            fixed (TonewiseCoreNative.TonewiseBiquadBandC* pBands = _bandScratch)
-            {
-                TonewiseCoreNative.tonewise_dsp_configure(_handle, &nativeCfg, pBands, (nuint)count);
+                ref readonly var b = ref bands[i];
+                _bandScratch[i] = new TonewiseCoreNative.TonewiseBiquadBandC
+                {
+                    Kind = b.Kind,
+                    Channel = b.Channel,
+                    Enabled = b.Enabled ? (byte)1 : (byte)0,
+                    Pad = 0,
+                    FreqHz = b.FreqHz,
+                    GainDb = b.GainDb,
+                    Q = b.Q,
+                };
             }
+
+            var nativeCfg = new TonewiseCoreNative.TonewiseDspConfigC
+            {
+                Enabled = cfg.Enabled ? (byte)1 : (byte)0,
+                ExternalBridgeMode = cfg.ExternalBridgeMode ? (byte)1 : (byte)0,
+                GainMatchedBypass = cfg.GainMatchedBypass ? (byte)1 : (byte)0,
+                CrossfeedEnabled = cfg.CrossfeedEnabled ? (byte)1 : (byte)0,
+                CrossfeedModel = cfg.CrossfeedModel,
+                InvertLeftPhase = cfg.InvertLeftPhase ? (byte)1 : (byte)0,
+                InvertRightPhase = cfg.InvertRightPhase ? (byte)1 : (byte)0,
+                MonoFold = cfg.MonoFold ? (byte)1 : (byte)0,
+                NightDrcStrength = cfg.NightDrcStrength,
+                LimiterEnabled = cfg.LimiterEnabled ? (byte)1 : (byte)0,
+                PreampDb = cfg.PreampDb,
+                HeadroomDb = cfg.HeadroomDb,
+                CrossfeedCutoffHz = cfg.CrossfeedCutoffHz,
+                CrossfeedFeedDb = cfg.CrossfeedFeedDb,
+                CrossfeedDelayMs = cfg.CrossfeedDelayMs,
+                BalanceDb = cfg.BalanceDb,
+                LimiterCeilingDb = cfg.LimiterCeilingDb,
+                PrecomputedMaxBoostDb = cfg.PrecomputedMaxBoostDb,
+                PrecomputedRmsShiftDb = cfg.PrecomputedRmsShiftDb,
+            };
+
+            unsafe
+            {
+                fixed (TonewiseCoreNative.TonewiseBiquadBandC* pBands = _bandScratch)
+                {
+                    TonewiseCoreNative.tonewise_dsp_configure(raw, &nativeCfg, pBands, (nuint)count);
+                }
+            }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public void ProcessFullF64(double[] interleaved, int frames, double replayGainDb)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || frames <= 0) return;
-        unsafe
+        if (frames <= 0) return;
+        ValidateFrameBuffer(interleaved, frames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            fixed (double* p = interleaved)
+            unsafe
             {
-                TonewiseCoreNative.tonewise_dsp_process_full_f64(_handle, p, (nuint)frames, replayGainDb);
+                fixed (double* p = interleaved)
+                {
+                    TonewiseCoreNative.tonewise_dsp_process_full_f64(raw, p, (nuint)frames, replayGainDb);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public void ProcessBiquadF64(double[] interleaved, int frames)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || frames <= 0) return;
-        unsafe
+        if (frames <= 0) return;
+        ValidateFrameBuffer(interleaved, frames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            fixed (double* p = interleaved)
+            unsafe
             {
-                TonewiseCoreNative.tonewise_dsp_process_biquad_f64(_handle, p, (nuint)frames);
+                fixed (double* p = interleaved)
+                {
+                    TonewiseCoreNative.tonewise_dsp_process_biquad_f64(raw, p, (nuint)frames);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public void ProcessCrossfeedF64(double[] interleaved, int frames, bool active)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || frames <= 0) return;
-        unsafe
+        if (frames <= 0) return;
+        ValidateFrameBuffer(interleaved, frames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            fixed (double* p = interleaved)
+            unsafe
             {
-                TonewiseCoreNative.tonewise_dsp_process_crossfeed_f64(_handle, p, (nuint)frames, active ? (byte)1 : (byte)0);
+                fixed (double* p = interleaved)
+                {
+                    TonewiseCoreNative.tonewise_dsp_process_crossfeed_f64(raw, p, (nuint)frames, active ? (byte)1 : (byte)0);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public void ProcessNightDrcF64(double[] interleaved, int frames, bool active)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || frames <= 0) return;
-        unsafe
+        if (frames <= 0) return;
+        ValidateFrameBuffer(interleaved, frames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            fixed (double* p = interleaved)
+            unsafe
             {
-                TonewiseCoreNative.tonewise_dsp_process_night_drc_f64(_handle, p, (nuint)frames, active ? (byte)1 : (byte)0);
+                fixed (double* p = interleaved)
+                {
+                    TonewiseCoreNative.tonewise_dsp_process_night_drc_f64(raw, p, (nuint)frames, active ? (byte)1 : (byte)0);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public void ProcessLimiterF64(double[] interleaved, int frames, bool runLimiter)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || frames <= 0) return;
-        unsafe
+        if (frames <= 0) return;
+        ValidateFrameBuffer(interleaved, frames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return;
+        try
         {
-            fixed (double* p = interleaved)
+            unsafe
             {
-                TonewiseCoreNative.tonewise_dsp_process_limiter_f64(_handle, p, (nuint)frames, runLimiter ? (byte)1 : (byte)0);
+                fixed (double* p = interleaved)
+                {
+                    TonewiseCoreNative.tonewise_dsp_process_limiter_f64(raw, p, (nuint)frames, runLimiter ? (byte)1 : (byte)0);
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public int DrainLimiterF64(double[] outBuf, int maxFrames)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero || maxFrames <= 0) return 0;
-        unsafe
+        if (maxFrames <= 0) return 0;
+        ValidateFrameBuffer(outBuf, maxFrames);
+        if (!TryAcquireHandle(out IntPtr raw, out bool added)) return 0;
+        try
         {
-            fixed (double* p = outBuf)
+            unsafe
             {
-                nint n = TonewiseCoreNative.tonewise_dsp_drain_limiter_f64(_handle, p, (nuint)maxFrames);
-                return n > 0 ? (int)n : 0;
+                fixed (double* p = outBuf)
+                {
+                    nint n = TonewiseCoreNative.tonewise_dsp_drain_limiter_f64(raw, p, (nuint)maxFrames);
+                    return n > 0 ? (int)n : 0;
+                }
             }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
     public NativeDspTelemetry GetTelemetry(bool resetPeak)
     {
-        if (Volatile.Read(ref _disposed) != 0 || _handle == IntPtr.Zero)
+        if (!TryAcquireHandle(out IntPtr raw, out bool added))
         {
             return new NativeDspTelemetry(-120.0, 0.0, 0UL);
         }
-        unsafe
+        try
         {
-            double peak = -120.0;
-            double gr = 0.0;
-            ulong clips = 0;
-            TonewiseCoreNative.tonewise_dsp_get_telemetry(_handle, &peak, &gr, &clips, resetPeak ? (byte)1 : (byte)0);
-            return new NativeDspTelemetry(peak, gr, clips);
+            unsafe
+            {
+                double peak = -120.0;
+                double gr = 0.0;
+                ulong clips = 0;
+                TonewiseCoreNative.tonewise_dsp_get_telemetry(raw, &peak, &gr, &clips, resetPeak ? (byte)1 : (byte)0);
+                return new NativeDspTelemetry(peak, gr, clips);
+            }
+        }
+        finally
+        {
+            if (added) _handle.DangerousRelease();
         }
     }
 
@@ -273,17 +421,7 @@ public sealed class TonewiseNativeDsp : IDisposable
 
     public void Dispose()
     {
-        Dispose(disposing: true);
-        GC.SuppressFinalize(this);
-    }
-
-    private void Dispose(bool disposing)
-    {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        IntPtr h = Interlocked.Exchange(ref _handle, IntPtr.Zero);
-        if (h != IntPtr.Zero)
-        {
-            TonewiseCoreNative.tonewise_dsp_destroy(h);
-        }
+        _handle.Dispose();
     }
 }

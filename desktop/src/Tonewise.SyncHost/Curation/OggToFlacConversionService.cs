@@ -91,9 +91,8 @@ public sealed class FfmpegOggToFlacTranscoder : IOggToFlacTranscoder
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
-            RedirectStandardOutput = true,
+            RedirectStandardOutput = false,
             StandardErrorEncoding = Encoding.UTF8,
-            StandardOutputEncoding = Encoding.UTF8,
         };
 
         psi.ArgumentList.Add("-hide_banner");
@@ -154,7 +153,18 @@ public sealed class FfmpegOggToFlacTranscoder : IOggToFlacTranscoder
                 }
             });
 
-            process.WaitForExit();
+            const int timeoutMs = 180_000;
+            bool exited = process.WaitForExit(timeoutMs);
+            if (!exited)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                        process.Kill(entireProcessTree: true);
+                }
+                catch { }
+                return (false, cancellationToken.IsCancellationRequested ? "操作已取消。" : "ffmpeg 转码超时（180 秒）。");
+            }
             if (cancellationToken.IsCancellationRequested)
             {
                 return (false, "操作已取消。");
@@ -546,63 +556,100 @@ public static class OggToFlacConversionService
                     continue;
                 }
 
-                // Step A: Place verified FLAC at final path
-                File.Move(LongPathHelper.ToExtendedPath(tempFlacPath), LongPathHelper.ToExtendedPath(targetFull));
-                targetMovedToFinal = true;
-
-                // Step B: Recycle or delete original .ogg
-                var (delOk, delErr) = permanentDeleteOriginal
-                    ? activeTrash.DeleteFilePermanently(sourceFull)
-                    : activeTrash.RecycleFile(sourceFull);
-
-                if (!delOk)
+                string sourceBak = $"{sourceFull}.twbak.{Guid.NewGuid():N}";
+                bool sourceMovedToBak = false;
+                bool manifestUpdated = false;
+                try
                 {
-                    // Roll back the new .flac so no duplicate orphan remains on disk
-                    try
+                    // Step A: Preserve original .ogg as same-directory rollback backup before moving FLAC into place.
+                    File.Move(LongPathHelper.ToExtendedPath(sourceFull), LongPathHelper.ToExtendedPath(sourceBak));
+                    sourceMovedToBak = true;
+
+                    // Step B: Place verified FLAC at final path
+                    File.Move(LongPathHelper.ToExtendedPath(tempFlacPath), LongPathHelper.ToExtendedPath(targetFull));
+                    targetMovedToFinal = true;
+
+                    long newBytes = new FileInfo(LongPathHelper.ToExtendedIfLong(targetFull)).Length;
+                    long mtimeMs = new DateTimeOffset(File.GetLastWriteTimeUtc(LongPathHelper.ToExtendedIfLong(targetFull))).ToUnixTimeMilliseconds();
+                    int bitDepth = probe.BitDepth is > 0 ? (int)probe.BitDepth.Value : 16;
+                    int? bitrateKbps = probe.BitrateKbps is > 0 ? (int)probe.BitrateKbps.Value : null;
+
+                    // Step C: Recycle or delete the parked original backup BEFORE committing DB/state mappings,
+                    // so recycle failures roll back cleanly to the untouched .ogg and original DB rows.
+                    var (delOk, delErr) = permanentDeleteOriginal
+                        ? activeTrash.DeleteFilePermanently(sourceBak)
+                        : activeTrash.RecycleFile(sourceBak);
+                    if (!delOk)
                     {
-                        if (LongPathHelper.FileExists(targetFull))
-                            File.Delete(LongPathHelper.ToExtendedPath(targetFull));
+                        if (targetMovedToFinal && LongPathHelper.FileExists(targetFull))
+                            try { File.Delete(LongPathHelper.ToExtendedPath(targetFull)); } catch { }
+                        if (sourceMovedToBak && LongPathHelper.FileExists(sourceBak) && !LongPathHelper.FileExists(sourceFull))
+                            try { File.Move(LongPathHelper.ToExtendedPath(sourceBak), LongPathHelper.ToExtendedPath(sourceFull)); } catch { }
+                        failures.Add(new OggConversionFailure(row.TrackUid, normRel, $"移除原 .ogg 失败（{delErr ?? "文件被占用"}），已回滚新 FLAC。"));
+                        continue;
                     }
-                    catch
+
+                    // Step D: Update manifest.db and remap state/sync references immediately per track
+                    // so mid-batch crashes never leave dangling UIDs.
+                    UpdateManifestRowToFlac(
+                        manifestDbPath: manifestDbPath,
+                        oldTrackUid: row.TrackUid,
+                        newTrackUid: newTrackUid,
+                        audioFrameBlake3: afBytes,
+                        headerSize: (long)probe.HeaderSize,
+                        headerBlake3: hbBytes,
+                        paddingBytes: (long)probe.PaddingBytes,
+                        newRelPath: targetRel,
+                        fileSize: newBytes,
+                        mtimeMs: mtimeMs,
+                        sampleRateHz: (int)probe.SampleRateHz,
+                        bitDepth: bitDepth,
+                        bitrateKbps: bitrateKbps,
+                        durationMs: (long)probe.DurationMs);
+                    manifestUpdated = true;
+
+                    var singleMap = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        // Best-effort cleanup
-                    }
-                    failures.Add(new OggConversionFailure(row.TrackUid, normRel, $"移除原 .ogg 失败（{delErr ?? "文件被占用"}），已回滚新 FLAC。"));
-                    continue;
+                        [row.TrackUid] = newTrackUid,
+                    };
+                    string stateDbPath = DesktopStateStore.ResolveStateDbPath(manifestDbPath);
+                    DesktopStateStore.RemapTrackUids(stateDbPath, singleMap);
+                    syncStore?.RemapTrackUids(singleMap);
+                    UpdateKnownSkipsAfterConversion(manifestDbPath, [normRel], singleMap);
+
+                    converted.Add(new OggConvertedTrackMapping(
+                        OldTrackUid: row.TrackUid,
+                        NewTrackUid: newTrackUid,
+                        OldRelPath: normRel,
+                        NewRelPath: targetRel,
+                        NewFullPath: targetFull,
+                        OldBytes: oldBytes,
+                        NewBytes: newBytes));
+                    totalOldBytes += oldBytes;
+                    totalNewBytes += newBytes;
                 }
-
-                long newBytes = new FileInfo(LongPathHelper.ToExtendedIfLong(targetFull)).Length;
-                long mtimeMs = new DateTimeOffset(File.GetLastWriteTimeUtc(LongPathHelper.ToExtendedIfLong(targetFull))).ToUnixTimeMilliseconds();
-                int bitDepth = probe.BitDepth is > 0 ? (int)probe.BitDepth.Value : 16;
-                int? bitrateKbps = probe.BitrateKbps is > 0 ? (int)probe.BitrateKbps.Value : null;
-
-                // Step C: Update manifest.db atomically preserving play counts, rating, 5D & classical tags
-                UpdateManifestRowToFlac(
-                    manifestDbPath: manifestDbPath,
-                    oldTrackUid: row.TrackUid,
-                    newTrackUid: newTrackUid,
-                    audioFrameBlake3: afBytes,
-                    headerSize: (long)probe.HeaderSize,
-                    headerBlake3: hbBytes,
-                    paddingBytes: (long)probe.PaddingBytes,
-                    newRelPath: targetRel,
-                    fileSize: newBytes,
-                    mtimeMs: mtimeMs,
-                    sampleRateHz: (int)probe.SampleRateHz,
-                    bitDepth: bitDepth,
-                    bitrateKbps: bitrateKbps,
-                    durationMs: (long)probe.DurationMs);
-
-                converted.Add(new OggConvertedTrackMapping(
-                    OldTrackUid: row.TrackUid,
-                    NewTrackUid: newTrackUid,
-                    OldRelPath: normRel,
-                    NewRelPath: targetRel,
-                    NewFullPath: targetFull,
-                    OldBytes: oldBytes,
-                    NewBytes: newBytes));
-                totalOldBytes += oldBytes;
-                totalNewBytes += newBytes;
+                catch (OperationCanceledException)
+                {
+                    if (!manifestUpdated)
+                    {
+                        if (targetMovedToFinal && LongPathHelper.FileExists(targetFull))
+                            try { File.Delete(LongPathHelper.ToExtendedPath(targetFull)); } catch { }
+                        if (sourceMovedToBak && LongPathHelper.FileExists(sourceBak) && !LongPathHelper.FileExists(sourceFull))
+                            try { File.Move(LongPathHelper.ToExtendedPath(sourceBak), LongPathHelper.ToExtendedPath(sourceFull)); } catch { }
+                    }
+                    throw;
+                }
+                catch
+                {
+                    if (!manifestUpdated)
+                    {
+                        if (targetMovedToFinal && LongPathHelper.FileExists(targetFull))
+                            try { File.Delete(LongPathHelper.ToExtendedPath(targetFull)); } catch { }
+                        if (sourceMovedToBak && LongPathHelper.FileExists(sourceBak) && !LongPathHelper.FileExists(sourceFull))
+                            try { File.Move(LongPathHelper.ToExtendedPath(sourceBak), LongPathHelper.ToExtendedPath(sourceFull)); } catch { }
+                    }
+                    throw;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -633,23 +680,8 @@ public static class OggToFlacConversionService
             }
         }
 
+        // Remove redundant post-loop remap (now executed immediately per track inside the transaction loop)
         progress?.Report(new OggConversionProgress(total, total, "", "完成收尾索引映射..."));
-
-        if (converted.Count > 0)
-        {
-            var uidMap = new Dictionary<string, string>(StringComparer.Ordinal);
-            var oldRelPaths = new List<string>(converted.Count);
-            foreach (var c in converted)
-            {
-                uidMap[c.OldTrackUid] = c.NewTrackUid;
-                oldRelPaths.Add(c.OldRelPath);
-            }
-
-            string stateDbPath = DesktopStateStore.ResolveStateDbPath(manifestDbPath);
-            DesktopStateStore.RemapTrackUids(stateDbPath, uidMap);
-            syncStore?.RemapTrackUids(uidMap);
-            UpdateKnownSkipsAfterConversion(manifestDbPath, oldRelPaths, uidMap);
-        }
 
         return new OggConversionResult(
             Converted: converted,

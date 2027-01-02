@@ -28,6 +28,7 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.TypeConverters
 import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.shawnshi.tonewise.playback.state.RepeatMode
 import org.oxycblt.musikr.Music
 
@@ -58,12 +59,47 @@ abstract class PersistenceDatabase : RoomDatabase() {
     abstract fun queueDao(): QueueDao
 
     companion object {
+        private fun hasTable(db: SupportSQLiteDatabase, name: String): Boolean {
+            db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", arrayOf(name))
+                .use { return it.moveToFirst() }
+        }
+
+        private fun ensureV38Schema(db: SupportSQLiteDatabase) {
+            if (hasTable(db, "playback_state") && !hasTable(db, "PlaybackState")) {
+                db.execSQL("ALTER TABLE playback_state RENAME TO PlaybackState")
+            }
+            if (hasTable(db, "queue_heap") && !hasTable(db, "QueueHeapItem")) {
+                db.execSQL("ALTER TABLE queue_heap RENAME TO QueueHeapItem")
+            }
+            if (hasTable(db, "queue_mapping") && !hasTable(db, "QueueShuffledMappingItem")) {
+                db.execSQL("ALTER TABLE queue_mapping RENAME TO QueueShuffledMappingItem")
+            }
+            if (hasTable(db, "QueueMappingItem") && !hasTable(db, "QueueShuffledMappingItem")) {
+                db.execSQL("ALTER TABLE QueueMappingItem RENAME TO QueueShuffledMappingItem")
+            }
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS `PlaybackState` (`id` INTEGER NOT NULL, `index` INTEGER NOT NULL, `positionMs` INTEGER NOT NULL, `repeatMode` TEXT NOT NULL, `songUid` TEXT NOT NULL, `parentUid` TEXT, PRIMARY KEY(`id`))"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS `QueueHeapItem` (`id` INTEGER NOT NULL, `uid` TEXT NOT NULL, PRIMARY KEY(`id`))"
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS `QueueShuffledMappingItem` (`id` INTEGER NOT NULL, `index` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+            )
+        }
+
         val MIGRATION_27_32 =
             Migration(27, 32) {
-                // Switched from custom names to just letting room pick the names
+                // Switched from custom names to letting Room pick the entity names.
                 it.execSQL("ALTER TABLE playback_state RENAME TO PlaybackState")
                 it.execSQL("ALTER TABLE queue_heap RENAME TO QueueHeapItem")
-                it.execSQL("ALTER TABLE queue_mapping RENAME TO QueueMappingItem")
+                it.execSQL("ALTER TABLE queue_mapping RENAME TO QueueShuffledMappingItem")
+            }
+
+        val MIGRATIONS_TO_38: Array<Migration> =
+            Array(6) { idx ->
+                val start = 32 + idx
+                Migration(start, 38) { ensureV38Schema(it) }
             }
     }
 }

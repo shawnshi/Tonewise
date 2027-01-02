@@ -1343,6 +1343,17 @@ public sealed partial class LibraryStore
     private static void BuildManifestWithFfiFallback(string musicRoot, string dbPath, bool fastMode = true)
     {
         using var conn = TonewiseSqlite.OpenReadWrite(dbPath);
+        bool hasTracksTable;
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks' LIMIT 1";
+            hasTracksTable = check.ExecuteScalar() is not null;
+        }
+        if (hasTracksTable)
+        {
+            // Migrate legacy v1/v2 tracks schema BEFORE applying v3 ManifestSql indexes/version marker.
+            ManifestSchemaProvider.EnsureSchemaV3(conn);
+        }
         using (var init = conn.CreateCommand())
         {
             init.CommandText = ManifestSchemaProvider.ManifestSql;
@@ -1624,7 +1635,7 @@ public sealed partial class LibraryStore
                 }
                 catch
                 {
-                    newKnownSkips[rel] = new KnownSkipEntry(observedSize, mt, "unreadable_probe", prevUidForRel);
+                    // Do not permanently blacklist transient unreadable_probe errors in scan_known_skips.json
                 }
             }
         }
@@ -1641,17 +1652,28 @@ public sealed partial class LibraryStore
             retireTx.Commit();
         }
 
+        // Offline-drive / transient-unmount prune circuit breaker:
+        // if an existing sizable library suddenly appears completely empty or loses >25% of rows in one pass,
+        // refuse to mass-delete rows from manifest.db automatically.
+        bool skipStalePrune = existingByRel.Count >= 50 && seenRelPaths.Count == 0;
         var staleUids = new List<string>();
-        foreach (var (rel, prev) in existingByRel)
+        if (!skipStalePrune)
         {
-            if (seenRelPaths.Contains(rel) || activeUids.Contains(prev.Uid)) continue;
-            string expectedFull = Path.Combine(cleanRoot, rel.Replace('/', Path.DirectorySeparatorChar));
-            if (!LongPathHelper.FileExists(expectedFull))
+            foreach (var (rel, prev) in existingByRel)
             {
-                staleUids.Add(prev.Uid);
+                if (seenRelPaths.Contains(rel) || activeUids.Contains(prev.Uid)) continue;
+                string expectedFull = Path.Combine(cleanRoot, rel.Replace('/', Path.DirectorySeparatorChar));
+                if (!LongPathHelper.FileExists(expectedFull))
+                {
+                    staleUids.Add(prev.Uid);
+                }
+            }
+            if (existingByRel.Count >= 50 && staleUids.Count > existingByRel.Count * 0.25 && seenRelPaths.Count < existingByRel.Count * 0.75)
+            {
+                skipStalePrune = true;
             }
         }
-        if (staleUids.Count > 0)
+        if (!skipStalePrune && staleUids.Count > 0)
         {
             using var delTx = TonewiseSqlite.BeginImmediateTransaction(conn);
             foreach (string uid in staleUids)

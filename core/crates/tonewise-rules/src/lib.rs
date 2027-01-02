@@ -389,17 +389,38 @@ enum CompiledExpr {
     Leaf(CompiledPredicate),
 }
 
+const MAX_RULE_DEPTH: usize = 32;
+
 fn compile_expr(expr: &RuleExpr, tempo_null_passthrough: bool, dict: &MoodDictionary) -> CompiledExpr {
+    compile_expr_bounded(expr, tempo_null_passthrough, dict, 0)
+}
+
+fn compile_expr_bounded(
+    expr: &RuleExpr,
+    tempo_null_passthrough: bool,
+    dict: &MoodDictionary,
+    depth: usize,
+) -> CompiledExpr {
+    if depth >= MAX_RULE_DEPTH {
+        return CompiledExpr::Leaf(CompiledPredicate::Always(false));
+    }
     match expr {
-        RuleExpr::All { all } => {
-            CompiledExpr::All(all.iter().map(|e| compile_expr(e, tempo_null_passthrough, dict)).collect())
-        }
-        RuleExpr::Any { any } => {
-            CompiledExpr::Any(any.iter().map(|e| compile_expr(e, tempo_null_passthrough, dict)).collect())
-        }
-        RuleExpr::Not { not } => {
-            CompiledExpr::Not(Box::new(compile_expr(not, tempo_null_passthrough, dict)))
-        }
+        RuleExpr::All { all } => CompiledExpr::All(
+            all.iter()
+                .map(|e| compile_expr_bounded(e, tempo_null_passthrough, dict, depth + 1))
+                .collect(),
+        ),
+        RuleExpr::Any { any } => CompiledExpr::Any(
+            any.iter()
+                .map(|e| compile_expr_bounded(e, tempo_null_passthrough, dict, depth + 1))
+                .collect(),
+        ),
+        RuleExpr::Not { not } => CompiledExpr::Not(Box::new(compile_expr_bounded(
+            not,
+            tempo_null_passthrough,
+            dict,
+            depth + 1,
+        ))),
         RuleExpr::Leaf { predicate } => {
             CompiledExpr::Leaf(compile_predicate(predicate, tempo_null_passthrough, dict))
         }

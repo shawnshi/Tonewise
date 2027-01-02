@@ -41,18 +41,18 @@ public static class TonewiseSqlite
             using var cmd = conn.CreateCommand();
             cmd.CommandText = needsWalInit
                 ? $"""
+                  PRAGMA busy_timeout = {clampedMs};
                   PRAGMA journal_mode = WAL;
                   PRAGMA synchronous = NORMAL;
                   PRAGMA recursive_triggers = ON;
-                  PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
                   PRAGMA cache_size = -16000;
                   PRAGMA temp_store = MEMORY;
                   """
                 : $"""
+                  PRAGMA busy_timeout = {clampedMs};
                   PRAGMA synchronous = NORMAL;
                   PRAGMA recursive_triggers = ON;
-                  PRAGMA busy_timeout = {clampedMs};
                   PRAGMA foreign_keys = ON;
                   PRAGMA cache_size = -16000;
                   PRAGMA temp_store = MEMORY;
@@ -103,6 +103,24 @@ public static class TonewiseSqlite
 
     public static SqliteTransaction BeginImmediateTransaction(SqliteConnection conn) =>
         conn.BeginTransaction(deferred: false);
+
+    public static T ExecuteWithBusyRetry<T>(Func<T> action, int maxAttempts = 4, int initialDelayMs = 35)
+    {
+        int delayMs = Math.Max(5, initialDelayMs);
+        for (int attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return action();
+            }
+            catch (SqliteException ex) when (
+                attempt < maxAttempts && (ex.SqliteErrorCode == 5 || ex.SqliteErrorCode == 6))
+            {
+                Thread.Sleep(delayMs + Random.Shared.Next(0, Math.Max(10, delayMs / 2)));
+                delayMs = Math.Min(delayMs * 2, 1000);
+            }
+        }
+    }
 
     public static void CreateConsistentSnapshot(string sourceDbPath, string snapshotFilePath)
     {

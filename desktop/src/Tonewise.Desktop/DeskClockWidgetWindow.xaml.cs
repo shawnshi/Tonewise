@@ -131,6 +131,8 @@ public sealed partial class DeskClockWidgetWindow : Window
             _oledSeedCts?.Dispose();
             _oledSeedCts = null;
             _oledVinylRenderer.Dispose();
+            _activeWavePaint.Dispose();
+            _hoverCursorPaint.Dispose();
             SizeChanged -= OnWindowSizeChanged;
             ViewModel.TrackChanged -= OnViewModelTrackChanged;
             ViewModel.WaveformUpdated -= OnViewModelWaveformUpdated;
@@ -854,7 +856,6 @@ public sealed partial class DeskClockWidgetWindow : Window
         if (_isWaveformDragging)
         {
             RestoreFullscreenChrome();
-            ViewModel.SeekFraction(frac);
         }
         WidgetWaveformCanvas.Invalidate();
     }

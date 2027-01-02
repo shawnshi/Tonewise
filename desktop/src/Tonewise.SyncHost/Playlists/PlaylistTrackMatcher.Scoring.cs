@@ -151,7 +151,11 @@ public static partial class PlaylistTrackMatcher
             }
 
             bool hasWorkName = !string.IsNullOrWhiteSpace(track.WorkName);
-            bool hasDistinctMovement = HasDistinctMovement(track);
+            bool hasMovementName = !string.IsNullOrWhiteSpace(track.MovementName);
+            string cachedNormTitle = NormalizeTitle(track.Title);
+            string cachedNormWork = hasWorkName ? NormalizeTitle(track.WorkName) : "";
+            string cachedNormMovement = hasMovementName ? NormalizeTitle(track.MovementName) : "";
+            bool hasDistinctMovement = hasWorkName && hasMovementName && IsDistinctNormalizedMovement(cachedNormWork, cachedNormMovement);
             var titleVariants = NormalizeClassicalTitleVariants(track.Title);
             if (titleVariants.Count > 0)
             {
@@ -187,31 +191,29 @@ public static partial class PlaylistTrackMatcher
                     AddVariant(NormalizeTitle($"{track.WorkName} {track.Title}"), 985);
                 }
 
-                if (!string.IsNullOrWhiteSpace(track.MovementName))
+                if (hasMovementName)
                 {
                     AddVariant(NormalizeTitle($"{track.WorkName} {track.MovementName}"), 990);
-                    string movNorm = NormalizeTitle(track.MovementName);
-                    if (!IsGenericClassicalMovementLabel(movNorm))
+                    if (!IsGenericClassicalMovementLabel(cachedNormMovement))
                     {
-                        AddVariant(movNorm, 970);
+                        AddVariant(cachedNormMovement, 970);
                     }
                 }
             }
-            else if (!string.IsNullOrWhiteSpace(track.MovementName))
+            else if (hasMovementName)
             {
-                string movNorm = NormalizeTitle(track.MovementName);
-                if (!IsGenericClassicalMovementLabel(movNorm))
+                if (!IsGenericClassicalMovementLabel(cachedNormMovement))
                 {
-                    AddVariant(movNorm, 970);
+                    AddVariant(cachedNormMovement, 970);
                 }
             }
 
             TitleVariantInfos = variants;
 
-            var workTitleBuilder = new StringBuilder();
-            if (!string.IsNullOrWhiteSpace(track.Title)) workTitleBuilder.Append(NormalizeTitle(track.Title)).Append(' ');
-            if (!string.IsNullOrWhiteSpace(track.WorkName)) workTitleBuilder.Append(NormalizeTitle(track.WorkName)).Append(' ');
-            if (!string.IsNullOrWhiteSpace(track.MovementName)) workTitleBuilder.Append(NormalizeTitle(track.MovementName));
+            var workTitleBuilder = new StringBuilder(cachedNormTitle.Length + cachedNormWork.Length + cachedNormMovement.Length + 4);
+            if (cachedNormTitle.Length > 0) workTitleBuilder.Append(cachedNormTitle).Append(' ');
+            if (cachedNormWork.Length > 0) workTitleBuilder.Append(cachedNormWork).Append(' ');
+            if (cachedNormMovement.Length > 0) workTitleBuilder.Append(cachedNormMovement);
             WorkAndTitleMarkers = ExtractStructuralMarkers(workTitleBuilder.ToString().Trim());
 
             ClassicalSig = AllowComposerOnlyMatch
@@ -225,31 +227,18 @@ public static partial class PlaylistTrackMatcher
         }
     }
 
-    private static bool HasDistinctMovement(LocalLibraryTrackRef track)
+    private static bool IsDistinctNormalizedMovement(string workNorm, string movNorm)
     {
-        if (string.IsNullOrWhiteSpace(track.WorkName) || string.IsNullOrWhiteSpace(track.MovementName))
-        {
-            return false;
-        }
-
-        string workNorm = NormalizeTitle(track.WorkName);
-        string movNorm = NormalizeTitle(track.MovementName);
         if (string.IsNullOrEmpty(workNorm) || string.IsNullOrEmpty(movNorm))
         {
             return false;
         }
-
         if (string.Equals(workNorm, movNorm, StringComparison.Ordinal))
         {
             return false;
         }
-
-        if (movNorm.Contains(workNorm, StringComparison.Ordinal) || workNorm.Contains(movNorm, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return true;
+        return !movNorm.Contains(workNorm, StringComparison.Ordinal)
+               && !workNorm.Contains(movNorm, StringComparison.Ordinal);
     }
 
     internal readonly record struct CandidateRank(
@@ -766,34 +755,70 @@ public static partial class PlaylistTrackMatcher
     private static string FoldLatinDiacriticsAndLowercase(string input)
     {
         string lower = input.ToLowerInvariant();
-        var sb = new StringBuilder(lower.Length);
-
-        foreach (char c in lower)
+        bool needsFold = false;
+        for (int i = 0; i < lower.Length; i++)
         {
+            char c = lower[i];
+            if (c is 'ß' or 'æ' or 'œ' or 'ø' or 'ł' or 'đ' or 'ð' or 'þ' or 'ё'
+                || (c >= '\u0300' && c <= '\u036F')
+                || (c >= '\u00C0' && c <= '\u024F')
+                || (c >= '\u1E00' && c <= '\u1EFF'))
+            {
+                needsFold = true;
+                break;
+            }
+        }
+        if (!needsFold)
+        {
+            return lower;
+        }
+
+        // Only allocate/decompose at string level when Latin-extended or combining chars exist;
+        // restrict FormD stripping strictly to Latin-extended spans so Japanese kana dakuten (が/ぱ) stays intact.
+        var sb = new StringBuilder(lower.Length);
+        int iRun = 0;
+        while (iRun < lower.Length)
+        {
+            char c = lower[iRun];
             switch (c)
             {
-                case 'ß': sb.Append("ss"); continue;
-                case 'æ': sb.Append("ae"); continue;
-                case 'œ': sb.Append("oe"); continue;
-                case 'ø': sb.Append('o'); continue;
-                case 'ł': sb.Append('l'); continue;
-                case 'đ': sb.Append('d'); continue;
-                case 'ð': sb.Append('d'); continue;
-                case 'þ': sb.Append("th"); continue;
-                case 'ё': sb.Append('е'); continue;
+                case 'ß': sb.Append("ss"); iRun++; continue;
+                case 'æ': sb.Append("ae"); iRun++; continue;
+                case 'œ': sb.Append("oe"); iRun++; continue;
+                case 'ø': sb.Append('o'); iRun++; continue;
+                case 'ł': sb.Append('l'); iRun++; continue;
+                case 'đ': sb.Append('d'); iRun++; continue;
+                case 'ð': sb.Append('d'); iRun++; continue;
+                case 'þ': sb.Append("th"); iRun++; continue;
+                case 'ё': sb.Append('е'); iRun++; continue;
             }
 
             if (c >= '\u0300' && c <= '\u036F')
             {
+                iRun++;
                 continue;
             }
 
-            // Restrict FormD stripping strictly to Latin-extended blocks so Japanese kana dakuten (が/ぱ) stays intact.
             if ((c >= '\u00C0' && c <= '\u024F') || (c >= '\u1E00' && c <= '\u1EFF'))
             {
-                string decomposed = c.ToString().Normalize(NormalizationForm.FormD);
-                foreach (char dc in decomposed)
+                int start = iRun;
+                iRun++;
+                while (iRun < lower.Length)
                 {
+                    char nc = lower[iRun];
+                    if ((nc >= '\u00C0' && nc <= '\u024F') || (nc >= '\u1E00' && nc <= '\u1EFF'))
+                    {
+                        iRun++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                string decomposed = lower.AsSpan(start, iRun - start).ToString().Normalize(NormalizationForm.FormD);
+                for (int d = 0; d < decomposed.Length; d++)
+                {
+                    char dc = decomposed[d];
                     if (CharUnicodeInfo.GetUnicodeCategory(dc) != UnicodeCategory.NonSpacingMark)
                     {
                         sb.Append(dc);
@@ -803,6 +828,7 @@ public static partial class PlaylistTrackMatcher
             else
             {
                 sb.Append(c);
+                iRun++;
             }
         }
 

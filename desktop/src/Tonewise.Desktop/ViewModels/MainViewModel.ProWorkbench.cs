@@ -179,6 +179,17 @@ public sealed partial class MainViewModel
         NavigateToPrimary("collection", "tracks");
     }
 
+    private long _cachedStorageStatsVersion = -1;
+    private int _cachedStorageStatsCount = -1;
+    private string _cachedStorageHeadline = "";
+    private string _cachedStorageCodecBreakdown = "";
+    private long _cachedQuickplayCountsVersion = -1;
+    private int _cachedQuickplayCountsCount = -1;
+    private string _cachedDeepFocusBadge = "0 首";
+    private string _cachedCodingBadge = "0 首";
+    private string _cachedRelaxBadge = "0 首";
+    private string _cachedSleepBadge = "0 首";
+
     public void RefreshSettingsRackAndStorageTelemetry()
     {
         string epName = string.IsNullOrWhiteSpace(SelectedEndpoint?.FriendlyName) ? "系统默认声卡" : SelectedEndpoint!.FriendlyName;
@@ -224,6 +235,17 @@ public sealed partial class MainViewModel
         {
             StorageLibraryStatsHeadline = "尚未加载本地无损音乐目录";
             StorageCodecBreakdownText = "支持 FLAC · DSD (DSF/DFF/SACD ISO) · ALAC · WAV · AIFF · CUE · OGG/Opus";
+            _cachedStorageStatsVersion = _libraryDataVersion;
+            _cachedStorageStatsCount = 0;
+            _cachedStorageHeadline = StorageLibraryStatsHeadline;
+            _cachedStorageCodecBreakdown = StorageCodecBreakdownText;
+            return;
+        }
+
+        if (_cachedStorageStatsVersion == _libraryDataVersion && _cachedStorageStatsCount == total)
+        {
+            StorageLibraryStatsHeadline = _cachedStorageHeadline;
+            StorageCodecBreakdownText = _cachedStorageCodecBreakdown;
             return;
         }
 
@@ -252,6 +274,10 @@ public sealed partial class MainViewModel
         if (m4aAlac > 0) codecParts.Add($"ALAC/M4A {m4aAlac:N0} 首");
         if (other > 0) codecParts.Add($"其他格式 {other:N0} 首");
         StorageCodecBreakdownText = string.Join("  ·  ", codecParts);
+        _cachedStorageStatsVersion = _libraryDataVersion;
+        _cachedStorageStatsCount = total;
+        _cachedStorageHeadline = StorageLibraryStatsHeadline;
+        _cachedStorageCodecBreakdown = StorageCodecBreakdownText;
     }
 
     public void RefreshUsbExportPreviewTelemetry()
@@ -666,21 +692,30 @@ public sealed partial class MainViewModel
             return;
         }
 
-        int focus = 0, coding = 0, relax = 0, sleep = 0;
-        for (int i = 0; i < all.Count; i++)
+        if (_cachedQuickplayCountsVersion != _libraryDataVersion || _cachedQuickplayCountsCount != all.Count)
         {
-            var t = all[i];
-            bool vocal = string.Equals(t.DjVocals, "vocal", StringComparison.OrdinalIgnoreCase);
-            bool lowEnergy = string.Equals(t.DjEnergy, "low", StringComparison.OrdinalIgnoreCase);
-            if (!vocal && lowEnergy && t.DjScene.Any(s => s.Equals("focus", StringComparison.OrdinalIgnoreCase))) focus++;
-            if (!vocal && t.DjScene.Any(s => s.Equals("coding", StringComparison.OrdinalIgnoreCase))) coding++;
-            if (t.DjScene.Any(s => s.Equals("relax", StringComparison.OrdinalIgnoreCase))) relax++;
-            if (lowEnergy || (t.TempoBpm is > 0 and <= 78)) sleep++;
+            int focus = 0, coding = 0, relax = 0, sleep = 0;
+            for (int i = 0; i < all.Count; i++)
+            {
+                var t = all[i];
+                bool vocal = string.Equals(t.DjVocals, "vocal", StringComparison.OrdinalIgnoreCase);
+                bool lowEnergy = string.Equals(t.DjEnergy, "low", StringComparison.OrdinalIgnoreCase);
+                if (!vocal && lowEnergy && t.DjScene.Any(s => s.Equals("focus", StringComparison.OrdinalIgnoreCase))) focus++;
+                if (!vocal && t.DjScene.Any(s => s.Equals("coding", StringComparison.OrdinalIgnoreCase))) coding++;
+                if (t.DjScene.Any(s => s.Equals("relax", StringComparison.OrdinalIgnoreCase))) relax++;
+                if (lowEnergy || (t.TempoBpm is > 0 and <= 78)) sleep++;
+            }
+            _cachedDeepFocusBadge = $"{focus} 首";
+            _cachedCodingBadge = $"{coding} 首";
+            _cachedRelaxBadge = $"{relax} 首";
+            _cachedSleepBadge = $"{sleep} 首";
+            _cachedQuickplayCountsVersion = _libraryDataVersion;
+            _cachedQuickplayCountsCount = all.Count;
         }
-        DeepFocusCountBadge = $"{focus} 首";
-        CodingCountBadge = $"{coding} 首";
-        RelaxCountBadge = $"{relax} 首";
-        SleepCountBadge = $"{sleep} 首";
+        DeepFocusCountBadge = _cachedDeepFocusBadge;
+        CodingCountBadge = _cachedCodingBadge;
+        RelaxCountBadge = _cachedRelaxBadge;
+        SleepCountBadge = _cachedSleepBadge;
 
         if (CurrentTrack is { } cur)
         {
@@ -731,10 +766,7 @@ public sealed partial class MainViewModel
 
     public void RefreshSessionRelayCards()
     {
-        var byUid = _allTracks
-            .Where(t => !string.IsNullOrEmpty(t.TrackUid))
-            .GroupBy(t => t.TrackUid, StringComparer.Ordinal)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        var byUid = GetTrackByUidMap();
 
         var nextCards = new List<SessionRelayCardItem>(5);
         for (int idx = 1; idx <= 5; idx++)

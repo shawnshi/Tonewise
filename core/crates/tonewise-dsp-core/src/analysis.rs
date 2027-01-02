@@ -1210,6 +1210,8 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
     let mut cur_block_count = 0usize;
     let mut global_sum_sq = 0.0f64;
     let mut seen_first_packet = false;
+    let mut consecutive_decode_errors = 0usize;
+    const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
 
     loop {
         let packet = match format.next_packet() {
@@ -1220,6 +1222,10 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
                 break;
             }
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_decode_errors += 1;
+                if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    break;
+                }
                 decoder.reset();
                 continue;
             }
@@ -1231,9 +1237,22 @@ pub fn analyze_audio_file(path: &Path) -> Result<AudioAnalysisResult, AudioAnaly
         }
 
         let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymphoniaError::DecodeError(_)) => continue,
+            Ok(d) => {
+                consecutive_decode_errors = 0;
+                d
+            }
+            Err(SymphoniaError::DecodeError(_)) => {
+                consecutive_decode_errors += 1;
+                if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    break;
+                }
+                continue;
+            }
             Err(SymphoniaError::ResetRequired) => {
+                consecutive_decode_errors += 1;
+                if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                    break;
+                }
                 decoder.reset();
                 continue;
             }
@@ -1751,6 +1770,8 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                          processed_eff_frames: &mut u64|
      -> Result<u64, AudioAnalysisError> {
         let mut window_raw_frames = 0u64;
+        let mut consecutive_decode_errors = 0usize;
+        const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
         while window_raw_frames < max_raw_frames {
             let packet = match format.next_packet() {
                 Ok(p) => p,
@@ -1760,6 +1781,10 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
                     break;
                 }
                 Err(SymphoniaError::ResetRequired) => {
+                    consecutive_decode_errors += 1;
+                    if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                        break;
+                    }
                     decoder.reset();
                     continue;
                 }
@@ -1771,9 +1796,22 @@ pub fn analyze_audio_5d_fast(path: &Path) -> Result<AudioAnalysisResult, AudioAn
             }
 
             let decoded = match decoder.decode(&packet) {
-                Ok(d) => d,
-                Err(SymphoniaError::DecodeError(_)) => continue,
+                Ok(d) => {
+                    consecutive_decode_errors = 0;
+                    d
+                }
+                Err(SymphoniaError::DecodeError(_)) => {
+                    consecutive_decode_errors += 1;
+                    if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                        break;
+                    }
+                    continue;
+                }
                 Err(SymphoniaError::ResetRequired) => {
+                    consecutive_decode_errors += 1;
+                    if consecutive_decode_errors > MAX_CONSECUTIVE_DECODE_ERRORS {
+                        break;
+                    }
                     decoder.reset();
                     continue;
                 }

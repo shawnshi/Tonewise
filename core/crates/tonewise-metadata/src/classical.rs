@@ -254,6 +254,14 @@ pub struct SeparatedPerformers {
     pub ensemble: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassicalNowPlayingLines {
+    pub line1: String,
+    pub line2: String,
+    pub line3_tiers: Vec<String>,
+    pub work_title: String,
+}
+
 pub fn is_classical_genre(genre: &str) -> bool {
     let lower = genre.trim().to_lowercase();
     !lower.is_empty() && CLASSICAL_GENRE_TOKENS.iter().any(|t| lower.contains(t))
@@ -578,11 +586,24 @@ fn contains_word_bounded_marker(haystack: &str, marker: &str) -> bool {
 }
 
 fn is_protected_catalog_colon(s: &str, colon_byte: usize) -> bool {
-    let after = &s[colon_byte + 1..];
-    if !after
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
+    let mut after = &s[colon_byte + 1..];
+    if let Some(stripped) = after.strip_prefix(' ') {
+        after = stripped;
+    }
+    let digit_end = after
+        .char_indices()
+        .find(|(_, c)| !c.is_ascii_digit())
+        .map(|(i, _)| i)
+        .unwrap_or(after.len());
+    if digit_end == 0 {
+        return false;
+    }
+    let tail_after_digits = &after[digit_end..];
+    if tail_after_digits.starts_with('.')
+        || tail_after_digits.starts_with(" - ")
+        || tail_after_digits.starts_with(" – ")
+        || tail_after_digits.starts_with(" — ")
+        || tail_after_digits.starts_with(" \u{2010} ")
     {
         return false;
     }
@@ -942,10 +963,10 @@ pub fn abbreviate_ensemble(name: &str) -> String {
     }
 
     let replacements = [
+        ("Radio Symphony Orchestra", "RSO"),
         ("Philharmonic Orchestra", "PO"),
         ("Symphony Orchestra", "SO"),
         ("Chamber Orchestra", "CO"),
-        ("Radio Symphony Orchestra", "RSO"),
         ("Philharmoniker", "Phil."),
         ("Symphoniker", "Sym."),
     ];
@@ -1103,6 +1124,254 @@ pub fn build_classical_credit_tiers(
         }
     }
     deduped
+}
+
+fn starts_with_composer_prefix(work: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let work_lower = work.to_lowercase();
+    let pref_lower = prefix.to_lowercase();
+    for sep in [":", "：", " - ", " — ", " – "] {
+        let mut full = String::with_capacity(pref_lower.len() + sep.len());
+        full.push_str(&pref_lower);
+        full.push_str(sep);
+        if work_lower.starts_with(&full) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn format_classical_composer_work_line(
+    composer: &str,
+    work_title: &str,
+    fallback_title: Option<&str>,
+) -> String {
+    let clean_composer = composer.trim();
+    let clean_work = {
+        let wt = work_title.trim();
+        if wt.is_empty() {
+            fallback_title.unwrap_or("").trim()
+        } else {
+            wt
+        }
+    };
+    if clean_composer.is_empty() {
+        return clean_work.to_string();
+    }
+    if clean_work.is_empty() {
+        return clean_composer.to_string();
+    }
+
+    let surname = short_surname(clean_composer);
+    if starts_with_composer_prefix(clean_work, clean_composer)
+        || (!surname.is_empty()
+            && !surname.eq_ignore_ascii_case(clean_composer)
+            && starts_with_composer_prefix(clean_work, &surname))
+    {
+        return clean_work.to_string();
+    }
+
+    format!("{clean_composer} - {clean_work}")
+}
+
+pub fn strip_leading_composer_prefix(work_title: &str, composers: &[String]) -> String {
+    let trimmed = work_title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let clean_composers: Vec<&str> = composers
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_composers.is_empty() {
+        return trimmed.to_string();
+    }
+
+    let mut raw_candidates: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, val: String| {
+        if !val.is_empty() && !list.iter().any(|existing| existing == &val) {
+            list.push(val);
+        }
+    };
+    if clean_composers.len() > 1 {
+        push_unique(&mut raw_candidates, clean_composers.join(", "));
+    }
+    for c in clean_composers {
+        push_unique(&mut raw_candidates, c.to_string());
+        let norm = normalize_composer_name(c);
+        push_unique(&mut raw_candidates, norm);
+        let surname = short_surname(c);
+        push_unique(&mut raw_candidates, surname);
+    }
+
+    raw_candidates.sort_by_key(|c| std::cmp::Reverse(c.chars().count()));
+    let trimmed_lower = trimmed.to_lowercase();
+    for prefix in raw_candidates {
+        let pref_lower = prefix.to_lowercase();
+        for sep in [":", "：", " - ", " — ", " – "] {
+            let full_lower = format!("{pref_lower}{sep}");
+            if trimmed_lower.starts_with(&full_lower) {
+                // Find the matching byte index in `trimmed` safely using char count.
+                let skip_chars = prefix.chars().count() + sep.chars().count();
+                let byte_idx = trimmed
+                    .char_indices()
+                    .nth(skip_chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(trimmed.len());
+                let remainder = trimmed[byte_idx..].trim();
+                if !remainder.is_empty() {
+                    return remainder.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn build_classical_performer_credit_tiers(
+    artists: &[String],
+    conductors: &[String],
+    year: Option<i32>,
+) -> Vec<String> {
+    let mut clean_conductors: Vec<&str> = Vec::new();
+    let mut conductor_keys: Vec<String> = Vec::new();
+    for raw in conductors {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if !conductor_keys.contains(&key) {
+            conductor_keys.push(key);
+            clean_conductors.push(clean);
+        }
+    }
+
+    let mut clean_artists: Vec<&str> = Vec::new();
+    let mut artist_keys: Vec<String> = Vec::new();
+    for raw in artists {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if !conductor_keys.contains(&key) && !artist_keys.contains(&key) {
+            artist_keys.push(key);
+            clean_artists.push(clean);
+        }
+    }
+
+    let year_str = year.filter(|&y| y > 0).map(|y| y.to_string());
+    let join_parts = |parts: &[Option<&str>]| -> String {
+        parts
+            .iter()
+            .flatten()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+
+    let abbr_artists: Vec<String> = clean_artists
+        .iter()
+        .map(|a| {
+            if is_ensemble_name(a) {
+                abbreviate_ensemble(a)
+            } else {
+                (*a).to_string()
+            }
+        })
+        .collect();
+    let artists_full = (!clean_artists.is_empty()).then(|| clean_artists.join(", "));
+    let artists_abbr = (!abbr_artists.is_empty()).then(|| abbr_artists.join(", "));
+    let first_artist_abbr = abbr_artists.first().map(String::as_str);
+    let conductors_full = (!clean_conductors.is_empty()).then(|| clean_conductors.join(", "));
+    let short_artist = clean_artists.first().map(|first| {
+        if is_ensemble_name(first) {
+            abbr_artists[0].clone()
+        } else {
+            short_surname(first)
+        }
+    });
+    let short_conductor = clean_conductors.first().map(|c| short_surname(c));
+    let yr_opt = year_str.as_deref();
+
+    let raw_tiers = vec![
+        join_parts(&[artists_full.as_deref(), conductors_full.as_deref(), yr_opt]),
+        join_parts(&[artists_abbr.as_deref(), conductors_full.as_deref(), yr_opt]),
+        join_parts(&[first_artist_abbr, conductors_full.as_deref(), yr_opt]),
+        join_parts(&[short_artist.as_deref(), short_conductor.as_deref(), yr_opt]),
+    ];
+
+    let mut deduped = Vec::with_capacity(raw_tiers.len());
+    for tier in raw_tiers {
+        if !tier.is_empty() && !deduped.contains(&tier) {
+            deduped.push(tier);
+        }
+    }
+    deduped
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn format_classical_now_playing(
+    raw_title: &str,
+    explicit_work: Option<&str>,
+    explicit_movement: Option<&str>,
+    explicit_mvt_num: Option<u32>,
+    album: Option<&str>,
+    composers: &[String],
+    artists: &[String],
+    conductors: &[String],
+    year: Option<i32>,
+) -> ClassicalNowPlayingLines {
+    let parsed = split_work_and_movement(raw_title, explicit_work, explicit_movement, explicit_mvt_num);
+    let fallback_title = raw_title.trim();
+    let work_title = if parsed.work.trim().is_empty() {
+        fallback_title.to_string()
+    } else {
+        parsed.work
+    };
+    let movement_line = if !parsed.movement.trim().is_empty() {
+        match parsed.movement_number {
+            Some(mn) => format!("{}. {}", format_roman_numeral(mn), parsed.movement),
+            None => parsed.movement,
+        }
+    } else {
+        album.unwrap_or("").trim().to_string()
+    };
+
+    let mut clean_composers: Vec<String> = Vec::new();
+    let mut seen_composers: Vec<String> = Vec::new();
+    for raw in composers {
+        let clean = raw.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if !seen_composers.contains(&key) {
+            seen_composers.push(key);
+            clean_composers.push(clean.to_string());
+        }
+    }
+    let composer_credit = clean_composers.join(", ");
+
+    let line1 = format_classical_composer_work_line(&composer_credit, &work_title, Some(fallback_title));
+    let stripped_work = strip_leading_composer_prefix(&work_title, &clean_composers);
+    let clean_work_title = if stripped_work.is_empty() {
+        work_title
+    } else {
+        stripped_work
+    };
+    let line3_tiers = build_classical_performer_credit_tiers(artists, conductors, year);
+    ClassicalNowPlayingLines {
+        line1,
+        line2: movement_line,
+        line3_tiers,
+        work_title: clean_work_title,
+    }
 }
 
 #[cfg(test)]
@@ -1355,5 +1624,45 @@ mod tests {
         let hwv = split_work_and_movement("Messiah, HWV 56:12: Chorus", None, None, None);
         assert_eq!(hwv.work, "Messiah, HWV 56:12");
         assert_eq!(hwv.movement, "Chorus");
+
+        let hob_spaced = split_work_and_movement("Piano Sonata No. 52, Hob. XVI: 52: I. Allegro", None, None, None);
+        assert_eq!(hob_spaced.work, "Piano Sonata No. 52, Hob. XVI: 52");
+        assert_eq!(hob_spaced.movement, "Allegro");
+        assert_eq!(hob_spaced.movement_number, Some(1));
+
+        let op27 = split_work_and_movement("Piano Sonata No. 14, Op. 27: 1. Adagio", None, None, None);
+        assert_eq!(op27.work, "Piano Sonata No. 14, Op. 27");
+        assert_eq!(op27.movement, "Adagio");
+        assert_eq!(op27.movement_number, Some(1));
+
+        let d960 = split_work_and_movement("Piano Sonata in B-flat major, D. 960: I. Molto moderato", None, None, None);
+        assert_eq!(d960.work, "Piano Sonata in B-flat major, D. 960");
+        assert_eq!(d960.movement, "Molto moderato");
+        assert_eq!(d960.movement_number, Some(1));
+
+        assert_eq!(
+            abbreviate_ensemble("Bavarian Radio Symphony Orchestra"),
+            "BRSO"
+        );
+        assert_eq!(
+            abbreviate_ensemble("Example Radio Symphony Orchestra"),
+            "Example RSO"
+        );
+
+        let np = format_classical_now_playing(
+            "Beethoven: Symphony No. 5, Op. 67: I. Allegro con brio",
+            Some("Beethoven: Symphony No. 5, Op. 67"),
+            Some("I. Allegro con brio"),
+            Some(1),
+            Some("Beethoven Symphonies"),
+            &["Ludwig van Beethoven".to_string()],
+            &["Berliner Philharmoniker".to_string()],
+            &["Herbert von Karajan".to_string()],
+            Some(1963),
+        );
+        assert_eq!(np.line1, "Beethoven: Symphony No. 5, Op. 67");
+        assert_eq!(np.work_title, "Symphony No. 5, Op. 67");
+        assert_eq!(np.line2, "I. Allegro con brio");
+        assert_eq!(np.line3_tiers.last().map(String::as_str), Some("BPO · Karajan · 1963"));
     }
 }

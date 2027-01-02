@@ -16,6 +16,7 @@ data class Uac2FormatAltSetting(
     val maxPacketSize: Int,
     val feedbackEndpointIn: Int?,
     val clockSourceId: Int,
+    val isHighSpeed: Boolean = true,
 )
 
 data class Uac2DeviceProfile(
@@ -46,8 +47,11 @@ object Uac2DescriptorParser {
     private const val SUBCLASS_AUDIOSTREAMING = 0x02
     private const val PROTOCOL_UAC2 = 0x20
 
+    private const val AC_INPUT_TERMINAL = 0x02
+    private const val AC_OUTPUT_TERMINAL = 0x03
     private const val AC_FEATURE_UNIT = 0x06
     private const val AC_CLOCK_SOURCE = 0x0A
+    private const val AC_CLOCK_SELECTOR = 0x0B
     private const val AS_GENERAL = 0x01
     private const val AS_FORMAT_TYPE = 0x02
 
@@ -57,6 +61,8 @@ object Uac2DescriptorParser {
         var hasHardwareVolume = false
         var hasHardwareMute = false
         val clockIds = mutableListOf<Int>()
+        val clockSelectorToSource = mutableMapOf<Int, Int>()
+        val terminalToClockLink = mutableMapOf<Int, Int>()
         val alts = mutableListOf<Uac2FormatAltSetting>()
 
         var curClass = 0
@@ -65,7 +71,7 @@ object Uac2DescriptorParser {
         var curIfNum = -1
         var curAlt = 0
 
-        var pendingClockId = 0
+        var pendingTerminalLink = 0
         var pendingIsPcm = false
         var pendingChannels = 0
         var pendingSubslot = 0
@@ -73,6 +79,21 @@ object Uac2DescriptorParser {
         var pendingEpOut = -1
         var pendingMaxPkt = 0
         var pendingFeedbackIn: Int? = null
+        var pendingEpInterval = 0
+
+        fun resolveClockSourceId(terminalLink: Int): Int {
+            if (terminalLink == 0) return clockIds.firstOrNull() ?: 0
+            val linkedClock = terminalToClockLink[terminalLink]
+            if (linkedClock != null && linkedClock != 0) {
+                return if (linkedClock in clockIds) {
+                    linkedClock
+                } else {
+                    clockSelectorToSource[linkedClock] ?: linkedClock
+                }
+            }
+            if (terminalLink in clockIds) return terminalLink
+            return clockIds.firstOrNull() ?: 0
+        }
 
         fun flushAlt() {
             if (curClass == USB_CLASS_AUDIO &&
@@ -83,6 +104,10 @@ object Uac2DescriptorParser {
                 pendingSubslot in 1..4 &&
                 pendingChannels in 1..8
             ) {
+                // UAC2 HS endpoints use 125 us microframes (bInterval 1..4 or maxPacket > 1023).
+                // Full-speed endpoints always have maxPacketSize <= 1023 and 1 ms frame intervals (bInterval == 1 with low pkt size).
+                val inferredHs =
+                    pendingMaxPkt > 1023 || (pendingEpInterval in 1..4 && pendingMaxPkt > 0 && pendingEpInterval != 0)
                 alts +=
                     Uac2FormatAltSetting(
                         interfaceNumber = curIfNum,
@@ -94,10 +119,11 @@ object Uac2DescriptorParser {
                         endpointAddressOut = pendingEpOut,
                         maxPacketSize = pendingMaxPkt,
                         feedbackEndpointIn = pendingFeedbackIn,
-                        clockSourceId = pendingClockId.ifZero { clockIds.firstOrNull() ?: 0 },
+                        clockSourceId = resolveClockSourceId(pendingTerminalLink),
+                        isHighSpeed = inferredHs,
                     )
             }
-            pendingClockId = 0
+            pendingTerminalLink = 0
             pendingIsPcm = false
             pendingChannels = 0
             pendingSubslot = 0
@@ -105,6 +131,7 @@ object Uac2DescriptorParser {
             pendingEpOut = -1
             pendingMaxPkt = 0
             pendingFeedbackIn = null
+            pendingEpInterval = 0
         }
 
         var off = 0
@@ -136,6 +163,23 @@ object Uac2DescriptorParser {
                         if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_CLOCK_SOURCE && len >= 8) {
                             val clockId = rawDescriptors[off + 3].toInt() and 0xFF
                             if (clockId !in clockIds) clockIds += clockId
+                        } else if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_CLOCK_SELECTOR && len >= 6) {
+                            // UAC2 Clock Selector: bClockID(3), bNrInPins(4), baCSourceID(5..)
+                            val selId = rawDescriptors[off + 3].toInt() and 0xFF
+                            val nrIn = rawDescriptors[off + 4].toInt() and 0xFF
+                            if (nrIn > 0) {
+                                clockSelectorToSource[selId] = rawDescriptors[off + 5].toInt() and 0xFF
+                            }
+                        } else if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_INPUT_TERMINAL && len >= 8) {
+                            // UAC2 Input Terminal: bTerminalID(3), wTerminalType(4..5), bAssocTerminal(6), bCSourceID(7)
+                            val termId = rawDescriptors[off + 3].toInt() and 0xFF
+                            val clkId = rawDescriptors[off + 7].toInt() and 0xFF
+                            if (termId > 0 && clkId > 0) terminalToClockLink[termId] = clkId
+                        } else if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_OUTPUT_TERMINAL && len >= 9) {
+                            // UAC2 Output Terminal: bTerminalID(3), ..., bCSourceID(8)
+                            val termId = rawDescriptors[off + 3].toInt() and 0xFF
+                            val clkId = rawDescriptors[off + 8].toInt() and 0xFF
+                            if (termId > 0 && clkId > 0) terminalToClockLink[termId] = clkId
                         } else if (curSubClass == SUBCLASS_AUDIOCONTROL && subType == AC_FEATURE_UNIT && len >= 10) {
                             // UAC2 Feature Unit: bUnitID(3), bSourceID(4), bmaControls(0)(5..8) [LE uint32]
                             val unitId = rawDescriptors[off + 3].toInt() and 0xFF
@@ -162,7 +206,7 @@ object Uac2DescriptorParser {
                                         ((rawDescriptors[off + 9].toInt() and 0xFF) shl 24)
                                 pendingIsPcm = fmtType == 1 && (bmFormats and 0x01) != 0
                                 pendingChannels = rawDescriptors[off + 10].toInt() and 0xFF
-                                pendingClockId = rawDescriptors[off + 3].toInt() and 0xFF
+                                pendingTerminalLink = rawDescriptors[off + 3].toInt() and 0xFF
                             } else if (subType == AS_FORMAT_TYPE && len >= 6) {
                                 // UAC2 Type I: bFormatType(3)=1, bSubslotSize(4), bBitResolution(5)
                                 if ((rawDescriptors[off + 3].toInt() and 0xFF) == 1) {
@@ -190,6 +234,7 @@ object Uac2DescriptorParser {
                             if (!isIn) {
                                 pendingEpOut = epAddr
                                 pendingMaxPkt = maxPkt
+                                pendingEpInterval = rawDescriptors[off + 6].toInt() and 0xFF
                             } else {
                                 pendingFeedbackIn = epAddr
                             }
@@ -202,15 +247,24 @@ object Uac2DescriptorParser {
         flushAlt()
 
         if (acInterface < 0 || alts.isEmpty()) return null
+        val resolvedAlts =
+            alts.map { alt ->
+                if (alt.clockSourceId == 0) {
+                    alt.copy(clockSourceId = clockIds.firstOrNull() ?: 0)
+                } else if (alt.clockSourceId !in clockIds && alt.clockSourceId in clockSelectorToSource) {
+                    alt.copy(clockSourceId = clockSelectorToSource[alt.clockSourceId] ?: alt.clockSourceId)
+                } else {
+                    alt
+                }
+            }
+
         return Uac2DeviceProfile(
             audioControlInterface = acInterface,
             clockSourceIds = clockIds,
-            streamingAlts = alts,
+            streamingAlts = resolvedAlts,
             featureUnitId = featureUnitId,
             hasHardwareVolume = hasHardwareVolume,
             hasHardwareMute = hasHardwareMute,
         )
     }
-
-    private fun Int.ifZero(fallback: () -> Int): Int = if (this != 0) this else fallback()
 }

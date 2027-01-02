@@ -40,6 +40,8 @@ class Uac2DelegatingAudioSink(
         private set
 
     private var activeFormat: Format? = null
+    private var lastAudioSinkConfig: AudioSinkConfig? = null
+    private var isPlayingState: Boolean = false
     private var bytesWritten: Long = 0L
     private var ended: Boolean = false
 
@@ -68,6 +70,7 @@ class Uac2DelegatingAudioSink(
     override fun configure(audioSinkConfig: AudioSinkConfig) {
         val fmt = audioSinkConfig.format
         activeFormat = fmt
+        lastAudioSinkConfig = audioSinkConfig
         bytesWritten = 0L
         ended = false
         val opened =
@@ -92,6 +95,7 @@ class Uac2DelegatingAudioSink(
     @Deprecated("Deprecated in Java")
     override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
         activeFormat = inputFormat
+        lastAudioSinkConfig = null
         bytesWritten = 0L
         ended = false
         val opened =
@@ -116,6 +120,7 @@ class Uac2DelegatingAudioSink(
     }
 
     override fun play() {
+        isPlayingState = true
         if (!isUac2Active) delegate.play()
     }
 
@@ -133,11 +138,18 @@ class Uac2DelegatingAudioSink(
             closeUac2()
             isUac2Active = false
             onUac2StateChanged?.invoke(false)
-            activeFormat?.let {
-                @Suppress("DEPRECATION")
-                delegate.configure(it, 0, null)
+            val savedCfg = lastAudioSinkConfig
+            if (savedCfg != null) {
+                delegate.configure(savedCfg)
+            } else {
+                activeFormat?.let {
+                    @Suppress("DEPRECATION")
+                    delegate.configure(it, 0, null)
+                }
             }
-            delegate.play()
+            if (isPlayingState) {
+                delegate.play()
+            }
             return delegate.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
         }
         bytesWritten += written
@@ -205,6 +217,7 @@ class Uac2DelegatingAudioSink(
     override fun setVolume(volume: Float) = delegate.setVolume(volume)
 
     override fun pause() {
+        isPlayingState = false
         if (!isUac2Active) delegate.pause()
     }
 

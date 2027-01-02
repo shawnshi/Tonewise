@@ -229,53 +229,86 @@ internal sealed class AsioNativeDsdOutput : IWavePlayer
         return IntPtr.Zero;
     }
 
+    private int _inFlightCallbacks;
+
+    private static readonly WaitCallback NotifyStoppedCallback = static state =>
+    {
+        if (state is AsioNativeDsdOutput self)
+        {
+            self.PlaybackStopped?.Invoke(self, new StoppedEventArgs());
+        }
+    };
+
     private void OnBufferSwitch(int doubleBufferIndex, bool directProcess)
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        int len = _bufferSizeBytes;
-        bool emitSilence = Volatile.Read(ref _paused) != 0 || Volatile.Read(ref _eof) != 0;
-        int readBytes = 0;
-        if (!emitSilence)
+        Interlocked.Increment(ref _inFlightCallbacks);
+        try
         {
-            readBytes = _reader.ReadRawDsdBytes(_rawScratch, 0, _rawScratch.Length);
-            if (readBytes <= 0)
+            if (Volatile.Read(ref _disposed) != 0) return;
+            int len = _bufferSizeBytes;
+            bool emitSilence = Volatile.Read(ref _paused) != 0 || Volatile.Read(ref _eof) != 0;
+            int readBytes = 0;
+            if (!emitSilence)
             {
-                Volatile.Write(ref _eof, 1);
-                emitSilence = true;
+                try
+                {
+                    readBytes = _reader.ReadRawDsdBytes(_rawScratch, 0, _rawScratch.Length);
+                    if (readBytes <= 0)
+                    {
+                        Volatile.Write(ref _eof, 1);
+                        emitSilence = true;
+                    }
+                }
+                catch
+                {
+                    Volatile.Write(ref _eof, 1);
+                    emitSilence = true;
+                    readBytes = 0;
+                }
+            }
+
+            int bufSlot = doubleBufferIndex & 1;
+            for (int c = 0; c < _channels; c++)
+            {
+                IntPtr dstPtr = _outputBufferPtrs[c * 2 + bufSlot];
+                if (dstPtr == IntPtr.Zero) continue;
+                int chBytes = Math.Min(len, Math.Max(0, readBytes / _channels));
+                if (!emitSilence && chBytes > 0)
+                {
+                    for (int i = 0; i < chBytes; i++)
+                    {
+                        _chScratch[i] = _rawScratch[i * _channels + c];
+                    }
+                    unsafe
+                    {
+                        var dstSpan = new Span<byte>((void*)dstPtr, len);
+                        PackDsdChannelBuffer(_chScratch.AsSpan(0, chBytes), dstSpan, _outputSampleType);
+                    }
+                }
+                else
+                {
+                    unsafe
+                    {
+                        var dstSpan = new Span<byte>((void*)dstPtr, len);
+                        PackDsdChannelBuffer(ReadOnlySpan<byte>.Empty, dstSpan, _outputSampleType);
+                    }
+                }
+            }
+
+            if (Volatile.Read(ref _eof) != 0 && Interlocked.Exchange(ref _playing, 0) != 0)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(NotifyStoppedCallback, this);
             }
         }
-
-        int bufSlot = doubleBufferIndex & 1;
-        for (int c = 0; c < _channels; c++)
+        catch
         {
-            IntPtr dstPtr = _outputBufferPtrs[c * 2 + bufSlot];
-            if (dstPtr == IntPtr.Zero) continue;
-            int chBytes = Math.Min(len, Math.Max(0, readBytes / _channels));
-            if (!emitSilence && chBytes > 0)
-            {
-                for (int i = 0; i < chBytes; i++)
-                {
-                    _chScratch[i] = _rawScratch[i * _channels + c];
-                }
-                unsafe
-                {
-                    var dstSpan = new Span<byte>((void*)dstPtr, len);
-                    PackDsdChannelBuffer(_chScratch.AsSpan(0, chBytes), dstSpan, _outputSampleType);
-                }
-            }
-            else
-            {
-                unsafe
-                {
-                    var dstSpan = new Span<byte>((void*)dstPtr, len);
-                    PackDsdChannelBuffer(ReadOnlySpan<byte>.Empty, dstSpan, _outputSampleType);
-                }
-            }
+            // Never allow managed exceptions to escape into unmanaged ASIO driver callback frames.
+            Volatile.Write(ref _eof, 1);
         }
-
-        if (Volatile.Read(ref _eof) != 0 && Interlocked.Exchange(ref _playing, 0) != 0)
+        finally
         {
-            ThreadPool.QueueUserWorkItem(_ => PlaybackStopped?.Invoke(this, new StoppedEventArgs()));
+            Interlocked.Decrement(ref _inFlightCallbacks);
         }
     }
 
@@ -317,6 +350,19 @@ internal sealed class AsioNativeDsdOutput : IWavePlayer
             _staActor.Invoke(() =>
             {
                 try { _driver?.Stop(); } catch { }
+            });
+        }
+        catch { }
+        // Fence against any in-flight unmanaged ASIO callback before freeing DMA buffers.
+        long deadline = Environment.TickCount64 + 500;
+        while (Volatile.Read(ref _inFlightCallbacks) > 0 && Environment.TickCount64 < deadline)
+        {
+            Thread.SpinWait(64);
+        }
+        try
+        {
+            _staActor.Invoke(() =>
+            {
                 try { _driver?.DisposeBuffers(); } catch { }
                 try { _driver?.ReleaseComAsioDriver(); } catch { }
                 _driver = null;

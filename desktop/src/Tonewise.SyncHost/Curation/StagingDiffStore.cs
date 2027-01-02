@@ -124,6 +124,8 @@ public sealed class StagingDiffStore
         };
 
     private static readonly ConcurrentDictionary<string, byte> InitializedStoreKeys = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> ActiveRollbackClaims = new(StringComparer.Ordinal);
+    private const long StaleRollbackClaimTimeoutMs = 5 * 60 * 1000;
     private readonly object _schemaInitGate = new();
 
     public string DbPath { get; }
@@ -273,7 +275,7 @@ public sealed class StagingDiffStore
                     status = $status,
                     batch_id = NULL,
                     created_at_ms = excluded.created_at_ms
-                WHERE COALESCE(staging_diff_queue.status, '') != 'Committed';
+                WHERE COALESCE(staging_diff_queue.status, '') = 'Pending';
                 """;
             cmd.Parameters.AddWithValue("$id", id);
             cmd.Parameters.AddWithValue("$uid", p.TrackUid);
@@ -737,16 +739,62 @@ public sealed class StagingDiffStore
         using var stateConn = OpenStateConnection();
 
         var items = new List<(string ProposalId, string TrackUid, string FieldName, string? OriginalValue, string? SuggestedValue)>();
+        bool hasClaimTsCol = false;
+        using (var colCheck = stateConn.CreateCommand())
+        {
+            colCheck.CommandText = "SELECT name FROM pragma_table_info('curation_batches');";
+            using var colReader = colCheck.ExecuteReader();
+            while (colReader.Read())
+            {
+                if (string.Equals(colReader.GetString(0), "rollback_claimed_at_ms", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasClaimTsCol = true;
+                    break;
+                }
+            }
+        }
+        if (!hasClaimTsCol)
+        {
+            try
+            {
+                using var alter = stateConn.CreateCommand();
+                alter.CommandText = "ALTER TABLE curation_batches ADD COLUMN rollback_claimed_at_ms INTEGER NOT NULL DEFAULT 0;";
+                alter.ExecuteNonQuery();
+                hasClaimTsCol = true;
+            }
+            catch
+            {
+                // Best-effort; fall back to in-process guard only
+            }
+        }
+
+        if (!ActiveRollbackClaims.TryAdd(batchId, 0))
+        {
+            return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
+        }
+
+        bool claimedInDb = false;
         using (var claimTx = TonewiseSqlite.BeginImmediateTransaction(stateConn))
         {
             using (var checkCmd = stateConn.CreateCommand())
             {
                 checkCmd.Transaction = claimTx;
-                checkCmd.CommandText = "SELECT rolled_back FROM curation_batches WHERE batch_id = $bid;";
+                checkCmd.CommandText = hasClaimTsCol
+                    ? "SELECT rolled_back, rollback_claimed_at_ms FROM curation_batches WHERE batch_id = $bid;"
+                    : "SELECT rolled_back, 0 FROM curation_batches WHERE batch_id = $bid;";
                 checkCmd.Parameters.AddWithValue("$bid", batchId);
-                object? res = checkCmd.ExecuteScalar();
-                if (res is null || Convert.ToInt64(res) != 0)
+                using var reader = checkCmd.ExecuteReader();
+                if (!reader.Read())
                 {
+                    ActiveRollbackClaims.TryRemove(batchId, out _);
+                    return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
+                }
+                long rolledBack = reader.IsDBNull(0) ? 0 : reader.GetInt64(0);
+                long claimedAtMs = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
+                bool canReclaimStale = rolledBack == 2 && (nowMs - claimedAtMs >= StaleRollbackClaimTimeoutMs || claimedAtMs == 0);
+                if (rolledBack != 0 && !canReclaimStale)
+                {
+                    ActiveRollbackClaims.TryRemove(batchId, out _);
                     return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
                 }
             }
@@ -777,14 +825,23 @@ public sealed class StagingDiffStore
             using (var claimCmd = stateConn.CreateCommand())
             {
                 claimCmd.Transaction = claimTx;
-                claimCmd.CommandText = "UPDATE curation_batches SET rolled_back = 2 WHERE batch_id = $bid AND rolled_back = 0;";
+                claimCmd.CommandText = hasClaimTsCol
+                    ? "UPDATE curation_batches SET rolled_back = 2, rollback_claimed_at_ms = $now WHERE batch_id = $bid AND (rolled_back = 0 OR (rolled_back = 2 AND (rollback_claimed_at_ms = 0 OR $now - rollback_claimed_at_ms >= $stale)));"
+                    : "UPDATE curation_batches SET rolled_back = 2 WHERE batch_id = $bid AND (rolled_back = 0 OR rolled_back = 2);";
                 claimCmd.Parameters.AddWithValue("$bid", batchId);
+                if (hasClaimTsCol)
+                {
+                    claimCmd.Parameters.AddWithValue("$now", nowMs);
+                    claimCmd.Parameters.AddWithValue("$stale", StaleRollbackClaimTimeoutMs);
+                }
                 if (claimCmd.ExecuteNonQuery() == 0)
                 {
+                    ActiveRollbackClaims.TryRemove(batchId, out _);
                     return new RollbackBatchResult(0, [], new Dictionary<string, Dictionary<string, string?>>());
                 }
             }
             claimTx.Commit();
+            claimedInDb = true;
         }
 
         try
@@ -850,7 +907,9 @@ public sealed class StagingDiffStore
 
             using var markBatchCmd = stateConn.CreateCommand();
             markBatchCmd.Transaction = stateTx;
-            markBatchCmd.CommandText = "UPDATE curation_batches SET rolled_back = $rb WHERE batch_id = $bid;";
+            markBatchCmd.CommandText = hasClaimTsCol
+                ? "UPDATE curation_batches SET rolled_back = $rb, rollback_claimed_at_ms = 0 WHERE batch_id = $bid;"
+                : "UPDATE curation_batches SET rolled_back = $rb WHERE batch_id = $bid;";
             markBatchCmd.Parameters.AddWithValue("$rb", skippedCount == 0 ? 1 : 0);
             markBatchCmd.Parameters.AddWithValue("$bid", batchId);
             markBatchCmd.ExecuteNonQuery();
@@ -862,18 +921,27 @@ public sealed class StagingDiffStore
         }
         catch
         {
-            try
+            if (claimedInDb)
             {
-                using var resetCmd = stateConn.CreateCommand();
-                resetCmd.CommandText = "UPDATE curation_batches SET rolled_back = 0 WHERE batch_id = $bid AND rolled_back = 2;";
-                resetCmd.Parameters.AddWithValue("$bid", batchId);
-                resetCmd.ExecuteNonQuery();
-            }
-            catch
-            {
-                // Best-effort release of provisional claim
+                try
+                {
+                    using var resetCmd = stateConn.CreateCommand();
+                    resetCmd.CommandText = hasClaimTsCol
+                        ? "UPDATE curation_batches SET rolled_back = 0, rollback_claimed_at_ms = 0 WHERE batch_id = $bid AND rolled_back = 2;"
+                        : "UPDATE curation_batches SET rolled_back = 0 WHERE batch_id = $bid AND rolled_back = 2;";
+                    resetCmd.Parameters.AddWithValue("$bid", batchId);
+                    resetCmd.ExecuteNonQuery();
+                }
+                catch
+                {
+                    // Best-effort release of provisional claim
+                }
             }
             throw;
+        }
+        finally
+        {
+            ActiveRollbackClaims.TryRemove(batchId, out _);
         }
     }
 

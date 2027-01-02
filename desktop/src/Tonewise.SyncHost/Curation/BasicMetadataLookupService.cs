@@ -295,6 +295,21 @@ public sealed partial class BasicMetadataLookupService
             }
         }
 
+        // Pre-group library audio paths by directory once (O(N)) instead of scanning fullLibraryContext per album (O(A * N)).
+        var pathsByDir = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ctxItem in fullLibraryContext ?? targets)
+        {
+            if (string.IsNullOrWhiteSpace(ctxItem.FullPath)) continue;
+            string ctxDir = (ctxItem.AlbumDirectory ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (ctxDir.Length == 0) continue;
+            if (!pathsByDir.TryGetValue(ctxDir, out var list))
+            {
+                list = [];
+                pathsByDir[ctxDir] = list;
+            }
+            list.Add(ctxItem.FullPath);
+        }
+
         // Process Album Buckets (album-first anchor -> tracklist propagation -> 1 cover write per folder) + Singletons concurrently
         int workerCount = Math.Clamp(Environment.ProcessorCount * 2, 6, 12);
         using var gate = new SemaphoreSlim(workerCount, workerCount);
@@ -308,12 +323,9 @@ public sealed partial class BasicMetadataLookupService
                 try
                 {
                     consensusMap.TryGetValue(dirKey, out var sib);
-                    var dirAudioPaths = (fullLibraryContext ?? targets)
-                        .Where(x => string.Equals((x.AlbumDirectory ?? "").TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), dirKey, StringComparison.OrdinalIgnoreCase))
-                        .Select(x => x.FullPath)
-                        .Where(p => !string.IsNullOrWhiteSpace(p))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
+                    var dirAudioPaths = pathsByDir.TryGetValue(dirKey, out var rawPaths)
+                        ? rawPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                        : [];
 
                     // Tier 0 album cover extraction once per folder before any network call
                     bool coverSavedInDir = false;

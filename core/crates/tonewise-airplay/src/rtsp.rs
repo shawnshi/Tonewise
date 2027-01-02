@@ -398,7 +398,13 @@ impl Ap2RtspClient {
                 if let Some(pos) = find_subslice(&reader.buf, b"\r\n\r\n") {
                     Some(pos)
                 } else {
+                    if reader.buf.len() > 32768 {
+                        return Err("encrypted RTSP response header too large".to_string());
+                    }
                     reader.read_more(&mut self.stream, method)?;
+                    if reader.buf.len() > 32768 && find_subslice(&reader.buf, b"\r\n\r\n").is_none() {
+                        return Err("encrypted RTSP response header too large".to_string());
+                    }
                     continue;
                 }
             } else {

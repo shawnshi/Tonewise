@@ -908,11 +908,18 @@ public sealed partial class MainWindow : Window
         var result = await ShowDialogSafeAsync(dialog);
         if (result == ContentDialogResult.Primary)
         {
-            await SaveInlineInspectorMetadataAsync();
-            _inlineUnsavedDrafts.Clear();
-            _confirmedCloseWithUnsavedDrafts = true;
-            PersistMainWindowPlacement();
-            Close();
+            try
+            {
+                await SaveInlineInspectorMetadataAsync();
+                _inlineUnsavedDrafts.Clear();
+                _confirmedCloseWithUnsavedDrafts = true;
+                PersistMainWindowPlacement();
+                Close();
+            }
+            catch (Exception ex)
+            {
+                App.WriteCrashLog("OnMainAppWindowClosing.Save", ex);
+            }
         }
         else if (result == ContentDialogResult.Secondary)
         {

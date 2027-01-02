@@ -440,7 +440,7 @@ public static partial class LibraryDuplicateAuditService
             int legacyPlay = reader.IsDBNull(24) ? 0 : reader.GetInt32(24);
             int lastfmPlay = reader.IsDBNull(25) ? 0 : reader.GetInt32(25);
             int localExpPlay = reader.IsDBNull(26) ? 0 : reader.GetInt32(26);
-            int effectivePlays = Math.Max(playTotal, legacyPlay + lastfmPlay + localExpPlay);
+            int effectivePlays = Math.Max(playTotal, Math.Max(legacyPlay, lastfmPlay) + localExpPlay);
 
             result.Add(new IndexedTrackCandidate(
                 TrackUid: uid,

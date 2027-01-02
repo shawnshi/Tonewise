@@ -317,6 +317,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     private bool _isMuted;
     private bool _explicitUnmutePendingForNextOpen;
     private float? _savedPreDopHardwareDb;
+    private double? _savedPreDopLogicalAttenDb;
     private string? _savedPreDopDeviceId;
     private double _sleepFadeLinear = 1.0;
 
@@ -946,15 +947,17 @@ public sealed class TonewiseAudioEngine : IDisposable
                             doPProvider = candidateDop;
                             exclusiveOk = true;
                             doPOk = true;
-                            // Save pre-DoP hardware attenuation when user has not opted into Tonewise HW volume control,
-                            // then set unity 0 dB for DoP markers without clearing OS-level mute.
-                            if (!_useHardwareEndpointVolume
-                                && _hwVolumeController is { IsSupported: true } dopHw1
+                            // Save pre-DoP hardware attenuation in ALL volume modes before resetting DAC to unity 0 dB.
+                            if (_hwVolumeController is { IsSupported: true } dopHw1
                                 && dopHw1.TryGetMasterVolumeDb(out float preDopDb1)
                                 && preDopDb1 < -0.05f)
                             {
                                 _savedPreDopHardwareDb ??= preDopDb1;
                                 _savedPreDopDeviceId ??= resolvedDeviceId;
+                                if (_useHardwareEndpointVolume)
+                                {
+                                    _savedPreDopLogicalAttenDb ??= _volumeAttenuationDb;
+                                }
                             }
                             _hwVolumeController?.TryResetToUnityDb(allowUnmute: false);
                         }
@@ -980,13 +983,16 @@ public sealed class TonewiseAudioEngine : IDisposable
                                 doPProvider = candidateDop;
                                 exclusiveOk = true;
                                 doPOk = true;
-                                if (!_useHardwareEndpointVolume
-                                    && _hwVolumeController is { IsSupported: true } dopHw2
+                                if (_hwVolumeController is { IsSupported: true } dopHw2
                                     && dopHw2.TryGetMasterVolumeDb(out float preDopDb2)
                                     && preDopDb2 < -0.05f)
                                 {
                                     _savedPreDopHardwareDb ??= preDopDb2;
                                     _savedPreDopDeviceId ??= resolvedDeviceId;
+                                    if (_useHardwareEndpointVolume)
+                                    {
+                                        _savedPreDopLogicalAttenDb ??= _volumeAttenuationDb;
+                                    }
                                 }
                                 _hwVolumeController?.TryResetToUnityDb(allowUnmute: false);
                             }
@@ -1001,13 +1007,35 @@ public sealed class TonewiseAudioEngine : IDisposable
 
                 if (!doPOk && !_isAsioNativeDsdActive)
                 {
-                    if (!_useHardwareEndpointVolume && _savedPreDopHardwareDb is float restorePreDopDb)
+                    if (_savedPreDopHardwareDb is float restorePreDopDb)
                     {
                         if (string.Equals(resolvedDeviceId, _savedPreDopDeviceId, StringComparison.OrdinalIgnoreCase))
                         {
-                            _hwVolumeController?.TrySetMasterVolumeDb(restorePreDopDb, _isMuted, out _, allowUnmute: false);
+                            if (_useHardwareEndpointVolume && _savedPreDopLogicalAttenDb is double restoreLogicalDb)
+                            {
+                                _volumeAttenuationDb = restoreLogicalDb;
+                                _hwVolumeController?.TrySetMasterVolumeDb(restoreLogicalDb, _isMuted, out _, allowUnmute: false);
+                            }
+                            else
+                            {
+                                _hwVolumeController?.TrySetMasterVolumeDb(restorePreDopDb, _isMuted, out _, allowUnmute: false);
+                            }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(_savedPreDopDeviceId))
+                        {
+                            try
+                            {
+                                using var prevDev = AudioDeviceRouter.ResolveDevice(_savedPreDopDeviceId);
+                                if (prevDev is not null)
+                                {
+                                    using var prevCtl = new HardwareEndpointVolumeController(prevDev);
+                                    prevCtl.TrySetMasterVolumeDb(restorePreDopDb, _isMuted, out _, allowUnmute: false);
+                                }
+                            }
+                            catch { }
                         }
                         _savedPreDopHardwareDb = null;
+                        _savedPreDopLogicalAttenDb = null;
                         _savedPreDopDeviceId = null;
                     }
                     if (sourceSamples is null)
@@ -2272,6 +2300,7 @@ public sealed class TonewiseAudioEngine : IDisposable
     {
         bool acquirePower = false;
         bool releasePower = false;
+        IWavePlayer? outputToPlay = null;
         lock (_engineLock)
         {
             if (_output is null) return;
@@ -2282,8 +2311,22 @@ public sealed class TonewiseAudioEngine : IDisposable
             }
             else
             {
-                ResumeFromPauseLocked();
+                outputToPlay = PrepareResumeFromPauseLocked();
                 acquirePower = true;
+            }
+        }
+        if (outputToPlay is not null)
+        {
+            try
+            {
+                if (outputToPlay.PlaybackState != PlaybackState.Playing)
+                {
+                    outputToPlay.Play();
+                }
+            }
+            catch
+            {
+                // Ignore transient device resume failures during teardown
             }
         }
         if (releasePower) _powerGuard.ReleaseImmediate();
@@ -2344,21 +2387,30 @@ public sealed class TonewiseAudioEngine : IDisposable
                 Thread.Sleep(5);
             }
 
+            bool shouldPause = false;
             lock (_engineLock)
             {
                 if (Volatile.Read(ref _transportOpGen) == gen && ReferenceEquals(_output, capturedOutput))
                 {
-                    try
-                    {
-                        if (capturedOutput.PlaybackState == PlaybackState.Playing)
-                        {
-                            capturedOutput.Pause();
-                        }
-                    }
-                    catch
-                    {
-                        // Ignore device pause transient during teardown
-                    }
+                    shouldPause = capturedOutput.PlaybackState == PlaybackState.Playing;
+                }
+            }
+            if (shouldPause)
+            {
+                try
+                {
+                    // Invoke Pause() outside _engineLock to prevent AB-BA deadlock with gapless onTransitionSync / ASIO STA.
+                    capturedOutput.Pause();
+                }
+                catch
+                {
+                    // Ignore device pause transient during teardown
+                }
+            }
+            lock (_engineLock)
+            {
+                if (Volatile.Read(ref _transportOpGen) == gen && ReferenceEquals(_output, capturedOutput))
+                {
                     Interlocked.Exchange(ref _timerGuard, null)?.Dispose();
                     _pausePending = false;
                 }
@@ -2366,9 +2418,9 @@ public sealed class TonewiseAudioEngine : IDisposable
         });
     }
 
-    private void ResumeFromPauseLocked()
+    private IWavePlayer? PrepareResumeFromPauseLocked()
     {
-        if (_output is null) return;
+        if (_output is null) return null;
         Interlocked.Increment(ref _transportOpGen);
         _pauseRequested = false;
         _timerGuard ??= new HighResolutionTimerGuard();
@@ -2378,18 +2430,16 @@ public sealed class TonewiseAudioEngine : IDisposable
             _pausePending = false;
             _dsp?.BeginTransportFadeIn(durationMs: 15.0, startFromZero: false);
             _activeDoPProvider?.ResetTransportFadeFull();
-            if (_output.PlaybackState != PlaybackState.Playing)
-            {
-                _output.Play();
-            }
+            return _output.PlaybackState != PlaybackState.Playing ? _output : null;
         }
         // Clear stale FIR/Crossfeed/Limiter tails before resuming from paused silence
-        else if (_output.PlaybackState != PlaybackState.Playing)
+        if (_output.PlaybackState != PlaybackState.Playing)
         {
             _dsp?.ResetFilterStatesAndBeginFadeIn(durationMs: 15.0, startFromZero: true);
             _activeDoPProvider?.ResetTransportFadeFull();
-            _output.Play();
+            return _output;
         }
+        return null;
     }
 
     public bool ConsumePendingNaturalEnd()
@@ -2561,13 +2611,23 @@ public sealed class TonewiseAudioEngine : IDisposable
         {
             _playSessionGen++;
             if (_isDoPActive
-                && !_useHardwareEndpointVolume
-                && _savedPreDopHardwareDb is float restoreOnStopDb
-                && string.Equals(_cachedDeviceId, _savedPreDopDeviceId, StringComparison.OrdinalIgnoreCase))
+                && _savedPreDopHardwareDb is float restoreOnStopDb)
             {
-                _hwVolumeController?.TrySetMasterVolumeDb(restoreOnStopDb, _isMuted, out _, allowUnmute: false);
+                if (string.Equals(_cachedDeviceId, _savedPreDopDeviceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_useHardwareEndpointVolume && _savedPreDopLogicalAttenDb is double restoreStopLogicalDb)
+                    {
+                        _volumeAttenuationDb = restoreStopLogicalDb;
+                        _hwVolumeController?.TrySetMasterVolumeDb(restoreStopLogicalDb, _isMuted, out _, allowUnmute: false);
+                    }
+                    else
+                    {
+                        _hwVolumeController?.TrySetMasterVolumeDb(restoreOnStopDb, _isMuted, out _, allowUnmute: false);
+                    }
+                }
             }
             _savedPreDopHardwareDb = null;
+            _savedPreDopLogicalAttenDb = null;
             _savedPreDopDeviceId = null;
             detached = DetachPlaybackHandlesLocked();
             pendingTeardown = _pendingErrorTeardown;

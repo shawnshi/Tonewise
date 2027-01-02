@@ -133,6 +133,254 @@ fn split_artists_json_impl(raw: &str) -> String {
     serde_json::to_string(&out).unwrap_or_else(|e| json_error(&e.to_string()))
 }
 
+fn classical_dispatch_json_impl(request_json: &str) -> String {
+    use serde_json::{Value, json};
+    use tonewise_metadata::classical as cm;
+
+    let req: Value = match serde_json::from_str(request_json) {
+        Ok(v) => v,
+        Err(e) => return json_error(&format!("invalid classical request json: {e}")),
+    };
+    let op = match req.get("op").and_then(Value::as_str) {
+        Some(s) => s,
+        None => return json_error("missing 'op' field"),
+    };
+
+    let s = |v: &Value, k: &str| -> String {
+        v.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let s_opt = |v: &Value, k: &str| -> Option<String> {
+        v.get(k).and_then(Value::as_str).map(str::to_string)
+    };
+    let u32_opt = |v: &Value, k: &str| -> Option<u32> {
+        v.get(k).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+    };
+    let i32_opt = |v: &Value, k: &str| -> Option<i32> {
+        v.get(k).and_then(Value::as_i64).and_then(|n| i32::try_from(n).ok())
+    };
+    let str_vec = |v: &Value, k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let result = match op {
+        "is_classical_genre" => json!(cm::is_classical_genre(&s(&req, "genre"))),
+        "is_explicit_non_classical_genre" => {
+            json!(cm::is_explicit_non_classical_genre(&s(&req, "genre")))
+        }
+        "has_classical_work_signal" => json!(cm::has_classical_work_signal(&s(&req, "text"))),
+        "is_classical_track" => {
+            let genre = s(&req, "genre");
+            let work = s_opt(&req, "work");
+            let composer = s_opt(&req, "composer");
+            let conductor = s_opt(&req, "conductor");
+            let title = s(&req, "title");
+            json!(cm::is_classical_track(
+                &genre,
+                work.as_deref(),
+                composer.as_deref(),
+                conductor.as_deref(),
+                &title,
+            ))
+        }
+        "parse_roman_numeral" => json!(cm::parse_roman_numeral(&s(&req, "raw"))),
+        "format_roman_numeral" => {
+            let n = u32_opt(&req, "n").unwrap_or(0);
+            json!(cm::format_roman_numeral(n))
+        }
+        "normalize_classical_punctuation" => {
+            json!(cm::normalize_classical_punctuation(&s(&req, "text")))
+        }
+        "build_canonical_work_match_key" => {
+            json!(cm::build_canonical_work_match_key(&s(&req, "work")))
+        }
+        "parse_movement_prefix" => {
+            let (num, rest) = cm::parse_movement_prefix(&s(&req, "raw"));
+            json!({ "number": num, "remaining_title": rest })
+        }
+        "split_work_and_movement" => {
+            let raw_title = s(&req, "raw_title");
+            let exp_work = s_opt(&req, "explicit_work");
+            let exp_mvt = s_opt(&req, "explicit_movement");
+            let exp_num = u32_opt(&req, "explicit_mvt_num");
+            let parsed = cm::split_work_and_movement(
+                &raw_title,
+                exp_work.as_deref(),
+                exp_mvt.as_deref(),
+                exp_num,
+            );
+            json!(parsed)
+        }
+        "normalize_composer_name" => {
+            json!(tonewise_metadata::normalize_composer_name(&s(&req, "raw")))
+        }
+        "classify_composer_era" => {
+            json!(cm::classify_composer_era(&s(&req, "composer"), &s(&req, "genre")))
+        }
+        "classify_work_form" => {
+            json!(cm::classify_work_form(&s(&req, "work"), &s(&req, "genre")))
+        }
+        "is_ensemble_name" => json!(cm::is_ensemble_name(&s(&req, "name"))),
+        "repair_ensemble_name" => json!(cm::repair_ensemble_name(&s(&req, "name"))),
+        "resolve_known_conductor" => json!(cm::is_known_conductor(&s(&req, "name"))),
+        "extract_known_conductors" => {
+            json!(cm::extract_known_conductors(&str_vec(&req, "candidates")))
+        }
+        "strip_composer_leak" => {
+            json!(cm::strip_composer_leak_from_performers(
+                &str_vec(&req, "performers"),
+                &str_vec(&req, "composers"),
+            ))
+        }
+        "separate_performers" => {
+            let artists = str_vec(&req, "artists");
+            let album_artist = s_opt(&req, "album_artist");
+            let conductors = str_vec(&req, "conductors");
+            let exp_orch = s_opt(&req, "explicit_orchestra");
+            let exp_solo = str_vec(&req, "explicit_soloists");
+            json!(cm::separate_performers(
+                &artists,
+                album_artist.as_deref(),
+                &conductors,
+                exp_orch.as_deref(),
+                &exp_solo,
+            ))
+        }
+        "abbreviate_ensemble" => json!(cm::abbreviate_ensemble(&s(&req, "name"))),
+        "short_surname" => json!(cm::short_surname(&s(&req, "name"))),
+        "build_credit_tiers" => {
+            let composer = s(&req, "composer");
+            let conductors = str_vec(&req, "conductors");
+            let soloists = str_vec(&req, "soloists");
+            let ensemble = s_opt(&req, "ensemble");
+            let year = i32_opt(&req, "year");
+            json!(cm::build_classical_credit_tiers(
+                &composer,
+                &conductors,
+                &soloists,
+                ensemble.as_deref(),
+                year,
+            ))
+        }
+        "format_composer_work_line" => {
+            let composer = s(&req, "composer");
+            let work_title = s(&req, "work_title");
+            let fallback = s_opt(&req, "fallback_title");
+            json!(cm::format_classical_composer_work_line(
+                &composer,
+                &work_title,
+                fallback.as_deref(),
+            ))
+        }
+        "strip_leading_composer_prefix" => {
+            json!(cm::strip_leading_composer_prefix(
+                &s(&req, "work_title"),
+                &str_vec(&req, "composers"),
+            ))
+        }
+        "build_performer_credit_tiers" => {
+            json!(cm::build_classical_performer_credit_tiers(
+                &str_vec(&req, "artists"),
+                &str_vec(&req, "conductors"),
+                i32_opt(&req, "year"),
+            ))
+        }
+        "format_now_playing" => {
+            let raw_title = s(&req, "raw_title");
+            let exp_work = s_opt(&req, "explicit_work");
+            let exp_mvt = s_opt(&req, "explicit_movement");
+            let exp_num = u32_opt(&req, "explicit_mvt_num");
+            let album = s_opt(&req, "album");
+            let composers = str_vec(&req, "composers");
+            let artists = str_vec(&req, "artists");
+            let conductors = str_vec(&req, "conductors");
+            let year = i32_opt(&req, "year");
+            json!(cm::format_classical_now_playing(
+                &raw_title,
+                exp_work.as_deref(),
+                exp_mvt.as_deref(),
+                exp_num,
+                album.as_deref(),
+                &composers,
+                &artists,
+                &conductors,
+                year,
+            ))
+        }
+        "batch_analyze_tracks" => {
+            let items = req
+                .get("tracks")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|t| {
+                            let genre = s(t, "genre");
+                            let work = s_opt(t, "work");
+                            let movement = s_opt(t, "movement");
+                            let mvt_num = u32_opt(t, "movement_number");
+                            let composer = s_opt(t, "composer");
+                            let conductor = s_opt(t, "conductor");
+                            let title = s(t, "title");
+                            let is_classical = cm::is_classical_track(
+                                &genre,
+                                work.as_deref(),
+                                composer.as_deref(),
+                                conductor.as_deref(),
+                                &title,
+                            );
+                            let parsed = if is_classical {
+                                cm::split_work_and_movement(
+                                    &title,
+                                    work.as_deref(),
+                                    movement.as_deref(),
+                                    mvt_num,
+                                )
+                            } else {
+                                cm::ParsedWorkMovement {
+                                    work: work.unwrap_or_default(),
+                                    movement: movement.unwrap_or_default(),
+                                    movement_number: mvt_num,
+                                }
+                            };
+                            let era = if is_classical {
+                                cm::classify_composer_era(composer.as_deref().unwrap_or(""), &genre)
+                            } else {
+                                None
+                            };
+                            let form = if is_classical {
+                                cm::classify_work_form(&parsed.work, &genre)
+                            } else {
+                                "other"
+                            };
+                            json!({
+                                "is_classical": is_classical,
+                                "era": era,
+                                "form": form,
+                                "work": parsed.work,
+                                "movement": parsed.movement,
+                                "movement_number": parsed.movement_number,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            json!(items)
+        }
+        other => return json_error(&format!("unknown classical op: {other}")),
+    };
+    serde_json::to_string(&result).unwrap_or_else(|e| json_error(&e.to_string()))
+}
+
 fn evaluate_scene_json_impl(scene_json: &str, tracks_json: &str) -> String {
     let scene: SceneCard = match serde_json::from_str(scene_json) {
         Ok(s) => s,
@@ -2000,6 +2248,18 @@ pub unsafe extern "C" fn tonewise_compose_dsp_json(request_json: *const c_char) 
     ffi_catch(|| compose_dsp_json_impl(req))
 }
 
+/// # Safety
+/// `request_json` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tonewise_classical_dispatch_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    let Some(req) = (unsafe { read_c_str(request_json) }) else {
+        return into_c_string(json_error("null or invalid utf-8 input"));
+    };
+    ffi_catch(|| classical_dispatch_json_impl(req))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tonewise_default_auto_eq_catalog_json() -> *mut c_char {
     ffi_catch(default_auto_eq_catalog_json_impl)
@@ -2312,11 +2572,15 @@ pub unsafe extern "C" fn tonewise_stream_open_range(
 /// `cue_utf8` must be a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tonewise_parse_cue_json(cue_utf8: *const c_char) -> *mut c_char {
-    let Some(text) = (unsafe { read_c_str(cue_utf8) }) else {
-        return into_c_string(json_error("null cue text"));
-    };
-    let sheet = tonewise_metadata::parse_cue_sheet(&text);
-    into_c_string(serde_json::to_string(&sheet).unwrap_or_else(|e| json_error(&e.to_string())))
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(text) = (unsafe { read_c_str(cue_utf8) }) else {
+            return json_error("null cue text");
+        };
+        let sheet = tonewise_metadata::parse_cue_sheet(&text);
+        serde_json::to_string(&sheet).unwrap_or_else(|e| json_error(&e.to_string()))
+    }))
+    .unwrap_or_else(|_| json_error("panic in tonewise_parse_cue_json"));
+    into_c_string(out)
 }
 
 /// Probes a Scarlet Book SACD ISO file and returns metadata JSON. Caller must free with `tonewise_free_string`.
@@ -2325,16 +2589,19 @@ pub unsafe extern "C" fn tonewise_parse_cue_json(cue_utf8: *const c_char) -> *mu
 /// `path_utf8` must be a valid NUL-terminated UTF-8 string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tonewise_probe_sacd_iso_json(path_utf8: *const c_char) -> *mut c_char {
-    let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
-        return into_c_string(json_error("null path"));
-    };
-    let out = match File::open(&path) {
-        Ok(mut f) => match tonewise_metadata::parse_sacd_iso(&mut f) {
-            Ok(info) => serde_json::to_string(&info).unwrap_or_else(|e| json_error(&e.to_string())),
-            Err(e) => json_error(&e),
-        },
-        Err(e) => json_error(&format!("open failed: {e}")),
-    };
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(path) = (unsafe { read_c_str(path_utf8) }) else {
+            return json_error("null path");
+        };
+        match File::open(&path) {
+            Ok(mut f) => match tonewise_metadata::parse_sacd_iso(&mut f) {
+                Ok(info) => serde_json::to_string(&info).unwrap_or_else(|e| json_error(&e.to_string())),
+                Err(e) => json_error(&e),
+            },
+            Err(e) => json_error(&format!("open failed: {e}")),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic in tonewise_probe_sacd_iso_json"));
     into_c_string(out)
 }
 
@@ -2789,17 +3056,25 @@ pub unsafe extern "C" fn tonewise_dsp_load_fir_ir(
         return -1;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
+        let max_taps = tonewise_dsp_core::MAX_FIR_TAPS;
+        let max_f64_len = (isize::MAX as usize) / std::mem::size_of::<f64>();
         let l = if !left_ir.is_null() && left_len > 0 {
+            if left_len > max_taps || left_len > max_f64_len || !left_ir.is_aligned() {
+                return -1;
+            }
             unsafe { std::slice::from_raw_parts(left_ir, left_len) }
         } else {
             &[]
         };
         let r = if !right_ir.is_null() && right_len > 0 {
+            if right_len > max_taps || right_len > max_f64_len || !right_ir.is_aligned() {
+                return -1;
+            }
             unsafe { std::slice::from_raw_parts(right_ir, right_len) }
         } else {
             &[]
         };
+        let engine = unsafe { &mut *(handle as *mut TonewiseRtDspEngine) };
         engine.load_fir_ir(l, r, ir_sample_rate_hz, dry_wet_mix);
         0
     }))
@@ -2843,13 +3118,16 @@ pub extern "C" fn tonewise_resampler_create(
     if in_rate_hz == 0 || out_rate_hz == 0 || channels == 0 {
         return std::ptr::null_mut();
     }
-    let resampler = RustHighPrecisionResampler::new(
-        in_rate_hz,
-        out_rate_hz,
-        channels as usize,
-        ResamplerPhaseMode::from_u8(phase_mode),
-    );
-    Box::into_raw(Box::new(resampler)) as *mut c_void
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let resampler = RustHighPrecisionResampler::new(
+            in_rate_hz,
+            out_rate_hz,
+            channels as usize,
+            ResamplerPhaseMode::from_u8(phase_mode),
+        );
+        Box::into_raw(Box::new(resampler)) as *mut c_void
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
@@ -2885,14 +3163,31 @@ pub unsafe extern "C" fn tonewise_resampler_process_f64(
     out_buf: *mut f64,
     out_max_frames: usize,
 ) -> usize {
-    if handle.is_null() || in_buf.is_null() || out_buf.is_null() || in_frames == 0 || out_max_frames == 0 {
+    if handle.is_null()
+        || in_buf.is_null()
+        || out_buf.is_null()
+        || in_frames == 0
+        || out_max_frames == 0
+        || !in_buf.is_aligned()
+        || !out_buf.is_aligned()
+    {
         return 0;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let r = unsafe { &mut *(handle as *mut RustHighPrecisionResampler) };
         let ch = r.channels();
-        let inp = unsafe { std::slice::from_raw_parts(in_buf, in_frames * ch) };
-        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_max_frames * ch) };
+        let max_f64_len = (isize::MAX as usize) / std::mem::size_of::<f64>();
+        let Some(in_samples) = in_frames.checked_mul(ch) else {
+            return 0;
+        };
+        let Some(out_samples) = out_max_frames.checked_mul(ch) else {
+            return 0;
+        };
+        if in_samples > max_f64_len || out_samples > max_f64_len {
+            return 0;
+        }
+        let inp = unsafe { std::slice::from_raw_parts(in_buf, in_samples) };
+        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_samples) };
         r.process_interleaved(inp, in_frames, out)
     }))
     .unwrap_or(0)
@@ -2906,13 +3201,20 @@ pub unsafe extern "C" fn tonewise_resampler_flush_f64(
     out_buf: *mut f64,
     out_max_frames: usize,
 ) -> usize {
-    if handle.is_null() || out_buf.is_null() || out_max_frames == 0 {
+    if handle.is_null() || out_buf.is_null() || out_max_frames == 0 || !out_buf.is_aligned() {
         return 0;
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let r = unsafe { &mut *(handle as *mut RustHighPrecisionResampler) };
         let ch = r.channels();
-        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_max_frames * ch) };
+        let max_f64_len = (isize::MAX as usize) / std::mem::size_of::<f64>();
+        let Some(out_samples) = out_max_frames.checked_mul(ch) else {
+            return 0;
+        };
+        if out_samples > max_f64_len {
+            return 0;
+        }
+        let out = unsafe { std::slice::from_raw_parts_mut(out_buf, out_samples) };
         r.flush(out)
     }))
     .unwrap_or(0)
@@ -3046,6 +3348,21 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeAbiVer
     _cls: JClass,
 ) -> jint {
     TONEWISE_CORE_ABI_VERSION as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeClassicalDispatchJson<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    let out = match jstring_to_rust(&mut env, &request_json) {
+        Ok(r) => jni_catch(|| classical_dispatch_json_impl(&r)),
+        Err(e) => json_error(&e),
+    };
+    rust_to_jstring(&mut env, &out)
 }
 
 #[unsafe(no_mangle)]
@@ -3430,7 +3747,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspRes
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspConfigure<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     handle: jlong,
     flags: jint,
@@ -3449,10 +3766,28 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspCon
     }
     let mut scalar_buf = [0.0f64; 9];
     if env.get_double_array_region(&scalars, 0, &mut scalar_buf).is_err() {
+        clear_pending_jni_exception(&mut env);
         return -1;
     }
-    let raw_len = env.get_array_length(&band_types).unwrap_or(0).max(0) as usize;
-    let count = raw_len.min(tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS);
+    let raw_len = match env.get_array_length(&band_types) {
+        Ok(n) => n.max(0) as usize,
+        Err(_) => {
+            clear_pending_jni_exception(&mut env);
+            return -1;
+        }
+    };
+    let len_ch = env.get_array_length(&band_channels).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let len_en = env.get_array_length(&band_enabled).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let len_fr = env.get_array_length(&band_freqs).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let len_ga = env.get_array_length(&band_gains).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let len_qs = env.get_array_length(&band_qs).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let count = raw_len
+        .min(len_ch)
+        .min(len_en)
+        .min(len_fr)
+        .min(len_ga)
+        .min(len_qs)
+        .min(tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS);
 
     let mut types_buf = [0i32; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
     let mut chans_buf = [0i32; tonewise_dsp_core::rt_engine::RT_MAX_BIQUADS];
@@ -3469,6 +3804,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspCon
             || env.get_double_array_region(&band_gains, 0, &mut gain_buf[..count]).is_err()
             || env.get_double_array_region(&band_qs, 0, &mut q_buf[..count]).is_err()
         {
+            clear_pending_jni_exception(&mut env);
             return -1;
         }
     }
@@ -3588,7 +3924,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspDra
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspGetTelemetry<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     handle: jlong,
     out_doubles: JDoubleArray<'local>,
@@ -3598,20 +3934,22 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspGet
     if handle == 0 {
         return -1;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let engine = unsafe { &*(handle as usize as *const TonewiseRtDspEngine) };
         let snap = engine.read_telemetry(reset_peak != 0);
         let doubles = [snap.peak_true_peak_db, snap.limiter_gr_db];
         let longs = [snap.true_peak_clip_count as jlong];
         if env.set_double_array_region(&out_doubles, 0, &doubles).is_err() {
+            clear_pending_jni_exception(&mut env);
             return -1;
         }
         if env.set_long_array_region(&out_longs, 0, &longs).is_err() {
+            clear_pending_jni_exception(&mut env);
             return -1;
         }
         0
-    }))
-    .unwrap_or(-1)
+    }));
+    res.unwrap_or(-1)
 }
 
 #[unsafe(no_mangle)]
@@ -3668,7 +4006,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspSet
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspLoadFirIr<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     handle: jlong,
     left_ir: JDoubleArray<'local>,
@@ -3679,17 +4017,19 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeDspLoa
     if handle == 0 {
         return -1;
     }
-    let l_len = env.get_array_length(&left_ir).unwrap_or(0).max(0) as usize;
-    let r_len = env.get_array_length(&right_ir).unwrap_or(0).max(0) as usize;
+    let l_len = env.get_array_length(&left_ir).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
+    let r_len = env.get_array_length(&right_ir).unwrap_or_else(|_| { clear_pending_jni_exception(&mut env); 0 }).max(0) as usize;
     let max_taps = tonewise_dsp_core::MAX_FIR_TAPS;
     let l_take = l_len.min(max_taps);
     let r_take = r_len.min(max_taps);
     let mut l_vec = vec![0.0f64; l_take];
     let mut r_vec = vec![0.0f64; r_take];
     if l_take > 0 && env.get_double_array_region(&left_ir, 0, &mut l_vec).is_err() {
+        clear_pending_jni_exception(&mut env);
         return -1;
     }
     if r_take > 0 && env.get_double_array_region(&right_ir, 0, &mut r_vec).is_err() {
+        clear_pending_jni_exception(&mut env);
         return -1;
     }
     unsafe {
@@ -3909,9 +4249,12 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Wr
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let stream = unsafe { &*(handle as usize as *const uac2_usb::Uac2UsbStream) };
         let bytes = unsafe { std::slice::from_raw_parts(ptr, take) };
-        stream.write_pcm(bytes) as jint
+        match stream.write_pcm(bytes) {
+            Ok(n) => n.min(i32::MAX as usize) as jint,
+            Err(code) => code,
+        }
     }))
-    .unwrap_or(-1)
+    .unwrap_or(-2)
 }
 
 #[unsafe(no_mangle)]
@@ -3930,7 +4273,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Cl
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2GetStats<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     handle: jlong,
     out_longs: JLongArray<'local>,
@@ -3938,7 +4281,7 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Ge
     if handle == 0 {
         return -1;
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let stream = unsafe { &*(handle as usize as *const uac2_usb::Uac2UsbStream) };
         let st = stream.stats();
         let vals = [
@@ -3948,11 +4291,12 @@ pub extern "system" fn Java_org_oxycblt_musikr_core_TonewiseCoreJNI_nativeUac2Ge
             if st.active { 1 } else { 0 },
         ];
         if env.set_long_array_region(&out_longs, 0, &vals).is_err() {
+            clear_pending_jni_exception(&mut env);
             return -1;
         }
         0
-    }))
-    .unwrap_or(-1)
+    }));
+    res.unwrap_or(-1)
 }
 
 pub fn workspace_banner() -> String {
@@ -5234,5 +5578,50 @@ mod tests {
         assert_eq!(first, Some(p1));
         assert_eq!(second, Some(p1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classical_dispatch_json_handles_all_core_ops() {
+        let is_c: bool = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"is_classical_track","genre":"Classical","title":"Track 1"}"#,
+        ))
+        .unwrap();
+        assert!(is_c);
+
+        let split: serde_json::Value = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"split_work_and_movement","raw_title":"Piano Sonata No. 14, Op. 27: 1. Adagio"}"#,
+        ))
+        .unwrap();
+        assert_eq!(split["work"], "Piano Sonata No. 14, Op. 27");
+        assert_eq!(split["movement"], "Adagio");
+        assert_eq!(split["movement_number"], 1);
+
+        let abbr: String = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"abbreviate_ensemble","name":"Bavarian Radio Symphony Orchestra"}"#,
+        ))
+        .unwrap();
+        assert_eq!(abbr, "BRSO");
+
+        let abbr_fallback: String = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"abbreviate_ensemble","name":"Example Radio Symphony Orchestra"}"#,
+        ))
+        .unwrap();
+        assert_eq!(abbr_fallback, "Example RSO");
+
+        let batch: Vec<serde_json::Value> = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"batch_analyze_tracks","tracks":[{"genre":"Classical","composer":"Ludwig van Beethoven","title":"Symphony No. 5: I. Allegro"}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0]["is_classical"], true);
+        assert_eq!(batch[0]["era"], "classical");
+        assert_eq!(batch[0]["form"], "symphonies");
+        assert_eq!(batch[0]["movement_number"], 1);
+
+        let err: serde_json::Value = serde_json::from_str(&classical_dispatch_json_impl(
+            r#"{"op":"does_not_exist"}"#,
+        ))
+        .unwrap();
+        assert!(err["error"].as_str().is_some());
     }
 }

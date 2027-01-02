@@ -703,6 +703,13 @@ public sealed class SyncHostServer : IAsyncDisposable
         {
             if (!TryAuthenticateV2(request, out _, out var authErr))
                 return authErr!;
+            // Refuse returning decrypted Last.fm shared_secret / session_key over plaintext non-loopback LAN HTTP.
+            if (!IsLoopbackRequest(request))
+            {
+                return Results.Json(
+                    new { error = "lastfm credentials require loopback USB tunnel" },
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
 
             var cfg = Ledger.LastFmAccountConfig.Load(_tonewiseDir);
             if (cfg is null || !cfg.HasWriteSession)
@@ -1127,6 +1134,13 @@ public sealed class SyncHostServer : IAsyncDisposable
             bool pruneConfirmed;
             lock (_usbSessionLock)
             {
+                if (LatestSyncProgress is { IsRunning: true, DeviceId: { Length: > 0 } activeId }
+                    && !string.Equals(activeId, device!.DeviceId, StringComparison.Ordinal))
+                {
+                    return Results.Json(
+                        new { error = "another device currently owns the active sync session" },
+                        statusCode: StatusCodes.Status409Conflict);
+                }
                 LatestSyncProgress = normalized;
                 cancelRequested = _cancelActiveSync;
                 pruneConfirmed = _largePruneConfirmedDevices.Contains(device.DeviceId);
@@ -2411,6 +2425,31 @@ public sealed class SyncHostServer : IAsyncDisposable
         }
     }
 
+    public static void WriteAutoEqPolicyFile(string musicRoot, AutoEqPolicyDto policy)
+    {
+        string tonewiseDir = Path.Combine(musicRoot, ".tonewise");
+        lock (AutoEqFileLock)
+        {
+            WriteAutoEqPolicyToDirUnlocked(tonewiseDir, policy);
+        }
+    }
+
+    public static (AutoEqPolicyDto Winner, bool Changed) MergeAutoEqPolicyFile(string musicRoot, AutoEqPolicyDto incoming)
+    {
+        string tonewiseDir = Path.Combine(musicRoot, ".tonewise");
+        lock (AutoEqFileLock)
+        {
+            var local = ReadAutoEqPolicyFromDirUnlocked(tonewiseDir);
+            bool incomingWins = incoming.UpdatedAtMs > local.UpdatedAtMs;
+            if (!incomingWins)
+            {
+                return (local, false);
+            }
+            WriteAutoEqPolicyToDirUnlocked(tonewiseDir, incoming);
+            return (incoming, true);
+        }
+    }
+
     public void WriteAutoEqPolicy(AutoEqPolicyDto policy)
     {
         lock (AutoEqFileLock)
@@ -2434,17 +2473,21 @@ public sealed class SyncHostServer : IAsyncDisposable
         }
     }
 
-    private AutoEqPolicyDto ReadAutoEqPolicyUnlocked()
+    private AutoEqPolicyDto ReadAutoEqPolicyUnlocked() => ReadAutoEqPolicyFromDirUnlocked(_tonewiseDir);
+
+    private static AutoEqPolicyDto ReadAutoEqPolicyFromDirUnlocked(string tonewiseDir)
     {
-        string path = Path.Combine(_tonewiseDir, "auto_eq_policy.json");
+        string path = Path.Combine(tonewiseDir, "auto_eq_policy.json");
         if (!File.Exists(path)) return new AutoEqPolicyDto();
         return DeserializeAutoEqPolicy(File.ReadAllText(path, Encoding.UTF8));
     }
 
-    private void WriteAutoEqPolicyUnlocked(AutoEqPolicyDto policy)
+    private void WriteAutoEqPolicyUnlocked(AutoEqPolicyDto policy) => WriteAutoEqPolicyToDirUnlocked(_tonewiseDir, policy);
+
+    private static void WriteAutoEqPolicyToDirUnlocked(string tonewiseDir, AutoEqPolicyDto policy)
     {
-        Directory.CreateDirectory(_tonewiseDir);
-        string path = Path.Combine(_tonewiseDir, "auto_eq_policy.json");
+        Directory.CreateDirectory(tonewiseDir);
+        string path = Path.Combine(tonewiseDir, "auto_eq_policy.json");
         string json = SerializeAutoEqPolicy(policy);
         string tmp = path + ".tmp." + Guid.NewGuid().ToString("N")[..6];
         File.WriteAllText(tmp, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));

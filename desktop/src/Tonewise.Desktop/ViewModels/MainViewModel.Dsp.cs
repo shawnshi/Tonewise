@@ -1165,8 +1165,7 @@ public sealed partial class MainViewModel
         {
             try
             {
-                var host = new SyncHostServer(_store.MusicRoot, store: _syncStore);
-                host.WriteAutoEqPolicy(_autoEqPolicy);
+                SyncHostServer.WriteAutoEqPolicyFile(_store.MusicRoot, _autoEqPolicy);
             }
             catch
             {
@@ -1180,8 +1179,7 @@ public sealed partial class MainViewModel
         if (string.IsNullOrWhiteSpace(_store.MusicRoot)) return;
         try
         {
-            var host = new SyncHostServer(_store.MusicRoot, store: _syncStore);
-            var (winner, changed) = host.MergeAutoEqPolicyWithChangeFlag(_autoEqPolicy);
+            var (winner, changed) = SyncHostServer.MergeAutoEqPolicyFile(_store.MusicRoot, _autoEqPolicy);
             if (!changed && winner.UpdatedAtMs > _autoEqPolicy.UpdatedAtMs)
             {
                 ApplyAutoEqPolicyToViewModel(winner, fromSync: true);

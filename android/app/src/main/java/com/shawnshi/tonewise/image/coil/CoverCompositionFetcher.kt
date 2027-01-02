@@ -77,9 +77,8 @@ abstract class CoverCompositionFetcher(
         val bitmaps =
             data.covers.covers
                 .asFlow()
-                .mapNotNull { cover -> cover.open() }
-                .mapNotNull { stream ->
-                    stream.use { s ->
+                .mapNotNull { cover ->
+                    cover.open()?.use { s ->
                         val bytes = s.readBytes()
                         if (bytes.isEmpty()) {
                             null

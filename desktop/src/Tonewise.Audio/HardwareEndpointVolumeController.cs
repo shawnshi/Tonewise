@@ -82,8 +82,17 @@ internal sealed class NaudioEndpointVolumeBackend : IAudioEndpointVolumeBackend
     {
         if (Volatile.Read(ref _disposed) != 0 || data is null) return;
         if (data.EventContext == _selfContextGuid || Volatile.Read(ref _inSelfWrite) > 0) return;
-        float currentDb = 0f;
-        try { currentDb = _endpointVolume.MasterVolumeLevel; } catch { }
+        float currentDb;
+        try
+        {
+            currentDb = _endpointVolume.MasterVolumeLevel;
+        }
+        catch
+        {
+            // Never report a fabricated 0 dB full-scale level when COM device disconnects/invalidates.
+            return;
+        }
+        if (!float.IsFinite(currentDb)) return;
         ExternalVolumeOrMuteChanged?.Invoke(data.Muted, currentDb);
     }
 
@@ -254,6 +263,7 @@ public sealed class HardwareEndpointVolumeController : IDisposable
     public bool TrySetMasterVolumeDb(double attenuationDb, bool muted, out float appliedDb, bool allowUnmute = false)
     {
         appliedDb = 0f;
+        if (!double.IsFinite(attenuationDb)) return false;
         if (Volatile.Read(ref _disposed) != 0 || !IsSupported || _backend is null) return false;
         try
         {

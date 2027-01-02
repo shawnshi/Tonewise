@@ -30,7 +30,8 @@ public sealed record SessionSlotDto(
     [property: JsonPropertyName("updated_at_ms")] ulong UpdatedAtMs,
     [property: JsonPropertyName("queue_track_uids")] List<string> QueueTrackUids,
     [property: JsonPropertyName("current_index")] int CurrentIndex,
-    [property: JsonPropertyName("position_ms")] ulong PositionMs
+    [property: JsonPropertyName("position_ms")] ulong PositionMs,
+    [property: JsonPropertyName("device_id")] string DeviceId = ""
 );
 
 public sealed record NativeAudioAnalysisDto(
@@ -230,6 +231,24 @@ public static class TonewiseCoreClient
             );
             ThrowIfError(json);
             return JsonSerializer.Deserialize<List<string>>(json) ?? [];
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(arg);
+        }
+    }
+
+    public static string ClassicalDispatchJson(string requestJson)
+    {
+        EnsureAbiVersion();
+        IntPtr arg = TonewiseCoreNative.AllocUtf8(requestJson);
+        try
+        {
+            string json = TonewiseCoreNative.ConsumeOwnedUtf8(
+                TonewiseCoreNative.tonewise_classical_dispatch_json(arg)
+            );
+            ThrowIfError(json);
+            return json;
         }
         finally
         {

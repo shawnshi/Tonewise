@@ -1088,21 +1088,28 @@ public static partial class LibraryFolderOrganizerService
 
     private static void WriteOrganizePlanJournal(string journalPath, IReadOnlyList<PlannedTrackMove> moves)
     {
+        string? dir = Path.GetDirectoryName(journalPath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        var sb = new StringBuilder(moves.Count * 160);
+        foreach (var move in moves)
+        {
+            sb.Append(JsonSerializer.Serialize(new { source = move.SourceFull, target = move.TargetFull }));
+            sb.Append('\n');
+        }
+        string tmpPath = $"{journalPath}.tmp.{Guid.NewGuid():N}";
         try
         {
-            string? dir = Path.GetDirectoryName(journalPath);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var sb = new StringBuilder(moves.Count * 160);
-            foreach (var move in moves)
+            byte[] payload = new UTF8Encoding(false).GetBytes(sb.ToString());
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                sb.Append(JsonSerializer.Serialize(new { source = move.SourceFull, target = move.TargetFull }));
-                sb.Append('\n');
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush(flushToDisk: true);
             }
-            File.WriteAllText(journalPath, sb.ToString(), new UTF8Encoding(false));
+            File.Move(tmpPath, journalPath, overwrite: true);
         }
-        catch
+        finally
         {
-            // Best-effort crash-recovery journal write-ahead log
+            try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
         }
     }
 
@@ -1447,13 +1454,20 @@ public static partial class LibraryFolderOrganizerService
             {
                 foreach (string line in raw.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
                 {
-                    using var doc = JsonDocument.Parse(line);
-                    if (doc.RootElement.TryGetProperty("source", out var s) && doc.RootElement.TryGetProperty("target", out var t))
+                    try
                     {
-                        string? sv = s.GetString();
-                        string? tv = t.GetString();
-                        if (!string.IsNullOrWhiteSpace(sv) && !string.IsNullOrWhiteSpace(tv))
-                            entries.Add((sv, tv));
+                        using var doc = JsonDocument.Parse(line);
+                        if (doc.RootElement.TryGetProperty("source", out var s) && doc.RootElement.TryGetProperty("target", out var t))
+                        {
+                            string? sv = s.GetString();
+                            string? tv = t.GetString();
+                            if (!string.IsNullOrWhiteSpace(sv) && !string.IsNullOrWhiteSpace(tv))
+                                entries.Add((sv, tv));
+                        }
+                    }
+                    catch
+                    {
+                        // Skip truncated/corrupt trailing journal line so earlier valid moves still reconcile.
                     }
                 }
             }

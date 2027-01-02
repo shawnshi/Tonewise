@@ -563,13 +563,23 @@ Java_org_oxycblt_musikr_metadata_TagLibJNI_openNativeFd(JNIEnv *env,
         jstring jName,
         jint fd) {
     std::string name = "unknown file";
-    if (jName != nullptr) {
-        JStringRef nameRef { env, jName };
-        name = nameRef.copy().toCString(true);
+    try {
+        if (jName != nullptr) {
+            JStringRef nameRef { env, jName };
+            name = nameRef.copy().toCString(true);
+        }
+        NativeFdStream fdStream { name, static_cast<int>(fd) };
+        if (!fdStream.isOpen()) {
+            return nullptr;
+        }
+        return parseStream(env, name, fdStream);
+    } catch (std::exception &e) {
+        checkAndClearJniException(env, "openNativeFd(std::exception)");
+        LOGE("Unable to open fd stream in %s: %s", name.c_str(), e.what());
+        return metadataResultProviderFailed(env);
+    } catch (...) {
+        checkAndClearJniException(env, "openNativeFd(unknown)");
+        LOGE("Unable to open fd stream in %s: unknown native exception", name.c_str());
+        return metadataResultProviderFailed(env);
     }
-    NativeFdStream fdStream { name, static_cast<int>(fd) };
-    if (!fdStream.isOpen()) {
-        return nullptr;
-    }
-    return parseStream(env, name, fdStream);
 }

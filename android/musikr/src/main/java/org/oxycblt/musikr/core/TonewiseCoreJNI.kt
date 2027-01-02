@@ -89,6 +89,8 @@ internal object TonewiseCoreJNI {
 
     external fun nativeSplitArtistsJson(raw: String): String
 
+    external fun nativeClassicalDispatchJson(requestJson: String): String
+
     external fun nativeEvaluateSceneJson(sceneJson: String, tracksJson: String): String
 
     external fun nativeEvaluateScenesBatchJson(scenesJson: String, tracksJson: String): String

@@ -2780,6 +2780,25 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             _dspPushDebounceTimer?.Dispose();
             _dspPushDebounceTimer = null;
         }
+        Interlocked.Exchange(ref _autoEqSliderDebounceTimer, null)?.Dispose();
+        var busyCts = Interlocked.Exchange(ref _busyCts, null);
+        if (busyCts is not null)
+        {
+            try { busyCts.Cancel(); } catch { }
+            busyCts.Dispose();
+        }
+        var recoveryCts = Interlocked.Exchange(ref _playbackRecoveryCts, null);
+        if (recoveryCts is not null)
+        {
+            try { recoveryCts.Cancel(); } catch { }
+            recoveryCts.Dispose();
+        }
+        var stagingCts = Interlocked.Exchange(ref _stagingRefreshCts, null);
+        if (stagingCts is not null)
+        {
+            try { stagingCts.Cancel(); } catch { }
+            stagingCts.Dispose();
+        }
         var wfCts = Interlocked.Exchange(ref _waveformLoadCts, null);
         if (wfCts is not null)
         {

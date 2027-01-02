@@ -1173,6 +1173,8 @@ constructor(
             runCatching { DocumentsContract.createDocument(resolver, parentTreeUri, mime, tempName) }
                 .getOrNull()
         if (tempUri != null) {
+            val backupName = ".${fileName}.twbak_${System.currentTimeMillis()}"
+            var backedUpUri: Uri? = null
             var deletedOld = false
             try {
                 resolver.openOutputStream(tempUri, "wt")?.use { out ->
@@ -1180,6 +1182,30 @@ constructor(
                     out.flush()
                 } ?: throw IOException("无法写入 SAF 临时文件: $safeRelPath")
 
+                // Two-phase backup rename: keep the original intact until tempUri is moved into place.
+                backedUpUri =
+                    runCatching { DocumentsContract.renameDocument(resolver, existingUri, backupName) }
+                        .getOrNull()
+                if (backedUpUri != null) {
+                    val renamedUri =
+                        runCatching { DocumentsContract.renameDocument(resolver, tempUri, fileName) }
+                            .getOrNull()
+                    if (renamedUri != null) {
+                        runCatching { DocumentsContract.deleteDocument(resolver, backedUpUri) }
+                        return renamedUri
+                    }
+                    // Rename of tempUri failed; restore original immediately before failing.
+                    val restored =
+                        runCatching { DocumentsContract.renameDocument(resolver, backedUpUri, fileName) }
+                            .getOrNull()
+                    if (restored != null) {
+                        backedUpUri = null
+                    }
+                    throw IOException("无法将新文件重命名至目标位置（已保留原文件备份）: $safeRelPath")
+                }
+
+                // Fallback only if provider refuses renameDocument on existingUri: write via recreated target
+                // while keeping tempUri safe if anything fails after delete.
                 deletedOld =
                     runCatching { DocumentsContract.deleteDocument(resolver, existingUri) }
                         .getOrDefault(false)
@@ -1190,8 +1216,6 @@ constructor(
                     if (renamedUri != null) {
                         return renamedUri
                     }
-                    // Provider refused rename after deleting existing file: materialize exact target filename,
-                    // stream full payload again, and only clean up tempUri AFTER recreatedUri succeeds.
                     val recreatedUri =
                         DocumentsContract.createDocument(resolver, parentTreeUri, mime, fileName)
                             ?: throw IOException("无法重建 SAF 目标文件(已保留临时文件): $safeRelPath")
@@ -1208,20 +1232,20 @@ constructor(
                     return recreatedUri
                 }
             } catch (e: Exception) {
+                if (backedUpUri != null) {
+                    runCatching { DocumentsContract.renameDocument(resolver, backedUpUri, fileName) }
+                }
                 if (!deletedOld) {
                     runCatching { DocumentsContract.deleteDocument(resolver, tempUri) }
                 }
                 throw e
             }
-            // Temp copy succeeded but provider refused old document delete before rename: clean temp and fallback below
+            // Temp copy succeeded but provider refused both rename and delete of existing document.
             runCatching { DocumentsContract.deleteDocument(resolver, tempUri) }
+            throw IOException("无法原子替换 SAF 目标文件（原文件未改动）: $safeRelPath")
         }
 
-        resolver.openOutputStream(existingUri, "wt")?.use { out ->
-            copyFileToOutputStream(partFile, out)
-            out.flush()
-        } ?: throw IOException("无法覆盖 SAF 目标文件: $safeRelPath")
-        return existingUri
+        throw IOException("无法创建 SAF 临时文件以安全替换（已拒绝无备份截断覆写）: $safeRelPath")
     }
 
     private fun commitAudioViaMediaStore(
@@ -1272,6 +1296,8 @@ constructor(
                 ?: throw IOException("无法通过 MediaStore 创建目标音频: $safeRelPath")
 
         var deletedOld = false
+        var backedUpOld = false
+        val backupDisplayName = ".twbak_${System.currentTimeMillis()}_$fileName"
         try {
             resolver.openOutputStream(itemUri, "w")?.use { out ->
                 copyFileToOutputStream(partFile, out)
@@ -1279,16 +1305,31 @@ constructor(
             } ?: throw IOException("无法打开 MediaStore 输出流: $safeRelPath")
 
             if (existingEntry != null) {
-                val deleted =
-                    try {
-                        resolver.delete(existingEntry.uri, null, null)
-                    } catch (sec: Exception) {
-                        throw IOException("无法覆盖非本应用创建的音频文件，请改用 SAF 授权音乐目录: $safeRelPath", sec)
-                    }
-                if (deleted <= 0) {
-                    throw IOException("无法覆盖现有 MediaStore 音频文件，请改用 SAF 授权音乐目录: $safeRelPath")
+                // Attempt to park old entry under a backup name BEFORE publishing the new one so a mid-flight failure never loses both.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val parkRows =
+                        runCatching {
+                            resolver.update(
+                                existingEntry.uri,
+                                ContentValues().apply { put(MediaStore.Audio.Media.DISPLAY_NAME, backupDisplayName) },
+                                null,
+                                null,
+                            )
+                        }.getOrDefault(0)
+                    backedUpOld = parkRows > 0
                 }
-                deletedOld = true
+                if (!backedUpOld) {
+                    val deleted =
+                        try {
+                            resolver.delete(existingEntry.uri, null, null)
+                        } catch (sec: Exception) {
+                            throw IOException("无法覆盖非本应用创建的音频文件，请改用 SAF 授权音乐目录: $safeRelPath", sec)
+                        }
+                    if (deleted <= 0) {
+                        throw IOException("无法覆盖现有 MediaStore 音频文件，请改用 SAF 授权音乐目录: $safeRelPath")
+                    }
+                    deletedOld = true
+                }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1304,17 +1345,35 @@ constructor(
                     throw IOException("无法发布 MediaStore 音频文件: $safeRelPath")
                 }
             }
+            if (backedUpOld && existingEntry != null) {
+                runCatching { resolver.delete(existingEntry.uri, null, null) }
+            }
             partFile.delete()
             return CommittedSyncFile(safeRelPath, itemUri.toString(), expectedSize)
         } catch (e: Exception) {
-            if (!deletedOld) {
+            if (backedUpOld && existingEntry != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching {
+                    resolver.update(
+                        existingEntry.uri,
+                        ContentValues().apply { put(MediaStore.Audio.Media.DISPLAY_NAME, fileName) },
+                        null,
+                        null,
+                    )
+                }
+                runCatching { resolver.delete(itemUri, null, null) }
+            } else if (!deletedOld) {
                 runCatching { resolver.delete(itemUri, null, null) }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Old copy was already deleted; best-effort unpend the complete staged item so the song isn't lost.
+                // Old copy was already deleted; best-effort unpend & restore display name so the song isn't hidden.
                 runCatching {
                     resolver.update(
                         itemUri,
-                        ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                        ContentValues().apply {
+                            put(MediaStore.Audio.Media.IS_PENDING, 0)
+                            if (stagingName != fileName) {
+                                put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
+                            }
+                        },
                         null,
                         null,
                     )

@@ -96,12 +96,14 @@ pub(crate) fn bessel_i0(x: f64) -> f64 {
 /// Kaiser-windowed sinc resampling for impulse responses when `ir_rate != target_rate`.
 pub fn resample_impulse_kaiser(ir: &[f64], src_rate: u32, dst_rate: u32) -> Vec<f64> {
     if ir.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
-        return ir.to_vec();
+        return ir.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect();
     }
-    let ratio = dst_rate as f64 / src_rate as f64;
+    let src_clamped = src_rate.clamp(8_000, 768_000) as f64;
+    let dst_clamped = dst_rate.clamp(8_000, 768_000) as f64;
+    let ratio = dst_clamped / src_clamped;
     let out_len = ((ir.len() as f64 * ratio).round() as usize).clamp(1, MAX_FIR_TAPS);
     let cutoff = ratio.min(1.0) * 0.45;
-    let half_wing = (16.0 / ratio.min(1.0)).ceil() as isize;
+    let half_wing = ((16.0 / ratio.min(1.0)).ceil() as isize).clamp(1, 512);
     let beta = 9.0;
     let inv_i0 = 1.0 / bessel_i0(beta);
     let inv_ratio = 1.0 / ratio;
@@ -179,7 +181,8 @@ impl ChannelConvolver {
             let start = p * part_size;
             let end = (start + part_size).min(ir.len());
             for (i, &tap) in ir[start..end].iter().enumerate() {
-                fft_buf[i] = Complex64::new(tap, 0.0);
+                let safe_tap = if tap.is_finite() { tap } else { 0.0 };
+                fft_buf[i] = Complex64::new(safe_tap, 0.0);
             }
             fft_in_place(&mut fft_buf, false);
             ir_spectra.push(fft_buf.clone());
@@ -281,6 +284,7 @@ pub struct RustPartitionedFirConvolver {
     mix_ramp_coeff: f64,
     primary: Vec<ChannelConvolver>,
     fading_old: Option<Vec<ChannelConvolver>>,
+    retired_old: Option<Vec<ChannelConvolver>>,
     swap_fade: f64,
     swap_step: f64,
 }
@@ -356,12 +360,15 @@ impl RustPartitionedFirConvolver {
             mix_ramp_coeff: 1.0 - (-1.0 / (0.012 * fs)).exp(),
             primary,
             fading_old: None,
+            retired_old: None,
             swap_fade: 0.0,
             swap_step: 1.0 / fade_frames,
         }
     }
 
     pub fn swap_ir(&mut self, left_ir: &[f64], right_ir: &[f64], ir_sample_rate_hz: u32, dry_wet_mix: f64) {
+        // Free any previously retired bank on the control thread, never on the RT audio thread.
+        drop(self.retired_old.take());
         let old = std::mem::replace(
             &mut self.primary,
             Self::new(
@@ -412,7 +419,12 @@ impl RustPartitionedFirConvolver {
             self.swap_fade = (self.swap_fade - self.swap_step).max(0.0);
             if self.swap_fade <= 1e-6 {
                 self.swap_fade = 0.0;
-                self.fading_old = None;
+                // Park old bank for control-thread release instead of dropping megabytes on the RT audio thread.
+                if let Some(old) = self.fading_old.take() {
+                    if self.retired_old.is_none() {
+                        self.retired_old = Some(old);
+                    }
+                }
             }
         }
     }

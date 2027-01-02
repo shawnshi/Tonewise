@@ -61,6 +61,7 @@ class UsbSyncTriggerService : Service() {
     @Volatile private var lastRescanElapsedMs: Long = 0L
     @Volatile private var lastProgressElapsedMs: Long = 0L
     @Volatile private var activeSessionNonce: String? = null
+    @Volatile private var lastCompletedSessionNonce: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -100,12 +101,18 @@ class UsbSyncTriggerService : Service() {
                 )
                 val nonce = intent.getStringExtra(EXTRA_USB_NONCE)?.trim().orEmpty()
                 val nowElapsed = SystemClock.elapsedRealtime()
-                val hasRecentUsbSession =
-                    activeSessionNonce != null ||
-                        (lastUsbSyncElapsedMs > 0L && (nowElapsed - lastUsbSyncElapsedMs) in 0L..RESCAN_SESSION_WINDOW_MS)
+                val activeNonce = activeSessionNonce
+                val recentNonce = lastCompletedSessionNonce
+                val nonceMatchesSession =
+                    nonce.length >= MIN_NONCE_LENGTH &&
+                        ((!activeNonce.isNullOrBlank() && nonce == activeNonce) ||
+                            (!recentNonce.isNullOrBlank() &&
+                                nonce == recentNonce &&
+                                lastUsbSyncElapsedMs > 0L &&
+                                (nowElapsed - lastUsbSyncElapsedMs) in 0L..RESCAN_SESSION_WINDOW_MS))
                 val withinRescanCooldown =
                     lastRescanElapsedMs > 0L && (nowElapsed - lastRescanElapsedMs) in 0L until RESCAN_COOLDOWN_MS
-                if (nonce.length >= MIN_NONCE_LENGTH && hasRecentUsbSession && !withinRescanCooldown) {
+                if (nonceMatchesSession && !withinRescanCooldown) {
                     lastRescanElapsedMs = nowElapsed
                     lanSyncRepository.requestLibraryRescan()
                 } else {
@@ -237,6 +244,7 @@ class UsbSyncTriggerService : Service() {
                                     synchronized(jobLock) {
                                         if (activeSyncJob === launched) {
                                             activeSyncJob = null
+                                            lastCompletedSessionNonce = activeSessionNonce
                                             activeSessionNonce = null
                                             releasedAndCleared = true
                                         }

@@ -153,6 +153,7 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
             return false;
         }
 
+        IDisposable? oldNext = null;
         lock (_sourceLock)
         {
             if (_disposed)
@@ -160,14 +161,15 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
                 disposable?.Dispose();
                 return false;
             }
-            DisposeNextUnlocked();
+            oldNext = DetachNextUnlocked();
             _nextPath = filePath;
             _nextWaveStream = waveStream;
             _nextSamples = samples;
             _nextDisposable = disposable;
             _nextTransition = dspTransition;
-            return true;
         }
+        DisposeAsync(oldNext);
+        return true;
     }
 
     public bool TryUpdateStagedTransition(string filePath, GaplessDspTransition dspTransition)
@@ -186,14 +188,17 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
 
     public void ClearStagedNext()
     {
+        IDisposable? oldNext;
         lock (_sourceLock)
         {
-            DisposeNextUnlocked();
+            oldNext = DetachNextUnlocked();
         }
+        DisposeAsync(oldNext);
     }
 
     public void ClearStagedNextIfMatching(IReadOnlySet<string> targetFullPaths)
     {
+        IDisposable? oldNext = null;
         lock (_sourceLock)
         {
             if (string.IsNullOrWhiteSpace(_nextPath)) return;
@@ -201,9 +206,10 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
             try { full = Path.GetFullPath(_nextPath); } catch { full = _nextPath; }
             if (targetFullPaths.Contains(full))
             {
-                DisposeNextUnlocked();
+                oldNext = DetachNextUnlocked();
             }
         }
+        DisposeAsync(oldNext);
     }
 
     public void Seek(double fraction)
@@ -313,6 +319,26 @@ public sealed class GaplessSampleProvider : ISampleProvider, IDisposable
         }
 
         return totalRead;
+    }
+
+    private IDisposable? DetachNextUnlocked()
+    {
+        var d = _nextDisposable;
+        _nextPath = null;
+        _nextWaveStream = null;
+        _nextSamples = null;
+        _nextDisposable = null;
+        _nextTransition = new(0.0);
+        return d;
+    }
+
+    private static void DisposeAsync(IDisposable? disposable)
+    {
+        if (disposable is null) return;
+        ThreadPool.UnsafeQueueUserWorkItem(static d =>
+        {
+            try { ((IDisposable)d!).Dispose(); } catch { }
+        }, disposable);
     }
 
     private void DisposeNextUnlocked()

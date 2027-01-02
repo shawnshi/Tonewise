@@ -166,7 +166,7 @@ internal sealed class TonewiseAsioOutput : IWavePlayer
             Invoke(() => { action(); return 0; });
         }
 
-        public T Invoke<T>(Func<T> func)
+        public T Invoke<T>(Func<T> func, int timeoutMs = 3000)
         {
             if (Thread.CurrentThread == _thread)
             {
@@ -176,13 +176,32 @@ internal sealed class TonewiseAsioOutput : IWavePlayer
             using var done = new ManualResetEventSlim(false);
             T? result = default;
             Exception? err = null;
-            _queue.Add(() =>
+            int abandoned = 0;
+            try
             {
-                try { result = func(); }
-                catch (Exception ex) { err = ex; }
-                finally { done.Set(); }
-            });
-            done.Wait();
+                _queue.Add(() =>
+                {
+                    if (Volatile.Read(ref abandoned) != 0)
+                    {
+                        return;
+                    }
+                    try { result = func(); }
+                    catch (Exception ex) { err = ex; }
+                    finally
+                    {
+                        try { done.Set(); } catch (ObjectDisposedException) { }
+                    }
+                });
+            }
+            catch (InvalidOperationException)
+            {
+                return default!;
+            }
+            if (!done.Wait(timeoutMs))
+            {
+                Interlocked.Exchange(ref abandoned, 1);
+                throw new TimeoutException($"ASIO STA actor call timed out after {timeoutMs} ms.");
+            }
             if (err is not null)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(err);

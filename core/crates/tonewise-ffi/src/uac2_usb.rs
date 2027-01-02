@@ -1,5 +1,6 @@
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// UAC2 sample-rate control range item (`dMIN`, `dMAX`, `dRES` in Hz).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,22 +42,25 @@ pub fn parse_sample_rate_ranges(data: &[u8]) -> Vec<Uac2SampleRateRange> {
 
 /// Lock-free single-producer single-consumer byte ring buffer for real-time UAC2 PCM/DoP streaming.
 pub struct SpscByteRing {
-    buf: Box<[u8]>,
+    buf: Box<[UnsafeCell<u8>]>,
     cap: usize,
     read_pos: AtomicUsize,
     write_pos: AtomicUsize,
     underruns: AtomicU64,
 }
 
-// Safety: SpscByteRing enforces single-producer / single-consumer discipline via AtomicUsize Acquire/Release.
+// Safety: SpscByteRing enforces single-producer / single-consumer discipline via AtomicUsize Acquire/Release,
+// and stores bytes inside `UnsafeCell<u8>` to avoid immutable aliasing UB under `&self`.
 unsafe impl Send for SpscByteRing {}
 unsafe impl Sync for SpscByteRing {}
 
 impl SpscByteRing {
     pub fn new(capacity_bytes: usize) -> Self {
         let cap = capacity_bytes.max(1024);
+        let mut v = Vec::with_capacity(cap);
+        v.resize_with(cap, || UnsafeCell::new(0));
         Self {
-            buf: vec![0u8; cap].into_boxed_slice(),
+            buf: v.into_boxed_slice(),
             cap,
             read_pos: AtomicUsize::new(0),
             write_pos: AtomicUsize::new(0),
@@ -111,11 +115,12 @@ impl SpscByteRing {
         if n > 0 {
             let start = r % self.cap;
             let first = n.min(self.cap - start);
+            let base_ptr = self.buf.as_ptr() as *const u8;
             unsafe {
-                std::ptr::copy_nonoverlapping(self.buf.as_ptr().add(start), dst.as_mut_ptr(), first);
+                std::ptr::copy_nonoverlapping(base_ptr.add(start), dst.as_mut_ptr(), first);
                 if n > first {
                     std::ptr::copy_nonoverlapping(
-                        self.buf.as_ptr(),
+                        base_ptr,
                         dst.as_mut_ptr().add(first),
                         n - first,
                     );
@@ -275,10 +280,27 @@ mod android_usbdevfs {
     unsafe extern "C" {
         // Android Bionic <sys/ioctl.h> declares request as c_int.
         fn ioctl(fd: c_int, request: c_int, ...) -> c_int;
+        fn __errno() -> *mut c_int;
+    }
+
+    const ERRNO_EINTR: c_int = 4;
+    const ERRNO_EIO: c_int = 5;
+    const ERRNO_EBADF: c_int = 9;
+    const ERRNO_EAGAIN: c_int = 11;
+    const ERRNO_ENODEV: c_int = 19;
+    const ERRNO_ESHUTDOWN: c_int = 108;
+
+    #[inline]
+    fn last_errno() -> c_int {
+        unsafe {
+            let p = __errno();
+            if p.is_null() { 0 } else { *p }
+        }
     }
 
     pub struct Uac2UsbStream {
         ring: Arc<SpscByteRing>,
+        write_guard: Mutex<()>,
         stop: Arc<AtomicBool>,
         running: Arc<AtomicBool>,
         frames_written: Arc<AtomicU64>,
@@ -300,11 +322,23 @@ mod android_usbdevfs {
             if fd < 0 {
                 return Err("invalid usbdevfs file descriptor".to_string());
             }
+            let rate = sample_rate_hz.clamp(8_000, 768_000);
             let ch = channels.clamp(1, 8) as usize;
             let sub = subslot_bytes.clamp(1, 4) as usize;
-            let frame_bytes = ch * sub;
-            let max_pkt = (max_packet_bytes as usize).max(frame_bytes * 8);
-            let ring_cap = ((sample_rate_hz as usize) * frame_bytes / 2).max(frame_bytes * 1024);
+            let frame_bytes = ch.checked_mul(sub).ok_or_else(|| "frame_bytes overflow".to_string())?;
+            let min_pkt = frame_bytes.checked_mul(8).ok_or_else(|| "min_pkt overflow".to_string())?;
+            let max_pkt = (max_packet_bytes as usize).clamp(min_pkt, 65_536);
+            let urb_buf_bytes = max_pkt
+                .checked_mul(PACKETS_PER_URB)
+                .ok_or_else(|| "URB buffer size overflow".to_string())?;
+            if urb_buf_bytes > i32::MAX as usize {
+                return Err("URB buffer exceeds i32::MAX".to_string());
+            }
+            let ring_cap = (rate as usize)
+                .checked_mul(frame_bytes)
+                .map(|v| v / 2)
+                .unwrap_or(192_000)
+                .max(frame_bytes.saturating_mul(1024));
             let ring = Arc::new(SpscByteRing::new(ring_cap));
             let stop = Arc::new(AtomicBool::new(false));
             let running = Arc::new(AtomicBool::new(true));
@@ -320,9 +354,9 @@ mod android_usbdevfs {
                 .name("tonewise-uac2-rt".to_string())
                 .spawn(move || {
                     let mut packetizer =
-                        Uac2Packetizer::new(sample_rate_hz, ch, sub, max_pkt, is_high_speed);
+                        Uac2Packetizer::new(rate, ch, sub, max_pkt, is_high_speed);
                     let mut bufs: Vec<Box<[u8]>> = (0..NUM_URBS)
-                        .map(|_| vec![0u8; max_pkt * PACKETS_PER_URB].into_boxed_slice())
+                        .map(|_| vec![0u8; urb_buf_bytes].into_boxed_slice())
                         .collect();
                     let mut urbs: Vec<Box<UsbDevFsIsoUrb>> = (0..NUM_URBS)
                         .map(|i| {
@@ -357,7 +391,10 @@ mod android_usbdevfs {
                      -> bool {
                         let mut total = 0usize;
                         for p in 0..PACKETS_PER_URB {
-                            let sz = pkt.next_packet_bytes();
+                            let sz = pkt.next_packet_bytes().min(max_pkt);
+                            if total.saturating_add(sz) > bufs[idx].len() {
+                                return false;
+                            }
                             let slice = &mut bufs[idx][total..total + sz];
                             ring_t.read_or_silence(slice, frame_bytes);
                             urbs[idx].iso_frame_desc[p] = UsbDevFsIsoPacketDesc {
@@ -366,6 +403,9 @@ mod android_usbdevfs {
                                 status: 0,
                             };
                             total += sz;
+                        }
+                        if total > i32::MAX as usize {
+                            return false;
                         }
                         urbs[idx].header.buffer = bufs[idx].as_mut_ptr() as *mut c_void;
                         urbs[idx].header.buffer_length = total as c_int;
@@ -387,7 +427,58 @@ mod android_usbdevfs {
                         }
                     }
 
-                    while !stop_t.load(Ordering::Relaxed) {
+                    if in_flight.iter().any(|&v| v) {
+                        while !stop_t.load(Ordering::Relaxed) {
+                            let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
+                            let rc = unsafe {
+                                ioctl(fd, usbdevfs_reapurbndelay(), &mut reaped_ptr as *mut *mut c_void)
+                            };
+                            if rc == 0 && !reaped_ptr.is_null() {
+                                let reaped = unsafe { &*(reaped_ptr as *const UsbDevFsUrbHeader) };
+                                let idx = reaped.usercontext as usize;
+                                if idx < NUM_URBS {
+                                    in_flight[idx] = false;
+                                    if reaped.status != 0 {
+                                        err_t.fetch_add(1, Ordering::Relaxed);
+                                        if reaped.status == -ERRNO_ENODEV
+                                            || reaped.status == -ERRNO_ESHUTDOWN
+                                            || reaped.status == -ERRNO_EIO
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    if !stop_t.load(Ordering::Relaxed) {
+                                        if submit_one(idx, &mut bufs, &mut urbs, &mut packetizer) {
+                                            in_flight[idx] = true;
+                                        } else {
+                                            err_t.fetch_add(1, Ordering::Relaxed);
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                let err = last_errno();
+                                if err == ERRNO_EAGAIN || err == ERRNO_EINTR {
+                                    thread::sleep(std::time::Duration::from_micros(250));
+                                } else {
+                                    // Fatal USB error (ENODEV / ESHUTDOWN / EIO / EBADF etc.) — exit immediately.
+                                    err_t.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Discard all in-flight URBs and drain reaps before dropping DMA buffers/URB headers.
+                    for i in 0..NUM_URBS {
+                        if in_flight[i] {
+                            unsafe {
+                                ioctl(fd, USBDEVFS_DISCARDURB, &mut *urbs[i] as *mut UsbDevFsIsoUrb);
+                            }
+                        }
+                    }
+                    let mut drain_iters = 0usize;
+                    while in_flight.iter().any(|&v| v) && drain_iters < 400 {
                         let mut reaped_ptr: *mut c_void = std::ptr::null_mut();
                         let rc = unsafe {
                             ioctl(fd, usbdevfs_reapurbndelay(), &mut reaped_ptr as *mut *mut c_void)
@@ -397,28 +488,24 @@ mod android_usbdevfs {
                             let idx = reaped.usercontext as usize;
                             if idx < NUM_URBS {
                                 in_flight[idx] = false;
-                                if reaped.status != 0 {
-                                    err_t.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if !stop_t.load(Ordering::Relaxed) {
-                                    if submit_one(idx, &mut bufs, &mut urbs, &mut packetizer) {
-                                        in_flight[idx] = true;
-                                    } else {
-                                        err_t.fetch_add(1, Ordering::Relaxed);
-                                        break;
-                                    }
-                                }
                             }
-                        } else {
-                            thread::sleep(std::time::Duration::from_micros(250));
+                            continue;
                         }
+                        let err = last_errno();
+                        if err == ERRNO_ENODEV || err == ERRNO_EBADF || err == ERRNO_ESHUTDOWN {
+                            // Device node is gone; kernel has already detached URBs.
+                            in_flight = [false; NUM_URBS];
+                            break;
+                        }
+                        drain_iters += 1;
+                        thread::sleep(std::time::Duration::from_micros(500));
                     }
-
-                    for i in 0..NUM_URBS {
+                    // If any URB is still un-reaped after timeout while fd is alive, leak it rather than trigger kernel UAF.
+                    for (i, urb) in urbs.into_iter().enumerate() {
+                        let buf = bufs.remove(0);
                         if in_flight[i] {
-                            unsafe {
-                                ioctl(fd, USBDEVFS_DISCARDURB, &mut *urbs[i] as *mut UsbDevFsIsoUrb);
-                            }
+                            std::mem::forget(urb);
+                            std::mem::forget(buf);
                         }
                     }
                     running_t.store(false, Ordering::Release);
@@ -427,6 +514,7 @@ mod android_usbdevfs {
 
             Ok(Self {
                 ring,
+                write_guard: Mutex::new(()),
                 stop,
                 running,
                 frames_written,
@@ -436,12 +524,19 @@ mod android_usbdevfs {
             })
         }
 
-        pub fn write_pcm(&self, bytes: &[u8]) -> usize {
+        pub fn write_pcm(&self, bytes: &[u8]) -> Result<usize, i32> {
+            if !self.running.load(Ordering::Acquire) {
+                return Err(-2);
+            }
+            let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.running.load(Ordering::Acquire) {
+                return Err(-2);
+            }
             let aligned = (bytes.len() / self.frame_bytes) * self.frame_bytes;
             let n = self.ring.write(&bytes[..aligned]);
             self.frames_written
                 .fetch_add((n / self.frame_bytes) as u64, Ordering::Relaxed);
-            n
+            Ok(n)
         }
 
         pub fn stats(&self) -> Uac2Stats {
@@ -474,6 +569,7 @@ pub use android_usbdevfs::Uac2UsbStream;
 #[cfg(not(target_os = "android"))]
 pub struct Uac2UsbStream {
     ring: Arc<SpscByteRing>,
+    write_guard: Mutex<()>,
     frames_written: AtomicU64,
     frame_bytes: usize,
     active: AtomicBool,
@@ -490,21 +586,24 @@ impl Uac2UsbStream {
         _max_packet_bytes: u32,
         _is_high_speed: bool,
     ) -> Result<Self, String> {
-        let fb = (channels.max(1) * subslot_bytes.max(1)) as usize;
+        let rate = sample_rate_hz.clamp(8_000, 768_000);
+        let fb = (channels.clamp(1, 8) * subslot_bytes.clamp(1, 4)) as usize;
         Ok(Self {
-            ring: Arc::new(SpscByteRing::new((sample_rate_hz as usize).max(48000) * fb / 4)),
+            ring: Arc::new(SpscByteRing::new((rate as usize).max(48_000) * fb / 4)),
+            write_guard: Mutex::new(()),
             frames_written: AtomicU64::new(0),
             frame_bytes: fb,
             active: AtomicBool::new(false),
         })
     }
 
-    pub fn write_pcm(&self, bytes: &[u8]) -> usize {
+    pub fn write_pcm(&self, bytes: &[u8]) -> Result<usize, i32> {
+        let _guard = self.write_guard.lock().unwrap_or_else(|e| e.into_inner());
         let aligned = (bytes.len() / self.frame_bytes) * self.frame_bytes;
         let n = self.ring.write(&bytes[..aligned]);
         self.frames_written
             .fetch_add((n / self.frame_bytes) as u64, Ordering::Relaxed);
-        n
+        Ok(n)
     }
 
     pub fn stats(&self) -> Uac2Stats {

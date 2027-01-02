@@ -17,6 +17,9 @@ internal static class TonewiseCoreNative
     internal static extern IntPtr tonewise_split_artists_json(IntPtr rawUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr tonewise_classical_dispatch_json(IntPtr requestJson);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr tonewise_evaluate_scene_json(
         IntPtr sceneJson,
         IntPtr tracksJson
