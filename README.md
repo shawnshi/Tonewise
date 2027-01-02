@@ -68,14 +68,14 @@
 
 ---
 
-## 发行包下载（`v1.0.15`）
+## 发行包下载（`v1.0.15.1`）
 
-最新构建并校验的双端发行包通过 [GitHub Releases (`v1.0.15`)](https://github.com/shawnshi/Tonewise/releases/tag/v1.0.15) 附件分发：
+最新构建并校验的双端发行包通过 [GitHub Releases (`v1.0.15.1`)](https://github.com/shawnshi/Tonewise/releases/tag/v1.0.15.1) 附件分发：
 
 | 平台 | 安装包 / 发行归档 | 版本与运行环境 | 文件大小 | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android** | [tonewise-android-release.apk](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.15`（`versionCode 115`） | `21,934,619` bytes（~`20.92` MiB） | `ae6ef4025aeda0e81369720a920b2474ba1d54b263277dd53f99c598281a28ba` |
-| **Windows x64** | [tonewise-windows-x64-release.zip](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15/tonewise-windows-x64-release.zip) | `v1.0.15` · WinUI 3（`net11.0-windows10.0.26100.0`） | `53,949,326` bytes（~`51.45` MiB） | `7d727122876fc730498c5c6996d7663f669b0809e8267af7980c9fcefec13e3f` |
+| **Android** | [tonewise-android-release.apk](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15.1/tonewise-android-release.apk) | `com.shawnshi.tonewise` · `v1.0.15`（`versionCode 115`） | `21,934,619` bytes（~`20.92` MiB） | `ae6ef4025aeda0e81369720a920b2474ba1d54b263277dd53f99c598281a28ba` |
+| **Windows x64** | [tonewise-windows-x64-release.zip](https://github.com/shawnshi/Tonewise/releases/download/v1.0.15.1/tonewise-windows-x64-release.zip) | `v1.0.15` · WinUI 3（`net11.0-windows10.0.26100.0`） | `53,949,326` bytes（~`51.45` MiB） | `7d727122876fc730498c5c6996d7663f669b0809e8267af7980c9fcefec13e3f` |
 
 * **Android 签名与升级说明**：已通过 R8 优化、`zipalign` 对齐与 `apksigner` 校验（`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`）；发行包沿用本地调试密钥封装以支持同签名无损覆盖升级（Room `CacheDatabase v75 → v76` 与 `PersistenceDatabase v27–37 → v38` 自动无损迁移）；如需独立发布签名可通过 `TONEWISE_RELEASE_*` 环境变量配合 `-PrequireReleaseSigning` 构建。
 * **Windows x64 运行说明**：解压后运行 `Tonewise.Desktop.exe`（需安装 .NET 11 Desktop Runtime；Windows App SDK 1.7、SkiaSharp `4.159.0`（ANGLE GPU）、Rust `tonewise_core.dll` 与 `tonewise-cli.exe` 已内置；USB 自动同步自动探测 `adb.exe`）。
